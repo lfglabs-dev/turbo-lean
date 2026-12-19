@@ -560,7 +560,8 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Self-Verify CI (ci-verify & verify-receipt)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
+    # Cold LeanSys.Store replay needs more than the observed 2 GiB auto-sized budget.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -879,7 +880,8 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Dogfood & Sharding Verify (build, sharding, agent-step, action.yml)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
+    # Cold LeanSys.Store replay needs more than the observed 2 GiB auto-sized budget.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
