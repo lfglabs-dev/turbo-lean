@@ -3354,24 +3354,14 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
 
     // W1-FUNNEL0: consult the shared burned-path cache ahead of the candidate fork so agents
     // skip attempts any agent already burned (<1ms lookups, 0 Lean/zygote spawns, 0 tokens).
-    let burned_key = |cand: &str| {
-        crate::funnel::burned_key_for_attempt(&exec_env.toolchain, &shard.prefix_env_hash, &shard.stmt_hash, &prefix_source, cand)
-    };
-    let (raced, burned_skipped) = {
-        let mut raced = Vec::with_capacity(candidates.len());
-        let mut skipped = 0usize;
-        for (idx, cand) in candidates.iter().enumerate() {
-            if crate::funnel::burned_lookup(&burned_key(cand)).is_some() { skipped += 1; } else { raced.push(idx); }
-        }
-        (raced, skipped)
-    };
+    let burned_key = |cand: &str| crate::funnel::burned_key_for_attempt(&exec_env.toolchain, &shard.prefix_env_hash, &shard.stmt_hash, &prefix_source, cand);
+    let (raced, burned_skipped) = candidates.iter().enumerate().fold((Vec::with_capacity(candidates.len()), 0usize), |(mut r, mut s), (idx, cand)| {
+        if crate::funnel::burned_lookup(&burned_key(cand)).is_some() { s += 1; } else { r.push(idx); } (r, s)
+    });
     if raced.is_empty() {
-        return serde_json::json!({
-            "ok": true, "decl": shard.decl_name(), "file": resolved_file.display().to_string(),
-            "winning_candidate_idx": serde_json::Value::Null, "applied": false,
-            "status": "all_candidates_burned", "burned_skipped": burned_skipped,
-            "candidates_tried": 0, "ms": elapsed(),
-        });
+        return serde_json::json!({"ok": true, "decl": shard.decl_name(), "file": resolved_file.display().to_string(),
+            "winning_candidate_idx": serde_json::Value::Null, "applied": false, "status": "all_candidates_burned",
+            "burned_skipped": burned_skipped, "candidates_tried": 0, "ms": elapsed()});
     }
     let raced_sources: Vec<String> = raced.iter().map(|idx| candidate_decl_sources[*idx].clone()).collect();
 
@@ -3394,9 +3384,7 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
     // next agent skips them instantly.
     if !reply.ok && reply.import_ok && !reply.timed_out && !reply.crashed {
         for failure in &reply.candidate_failures {
-            if let Some(orig) = raced.get(failure.candidate_idx) {
-                let _ = crate::funnel::burned_record(&burned_key(&candidates[*orig]), &failure.error, crate::funnel::FailClass::Elab);
-            }
+            if let Some(orig) = raced.get(failure.candidate_idx) { let _ = crate::funnel::burned_record(&burned_key(&candidates[*orig]), &failure.error, crate::funnel::FailClass::Elab); }
         }
     }
 
@@ -3563,10 +3551,7 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
     if !reply.candidate_failures.is_empty() {
         for cf in &reply.candidate_failures {
             push_nm(&cf.near_miss_lemmas);
-            let cand_src = raced
-                .get(cf.candidate_idx)
-                .and_then(|orig| candidates.get(*orig))
-                .map(String::as_str);
+            let cand_src = raced.get(cf.candidate_idx).and_then(|orig| candidates.get(*orig)).map(String::as_str);
             digests.push(format_compact_candidate_failure_digest_with_prior_goals(
                 cf,
                 cand_src,
@@ -3611,14 +3596,8 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
         serde_json::json!(file.display().to_string()),
     );
     out.insert("applied".to_string(), serde_json::json!(false));
-    out.insert(
-        "candidates_tried".to_string(),
-        serde_json::json!(raced.len()),
-    );
-    out.insert(
-        "burned_skipped".to_string(),
-        serde_json::json!(burned_skipped),
-    );
+    out.insert("candidates_tried".to_string(), serde_json::json!(raced.len()));
+    out.insert("burned_skipped".to_string(), serde_json::json!(burned_skipped));
     out.insert(
         "candidate_failures".to_string(),
         serde_json::Value::Array(digests),
@@ -4928,31 +4907,32 @@ pub fn handle_mcp_jsonrpc_request(
                 }
                 "turbo_falsify" => {
                     let file = args.get("file").and_then(|v| v.as_str());
-                    let decl = args.get("decl").and_then(|v| v.as_str());
-                    let stmt_src = args.get("stmt_src").and_then(|v| v.as_str());
+                    let (decl, stmt_src) = (args.get("decl").and_then(|v| v.as_str()), args.get("stmt_src").and_then(|v| v.as_str()));
                     let budget_ms = args.get("budget_ms").and_then(|v| v.as_u64()).unwrap_or(4000);
                     let needs_isolated_policy = (file.is_some_and(|f| !f.trim().is_empty()) || project_dir.is_some())
                         && std::env::var_os("TURBO_LEAN_MCP_ISOLATED").is_none();
-                    let res = if needs_isolated_policy {
-                        invoke_mcp_fast_check_isolated(req, file, project_dir, cache_dir)
-                            .unwrap_or_else(|| crate::funnel::falsify_json(file, decl, stmt_src, budget_ms))
-                    } else {
-                        crate::funnel::falsify_json(file, decl, stmt_src, budget_ms)
-                    };
+                    let falsify = || crate::funnel::falsify_json(file, decl, stmt_src, budget_ms);
+                    let res = if needs_isolated_policy { invoke_mcp_fast_check_isolated(req, file, project_dir, cache_dir).unwrap_or_else(falsify) } else { falsify() };
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false);
                     (res, err)
                 }
                 "turbo_burned_path" => {
                     let str_arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let op = str_arg("op");
+                    // Validate the raw trimmed `tactic` BEFORE hashing (a digest is never empty).
+                    let tactic = str_arg("tactic");
                     let key = crate::funnel::BurnedKey {
                         compiler_id: str_arg("compiler_id"), cone_hash: str_arg("cone_hash"),
                         goal_hash: str_arg("decl_key"), ctx_hash: str_arg("ctx_hash"),
-                        tactic_hash: crate::funnel::BurnedKey::tactic_digest(&str_arg("tactic")),
+                        tactic_hash: crate::funnel::BurnedKey::tactic_digest(&tactic),
                     };
-                    let (res, err) = if key.goal_hash.is_empty() || key.tactic_hash.is_empty() {
+                    let (res, err) = if key.goal_hash.is_empty() || tactic.is_empty() {
                         (serde_json::json!({"ok": false, "status": "error",
-                            "error": "turbo_burned_path requires `decl_key` and `tactic`"}), true)
-                    } else if str_arg("op") == "record" {
+                            "error": "turbo_burned_path requires `decl_key` and a non-empty `tactic`"}), true)
+                    } else if op != "lookup" && op != "record" {
+                        (serde_json::json!({"ok": false, "status": "error",
+                            "error": format!("turbo_burned_path requires `op` \"lookup\" or \"record\", got \"{op}\"")}), true)
+                    } else if op == "record" {
                         let recorded = crate::funnel::FailClass::parse(&str_arg("class"))
                             .ok_or_else(|| anyhow::anyhow!("`class` must be elab or unprovable"))
                             .and_then(|c| crate::funnel::burned_record(&key, &str_arg("diag"), c));
@@ -6032,6 +6012,19 @@ mod tests {
             .unwrap_or("{}");
         let pr_val: serde_json::Value = serde_json::from_str(pr_text).unwrap();
         assert_eq!(pr_val["ok"], false);
+
+        // turbo_burned_path fails closed on an empty `tactic` (before hashing) and on a
+        // missing or invalid `op` (no silent fall-through to `burned_lookup`).
+        for (args, why) in [
+            (serde_json::json!({"op": "lookup", "decl_key": "k", "tactic": " "}), "empty tactic"),
+            (serde_json::json!({"decl_key": "k", "tactic": "simp"}), "missing op"),
+            (serde_json::json!({"op": "purge", "decl_key": "k", "tactic": "simp"}), "invalid op"),
+        ] {
+            let resp = handle_mcp_jsonrpc_request(&serde_json::json!({"jsonrpc": "2.0", "id": 95, "method": "tools/call",
+                "params": {"name": "turbo_burned_path", "arguments": args}}), None, None).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+            assert_eq!((payload["ok"].as_bool(), payload["status"].as_str(), payload["burned"].as_bool()), (Some(false), Some("error"), None), "{why}: {payload}");
+        }
     }
 
     #[test]

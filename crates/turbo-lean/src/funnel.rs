@@ -59,7 +59,7 @@ pub fn falsify(file: Option<&Path>, decl: Option<&str>, stmt_src: Option<&str>, 
     };
     if over_budget() { return unknown("timeout"); }
     let target = decl.map(str::trim).filter(|d| !d.is_empty() && *d != "auto");
-    let Some(d) = extract_selected_decls(&src_text, target).ok().and_then(|mut v| v.pop()) else {
+    let Some(d) = extract_selected_decls(&src_text, target).ok().and_then(|v| v.into_iter().next()) else {
         bail!("turbo_falsify: declaration not found in source");
     };
     let n_states = std::env::var("TURBO_LEAN_FASTCHECK_STATES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096);
@@ -88,9 +88,16 @@ pub fn falsify(file: Option<&Path>, decl: Option<&str>, stmt_src: Option<&str>, 
                 Some(b) => format!("∀ {b}, ({prop})"),
                 None => format!("({prop})"),
             };
-            let snippet = format!("theorem _turbo_falsify_neg : ¬ {goal} := by\n  decide\n");
+            // Soundness: the negation must be elaborated inside the source's own
+            // `import`/`namespace`/`section`/`variable`/local-def context (like Stage 1
+            // certification) — a bare standalone snippet drops that context, so a valid
+            // theorem relying on it could be falsely refuted. Fail closed to `Unknown`
+            // when the context cannot be reconstructed.
+            let ctx = crate::splitter::reconstruct_prefix_and_closers_for_decl(&src_text, &d.name, "_turbo_falsify_neg").ok().flatten();
+            let Some((prefix, closers, qual)) = ctx else { return unknown("stage2_context_unresolved") };
+            let snippet = format!("{prefix}\ntheorem _turbo_falsify_neg : ¬ {goal} := by\n  decide\n{closers}\n");
             let decided = run_bounded(remaining(), move || {
-                crate::fast_check::eval_refutation_snippet_via_lean_kernel(None, None, None, &snippet, "_turbo_falsify_neg")
+                crate::fast_check::eval_refutation_snippet_via_lean_kernel(None, None, None, &snippet, &qual)
             });
             Ok(match decided {
                 Some(true) => out(Verdict::Falsified, None, true, "stage2_negation_decided"),
@@ -187,42 +194,34 @@ impl FailClass {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnedEntry { pub v: u8, pub class: FailClass, pub diag: String }
 
-fn burned_entry_path(key: &BurnedKey) -> PathBuf {
-    let digest = key.digest_hex();
-    crate::shm_cache::burned_path_dir().join(&digest[..2]).join(format!("{digest}.json"))
-}
+/// `(2-hex shard, entry file name)` under the verified private burned store root.
+fn burned_entry_rel(key: &BurnedKey) -> (String, String) { let digest = key.digest_hex(); (digest[..2].to_string(), format!("{digest}.json")) }
 
 /// `<1ms` lookup of a burned proof attempt. Corrupt/unknown-schema entries fail closed to
 /// `None` (a miss can only cost one re-attempt; a false hit could skip a provable goal).
 pub fn burned_lookup(key: &BurnedKey) -> Option<BurnedEntry> {
-    let raw = std::fs::read(burned_entry_path(key)).ok()?;
-    let entry: BurnedEntry = serde_json::from_slice(&raw).ok()?;
+    let (shard, file) = burned_entry_rel(key);
+    let entry: BurnedEntry = serde_json::from_slice(&crate::shm_cache::read_verified_burned_entry(&shard, &file)?).ok()?;
     (entry.v == 1 && entry.class.recordable() && !entry.diag.trim().is_empty()).then_some(entry)
 }
 
-/// Record a definite failure for a proof attempt (negative-only, atomic, bounded).
+/// Record a definite failure for a proof attempt (negative-only, atomic, bounded). Fails
+/// closed when no trusted private cache root exists (never writes to a shared `/tmp`).
 pub fn burned_record(key: &BurnedKey, diag: &str, class: FailClass) -> Result<()> {
-    if !class.recordable() {
-        bail!("turbo_burned_path is negative-only: refusing class {class:?}");
-    }
+    if !class.recordable() { bail!("turbo_burned_path is negative-only: refusing class {class:?}"); }
     let diag: String = diag.trim().chars().take(BURNED_DIAG_MAX_CHARS).collect();
-    if diag.is_empty() {
-        bail!("turbo_burned_path requires a non-empty failure signature");
-    }
-    let path = burned_entry_path(key);
-    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("burned path has no parent"))?.to_path_buf();
-    std::fs::create_dir_all(&dir)?;
-    crate::shm_cache::atomic_write_shm(&path, &serde_json::to_vec(&BurnedEntry { v: 1, class, diag })?)?;
-    evict_burned_shard(&dir);
+    if diag.is_empty() { bail!("turbo_burned_path requires a non-empty failure signature"); }
+    let (shard_name, file) = burned_entry_rel(key);
+    let shard = crate::shm_cache::burned_path_dir(true).ok_or_else(|| anyhow::anyhow!("turbo_burned_path: no trusted private cache root"))?.join(shard_name);
+    crate::shm_cache::ensure_private_dir_all(&shard)?;
+    crate::shm_cache::atomic_write_shm(&shard.join(file), &serde_json::to_vec(&BurnedEntry { v: 1, class, diag })?)?;
+    evict_burned_shard(&shard);
     Ok(())
 }
 
 fn evict_burned_shard(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries.flatten().filter_map(|e| {
-        let meta = e.metadata().ok()?;
-        meta.is_file().then(|| (meta.modified().unwrap_or(UNIX_EPOCH), e.path()))
-    }).collect();
+    let mut files: Vec<(SystemTime, PathBuf)> = entries.flatten().filter_map(|e| { let meta = e.metadata().ok()?; meta.is_file().then(|| (meta.modified().unwrap_or(UNIX_EPOCH), e.path())) }).collect();
     if files.len() <= BURNED_MAX_ENTRIES_PER_SHARD { return; }
     files.sort_by_key(|(t, _)| *t);
     let excess = files.len() - BURNED_MAX_ENTRIES_PER_SHARD;
@@ -234,11 +233,7 @@ mod tests {
     use super::*;
 
     fn key(tag: &str) -> BurnedKey {
-        BurnedKey {
-            compiler_id: "test-compiler".into(), cone_hash: format!("cone-{tag}"),
-            goal_hash: format!("goal-{tag}"), ctx_hash: format!("ctx-{tag}"),
-            tactic_hash: BurnedKey::tactic_digest("simp"),
-        }
+        BurnedKey { compiler_id: "test-compiler".into(), cone_hash: format!("cone-{tag}"), goal_hash: format!("goal-{tag}"), ctx_hash: format!("ctx-{tag}"), tactic_hash: BurnedKey::tactic_digest("simp") }
     }
 
     #[test]
@@ -247,10 +242,8 @@ mod tests {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap();
         // (a) refutes a false proposition with a kernel-certified witness...
         let outcome = falsify(None, Some("t"), Some("theorem t (x : Nat) : x + 1 = x := by sorry\n"), 60_000).expect("falsify");
-        assert_eq!(outcome.verdict, Verdict::Falsified, "{outcome:?}");
-        assert!(outcome.kernel_certified);
-        let witness = outcome.witness.expect("witness bindings");
-        assert!(witness.bindings.iter().any(|(k, _)| k == "x"), "{witness:?}");
+        let witness = outcome.witness.clone().filter(|_| outcome.kernel_certified).expect("kernel-certified witness bindings");
+        assert!(witness.bindings.iter().any(|(k, _)| k == "x"), "{outcome:?}");
         // ...and never falsely refutes a valid proposition.
         let valid = falsify(None, Some("v"), Some("theorem v (x : Nat) : x + x = 2 * x := by sorry\n"), 60_000).expect("falsify");
         assert_eq!(valid.verdict, Verdict::NotFalsified, "{valid:?}");
@@ -267,19 +260,38 @@ mod tests {
         assert_eq!(outcome.verdict, Verdict::Unknown, "{outcome:?}");
         assert_eq!(outcome.reason, "timeout");
         assert!(!outcome.kernel_certified && outcome.witness.is_none());
-        let shard = crate::shm_cache::burned_path_dir().join(&key("t").digest_hex()[..2]);
-        assert!(!shard.exists() || std::fs::read_dir(&shard).unwrap().next().is_none(), "falsify must never write burned entries");
+        let shard = crate::shm_cache::burned_path_dir(false).map(|d| d.join(&key("t").digest_hex()[..2]));
+        assert!(shard.map_or(true, |s| std::fs::read_dir(&s).map(|mut r| r.next().is_none()).unwrap_or(true)), "falsify must never write burned entries");
+    }
+
+    #[test]
+    fn test_falsify_stage2_never_falsely_refutes_context_dependent_theorems() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap();
+        // Stage 2 must elaborate the `¬(stmt)` decide inside the source's own
+        // namespace/def/section-variable context. Both theorems below are VALID, so neither
+        // may ever be reported `Falsified`:
+        // (a) a theorem relying on a `section` `variable` hypothesis (auto-bound into the
+        //     elaborated statement, hence absent from the extracted `prop_str`), and
+        // (b) a theorem whose `id` resolves to a local shadowing def — a bare standalone
+        //     snippet resolved it to the prelude `id` and decided a false refutation.
+        let shadowed = "namespace Foo\ndef id (n : Nat) : Nat := n + 1\ntheorem t : id 0 = 1 := by sorry\nend Foo\n";
+        let outcome = falsify(None, Some("t"), Some(shadowed), 60_000).expect("falsify shadowed");
+        assert_ne!(outcome.verdict, Verdict::Falsified, "{outcome:?}");
+        assert!(!outcome.kernel_certified && outcome.witness.is_none());
+        let variable_src = "section\nvariable (h : 1 = 2)\ntheorem t : h = h := by sorry\nend\n";
+        let outcome = falsify(None, Some("t"), Some(variable_src), 60_000).expect("falsify variable");
+        assert_ne!(outcome.verdict, Verdict::Falsified, "{outcome:?}");
+        assert!(!outcome.kernel_certified && outcome.witness.is_none());
     }
 
     #[test]
     fn test_burned_path_roundtrip_latency_eviction_and_fail_closed() {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "turbo-funnel0-burned-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-        ));
+        let tmp = std::env::temp_dir().join(format!("turbo-funnel0-burned-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
         std::fs::create_dir_all(&tmp).unwrap();
+        // The burned store root must be a trusted private directory (0700, euid-owned).
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let prev_home = std::env::var("TURBO_LEAN_HOME").ok();
         std::env::set_var("TURBO_LEAN_HOME", &tmp); // single-threaded under env_test_lock
 
@@ -288,9 +300,7 @@ mod tests {
         assert!(burned_lookup(&k).is_none(), "miss before record");
         let rec_t0 = Instant::now(); burned_record(&k, "unknown identifier `foo`", FailClass::Elab).unwrap();
         assert!(rec_t0.elapsed() < Duration::from_millis(50), "record must be cheap");
-        let mut samples: Vec<u128> = (0..1_000)
-            .map(|_| { let t = Instant::now(); let _hit = burned_lookup(&k).expect("must hit"); t.elapsed().as_micros() })
-            .collect();
+        let mut samples: Vec<u128> = (0..1_000).map(|_| { let t = Instant::now(); let _hit = burned_lookup(&k).expect("must hit"); t.elapsed().as_micros() }).collect();
         samples.sort_unstable();
         assert!(samples[990] < 1_000, "lookup p99 {}us must be <1ms", samples[990]);
         let entry = burned_lookup(&k).unwrap();
@@ -315,10 +325,8 @@ mod tests {
                 .env("TURBO_LEAN_HOME", &tmp).env("TURBO_LEAN_NO_DAEMON", "1").env_remove("TURBO_LEAN_DAEMON")
                 .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
                 .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    child.stdin.as_mut().expect("piped stdin").write_all(format!("{req}\n").as_bytes())?;
-                    child.wait_with_output()
+                .and_then(|mut child| { use std::io::Write;
+                    child.stdin.as_mut().expect("piped stdin").write_all(format!("{req}\n").as_bytes())?; child.wait_with_output()
                 })
                 .expect("agent MCP subprocess");
             let rpc: serde_json::Value = serde_json::from_slice(spawned.stdout.trim_ascii()).unwrap();
@@ -332,15 +340,13 @@ mod tests {
         assert_eq!(payload["entry"]["diag"], "unknown identifier `foo`");
 
         // Bounded eviction: a shard over cap keeps only the newest entries.
-        let shard_dir = burned_entry_path(&k).parent().unwrap().to_path_buf();
-        for idx in 0..(BURNED_MAX_ENTRIES_PER_SHARD + 8) {
-            burned_record(&key(&format!("evict-{idx}")), &format!("fail {idx}"), FailClass::Unprovable).unwrap();
-        }
+        let shard_dir = crate::shm_cache::burned_path_dir(true).unwrap().join(burned_entry_rel(&k).0);
+        for idx in 0..(BURNED_MAX_ENTRIES_PER_SHARD + 8) { burned_record(&key(&format!("evict-{idx}")), &format!("fail {idx}"), FailClass::Unprovable).unwrap(); }
         let count = std::fs::read_dir(&shard_dir).unwrap().count();
         assert!(count <= BURNED_MAX_ENTRIES_PER_SHARD, "shard must stay bounded ({count})");
 
         // Corrupt entry fails closed (never a hit), and re-record heals it.
-        let entry_path = burned_entry_path(&k);
+        let entry_path = shard_dir.join(burned_entry_rel(&k).1);
         std::fs::write(&entry_path, b"{corrupt").unwrap();
         assert!(burned_lookup(&k).is_none(), "corrupt entry must fail closed");
         burned_record(&k, "unknown identifier `foo`", FailClass::Elab).unwrap();
@@ -359,12 +365,8 @@ mod tests {
         let tools = list["tools"].as_array().unwrap();
         let pos = tools.iter().position(|t| t["name"] == "turbo_falsify").expect("turbo_falsify in tools/list");
         assert_eq!(tools[pos + 1]["name"], "turbo_burned_path");
-        for prop in ["file", "decl", "stmt_src", "budget_ms"] {
-            assert!(tools[pos]["inputSchema"]["properties"].get(prop).is_some(), "{prop}");
-        }
-        for prop in ["op", "decl_key", "tactic", "diag", "class"] {
-            assert!(tools[pos + 1]["inputSchema"]["properties"].get(prop).is_some(), "{prop}");
-        }
+        for prop in ["file", "decl", "stmt_src", "budget_ms"] { assert!(tools[pos]["inputSchema"]["properties"].get(prop).is_some(), "{prop}"); }
+        for prop in ["op", "decl_key", "tactic", "diag", "class"] { assert!(tools[pos + 1]["inputSchema"]["properties"].get(prop).is_some(), "{prop}"); }
 
         // Dispatch: a valid proposition flows through the tool surface to `NotFalsified`
         // without spawning Lean, and a missing file is an input error.

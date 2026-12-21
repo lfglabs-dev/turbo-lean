@@ -67,12 +67,16 @@ pub fn cache_root() -> PathBuf {
     persistent_cache_root().unwrap_or_else(|| PathBuf::from("/tmp/.cache/turbo-lean"))
 }
 
-/// Shared cross-agent negative-witness cache root for `turbo_burned_path`
-/// (W1-FUNNEL0): `<cache_root>/burned/v1/<2-hex shard>/<digest>.json`. Writes go through
-/// [`atomic_write_shm`] (advisory: no fsync, no SQLite).
-pub fn burned_path_dir() -> PathBuf {
-    cache_root().join("burned/v1")
-}
+/// Max bytes for one burned-path cache entry read (fail-closed bounded read, W1-FUNNEL0).
+pub(crate) const BURNED_ENTRY_MAX_BYTES: usize = 64 * 1024;
+
+/// Shared cross-agent negative-witness cache root for `turbo_burned_path` (W1-FUNNEL0):
+/// `<persistent_cache_root>/burned_v1/<2-hex shard>/<digest>.json`, resolved through
+/// [`persistent_store_private_subdir`] so every component is a verified `0o700`
+/// `euid`-owned non-symlink directory. `None` when no private root exists or it is
+/// untrusted — never the world-shared `/tmp/.cache/turbo-lean` fallback. Writes go
+/// through [`atomic_write_shm`] (advisory: no fsync, no SQLite).
+pub fn burned_path_dir(create: bool) -> Option<PathBuf> { persistent_store_private_subdir("burned_v1", create) }
 
 /// [`cache_root`] without its shared, un-UID-scoped `/tmp/.cache/turbo-lean` last resort:
 /// `None` when `TURBO_LEAN_HOME`, `TURBO_LEAN_CACHE_DIR`, and `HOME` are all unset.
@@ -1327,6 +1331,29 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
     {
         fs::read(&file_path).ok()
     }
+}
+
+/// Bounded (`<= [`BURNED_ENTRY_MAX_BYTES`]`) `O_NOFOLLOW` read of one burned-path cache
+/// entry (`<shard>/<digest>.json`) under the verified private burned store: `None` when
+/// the private root is missing/untrusted, the shard or entry is a symlink or non-regular,
+/// or the entry is foreign-owned, group/other-readable, hardlinked, or oversized (never
+/// follows symlinks).
+pub(crate) fn read_verified_burned_entry(shard: &str, file_name: &str) -> Option<Vec<u8>> {
+    if !is_safe_single_shm_segment(shard) || !is_safe_single_shm_segment(file_name) { return None; }
+    let path = burned_path_dir(false)?.join(shard).join(file_name);
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if !fs::symlink_metadata(burned_path_dir(false)?.join(shard)).ok()?.is_dir() { return None; }
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() > 1 || meta.len() > BURNED_ENTRY_MAX_BYTES as u64 || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0 { return None; }
+        let mut buf = Vec::new();
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path).ok()?.take((BURNED_ENTRY_MAX_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+        (buf.len() <= BURNED_ENTRY_MAX_BYTES).then_some(buf)
+    }
+    #[cfg(not(unix))]
+    fs::read(&path).ok().filter(|b| b.len() <= BURNED_ENTRY_MAX_BYTES)
 }
 
 /// Atomically write `bytes` to `<persistent_cache_root>/<subdir>/<file_name>` with `0o600`
