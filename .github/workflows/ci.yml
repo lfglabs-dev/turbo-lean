@@ -53,6 +53,8 @@ jobs:
       run_lean_build: ${{ steps.plan.outputs.run_lean_build }}
       impact_digest: ${{ steps.plan.outputs.impact_digest }}
       inputs_unchanged: ${{ steps.plan.outputs.inputs_unchanged }}
+      # EXP-ARM01: diff-derived `tier:spec-or-tcb-delta` (ci_impact_plan.py); PR labels race `opened`.
+      is_tcb_delta: ${{ steps.plan.outputs.is_tcb_delta }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -1423,6 +1425,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # Fast per-PR smoke (stdlib-only, <1 s): ARM64 page-size (4K/16K/64K) invariants
+      # for `.olean` v4 compacted-region framing and the Linux ELF interpreter gate.
+      - name: ARM64 page-alignment framing smoke
+        run: python3 scripts/test_arm64_page_alignment.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
@@ -1497,11 +1504,11 @@ jobs:
           ./lean/.lake/build/bin/turbo-lean-native self-test
           cargo build --release --locked
           ./target/release/turbo-lean --version
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            # Fast PR architecture gate (~6-8 min): runs the exact-count `--bin turbo-lean`
-            # unit, C-ABI FFI, kernel, zygote, and ARM64 codegen partition. Full 24-binary
-            # CLI integration shards already run in parallel on x86_64 PRs and fan out
-            # across 4 parallel arm64 shards on main pushes below.
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.impact.outputs.is_tcb_delta }}" != "true" ]; then
+            # Fast PR architecture gate (~6-8 min): exact-count `--bin turbo-lean` unit,
+            # C-ABI FFI, kernel, zygote, and ARM64 codegen partition. Full integration
+            # shards run on x86_64 and on main pushes / TCB-delta PRs arm64 below (which
+            # need the binaries in the bundle, so build them here).
             python3 scripts/ci_rust_tests.py --unit-only
           else
             cargo test --release --locked --no-run
@@ -1528,8 +1535,9 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      - name: Stage SHA-256-verified prebuilt arm64 test bundle (non-PR)
-        if: github.event_name != 'pull_request'
+      # Staged on main pushes and TCB-delta PRs (downloaded by `rust-tests-arm64` below).
+      - name: Stage SHA-256-verified prebuilt arm64 test bundle (main push or TCB-delta PR)
+        if: github.event_name != 'pull_request' || needs.impact.outputs.is_tcb_delta == 'true'
         run: |
           set -euo pipefail
           rm -rf ci-arm64-test-bundle
@@ -1544,8 +1552,8 @@ jobs:
             cat sha256sums.txt
           )
 
-      - name: Upload SHA-256-verified prebuilt arm64 test bundle (non-PR)
-        if: github.event_name != 'pull_request'
+      - name: Upload SHA-256-verified prebuilt arm64 test bundle (main push or TCB-delta PR)
+        if: github.event_name != 'pull_request' || needs.impact.outputs.is_tcb_delta == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-test-bundle-arm64
@@ -1568,7 +1576,9 @@ jobs:
 
   rust-tests-arm64:
     needs: [impact, build-test-arm64]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.event_name != 'pull_request'
+    # EXP-ARM01: fan out on main pushes (as before) AND on TCB-delta PRs, where
+    # `is_tcb_delta` is derived from the PR diff (labels race `opened`).
+    if: needs.impact.outputs.run_lean_build == 'true' && (github.event_name != 'pull_request' || needs.impact.outputs.is_tcb_delta == 'true')
     name: Rust Tests arm64 (Shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
