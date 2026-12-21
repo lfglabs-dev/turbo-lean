@@ -1414,6 +1414,11 @@ jobs:
     name: Build & Test on arm64 (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    outputs:
+      # EXP-ARM01: the arm64 shard fan-out also runs on PRs labeled
+      # `tier:spec-or-tcb-delta`, so spec/TCB deltas get arm64 coverage before merge
+      # instead of being silently skipped until they land on main.
+      tcb_delta_pr: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'tier:spec-or-tcb-delta') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1422,6 +1427,11 @@ jobs:
           # "Checkout depth" at the top of this file).
           fetch-depth: 1
           persist-credentials: false
+
+      # Fast per-PR smoke (stdlib-only, <1 s): ARM64 page-size (4K/16K/64K) invariants
+      # for `.olean` v4 compacted-region framing and the Linux ELF interpreter gate.
+      - name: ARM64 page-alignment framing smoke
+        run: python3 scripts/test_arm64_page_alignment.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
@@ -1528,8 +1538,10 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      - name: Stage SHA-256-verified prebuilt arm64 test bundle (non-PR)
-        if: github.event_name != 'pull_request'
+      # Staged on main pushes and on `tier:spec-or-tcb-delta` PRs, the two events on
+      # which `rust-tests-arm64` fans out and downloads the bundle below.
+      - name: Stage SHA-256-verified prebuilt arm64 test bundle (main push or TCB-delta PR)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'tier:spec-or-tcb-delta')
         run: |
           set -euo pipefail
           rm -rf ci-arm64-test-bundle
@@ -1544,8 +1556,8 @@ jobs:
             cat sha256sums.txt
           )
 
-      - name: Upload SHA-256-verified prebuilt arm64 test bundle (non-PR)
-        if: github.event_name != 'pull_request'
+      - name: Upload SHA-256-verified prebuilt arm64 test bundle (main push or TCB-delta PR)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'tier:spec-or-tcb-delta')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-test-bundle-arm64
@@ -1568,7 +1580,10 @@ jobs:
 
   rust-tests-arm64:
     needs: [impact, build-test-arm64]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.event_name != 'pull_request'
+    # EXP-ARM01: fan out on main pushes (as before) AND on PRs labeled
+    # `tier:spec-or-tcb-delta`, using the bundle staged above by `build-test-arm64`.
+    # Unlabeled PRs keep the old behavior (skipped; x86_64 shards cover them).
+    if: needs.impact.outputs.run_lean_build == 'true' && (github.event_name != 'pull_request' || needs.build-test-arm64.outputs.tcb_delta_pr == 'true')
     name: Rust Tests arm64 (Shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
