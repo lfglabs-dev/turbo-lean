@@ -2036,6 +2036,24 @@ fn agent_step_in_process(
     run().unwrap_or_else(|e| agent_step_error(decl, format!("{e:#}")))
 }
 
+/// Zero-lock speculative `turbo_check_decl { ephemeral: true }`: the store is opened strictly
+/// read-only (`TurboStore::open_ephemeral`) and the `--decl` check runs on the ephemeral path:
+/// no SQLite write txn, `hit_count` bump, flock or CAS/receipt publish can happen.
+fn execute_mcp_ephemeral_check_decl(
+    file: &Path, decl: Option<&str>, project_dir: Option<&Path>, cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    let run = || -> Result<serde_json::Value> {
+        let decl = decl.map(str::to_string)
+            .with_context(|| format!("`ephemeral` requires `decl` for `{}`", file.display()))?;
+        let mut store = crate::db::TurboStore::open_ephemeral(cache_dir)?;
+        crate::check::run_check_command_inner(
+            &mut store, true, true, false, false, file.to_path_buf(), Some(decl),
+            project_dir.map(Path::to_path_buf).unwrap_or_default(), None, false, None, false,
+        )
+    };
+    run().unwrap_or_else(|e| agent_step_error(decl, format!("{e:#}")))
+}
+
 /// Isolated `turbo-lean agent-step` child, used when a per-request caller policy is in force or
 /// the target project's `turbo-lean.toml` differs from this process's policy environment.
 fn agent_step_subprocess(
@@ -4502,7 +4520,7 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
     json!({
         "tools": [
             mcp_tool_schema("turbo_agent_step", "Stage 0 (CAS/hygiene) -> Stage 1 (CPU Fast-Check + Vacuity Gate) -> Stage 2 (Zygote) surgical verification funnel with 4x-10x token compaction and compact `+`/`-`/`~` proof-state diffs.", json!({"file":{"type":"string"},"decl":{"type":"string"},"compact":{"type":"boolean","default":true},"tpu":{"type":"boolean","default":true},"prior_goals":{"type":"string"}}), &["file"]),
-            mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding, compact diagnostics, and `+`/`-`/`~` proof-state diffs.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true},"prior_goals":{"type":"string"}}), &["file"]),
+            mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding, compact diagnostics, and `+`/`-`/`~` proof-state diffs.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true},"ephemeral":{"type":"boolean","default":false,"description":"Zero-lock speculative check: read-only store, never writes SQLite/CAS/receipts; requires `decl`"},"prior_goals":{"type":"string"}}), &["file"]),
             mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"},"prior_goals":{"type":"string"}}), &["file", "decl", "candidates"]),
             mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
@@ -4623,15 +4641,20 @@ pub fn handle_mcp_jsonrpc_request(
                         .unwrap_or(true);
                     let tpu = args.get("tpu").and_then(|v| v.as_bool()).unwrap_or(true);
                     let prior_goals = args.get("prior_goals").and_then(|v| v.as_str());
-                    let res = execute_mcp_agent_step_with_prior_goals(
-                        Path::new(file_str),
-                        decl,
-                        compact,
-                        tpu,
-                        project_dir,
-                        cache_dir,
-                        prior_goals,
-                    );
+                    let ephemeral = tool_name == "turbo_check_decl" && args.get("ephemeral").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = if ephemeral {
+                        execute_mcp_ephemeral_check_decl(Path::new(file_str), decl, project_dir, cache_dir)
+                    } else {
+                        execute_mcp_agent_step_with_prior_goals(
+                            Path::new(file_str),
+                            decl,
+                            compact,
+                            tpu,
+                            project_dir,
+                            cache_dir,
+                            prior_goals,
+                        )
+                    };
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
                         && (res.get("kind").and_then(|v| v.as_str()) == Some("error")
                             || res.get("status").and_then(|v| v.as_str()) == Some("error"));

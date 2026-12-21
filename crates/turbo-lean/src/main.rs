@@ -192,6 +192,9 @@ enum Commands {
         /// Emit `.olean`, `.ilean`, `.hash`, and Lake `.trace` artifacts into `.lake/build` on 0-sorry module check
         #[arg(long, default_value_t = false)]
         emit_olean: bool,
+        /// Zero-lock speculative check: read-only store, never writes; requires `--decl`.
+        #[arg(long, default_value_t = false, conflicts_with = "emit_olean")]
+        ephemeral: bool,
         /// Trusted-only interactive proof-sketching mode: permit `sorry`/`sorryAx` without polluting verified caches
         #[arg(long, default_value_t = false)]
         allow_sorry: bool,
@@ -2147,7 +2150,9 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    let mut store = zygote::open_store_with_retry(cli.cache_dir.as_deref())?;
+    // An `--ephemeral` check never opens the shared store writable: no replay/bootstrap/migration.
+    let ephemeral_check = matches!(&cli.command, Commands::Check { ephemeral: true, .. });
+    let mut store = if ephemeral_check { db::TurboStore::open_ephemeral(cli.cache_dir.as_deref())? } else { zygote::open_store_with_retry(cli.cache_dir.as_deref())? };
     // Dependency cones installed in this store are consulted unless explicitly disabled.
     if shm_cache::parse_relaxed_bool(&std::env::var("TURBO_LEAN_NO_DEP_CONES").unwrap_or_default())
         != Some(true)
@@ -2166,7 +2171,8 @@ fn run(cli: Cli) -> Result<()> {
             | Commands::Check { .. }
             | Commands::CiVerify { base: Some(_), .. }
             | Commands::PrVerify { .. }
-    ) {
+    ) && !ephemeral_check
+    {
         if let Some(ref ap_dir) = dir {
             let ap_untrusted = matches!(&cli.command, Commands::Build { trust_domain, .. } if trust_domain.starts_with("untrusted"))
                 || matches!(&cli.command, Commands::CiVerify { mode, .. } | Commands::PrVerify { mode, .. } if mode == "untrusted");
@@ -2221,12 +2227,16 @@ fn run(cli: Cli) -> Result<()> {
             timeout,
             kernel,
             emit_olean,
+            ephemeral,
             allow_sorry,
             mode,
             untrusted,
             disallow_statement_changes,
             ..
         } => {
+            if ephemeral && decl.is_none() {
+                anyhow::bail!("`--ephemeral` requires `--decl` (speculative single-decl agent checks only)");
+            }
             let env_trust_untrusted = std::env::var("TURBO_LEAN_TRUST_DOMAIN")
                 .ok()
                 .map(|v| {
@@ -2273,10 +2283,16 @@ fn run(cli: Cli) -> Result<()> {
                 // Refuse a bad Lake config or an unknown `--decl` before the worker build (#815).
                 check::check_static_preflight(&file, &project_dir, decl.as_deref())?;
                 let worker_project = check::check_project_dir(&file, &project_dir);
-                let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
-                if splitter::allow_macro_cmd_enabled() {
-                    zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
-                }
+                // Zero-lock: an `--ephemeral` check never builds workers or poison plugins.
+                let built = if ephemeral {
+                    None
+                } else {
+                    let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
+                    if splitter::allow_macro_cmd_enabled() {
+                        zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
+                    }
+                    Some(built)
+                };
                 built.map(|_| phase_timing::activate_phase_timer(&phase_timing::PhaseTimer::new()))
             } else {
                 None

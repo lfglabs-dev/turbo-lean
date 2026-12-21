@@ -925,6 +925,7 @@ pub(crate) fn run_check_command_inner(
                 single_split_hits,
                 remote_http.as_deref(),
                 allow_sorry,
+                store.ephemeral,
             )
         } else {
             if emit_olean {

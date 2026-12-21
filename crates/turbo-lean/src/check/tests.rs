@@ -912,6 +912,7 @@ fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
             0,
             None,
             false,
+            false,
         );
         (res, split)
     };
@@ -2724,6 +2725,7 @@ fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
         0,
         None,
         false,
+        false,
     )
     .is_err());
 
@@ -2751,6 +2753,7 @@ fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
         true,
         0,
         None,
+        false,
         false,
     )
     .unwrap();
@@ -3259,6 +3262,7 @@ fn test_check_single_decl_after_multiline_comment_close_on_same_line() {
         0,
         None,
         false,
+        false,
     )
     .unwrap();
     assert_eq!(ok_json["status"], "theorem_verified");
@@ -3334,6 +3338,7 @@ fn test_check_single_decl_after_multiline_comment_close_on_same_line() {
         false,
         0,
         None,
+        false,
         false,
     )
     .unwrap();
@@ -3508,6 +3513,7 @@ fn test_deep_decl_auto_prefix_outline_olean_without_prebuilt_module() {
         0,
         None,
         false,
+        false,
     )
     .expect("deep_target_ok should verify via prefix outline olean");
     assert_eq!(out_ok["status"], "theorem_verified");
@@ -3549,6 +3555,7 @@ fn test_deep_decl_auto_prefix_outline_olean_without_prebuilt_module() {
         false,
         0,
         None,
+        false,
         false,
     );
     assert!(
@@ -4527,4 +4534,277 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// W1-EPHEMERAL (PR-C1): zero-lock speculative `--ephemeral` agent checks.
+
+fn ephemeral_count_files_under(dir: &Path) -> usize {
+    fs::read_dir(dir).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { ephemeral_count_files_under(&e.path()) } else { 1 }).sum()).unwrap_or(0)
+}
+
+fn ephemeral_wal_size(store_dir: &Path) -> u64 { fs::metadata(store_dir.join("state.db-wal")).map(|m| m.len()).unwrap_or(0) }
+
+/// Forces `TURBO_LEAN_NO_DAEMON=1` and clears `TURBO_LEAN_AGENT_ID` for the test's lifetime;
+/// both are restored on drop (also on panic).
+struct EphemeralEnvGuard(Option<String>, Option<String>);
+
+impl EphemeralEnvGuard {
+    fn set() -> Self {
+        let g = Self(std::env::var("TURBO_LEAN_NO_DAEMON").ok(), std::env::var("TURBO_LEAN_AGENT_ID").ok());
+        std::env::set_var("TURBO_LEAN_NO_DAEMON", "1");
+        std::env::remove_var("TURBO_LEAN_AGENT_ID");
+        g
+    }
+}
+
+impl Drop for EphemeralEnvGuard {
+    fn drop(&mut self) {
+        match self.0.take() { Some(v) => std::env::set_var("TURBO_LEAN_NO_DAEMON", v), None => std::env::remove_var("TURBO_LEAN_NO_DAEMON") }
+        match self.1.take() { Some(v) => std::env::set_var("TURBO_LEAN_AGENT_ID", v), None => std::env::remove_var("TURBO_LEAN_AGENT_ID") }
+    }
+}
+
+/// Durable warm-up shared by the ephemeral regressions: lake env, proof worker, and one
+/// attested receipt for `src`'s first decl via the normal durable path. Returns
+/// `(hit_key, kernel_type_hash)`, or `None` when no usable lean binary exists (skip the run).
+fn ephemeral_warm_hit(store_dir: &Path, canon_proj: &Path, canon_file: &Path, toolchain: &str, src: &str) -> Option<(String, String)> {
+    let mut warm = TurboStore::open(Some(store_dir)).unwrap();
+    let (_, lean_bin) = crate::pack::resolve_server_lean_env_and_bin(&warm, toolchain, "").unwrap();
+    if !lean_bin.exists() && std::process::Command::new(&lean_bin).arg("--version").output().is_err() {
+        return None;
+    }
+    crate::zygote::ensure_zygote_binary(&warm, &lean_bin, &std::collections::HashMap::new()).unwrap();
+    let shard = &split_lean_source(src, &[]).shards[0];
+    let attested = confirm_decl_identity_with_extra_dirs(src, shard, canon_proj, canon_file, false, &[], None).unwrap();
+    let hit_key = compute_shard_key_with_args(toolchain, shard, &[], None);
+    let receipt = make_attested_shard_receipt_bytes(shard.decl_name(), &shard.prefix_env_hash, &shard.stmt_hash, &shard.proof_hash, crate::db::now_unix(), Some(&attested.kernel_type_hash)).unwrap();
+    warm.batch_publish_theorem_shards(toolchain, "trusted", &[(hit_key.clone(), shard.decl_name().into(), receipt, 1)]).unwrap();
+    Some((hit_key, attested.kernel_type_hash))
+}
+
+/// Store-level fail-closed contract: `open_ephemeral` refuses cold stores, cannot take a
+/// SQLite write lock, fails every write path loudly, and its staging scratch is private per
+/// agent and per worktree and never lives inside the shared store.
+#[test]
+fn test_ephemeral_store_fail_closed_and_staging_isolation() {
+    let tmp = session_fixture_root().join(format!("turbo_ephemeral_failclosed_{}", crate::pack::next_tmp_id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (store_dir, proj_a, proj_b) = (tmp.join("store"), tmp.join("wa"), tmp.join("wb"));
+    for d in [&store_dir, &proj_a, &proj_b] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Cold store: refused, never silently bootstrapped by a speculative reader.
+    let cold_err = match TurboStore::open_ephemeral(Some(&store_dir)) {
+        Err(e) => format!("{e:#}"),
+        Ok(_) => panic!("cold store must be refused by open_ephemeral"),
+    };
+    assert!(cold_err.contains("store not initialized"), "{cold_err}");
+
+    let warm = TurboStore::open(Some(&store_dir)).unwrap();
+    warm.conn.execute_batch("CREATE TABLE IF NOT EXISTS zzz_ephemeral_probe (k TEXT PRIMARY KEY);").unwrap();
+    drop(warm);
+
+    let eph = TurboStore::open_ephemeral(Some(&store_dir)).unwrap();
+    assert!(eph.ephemeral);
+    // A write transaction cannot even begin (query_only + SQLITE_OPEN_READ_ONLY), and every
+    // stray store write through the normal helpers fails closed.
+    let begin_err = format!("{:#}", eph.conn.execute_batch("BEGIN IMMEDIATE;").unwrap_err());
+    assert!(begin_err.contains("readonly") || begin_err.contains("read-only"), "{begin_err}");
+    assert!(eph.put_lake_env("proj_key", &std::collections::HashMap::new()).is_err());
+
+    // Staging scratch: private per agent and per worktree, never inside the shared store.
+    let agent_component = |dir: &Path| -> String {
+        dir.strip_prefix(crate::shm_cache::staging_shm_dir().join("eph"))
+            .unwrap().components().next().unwrap().as_os_str().to_string_lossy().into_owned()
+    };
+    std::env::set_var("TURBO_LEAN_AGENT_ID", "eph-agent-1");
+    let (dir_a1, dir_a2, dir_b) = (eph.ephemeral_staging_dir(&proj_a), eph.ephemeral_staging_dir(&proj_a), eph.ephemeral_staging_dir(&proj_b));
+    std::env::remove_var("TURBO_LEAN_AGENT_ID");
+    assert_eq!(dir_a1, dir_a2, "same agent + same worktree must reuse one dir");
+    assert_ne!(dir_a1, dir_b, "two worktrees must never share speculative state");
+    assert!(dir_a1.starts_with(crate::shm_cache::staging_shm_dir().join("eph")), "{dir_a1:?}");
+    assert!(!dir_a1.starts_with(&store_dir), "ephemeral scratch must stay out of the store");
+    assert_eq!(agent_component(&dir_a1), "eph-agent-1", "{dir_a1:?}");
+    assert_eq!(agent_component(&eph.ephemeral_staging_dir(&proj_a)), format!("agent-{}", std::process::id()));
+    // No `eph/` path may ever appear under the store's blob tree.
+    assert!(!store_dir.join("blobs").join("eph").exists());
+    drop(eph);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Red-first regression (card test 2 + (a) + soundness parity): on a warm store, `--ephemeral`
+/// runs a cache hit and a full speculative verification with 0 committed SQLite writes, 0
+/// `hit_count` bumps, 0 CAS blob writes, 0 fsync barriers, and never publishes the speculative
+/// receipt; it rejects `sorry`/forbidden axioms exactly like a durable `check --decl`.
+#[test]
+fn test_ephemeral_decl_check_zero_writes_and_no_publish() {
+    // Bind the fixture root BEFORE taking `env_test_lock`: the root's first call takes that
+    // lock itself (pack/tests.rs), so calling it under the lock self-deadlocks.
+    let tmp = session_fixture_root().join(format!("turbo_ephemeral_zero_{}", crate::pack::next_tmp_id()));
+    let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EphemeralEnvGuard::set();
+    let _ = fs::remove_dir_all(&tmp);
+    let (store_dir, proj_dir) = (tmp.join("store"), tmp.join("proj"));
+    fs::create_dir_all(&proj_dir).unwrap();
+    let toolchain = "leanprover/lean4:v4.36.0";
+    fs::write(proj_dir.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    let lean_file = proj_dir.join("EphemZero.lean");
+    let src = "theorem eph_hit_thm : 1 + 1 = 2 := rfl\ntheorem eph_miss_thm : 2 + 2 = 4 := rfl\n";
+    fs::write(&lean_file, src).unwrap();
+    let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
+    let canon_file = lean_file.canonicalize().unwrap_or_else(|_| lean_file.clone());
+    let kp = crate::kernel::resolve_kernel_engine(crate::kernel::KernelEngineSelection::Standard, toolchain).unwrap();
+
+    // Durable warm-up ("run non-ephemeral once"): schema, proof worker, and one attested
+    // receipt for `eph_hit_thm` published through the normal durable path's helpers.
+    let Some((hit_key, kth)) = ephemeral_warm_hit(&store_dir, &canon_proj, &canon_file, toolchain, src) else {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+    assert!(TurboStore::open(Some(&store_dir)).unwrap().has_attested_decl_receipt(&hit_key, "trusted", "eph_hit_thm", &kth));
+
+    let mut eph = TurboStore::open_ephemeral(Some(&store_dir)).unwrap();
+    // Full store inventory: row counts (incl. `hit_count`), WAL size and CAS blob files. The
+    // connection itself is `query_only`, so any attempted write also fails loudly.
+    let inventory = |conn: &rusqlite::Connection| -> Vec<(String, i64)> {
+        let mut inv: Vec<(String, i64)> = conn
+            .prepare(&["actions", "blobs", "action_outputs", "lake_env_cache", "file_stat_cache", "file_split_cache", "meta_counters", "attestations", "inflight_leases"]
+                .map(|t| format!("SELECT '{t}', count(*) FROM {t}"))
+                .join(" UNION ALL "))
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let hits: i64 = conn.query_row("SELECT coalesce(sum(hit_count), 0) FROM actions", [], |r| r.get(0)).unwrap_or(-1);
+        inv.extend([("sum(hit_count)".to_string(), hits), ("wal_bytes".to_string(), ephemeral_wal_size(&store_dir) as i64), ("blob_files".to_string(), ephemeral_count_files_under(&store_dir.join("blobs")) as i64)]);
+        inv
+    };
+    let dlog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    crate::db::set_durability_recorder(dlog.clone());
+    let inv_before = inventory(&eph.conn);
+
+    // (i) Attested cache hit through the zero-lock read path; (ii) full speculative
+    // verification of an uncached decl: elaborates, never publishes.
+    for (decl, want) in [("eph_hit_thm", "theorem_cache_hit"), ("eph_miss_thm", "theorem_verified")] {
+        let t = Instant::now();
+        let res = check_single_decl(
+            &mut eph, true, false, false, &kp, &t, &lean_file, &lean_file, &canon_file, &canon_proj,
+            toolchain, decl, src.to_string(), &mut None, &mut split_lean_source(src, &[]),
+            false, 0, None, false, true,
+        )
+        .unwrap();
+        assert_eq!(res["status"], want, "{res}");
+        assert_eq!(res["ephemeral"], true, "{res}");
+        assert_eq!(res["verified_durable"], false, "{res}");
+    }
+
+    assert_eq!(inventory(&eph.conn), inv_before, "ephemeral run mutated the shared store (rows, hit_count, WAL or CAS blobs)");
+    assert!(dlog.lock().unwrap().is_empty(), "ephemeral check took fsync barriers: {:?}", dlog.lock().unwrap());
+    crate::db::clear_durability_recorder();
+
+    // Soundness parity: the ephemeral path rejects `sorry`/forbidden axioms exactly like a
+    let mut durable = TurboStore::open(Some(&store_dir)).unwrap();
+    for (decl, bad_src) in [
+        ("eph_sorry_thm", "theorem eph_sorry_thm : True := by\n  sorry\n"),
+        ("eph_ax_thm", "axiom eph_forbidden : True\ntheorem eph_ax_thm : True := eph_forbidden\n"),
+    ] {
+        let bad_file = proj_dir.join(format!("{decl}.lean"));
+        fs::write(&bad_file, bad_src).unwrap();
+        let bad_canon = bad_file.canonicalize().unwrap_or_else(|_| bad_file.clone());
+        let t2 = Instant::now();
+        for (store, mode) in [(&mut durable as &mut TurboStore, "durable"), (&mut eph, "ephemeral")] {
+            let err = format!(
+                "{:#}",
+                check_single_decl(
+                    store, true, false, false, &kp, &t2, &bad_file, &bad_file, &bad_canon,
+                    &canon_proj, toolchain, decl, bad_src.to_string(), &mut None,
+                    &mut split_lean_source(bad_src, &[]), false, 0, None, false, mode == "ephemeral",
+                )
+                .unwrap_err()
+            );
+            assert!(err.contains("Soundness hygiene violation"), "{mode} {decl}: {err}");
+        }    }
+    // Neither the speculative verdicts nor the hygiene refusals wrote anything into the store
+    // (row counts, `hit_count`, WAL size and CAS blob files all still match post-warm-up).
+    assert_eq!(inventory(&eph.conn), inv_before, "durable/ephemeral hygiene runs mutated the store");
+    crate::db::clear_durability_recorder();
+
+    // The speculative verdict must not be visible to a later durable reader, and the attested
+    // receipt for the *warm* decl must still be intact.
+    let recheck = TurboStore::open(Some(&store_dir)).unwrap();
+    let miss_key = compute_shard_key_with_args(toolchain, &split_lean_source(src, &[]).shards[1], &[], None);
+    assert!(!recheck.has_cached_action_readonly(&miss_key, "trusted").unwrap(), "speculative check published an action row for the uncached decl");
+    assert!(recheck.has_attested_decl_receipt(&hit_key, "trusted", "eph_hit_thm", &kth), "warm receipt must survive an ephemeral run");
+    drop((recheck, durable, eph));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Red-first regression (card test 1 + (c)): 16 concurrent `--ephemeral` checks on a warm
+/// store all complete as cache hits while a durable writer holds `BEGIN IMMEDIATE` open the
+/// whole time — no `SQLITE_BUSY`, no lock contention, and the writer never observes writes.
+#[test]
+fn test_ephemeral_n16_concurrent_checks_with_active_writer() {
+    // Bind the fixture root BEFORE taking `env_test_lock` (see the zero-writes test above).
+    let tmp = session_fixture_root().join(format!("turbo_ephemeral_n16_{}", crate::pack::next_tmp_id()));
+    let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EphemeralEnvGuard::set();
+    let _ = fs::remove_dir_all(&tmp);
+    let (store_dir, proj_dir) = (tmp.join("store"), tmp.join("proj"));
+    fs::create_dir_all(&proj_dir).unwrap();
+    let toolchain = "leanprover/lean4:v4.36.0";
+    fs::write(proj_dir.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    let lean_file = proj_dir.join("EphemN16.lean");
+    let src = "theorem eph_n16_thm : 3 + 3 = 6 := rfl\n";
+    fs::write(&lean_file, src).unwrap();
+    let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
+    let canon_file = lean_file.canonicalize().unwrap_or_else(|_| lean_file.clone());
+    let kp = std::sync::Arc::new(crate::kernel::resolve_kernel_engine(crate::kernel::KernelEngineSelection::Standard, toolchain).unwrap());
+
+    let Some(_) = ephemeral_warm_hit(&store_dir, &canon_proj, &canon_file, toolchain, src) else {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+
+    // One durable writer holds the SQLite write lock for the whole speculative storm.
+    let writer = TurboStore::open(Some(&store_dir)).unwrap();
+    writer.conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer.conn.execute_batch("CREATE TABLE IF NOT EXISTS zzz_n16_canary (k TEXT PRIMARY KEY);").unwrap();
+
+    let (store_dir_arc, proj_arc, file_arc, kp_arc) =
+        (std::sync::Arc::new(store_dir.clone()), std::sync::Arc::new(canon_proj.clone()), std::sync::Arc::new(canon_file.clone()), kp.clone());
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let (store_dir, canon_proj, canon_file, kp) = (store_dir_arc.clone(), proj_arc.clone(), file_arc.clone(), kp_arc.clone());
+        let (lean_file, src, toolchain) = (lean_file.clone(), src.to_string(), toolchain.to_string());
+        handles.push(std::thread::spawn(move || -> Result<serde_json::Value, String> {
+            let mut eph = TurboStore::open_ephemeral(Some(&store_dir)).map_err(|e| format!("{e:#}"))?;
+            let t0 = Instant::now();
+            check_single_decl(
+                &mut eph, true, false, false, &kp, &t0, &lean_file, &lean_file, &canon_file,
+                &canon_proj, &toolchain, "eph_n16_thm", src.clone(), &mut None,
+                &mut split_lean_source(&src, &[]), false, 0, None, false, true,
+            )
+            .map_err(|e| format!("{e:#}"))
+        }));
+    }
+    let mut hits = 0;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(json) => {
+                assert_eq!(json["status"], "theorem_cache_hit", "{json}");
+                assert_eq!(json["ephemeral"], true, "{json}");
+                hits += 1;
+            }
+            Err(e) => panic!("ephemeral check failed under writer pressure: {e}"),
+        }
+    }
+    assert_eq!(hits, 16);
+    // The held write transaction is still healthy: no ephemeral writer ever stole it.
+    writer.conn.execute_batch("INSERT INTO zzz_n16_canary (k) VALUES ('still-owner');").unwrap();
+    writer.conn.execute_batch("ROLLBACK;").unwrap();
+    drop(writer);
+    let _ = fs::remove_dir_all(&tmp);
 }

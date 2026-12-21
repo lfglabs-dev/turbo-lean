@@ -412,6 +412,21 @@ impl Drop for SingleflightLease {
     }
 }
 
+impl SingleflightLease {
+    /// Un-leased leader marker for `--ephemeral`: no kernel `flock` (its `lock_file` is a
+    /// throwaway `/dev/null` fd) and fencing token 0: nothing of this lease is attributable.
+    pub fn leader_without_lease(action_key: &str, toolchain: &str, kind: &str) -> Self {
+        Self {
+            unit_stage: None,
+            action_key: action_key.to_string(),
+            toolchain: toolchain.to_string(),
+            kind: kind.to_string(),
+            fencing_token: 0,
+            lock_file: std::fs::File::open("/dev/null").expect("open /dev/null as ephemeral lease fd"),
+        }
+    }
+}
+
 pub enum SingleflightOutcome {
     CacheHit {
         outputs: Vec<BlobEntry>,
@@ -925,6 +940,9 @@ pub struct TurboStore {
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
     cas_rollback_journal: std::cell::RefCell<Vec<CasRollbackEntry>>,
     authority_snapshot: std::cell::RefCell<AuthoritySnapshot>,
+    /// True for [`TurboStore::open_ephemeral`]: every write path fails closed and the
+    /// speculative check path must stay zero-lock and zero-publish.
+    pub ephemeral: bool,
 }
 
 /// Per-batch snapshot of the replay / audit authority rows for one `(toolchain_hash,
@@ -1029,6 +1047,9 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    // `open_ephemeral` sets `PRAGMA query_only=1`: every write path must fail closed there.
+    let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap_or(0);
+    anyhow::ensure!(query_only == 0, "ephemeral store is read-only; refusing write transaction");
     sqlite_busy_retry(|| {
         Ok(rusqlite::Transaction::new_unchecked(
             conn,
@@ -1066,10 +1087,30 @@ impl TurboStore {
             inflight_staged_shards: std::cell::RefCell::new(None),
             cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
             authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+            ephemeral: false,
         };
         crate::pack::replay_pending_deferred_packs(&mut store)?;
 
         Ok(store)
+    }
+
+    /// Open a strictly read-only store for `--ephemeral` speculative agent checks: the SQLite
+    /// connection is `SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only=1`, so any stray write
+    /// fails loudly instead of taking a `BEGIN IMMEDIATE` write lock. Deferred-pack replay,
+    /// cold bootstrap and schema migration are skipped; a cold or older store is refused.
+    pub fn open_ephemeral(custom_root: Option<&Path>) -> Result<Self> {
+        let root = custom_root.map_or_else(crate::shm_cache::cache_root, Path::to_path_buf);
+        let db_path = root.join("state.db");
+        anyhow::ensure!(check_store_sqlite_files_nofollow(&root)?.is_some_and(|n| n >= 4096), "store not initialized; run non-ephemeral once ({})", db_path.display());
+        crate::shm_cache::register_store_root(&root);
+        let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        conn.execute_batch("PRAGMA query_only = 1;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(version >= STATE_DB_SCHEMA_VERSION, "store not initialized; run non-ephemeral once (user_version {version})");
+        Ok(Self { root, conn, ephemeral: true, inflight_staged_shards: std::cell::RefCell::new(None),
+                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()) })
     }
 
     fn open_db(root: &Path) -> Result<Connection> {
@@ -1690,6 +1731,25 @@ impl TurboStore {
             let _ = fs::create_dir_all(&fallback);
             fallback
         }
+    }
+
+    /// Private per-agent, per-worktree scratch for `--ephemeral` checks: under the RAM-backed
+    /// shm staging area (never inside the shared store), keyed by agent id + worktree BLAKE3.
+    pub fn ephemeral_staging_dir(&self, worktree_root: &Path) -> PathBuf {
+        crate::shm_cache::register_store_root(&self.root);
+        let base = crate::shm_cache::ensure_verified_private_staging_dir(Some("eph")).unwrap_or_else(|| std::env::temp_dir().join(format!("turbo-lean-eph-{}", unsafe { libc::geteuid() })));
+        let agent = std::env::var("TURBO_LEAN_AGENT_ID").ok().map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v != "." && v != ".." && !v.contains(['/', '\\', '\0']))
+            .unwrap_or_else(|| format!("agent-{}", std::process::id()));
+        let worktree_blake3 = blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex().to_string();
+        let dir = base.join(&agent).join(&worktree_blake3[..32]);
+        let _ = fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        dir
     }
 
     /// Batch-lookup multiple theorem shard keys in a single SQLite pass, verifying that the

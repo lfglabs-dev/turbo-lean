@@ -5464,10 +5464,18 @@ pub(super) fn check_single_decl(
     _single_split_hits: usize,
     remote_http: Option<&str>,
     allow_sorry: bool,
+    ephemeral: bool,
 ) -> Result<serde_json::Value> {
     let decl_prep_started = Instant::now();
     let active_file = resolved_file.to_path_buf();
     let mut active_src = recover_decl_source(src, &active_file)?;
+    // `--ephemeral` is strictly read-only speculative: all write sites below are skipped.
+    let mark_ephemeral = |json: &mut serde_json::Value| {
+        if let (true, Some(obj)) = (ephemeral, json.as_object_mut()) {
+            obj.insert("ephemeral".into(), serde_json::Value::Bool(true));
+            obj.insert("verified_durable".into(), serde_json::Value::Bool(false));
+        }
+    };
 
     let shard_idx = splitter::find_decl_shard_index(&split.shards, target_decl)?
         .with_context(|| super::decl_not_found_message(target_decl, file, &split.shards))?;
@@ -5584,6 +5592,7 @@ pub(super) fn check_single_decl(
         });
         insert_allow_sorry_fields(&mut hit_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut hit_json);
+        mark_ephemeral(&mut hit_json);
         hit_json
     };
 
@@ -5621,9 +5630,11 @@ pub(super) fn check_single_decl(
         let elab_started = Instant::now();
         let (env_vars, _) = resolve_lake_env(store, canon_dir)?;
         let lean_bin = resolve_lean_bin(canon_dir)?;
+        let staging_dir =
+            if ephemeral { store.ephemeral_staging_dir(canon_dir) } else { store.fast_staging_dir() };
         let (output, report) = crate::zygote::run_audited_lean_shard_at_with_full_report(
             &store.root,
-            &store.fast_staging_dir(),
+            &staging_dir,
             Path::new(&lean_bin),
             &env_vars,
             Some(canon_dir),
@@ -5720,6 +5731,7 @@ pub(super) fn check_single_decl(
         });
         insert_allow_sorry_fields(&mut result, false, false, &[]);
         kernel_prov.insert_json_fields(&mut result);
+        mark_ephemeral(&mut result);
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
             if json_output {
@@ -5926,6 +5938,7 @@ pub(super) fn check_single_decl(
         if !used_sorry
             && !shard_has_sorry
             && sorry_decls.is_empty()
+            && !ephemeral
             && split.hygiene.is_clean_for_certification()
         {
             let receipt = make_attested_shard_receipt_bytes(
@@ -6021,6 +6034,7 @@ pub(super) fn check_single_decl(
             "elapsed_ms": dur_ms
         });
         kernel_prov.insert_json_fields(&mut out_json);
+        mark_ephemeral(&mut out_json);
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
             if json_output {
@@ -6282,26 +6296,19 @@ pub(super) fn check_single_decl(
                 .get("server_elapsed_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let receipt = make_attested_shard_receipt_bytes(
-                target_decl,
-                &shard.prefix_env_hash,
-                &shard.stmt_hash,
-                &shard.proof_hash,
-                db::now_unix(),
-                Some(&attested.kernel_type_hash),
-            )?;
-            store.batch_publish_theorem_shards(
-                toolchain,
-                "trusted",
-                &[(
-                    shard_key.clone(),
-                    target_decl.to_string(),
-                    receipt,
-                    (server_elapsed_ms as i64).max(dur_ms),
-                )],
-            )?;
+            if !ephemeral {
+                let receipt = make_attested_shard_receipt_bytes(
+                    target_decl, &shard.prefix_env_hash, &shard.stmt_hash, &shard.proof_hash,
+                    db::now_unix(), Some(&attested.kernel_type_hash),
+                )?;
+                store.batch_publish_theorem_shards(
+                    toolchain,
+                    "trusted",
+                    &[(shard_key.clone(), target_decl.to_string(), receipt, (server_elapsed_ms as i64).max(dur_ms))],
+                )?;
+            }
 
-            let (_, out_json) = emit_remote_decl_result(
+            let (_, mut out_json) = emit_remote_decl_result(
                 json_output,
                 emit_stdout,
                 kernel_prov,
@@ -6316,6 +6323,7 @@ pub(super) fn check_single_decl(
                 split.shards.len(),
                 dur_ms,
             )?;
+            mark_ephemeral(&mut out_json);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             return Ok(out_json);
         }
@@ -6353,7 +6361,18 @@ pub(super) fn check_single_decl(
 
     let t0 = &prewarm_local_check_zygote(store, canon_dir, toolchain, t0)?;
     let sf_lookup_started = Instant::now();
-    let singleflight_outcome =
+    let singleflight_outcome = if ephemeral {
+        // Zero-lock speculative path: a pure attested-receipt read, then always the leader with
+        // no lease: no `flock`, no `BEGIN IMMEDIATE`, no `hit_count` bump, nothing published.
+        let kth = &attested.kernel_type_hash;
+        let eph_hit = store.has_attested_decl_receipt(&shard_key, "trusted", target_decl, kth)
+            || store.has_attested_decl_receipt(&pack::client_attested_receipt_key(&shard_key), "trusted", target_decl, kth);
+        if eph_hit {
+            SingleflightOutcome::CacheHit { outputs: Vec::new(), coalesced: false }
+        } else {
+            SingleflightOutcome::Leader(db::SingleflightLease::leader_without_lease(&shard_key, toolchain, "theorem_shard"))
+        }
+    } else {
         match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
             SingleflightOutcome::CacheHit { outputs, coalesced } => {
                 if store.outputs_have_attested_decl_receipt(
@@ -6368,7 +6387,8 @@ pub(super) fn check_single_decl(
                 }
             }
             other => other,
-        };
+        }
+    };
     crate::phase_timing::record_active_span_since("cas_lookup", sf_lookup_started);
 
     match singleflight_outcome {
@@ -6682,10 +6702,9 @@ pub(super) fn check_single_decl(
                                         per_sub_dur_ms,
                                     ));
                                 }
-                                store.batch_put_theorem_shards(
-                                    toolchain,
-                                    &newly_verified_subshards,
-                                )?;
+                                if !ephemeral {
+                                    store.batch_put_theorem_shards(toolchain, &newly_verified_subshards)?;
+                                }
                                 fission_cached_subshards = cached_hits;
                                 fission_verified_subshards = uncached_subs.len();
                                 verified_via_zygote = true;
@@ -6758,7 +6777,7 @@ pub(super) fn check_single_decl(
                         z_url,
                         &zreq,
                         || {
-                            if !inflight_tx_open {
+                            if !inflight_tx_open && !ephemeral {
                                 if let Ok(r_bytes) = make_attested_shard_receipt_bytes(
                                     target_decl,
                                     &shard.prefix_env_hash,
@@ -6870,7 +6889,7 @@ pub(super) fn check_single_decl(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if proof_term_nodes > 0 {
+                    if proof_term_nodes > 0 && !ephemeral {
                         crate::shm_cache::record_distilled_proof_term_nodes(
                             canon_dir,
                             target_decl,
@@ -6899,7 +6918,7 @@ pub(super) fn check_single_decl(
                         });
                     }
 
-                    if !used_constants.is_empty() {
+                    if !used_constants.is_empty() && !ephemeral {
                         crate::shm_cache::record_distilled_constants(
                             target_decl,
                             &shard.signature_text,
@@ -6920,14 +6939,14 @@ pub(super) fn check_single_decl(
                     proof_term_nodes = rep.proof_term_nodes;
                     rss_delta_mb = rep.rss_delta_mb;
                     peak_rss_mb = peak_rss_mb.max(rep.peak_rss_mb);
-                    if !rep.used_constants.is_empty() {
+                    if !rep.used_constants.is_empty() && !ephemeral {
                         crate::shm_cache::record_distilled_constants(
                             target_decl,
                             &shard.signature_text,
                             &rep.used_constants,
                         );
                     }
-                    if rep.proof_term_nodes > 0 {
+                    if rep.proof_term_nodes > 0 && !ephemeral {
                         crate::shm_cache::record_distilled_proof_term_nodes(
                             canon_dir,
                             target_decl,
@@ -7220,7 +7239,7 @@ pub(super) fn check_single_decl(
                 });
             }
 
-            if !used_constants.is_empty() {
+            if !used_constants.is_empty() && !ephemeral {
                 crate::shm_cache::record_distilled_constants(
                     target_decl,
                     &shard.signature_text,
@@ -7327,16 +7346,15 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
-            if inflight_tx_open {
+            mark_ephemeral(&mut out_json);
+            if ephemeral {
+                // Speculative verdict: nothing is committed; a durable `check` publishes later.
+            } else if inflight_tx_open {
                 store.commit_inflight_publish_for_lease(&lease.action_key)?;
             } else {
                 let receipt = make_attested_shard_receipt_bytes(
-                    target_decl,
-                    &shard.prefix_env_hash,
-                    &shard.stmt_hash,
-                    &shard.proof_hash,
-                    db::now_unix(),
-                    Some(&attested.kernel_type_hash),
+                    target_decl, &shard.prefix_env_hash, &shard.stmt_hash, &shard.proof_hash,
+                    db::now_unix(), Some(&attested.kernel_type_hash),
                 )?;
                 store.publish_action_with_blob(
                     &lease,
@@ -7350,6 +7368,7 @@ pub(super) fn check_single_decl(
             drop(lease);
 
             if db_warm_on_open
+                && !ephemeral
                 && fission_sub_shards.len() >= 2
                 && fission_cached_subshards == 0
                 && fission_verified_subshards == 0
