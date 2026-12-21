@@ -76,6 +76,7 @@ class MaxwellV2BenchTest(unittest.TestCase):
 
     def test_schema_trials_metrics_and_provenance(self):
         self.assertTrue(self.mod.check_doc(make_doc(schema_version=2)))
+        self.assertTrue(self.mod.check_doc(make_doc(schema_version=True)))
         self.assertTrue(self.mod.check_doc(make_doc(schema="other")))
         self.assertTrue(self.mod.check_doc(make_doc(trials=[])))
         self.assertTrue(self.mod.check_doc([]))
@@ -83,7 +84,8 @@ class MaxwellV2BenchTest(unittest.TestCase):
             d = make_doc(); del d["trials"][0][key]
             self.assertTrue(any(key in e for e in self.mod.check_doc(d)), key)
         for key, bad in (("ttve_ms", -1.0), ("fsync_barriers", -1), ("wall_ms", True),
-                         ("wasted_tokens", 1.5), ("checks_per_min", "fast")):
+                         ("wasted_tokens", 1.5), ("checks_per_min", "fast"),
+                         ("ttve_ms", float("inf")), ("peak_anon_rss_mib", float("nan"))):
             d = make_doc(); d["trials"][0][key] = bad
             self.assertTrue(self.mod.check_doc(d), key)
         for key, bad in (("toolchain", ""), ("utc_date", "yesterday"), ("commit", "not-a-sha"), ("host", None)):
@@ -111,10 +113,16 @@ class MaxwellV2BenchTest(unittest.TestCase):
         cand = make_doc()
         for t in cand["trials"]:
             t["wall_ms"] *= 3
+        for t in cand["trials"]:
+            t["peak_anon_rss_mib"] *= 2
+            t["peak_pss_mib"] *= 2
         res = self.mod.compare(make_doc(), cand)
         self.assertTrue(res["ok"])
         self.assertAlmostEqual(res["metrics"]["wall_ms"]["ratio"], 3.0)
         self.assertFalse(res["metrics"]["wall_ms"]["improved"])
+        for key in ("peak_anon_rss_mib", "peak_pss_mib"):
+            self.assertAlmostEqual(res["metrics"][key]["ratio"], 2.0)
+            self.assertFalse(res["metrics"][key]["improved"], key)
         same = self.mod.compare(make_doc(), make_doc())
         self.assertIsNone(same["metrics"]["ttve_ms"]["improved"])
         self.assertEqual(same["metrics"]["ttve_ms"]["ratio"], 1.0)
@@ -147,10 +155,11 @@ class MaxwellV2BenchTest(unittest.TestCase):
             for t in fast["trials"]:
                 t["ttve_ms"] /= 2
             cand = self._write(td, "cand.json", fast)
-            r = self._run(str(base))
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("cache_state=C3", r.stdout)
-            r = self._run(str(base), "--candidate", str(cand), "--json")
+            for args in ((str(base),), ("--check", str(base))):
+                r = self._run(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("cache_state=C3", r.stdout)
+            r = self._run("--check", str(base), "--candidate", str(cand), "--json")
             self.assertEqual(r.returncode, 0, r.stderr)
             cmp = json.loads(r.stdout)
             self.assertTrue(cmp["ok"])
@@ -173,11 +182,13 @@ class MaxwellV2BenchTest(unittest.TestCase):
             r = self._run(str(base), "--candidate", str(cand))
             self.assertEqual(r.returncode, 1)
             self.assertIn("cache_state mismatch", r.stderr)
-            bad = Path(td) / "nan.json"
-            bad.write_text(json.dumps(make_doc()).replace("1024.0", "NaN"), encoding="utf-8")
-            r = self._run(str(bad))
-            self.assertEqual(r.returncode, 1)
-            self.assertIn("non-finite", r.stderr)
+            for name, val, needle in (("nan.json", "NaN", "non-finite"),
+                                      ("inf.json", "1e309", "peak_anon_rss_mib")):
+                bad = Path(td) / name
+                bad.write_text(json.dumps(make_doc()).replace("1024.0", val), encoding="utf-8")
+                r = self._run("--check", str(bad))
+                self.assertEqual(r.returncode, 1, name)
+                self.assertIn(needle, r.stderr, name)
         self.assertEqual(self._run("/nonexistent/receipt.json").returncode, 1)
         self.assertEqual(self._run().returncode, 2)
 

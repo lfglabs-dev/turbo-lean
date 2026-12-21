@@ -5,13 +5,15 @@ Receipt: schema "w0_maxwell_v2_bench" v1; provenance {utc_date, host, toolchain,
 cache_state C0..C5; trials[{ttve_ms, wasted_tokens, checks_per_min, peak_anon_rss_mib,
 peak_pss_mib, fsync_barriers, wall_ms, work_units, error_count, exit_code}].
 Fails closed on work_units == 0, error_count > 0, exit_code != 0, missing cache_state,
-or non-finite JSON. --candidate prints paired medians and ratio = candidate/baseline;
-cache_state and provenance toolchain/commit must match. Exit: 0 ok, 1 invalid, 2 usage.
+or non-finite JSON. --candidate prints paired medians and ratio = candidate/baseline
+(cache_state and provenance toolchain/commit must match).
+Usage: [--check R | R] [--candidate R] [--json]. Exit: 0 ok, 1 invalid, 2 usage.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -24,7 +26,8 @@ CACHE_STATES = ("C0", "C1", "C2", "C3", "C4", "C5")
 METRICS = ("ttve_ms", "wasted_tokens", "checks_per_min", "peak_anon_rss_mib",
            "peak_pss_mib", "fsync_barriers", "wall_ms")
 INT_METRICS = ("wasted_tokens", "fsync_barriers")
-LOWER_IS_BETTER = frozenset(("ttve_ms", "wasted_tokens", "fsync_barriers", "wall_ms"))
+LOWER_IS_BETTER = frozenset(("ttve_ms", "wasted_tokens", "fsync_barriers", "wall_ms",
+                             "peak_anon_rss_mib", "peak_pss_mib"))
 TRIAL_INT_FIELDS = ("work_units", "error_count", "exit_code")
 _UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -38,7 +41,7 @@ def _nat(v: Any) -> bool:
 
 
 def _nonneg_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
 
 
 def check_trial(trial: Any, where: str = "trial") -> list[str]:
@@ -68,7 +71,8 @@ def check_doc(doc: Any) -> list[str]:
     if not isinstance(doc, dict):
         return ["top level must be an object"]
     errors: list[str] = []
-    if doc.get("schema") != SCHEMA_NAME or doc.get("schema_version") != SCHEMA_VERSION:
+    sv = doc.get("schema_version")
+    if doc.get("schema") != SCHEMA_NAME or not _is_int(sv) or sv != SCHEMA_VERSION:
         errors.append(f"schema/schema_version mismatch: expected {SCHEMA_NAME} v{SCHEMA_VERSION}")
     prov = doc.get("provenance")
     if not isinstance(prov, dict):
@@ -151,19 +155,23 @@ def _load(path: Path) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("receipt", type=Path, help="receipt JSON to validate")
+    ap.add_argument("--check", type=Path, help="receipt JSON to validate")
+    ap.add_argument("receipt", type=Path, nargs="?", help="receipt JSON (same as --check)")
     ap.add_argument("--candidate", type=Path, help="candidate receipt to compare")
     ap.add_argument("--json", action="store_true", help="emit as JSON")
     a = ap.parse_args(argv)
-    doc = _load(a.receipt)
+    path = a.check or a.receipt
+    if path is None:
+        return 2
+    doc = _load(path)
     errs = check_doc(doc) if doc is not None else []
     if doc is not None and not errs and a.candidate is None:
         s = summarize(doc)
         if a.json:
-            print(json.dumps(s, indent=2))
+            print(json.dumps(s, allow_nan=False))
         else:
             parts = " ".join(f"{k}={s[k]['median']}" for k in METRICS)
-            print(f"[w0-bench] {a.receipt}: cache_state={s['cache_state']} n={s['n']} {parts} "
+            print(f"[w0-bench] {path}: cache_state={s['cache_state']} n={s['n']} {parts} "
                   f"work_units_total={s['work_units_total']} error_count_total={s['error_count_total']}")
         return 0
     if doc is not None and not errs:
@@ -172,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         out = compare(doc, cand)
         if a.json:
-            print(json.dumps(out))
+            print(json.dumps(out, allow_nan=False))
         elif out["ok"]:
             print(f"[w0-bench] compare ok: cache_state={out['cache_state']} "
                   f"baseline_n={out['baseline_trials']} candidate_n={out['candidate_trials']}")
@@ -181,9 +189,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("\n".join(f"FAIL: {e}" for e in out["errors"]), file=sys.stderr)
         return 0 if out["ok"] else 1
-    if errs:
-        for e in errs:
-            print(f"FAIL: {e}", file=sys.stderr)
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
     return 1
 
 
