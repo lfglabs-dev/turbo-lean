@@ -1852,6 +1852,19 @@ pub fn run_server_with_auth(
     )
 }
 
+/// Outcome of the bounded epoch-writer drain (`W1-EPOCH`); `lingering > 0` means abandoned
+/// writers survived — the server must exit non-zero instead of shutting down silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainReport { pub sealed: u64, pub aborted: u64, pub lingering: u64 }
+
+/// Bounded shutdown drain: seal + register open epoch packs within `deadline` (zero aborts),
+/// sweep stale staging packs, and report leftover work.
+pub fn drain_writers(store: &TurboStore, deadline: std::time::Duration) -> DrainReport {
+    let (sealed, aborted) = store.drain_open_epoch(deadline);
+    let _ = crate::epoch_pack::sweep_stale_epoch_staging(&store.root);
+    DrainReport { sealed, aborted, lingering: crate::epoch_pack::lingering_epoch_staging(&store.root) as u64 }
+}
+
 /// Availability uses the same strict resolver as execution; no unrelated-toolchain fallback.
 pub fn is_toolchain_installed(toolchain: &str) -> bool {
     std::env::current_dir()

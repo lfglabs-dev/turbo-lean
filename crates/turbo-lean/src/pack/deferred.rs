@@ -468,6 +468,7 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
 }
 
 pub(crate) fn replay_pending_deferred_packs(store: &mut TurboStore) -> Result<()> {
+    crate::epoch_pack::replay_unindexed_epochs(store)?;
     replay_pending_deferred_packs_inner(store, false)
 }
 

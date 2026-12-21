@@ -934,11 +934,20 @@ enum CasRollbackEntry {
     RestoreDisplaced { hash: String, dest: PathBuf, created_key: (u64, u64), old_key: (u64, u64), rb_path: PathBuf },
 }
 
+/// `stage_blob_batch` plan: loose staged CAS blob (`None` = reuse an intact one) or
+/// bytes absorbed into the open immutable epoch packfile (`W1-EPOCH`).
+enum StagedPlan {
+    Loose(Option<PrivateStagedCasBlob>),
+    Epoch,
+}
+
 pub struct TurboStore {
     pub root: PathBuf,
     pub conn: Connection,
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
     cas_rollback_journal: std::cell::RefCell<Vec<CasRollbackEntry>>,
+    /// Open epoch packfile writer (`W1-EPOCH`); sealed + registered on batch end or drain.
+    pub(crate) epoch: std::cell::RefCell<Option<crate::epoch_pack::EpochWriter>>,
     authority_snapshot: std::cell::RefCell<AuthoritySnapshot>,
     /// True for [`TurboStore::open_ephemeral`]: every write path fails closed and the
     /// speculative check path must stay zero-lock and zero-publish.
@@ -1021,7 +1030,10 @@ pub(crate) fn sqlite_tuning_pragmas(remote: bool) -> &'static str {
 }
 
 impl Drop for TurboStore {
-    fn drop(&mut self) { self.rollback_cas_journal(false); }
+    fn drop(&mut self) {
+        let _ = self.drain_open_epoch(crate::epoch_pack::EPOCH_DRAIN_BUDGET); // bounded epoch drain
+        self.rollback_cas_journal(false);
+    }
 }
 
 fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
@@ -1050,7 +1062,7 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
     op()
 }
 
-fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+pub(crate) fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     // `open_ephemeral` sets `PRAGMA query_only=1`: every write path must fail closed there.
     let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap_or(0);
     anyhow::ensure!(query_only == 0, "ephemeral store is read-only; refusing write transaction");
@@ -1090,6 +1102,7 @@ impl TurboStore {
             conn,
             inflight_staged_shards: std::cell::RefCell::new(None),
             cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
+            epoch: std::cell::RefCell::new(None),
             authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
             ephemeral: false,
             recorded_worktree: std::cell::RefCell::new(None),
@@ -2008,22 +2021,24 @@ impl TurboStore {
             .and_then(|mut st| st.query_row(params![blob_hash], |r| r.get(0)).optional())
             .ok()
             .flatten();
-        match recorded {
+        let loose = match recorded {
             Some(sz) => matches!(
                 probe_blob_digest(&path, blob_hash, sz.max(0) as u64),
                 BlobDisk::Intact
             ),
             None => read_cas_blob_verified(&path, blob_hash, None).is_some(),
-        }
+        };
+        loose || self.read_blob_epoch(blob_hash).is_some()
     }
 
-    /// Digest-checked presence test for every output blob of an action.
+    /// Digest-checked presence test for every output blob of an action (epoch-backed blobs are
+    /// intact once their committed pack digest-verifies them).
     fn entries_intact_on_disk(&self, entries: &[BlobEntry]) -> bool {
         entries.iter().all(|e| {
             matches!(
                 probe_blob_digest(&self.blob_path(&e.blob_hash), &e.blob_hash, e.size_bytes),
                 BlobDisk::Intact
-            )
+            ) || self.read_blob_epoch(&e.blob_hash).is_some()
         })
     }
 
@@ -2616,7 +2631,10 @@ impl TurboStore {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
-        let mut plan: Vec<(String, &[u8], String, Option<PrivateStagedCasBlob>)> = Vec::new();
+        // Seal any epoch a previous batch left open; its rows register after this commit.
+        let mut to_register = Vec::new();
+        if let Some(se) = self.seal_epoch_if(|w| w.should_seal())? { to_register.push(se); }
+        let mut plan: Vec<(String, &[u8], String, StagedPlan)> = Vec::new();
         let (mut planned_seen, mut borrowed, mut kinds) = (
             std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashMap::new(),
         );
@@ -2643,8 +2661,18 @@ impl TurboStore {
                 } else {
                     validate_cas_digest_gate(&hash)?;
                     let dest = self.blob_path(&hash);
-                    let st = self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?;
-                    plan.push((hash.clone(), bytes.as_slice(), kind.clone(), st));
+                    // Epoch packs absorb untrusted, non-`.lake/build`/`.trace` blobs with no loose
+                    // file to reuse or repair; trusted unit staging keeps loose inode ownership.
+                    let epoch_routed = !guarded && trust_domain != "trusted"
+                        && !rel_path.starts_with(".lake/build") && !rel_path.ends_with(".trace")
+                        && stat_store_nofollow(&self.root, &dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    let staged = if epoch_routed {
+                        self.epoch_append(&hash, bytes)?;
+                        StagedPlan::Epoch
+                    } else {
+                        StagedPlan::Loose(self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?)
+                    };
+                    plan.push((hash.clone(), bytes.as_slice(), kind.clone(), staged));
                     planned_seen.insert(hash.clone());
                 }
             }
@@ -2662,11 +2690,18 @@ impl TurboStore {
             std::collections::HashMap::with_capacity(plan.len());
         let mut rb_entries = Vec::new();
         let body = (|| -> Result<()> {
-            for (hash, bytes, kind, staged_opt) in plan {
+            for (hash, bytes, kind, staged) in plan {
                 let dest = self.blob_path(&hash);
-                let ino = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?;
+                let ino = match staged {
+                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?,
+                    // Epoch-backed blobs have no loose inode; the sealed pack is their backing store.
+                    StagedPlan::Epoch => 0,
+                };
                 seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
             }
+            // Drain this batch's appends into a sealed epoch: the pack bytes become durable
+            // (1 fdatasync + rename + 1 dir fsync) before the rows referencing them commit.
+            if let Some(se) = self.seal_epoch_if(|w| !w.is_empty())? { to_register.push(se); }
             if guarded {
                 for out in &entries {
                     let hash = &out.blob_hash;
@@ -2695,6 +2730,9 @@ impl TurboStore {
         let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
         drop(stripe_locks);
         commit_res?;
+        for se in to_register {
+            crate::epoch_pack::register_sealed_epoch(&self.conn, &se)?;
+        }
         if let Some((_, lease)) = ingest {
             stage.borrowed = borrowed;
             lease.unit_stage = Some(stage);
@@ -2836,7 +2874,8 @@ impl TurboStore {
         Ok(hashes.iter().all(|h| self.blob_intact_by_row(h)))
     }
 
-    /// Read and digest-verify a CAS blob (transparently decompressing cold `TLZ1` blobs).
+    /// Read and digest-verify a CAS blob (transparently decompressing cold `TLZ1` blobs), with a
+    /// committed-epoch-pack fallback when no loose file is present (`W1-EPOCH`).
     pub(crate) fn read_verified_blob(&self, blob_hash: &str) -> Option<Vec<u8>> {
         let path = self.blob_path(blob_hash);
         let recorded: Option<i64> = self
@@ -2846,6 +2885,15 @@ impl TurboStore {
             .ok()
             .flatten();
         read_cas_blob_verified(&path, blob_hash, recorded.map(|sz| sz.max(0) as u64))
+            .or_else(|| self.read_blob_epoch(blob_hash))
+    }
+
+    /// Read a blob out of the committed epoch pack its `epoch_blobs` row points at.
+    pub(crate) fn read_blob_epoch(&self, blob_hash: &str) -> Option<Vec<u8>> {
+        let row: (i64, i64, i64) = self.conn
+            .prepare_cached("SELECT epoch_id, off, len FROM epoch_blobs WHERE blob_hash = ?1").ok()?
+            .query_row(params![blob_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()?;
+        crate::epoch_pack::read_blob_in_epoch(&self.root, row.0.max(0) as u64, blob_hash, row.1.max(0) as u64, row.2.max(0) as u64)
     }
 
     pub fn batch_get_theorem_shards_readonly(
@@ -3268,7 +3316,8 @@ impl TurboStore {
             if !matches!(
                 probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes),
                 BlobDisk::Intact
-            ) {
+            ) && self.read_blob_epoch(&o.blob_hash).is_none()
+            {
                 anyhow::bail!(
                     "Refusing to publish action {}: CAS blob {} ({}) missing or torn on disk",
                     lease.action_key,
@@ -4536,6 +4585,7 @@ impl TurboStore {
             Ok((file, _)) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && canonical_digest(blob_hash) => {
                 let raw = crate::pack::recover_packed_blob(self, blob_hash)
+                    .or_else(|| self.read_blob_epoch(blob_hash))
                     .with_context(|| format!("CAS blob {blob_hash} is missing"))?;
                 self.swap_cas_blob_and_sync_ledger(&src, blob_hash, &raw, false, false, true, None)?;
                 return Ok(src);
@@ -5880,6 +5930,14 @@ pub(crate) fn durability_barrier(f: &File) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Data-only crash-durability barrier (`fdatasync`): file bytes are durable without metadata.
+pub(crate) fn durability_barrier_data(f: &File) -> std::io::Result<()> {
+    if let Some(hook) = DURABILITY_HOOK.with(|h| h.borrow().clone()) {
+        return hook(f);
+    }
+    f.sync_data()
+}
+
 type DurabilityHook = std::sync::Arc<dyn Fn(&File) -> std::io::Result<()> + Send + Sync>;
 
 thread_local! {
@@ -5925,7 +5983,7 @@ pub(crate) fn clear_durability_recorder() {
     DURABILITY_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
-fn next_staging_nanos() -> u128 {
+pub(crate) fn next_staging_nanos() -> u128 {
     #[cfg(test)]
     if let Some(n) = STAGING_NANOS_HOOK.with(|h| *h.borrow()) {
         return n;

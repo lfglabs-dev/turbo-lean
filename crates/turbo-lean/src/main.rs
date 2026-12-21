@@ -19,6 +19,7 @@ pub mod cache_sync;
 mod check;
 pub mod dag_scheduler;
 mod db;
+mod epoch_pack;
 pub mod fast_check;
 pub mod kernel;
 mod lake_build;
