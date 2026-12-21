@@ -90,22 +90,15 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
             }
         }
     }
-    if let Ok((_, manifest_pkgs, _)) =
-        crate::module_builder::parse_lake_manifest(&canon_proj, false)
-    {
-        for mp in manifest_pkgs {
-            let pkg_lib = mp
-                .dir
-                .canonicalize()
-                .unwrap_or(mp.dir)
-                .join(".lake/build/lib");
-            if pkg_lib.is_dir() {
-                let s = pkg_lib.to_string_lossy().to_string();
-                if !ld_parts.contains(&s) {
-                    ld_parts.push(s);
-                }
-            }
-        }
+    // A validated certificate reuses the resolved manifest packages; otherwise parse (best effort).
+    let manifest_pkgs = if let Some(cert) = crate::module_builder::recipe_cert_config(&canon_proj) {
+        cert.manifest_packages
+    } else {
+        crate::module_builder::parse_lake_manifest(&canon_proj, false).map(|(_, p, _)| p).unwrap_or_default()
+    };
+    for mp in manifest_pkgs {
+        let pkg_lib = mp.dir.canonicalize().unwrap_or(mp.dir).join(".lake/build/lib");
+        if pkg_lib.is_dir() { let s = pkg_lib.to_string_lossy().to_string(); if !ld_parts.contains(&s) { ld_parts.push(s); } }
     }
     lean_path_parts.push(crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?);
     ld_parts.push(tc_lib_lean.to_string_lossy().to_string());
@@ -691,7 +684,8 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
             dirs.push(p);
         }
     };
-    let root_pkg = crate::module_builder::resolve_package_config(project_dir, false).ok();
+    let cert_cfg = crate::module_builder::recipe_cert_config(project_dir);
+    let root_pkg = cert_cfg.as_ref().map(|c| c.root_pkg.clone()).or_else(|| crate::module_builder::resolve_package_config(project_dir, false).ok());
     push(
         root_pkg
             .as_ref()
@@ -699,7 +693,9 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
             .unwrap_or_else(|| project_dir.join(".lake/build/lib/lean")),
     );
     push(project_dir.join(".lake/build/lib/lean"));
-    if let Ok((_, manifest_pkgs, manifest_hash_opt)) =
+    if let Some(cfg) = cert_cfg.as_ref().filter(|c| !c.manifest_packages.is_empty()) {
+        for pkg in &cfg.dep_pkgs { let lib = pkg.build_root().join(&pkg.lean_lib_dir); if lib.is_dir() { push(lib); } }
+    } else if let Ok((_, manifest_pkgs, manifest_hash_opt)) =
         crate::module_builder::parse_lake_manifest(project_dir, false)
     {
         for mp in manifest_pkgs {

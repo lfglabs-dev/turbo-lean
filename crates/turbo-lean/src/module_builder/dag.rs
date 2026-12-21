@@ -25,6 +25,15 @@ pub enum LeanOptionValue {
     Str(String),
 }
 pub type LeanOptionsMap = BTreeMap<LeanName, LeanOptionValue>;
+/// `LeanOptionsMap` as `[[name_parts, value], …]`: JSON object keys must be strings.
+mod lean_options_pairs {
+    use super::{Deserialize, LeanName, LeanNamePart, LeanOptionValue, LeanOptionsMap};
+    pub fn serialize<S: serde::Serializer>(m: &LeanOptionsMap, s: S) -> Result<S::Ok, S::Error> { s.collect_seq(m.iter().map(|(k, v)| (&k.0, v))) }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LeanOptionsMap, D::Error> {
+        Ok(Vec::<(Vec<LeanNamePart>, LeanOptionValue)>::deserialize(d)?.into_iter().map(|(k, v)| (LeanName(k), v)).collect())
+    }
+}
+
 impl Serialize for LeanName {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -87,6 +96,7 @@ pub struct LeanLibConfig {
     pub globs: Vec<GlobSpec>,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     pub precompile_modules: Option<bool>,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
@@ -175,6 +185,7 @@ pub struct LeanExeConfig {
     pub support_interpreter: bool,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
     /// platform-dependent inputs).
@@ -237,6 +248,7 @@ pub struct PackageConfig {
     pub packages_dir: PathBuf,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     pub precompile_modules: bool,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
@@ -1210,6 +1222,18 @@ pub(super) static LEAN_INFO_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (St
 
 const LEAN_GITHASH_CACHE_SCHEMA: &str = "lean_githash_v1";
 const LAKE_MAT_CACHE_SCHEMA: &str = "lake_mat_v1";
+const RECIPE_CERT_SCHEMA: u32 = 1;
+const RECIPE_CERT_SUBDIR: &str = "recipe_v1";
+type RecipeId = [u8; 32];
+
+/// Persisted, content-addressed workspace recipe: the complete pre-materialization `ProjectConfig`
+/// plus the output-ownership flags serde skips on `PackageConfig`; checksummed `(schema,id,cfg,ownership)`.
+#[derive(Serialize, Deserialize)]
+struct RecipeCertificate { schema: u32, id: RecipeId, cfg: ProjectConfig, ownership: Vec<(bool, bool)>, entry_blake3: [u8; 32] }
+
+fn recipe_cert_checksum(schema: u32, id: &RecipeId, cfg: &ProjectConfig, ownership: &[(bool, bool)]) -> Option<[u8; 32]> { serde_json::to_vec(&(schema, id, cfg, ownership)).ok().map(|b| *blake3::hash(&b).as_bytes()) }
+
+fn recipe_cert_locator(canon_root: &Path) -> String { format!("{}.json", blake3::hash(canon_root.as_os_str().as_encoded_bytes()).to_hex()) }
 
 #[derive(Serialize, Deserialize)]
 struct LeanGithashCacheEntry {
@@ -2410,6 +2434,7 @@ pub(crate) fn parse_lake_manifest_str(
     raw: &str,
     is_untrusted: bool,
 ) -> Result<(PathBuf, Vec<ManifestPackageEntry>, Option<String>)> {
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let val: serde_json::Value = serde_json::from_str(raw)
         .with_context(|| format!("Invalid JSON in {}", manifest_path.display()))?;
     let manifest_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
@@ -3555,6 +3580,7 @@ pub(super) fn parse_lakefile_toml_inner(
     is_root_pkg: bool,
     hash_inputs_from_disk: bool,
 ) -> Result<PackageConfig> {
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let raw = fs::read_to_string(toml_path)
         .with_context(|| format!("Failed to read {}", toml_path.display()))?;
     // The line-based reader below does not model multi-line TOML strings.
@@ -5924,6 +5950,7 @@ pub(super) fn blank_inert_cache_services(raw: &str) -> String {
 }
 
 pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
     let raw = blank_inert_cache_services(&raw);
@@ -9139,6 +9166,9 @@ fn resolve_project_config_impl(
         };
     if lean_bin.is_absolute() {
         ToolchainExecutables::from_lean(&lean_bin)?;
+        if let Some(hit) = probe_recipe_certificate(&toolchain, &canon_dir, &lean_bin, &lean_githash, is_untrusted) {
+            return Ok(hit);
+        }
     }
     let root_pkg = resolve_package_config(&canon_dir, true)?;
     let (manifest_pkgs_dir, manifest_packages, manifest_hash_opt) =
@@ -9276,6 +9306,10 @@ fn resolve_project_config_impl(
     // Not memoized: a later `import` of the skipped dependency, or of a `meta if` package, must
     // re-run its check (B02-05).
     let read_meta_if_sources = META_IF_SOURCE_WALKS.with(|c| c.get()) != meta_if_walks_before;
+    if !skipped_dep && !read_meta_if_sources && current_memo_window() == window {
+        let _ = publish_recipe_certificate(&cfg, &canon_dir, is_untrusted,
+            final_cfg.dep_pkgs.iter().all(|p| p.recipes_deferred.is_none()));
+    }
     if allow_memo && !skipped_dep && !read_meta_if_sources && current_memo_window() == window {
         if let Some(watched_files) =
             collect_project_config_watched_files(&canon_dir, &final_cfg, read_started_ns)
@@ -14594,6 +14628,145 @@ pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()>
     }
     Ok(())
 }
+/// Hash an optional plain file: label, presence tag, length-prefixed bytes; anything but an
+/// absent or readable plain file fails closed.
+fn recipe_cert_hash_opt(h: &mut blake3::Hasher, label: &[u8], path: &Path) -> Option<()> {
+    let bytes = match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => fs::read(path).ok(),
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    update_hasher_lp(h, label);
+    match bytes { Some(b) => { h.update(&[1]); update_hasher_lp(h, &b); } None => { h.update(&[0]); } }
+    Some(())
+}
+
+/// Fully static package: no unsupported/deferred state, dynamic recipes, custom targets, exotic lakefile kind or unsupported inputs.
+fn recipe_pkg_eligible(p: &PackageConfig) -> bool {
+    p.unsupported.is_none() && p.recipes_deferred.is_none() && !p.extern_libs.iter().any(|e| e.is_dynamic_recipe) && p.custom_targets.is_empty()
+        && (p.config_file_kind == "lean" || p.config_file_kind == "toml") && p.inputs.iter().all(|i| i.unsupported.is_none())
+}
+
+/// Fresh recipe identity: build epoch, canonical root, raw toolchain, canonical compiler,
+/// `lean_githash`, compiler stat key, env digest, raw root/dependency lakefiles, manifest, custom
+/// config candidates, package topology, git state, and every literal input's descriptor plus
+/// fresh `hash_input_target` digest (which covers filtered directory membership). `None` on any
+/// unsafe, unreadable or unsupported evidence.
+fn recipe_cert_id(cfg: &ProjectConfig, canon_root: &Path, toolchain: &str) -> Option<RecipeId> {
+    let pkgs = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+    if cfg.is_untrusted || !cfg.lean_bin.is_absolute() || cfg.lean_bin.as_os_str().is_empty() || cfg.lean_githash.is_empty()
+        || cfg.manifest_packages.len() != cfg.dep_pkgs.len() || !pkgs.clone().all(recipe_pkg_eligible)
+    { return None; }
+    let canon_compiler = cfg.lean_bin.canonicalize().ok()?;
+    if !is_persistable_toolchain_lean_bin(&canon_compiler) { return None; }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-recipe-v1\n");
+    for f in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), canon_root.as_os_str().as_encoded_bytes(), toolchain.as_bytes(),
+        canon_compiler.as_os_str().as_encoded_bytes(), cfg.lean_githash.as_bytes(), compute_lean_githash_key(&canon_compiler).as_bytes()] { update_hasher_lp(&mut h, f); }
+    update_hasher_lp(&mut h, &project_config_env_fingerprint());
+    let mut env_pairs: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os().filter_map(|(k, v)| {
+        let k = k.to_str()?;
+        (is_lake_relevant_env_var(k) || matches!(k, "HOME" | "LD_LIBRARY_PATH" | "TURBO_LEAN_BIN" | "TURBO_LEAN_ELAN_ROOTS" | "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK")).then(|| (k.as_bytes().to_vec(), v.as_encoded_bytes().to_vec()))
+    }).collect();
+    env_pairs.sort();
+    for (k, v) in &env_pairs { update_hasher_lp(&mut h, k); update_hasher_lp(&mut h, v); }
+    for (label, name) in [("root/lakefile.lean", "lakefile.lean"), ("root/lakefile.toml", "lakefile.toml"), ("root/manifest", "lake-manifest.json"), ("root/toolchain", "lean-toolchain")] { recipe_cert_hash_opt(&mut h, label.as_bytes(), &canon_root.join(name))?; }
+    if canonicalize_dir_cached(&cfg.root_pkg.pkg_root)?.as_path() != canon_root { return None; }
+    for (i, (mp, dp)) in cfg.manifest_packages.iter().zip(&cfg.dep_pkgs).enumerate() {
+        let dep_root = canonicalize_dir_cached(&mp.dir)?;
+        if canonicalize_dir_cached(&dp.pkg_root)?.as_path() != dep_root.as_path() || !dep_root.starts_with(canon_root) { return None; }
+        update_hasher_lp(&mut h, b"dep");
+        h.update(&(i as u64).to_le_bytes());
+        for f in [dep_root.strip_prefix(canon_root).ok()?.as_os_str().as_encoded_bytes(), mp.name.as_bytes(), mp.pkg_type.as_bytes(),
+            mp.dir.as_os_str().as_encoded_bytes(), mp.rev.as_deref().unwrap_or("").as_bytes(), mp.url.as_deref().unwrap_or("").as_bytes(),
+            mp.config_file.as_deref().unwrap_or("").as_bytes(), dp.config_file_kind.as_bytes()] { update_hasher_lp(&mut h, f); }
+        if let Some(cf) = mp.config_file.as_deref() {
+            let rel = lake_rel_path("configFile", cf).ok()?;
+            update_hasher_lp(&mut h, rel.as_os_str().as_encoded_bytes());
+            for p in [dep_root.join(&rel), dep_root.join(rel.with_extension("lean")), dep_root.join(rel.with_extension("toml"))] { recipe_cert_hash_opt(&mut h, b"cfg", &p)?; }
+        } else {
+            for leaf in ["lakefile.lean", "lakefile.toml"] { recipe_cert_hash_opt(&mut h, b"cfg", &dep_root.join(leaf))?; }
+        }
+        hash_recipe_inputs(&mut h, dp)?;
+    }
+    hash_recipe_inputs(&mut h, &cfg.root_pkg)?;
+    let git_present = fs::symlink_metadata(canon_root.join(".git")).is_ok();
+    h.update(&[u8::from(git_present)]);
+    if git_present {
+        let (_, gitdir, commondir) = crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec(canon_root)?;
+        update_hasher_lp(&mut h, read_git_head_sha_no_exec(canon_root)??.as_bytes());
+        for (label, path) in [("HEAD", gitdir.join("HEAD")), ("index", gitdir.join("index")), ("commondir", gitdir.join("commondir")), ("packed-refs", commondir.join("packed-refs"))] { recipe_cert_hash_opt(&mut h, label.as_bytes(), &path)?; }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// Descriptor plus fresh `hash_input_target` digest of every literal input of `pkg`.
+fn hash_recipe_inputs(h: &mut blake3::Hasher, pkg: &PackageConfig) -> Option<()> {
+    for input in &pkg.inputs {
+        let (b3, _) = hash_input_target(&pkg.pkg_root, input).ok()?;
+        let desc = serde_json::to_vec(&(&input.name, &input.path, input.is_dir, &input.extension, &input.extensions, input.text)).ok()?;
+        update_hasher_lp(h, b"input");
+        update_hasher_lp(h, &desc);
+        update_hasher_lp(h, b3.as_bytes());
+    }
+    Some(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static RC_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static RC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static RC_PARSERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_recipe_cert_counters() -> (usize, usize, usize) {
+    let get = |c: &'static std::thread::LocalKey<std::cell::Cell<usize>>| c.with(|c| c.replace(0));
+    (get(&RC_PROBES), get(&RC_HITS), get(&RC_PARSERS))
+}
+
+/// Probe the private recipe store after compiler validation and before any lakefile parse: the
+/// certificate's schema, checksum, ownership shape and eligibility must hold and the full fresh
+/// identity must match the stored id; anything else fails closed to the cold resolver.
+fn probe_recipe_certificate(toolchain: &str, canon_root: &Path, lean_bin: &Path, lean_githash: &str, is_untrusted: bool) -> Option<ProjectConfig> {
+    if is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() || !lean_bin.is_absolute() || lean_bin.as_os_str().is_empty() || lean_githash.is_empty() { return None; }
+    #[cfg(test)] RC_PROBES.with(|c| c.set(c.get() + 1));
+    let bytes = crate::shm_cache::read_verified_private_store_file(RECIPE_CERT_SUBDIR, &recipe_cert_locator(canon_root))?;
+    let mut cert: RecipeCertificate = serde_json::from_slice(&bytes).ok()?;
+    let ok = cert.schema == RECIPE_CERT_SCHEMA && recipe_cert_checksum(cert.schema, &cert.id, &cert.cfg, &cert.ownership) == Some(cert.entry_blake3)
+        && !cert.cfg.is_untrusted && cert.cfg.lean_githash == lean_githash && cert.ownership.len() == 1 + cert.cfg.dep_pkgs.len()
+        && cert.cfg.lean_bin.canonicalize().ok().as_deref() == lean_bin.canonicalize().ok().as_deref()
+        && std::iter::once(&cert.cfg.root_pkg).chain(cert.cfg.dep_pkgs.iter()).all(recipe_pkg_eligible);
+    if !ok { return None; }
+    cert.cfg.lean_bin = lean_bin.to_path_buf();
+    if recipe_cert_id(&cert.cfg, canon_root, toolchain)? != cert.id { return None; }
+    for (p, o) in std::iter::once(&mut cert.cfg.root_pkg).chain(cert.cfg.dep_pkgs.iter_mut()).zip(std::mem::take(&mut cert.ownership)) {
+        (p.output_ownership_known, p.output_dirs_known) = o;
+    }
+    #[cfg(test)] RC_HITS.with(|c| c.set(c.get() + 1));
+    Some(cert.cfg)
+}
+
+/// Validated workspace configuration from the persistent recipe store, for env.rs callers that used to re-parse manifest and lakefiles.
+pub(crate) fn recipe_cert_config(project_dir: &Path) -> Option<ProjectConfig> {
+    let canon_dir = canonicalize_dir_cached(project_dir)?;
+    let tc = crate::lake_build::detect_toolchain(&canon_dir);
+    let (lean_bin, lean_githash, _, _) = resolve_toolchain_compiler_with_trust(&canon_dir, &tc, false).ok()?;
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
+    probe_recipe_certificate(&tc, &canon_dir, &lean_bin, &lean_githash, false)
+}
+
+/// Publish a stable, eligible cold snapshot of the pre-materialization config, atomically into the
+/// private store; refuses untrusted/bypassed contexts, unstable resolutions and ineligible packages.
+fn publish_recipe_certificate(cfg: &ProjectConfig, canon_root: &Path, is_untrusted: bool, stable: bool) -> std::io::Result<()> {
+    let refusal = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "recipe certificate ineligible");
+    let pkgs = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+    if !stable || is_untrusted || cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() || !pkgs.clone().all(recipe_pkg_eligible) { return Err(refusal()); }
+    let id = recipe_cert_id(cfg, canon_root, &cfg.toolchain).ok_or_else(refusal)?;
+    let ownership: Vec<(bool, bool)> = pkgs.map(|p| (p.output_ownership_known, p.output_dirs_known)).collect();
+    let entry_blake3 = recipe_cert_checksum(RECIPE_CERT_SCHEMA, &id, cfg, &ownership).ok_or_else(refusal)?;
+    let bytes = serde_json::to_vec(&RecipeCertificate { schema: RECIPE_CERT_SCHEMA, id, cfg: cfg.clone(), ownership, entry_blake3 }).map_err(std::io::Error::other)?;
+    crate::shm_cache::write_verified_private_store_file(RECIPE_CERT_SUBDIR, &recipe_cert_locator(canon_root), &bytes)
+}
 
 /// Every Lake config file a workspace resolve would read: the root package's, plus one per
 /// dependency package [`resolve_project_config_with_trust`] would adopt.
@@ -14980,16 +15153,10 @@ mod tests {
     impl P4H1LakeFixture {
         fn new(tag: &str) -> Result<Self> {
             use std::os::unix::fs::PermissionsExt;
-            let root = Path::new("/tmp").join(format!(
-                "turbo-p4-h1-{tag}-{}-{}",
-                std::process::id(),
-                crate::pack::next_tmp_id()
-            ));
+            let root = Path::new("/tmp").join(format!("turbo-p4-h1-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
             let store = root.join("store");
             let elan = root.join("elan");
-            let tc_root = elan
-                .join("toolchains")
-                .join("leanprover--lean4---v4.35.0-p4test");
+            let tc_root = elan.join("toolchains").join("leanprover--lean4---v4.35.0-p4test");
             let tc_bin = tc_root.join("bin");
             let tc_lib = tc_root.join("lib").join("lean");
             let proj = root.join("proj");
@@ -15001,97 +15168,27 @@ mod tests {
             let lake_fail_flag = root.join("lake_should_fail");
             let lake_payload = root.join("lake_payload.txt");
 
-            fs::create_dir_all(&store)?;
+            for d in [&store, &tc_bin, &tc_lib, &recip_dir.join(".git"), &recip_dir.join("c"), &otherdep_dir] { fs::create_dir_all(d)?; }
             fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
-            fs::create_dir_all(&tc_bin)?;
-            fs::create_dir_all(&tc_lib)?;
-            fs::create_dir_all(recip_dir.join(".git"))?;
-            fs::create_dir_all(recip_dir.join("c"))?;
-            fs::create_dir_all(&otherdep_dir)?;
-
             fs::write(&lake_payload, b"ARCHIVE-PAYLOAD-V1\n")?;
             fs::write(tc_lib.join("libleanshared.so"), b"FAKE-SHARED-LIB-0001")?;
 
-            let lean_script = format!(
-                "#!/bin/sh\necho call >> \"{}\"\ncase \"$1\" in\n  --githash) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  --version) echo \"Lean (version 4.35.0-p4test, x86_64-unknown-linux-gnu)\" ;;\n  --print-prefix) echo \"{}\" ;;\n  *) exit 0 ;;\nesac\n",
-                lean_log.display(),
-                tc_root.display(),
-            );
-            fs::write(tc_bin.join("lean"), lean_script)?;
-            fs::set_permissions(tc_bin.join("lean"), fs::Permissions::from_mode(0o755))?;
-
-            let lake_script = format!(
-                "#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated lake failure\" >&2\n  exit 1\nfi\nmkdir -p \"{}\"\nrm -f \"{}\"\ncp \"{}\" \"{}\"\nprintf '\"%s\"\\n' \"{}\"\n",
-                lake_log.display(),
-                lake_fail_flag.display(),
-                artifact_path.parent().unwrap().display(),
-                artifact_path.display(),
-                lake_payload.display(),
-                artifact_path.display(),
-                artifact_path.display(),
-            );
-            fs::write(tc_bin.join("lake"), lake_script)?;
-            fs::set_permissions(tc_bin.join("lake"), fs::Permissions::from_mode(0o755))?;
-
-            fs::write(tc_bin.join("leanc"), "#!/bin/sh\nexit 0\n")?;
-            fs::set_permissions(tc_bin.join("leanc"), fs::Permissions::from_mode(0o755))?;
+            let lean_script = format!("#!/bin/sh\necho call >> \"{}\"\ncase \"$1\" in\n  --githash) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  --version) echo \"Lean (version 4.35.0-p4test, x86_64-unknown-linux-gnu)\" ;;\n  --print-prefix) echo \"{}\" ;;\n  *) exit 0 ;;\nesac\n", lean_log.display(), tc_root.display());
+            let lake_script = format!("#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated lake failure\" >&2\n  exit 1\nfi\nmkdir -p \"{}\"\nrm -f \"{}\"\ncp \"{}\" \"{}\"\nprintf '\"%s\"\\n' \"{}\"\n", lake_log.display(), lake_fail_flag.display(), artifact_path.parent().unwrap().display(), artifact_path.display(), lake_payload.display(), artifact_path.display(), artifact_path.display());
+            for (p, body) in [(tc_bin.join("lean"), lean_script), (tc_bin.join("lake"), lake_script), (tc_bin.join("leanc"), "#!/bin/sh\nexit 0\n".to_string())] {
+                fs::write(&p, body)?;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
 
             fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0-p4test\n")?;
-            fs::write(
-                proj.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «root»\nlean_lib «Root»\n",
-            )?;
-            fs::write(
-                proj.join("lake-manifest.json"),
-                r#"{
-  "version": "1.1.0",
-  "packagesDir": ".lake/packages",
-  "packages": [
-    {
-      "type": "git",
-      "name": "recip",
-      "url": "https://example.invalid/recip.git",
-      "rev": "1111111111111111111111111111111111111111",
-      "inherited": false
-    },
-    {
-      "type": "git",
-      "name": "otherdep",
-      "url": "https://example.invalid/otherdep.git",
-      "rev": "2222222222222222222222222222222222222222",
-      "inherited": false
-    }
-  ]
-}
-"#,
-            )?;
-            fs::write(
-                recip_dir.join(".git/HEAD"),
-                "1111111111111111111111111111111111111111\n",
-            )?;
-            fs::write(
-                recip_dir.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «recip»\nextern_lib liblean_foo pkg := do\n  pure default\n",
-            )?;
+            fs::write(proj.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «root»\nlean_lib «Root»\n")?;
+            fs::write(proj.join("lake-manifest.json"), r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"git","name":"recip","url":"https://example.invalid/recip.git","rev":"1111111111111111111111111111111111111111","inherited":false},{"type":"git","name":"otherdep","url":"https://example.invalid/otherdep.git","rev":"2222222222222222222222222222222222222222","inherited":false}]}"#)?;
+            fs::write(recip_dir.join(".git/HEAD"), "1111111111111111111111111111111111111111\n")?;
+            fs::write(recip_dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «recip»\nextern_lib liblean_foo pkg := do\n  pure default\n")?;
             fs::write(recip_dir.join("c/foo.c"), "int foo(void) { return 42; }\n")?;
-            fs::write(
-                otherdep_dir.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n",
-            )?;
+            fs::write(otherdep_dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n")?;
 
-            Ok(Self {
-                root,
-                store,
-                elan,
-                tc_root,
-                proj,
-                recip_dir,
-                otherdep_dir,
-                artifact_path,
-                lean_log,
-                lake_log,
-                lake_fail_flag,
-            })
+            Ok(Self { root, store, elan, tc_root, proj, recip_dir, otherdep_dir, artifact_path, lean_log, lake_log, lake_fail_flag })
         }
 
         fn lean_calls(&self) -> usize {
@@ -16040,6 +16137,162 @@ mod tests {
             assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
         }
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Isolated private store, fake v4.37.1 toolchain, and a static workspace with a `path` dependency, nonempty Lean options and two literal inputs.
+    struct RecipeCertFixture { root: PathBuf, proj: PathBuf, lake_log: PathBuf, _guard: P4H1EnvGuard }
+
+    impl Drop for RecipeCertFixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
+
+    impl RecipeCertFixture {
+        fn new(tag: &str) -> Result<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("tl-rc-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+            let (proj, store, elan) = (root.join("proj"), root.join("store"), root.join("elan"));
+            let tc = elan.join("toolchains/leanprover--lean4---v4.37.1");
+            for d in [&store, &tc.join("bin"), &tc.join("lib/lean"), &proj.join("in"), &proj.join(".lake/packages/dep")] { fs::create_dir_all(d)?; }
+            fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?; fs::write(tc.join("lib/lean/libleanshared.so"), b"rc-libleanshared")?;
+            let lake_log = root.join("lake.log");
+            let lean = format!("#!/bin/sh\ncase \"$1\" in --githash) echo 0123456789abcdef0123456789abcdef01234567 ;; --print-prefix) echo '{}' ;; *) echo 'Lean (version 4.37.1, x86_64-unknown-linux-gnu)' ;; esac\n", tc.display());
+            for (name, body) in [("lean", lean), ("lake", format!("#!/bin/sh\necho call >> '{}'\nexit 1\n", lake_log.display())), ("leanc", "#!/bin/sh\nexit 0\n".to_string())] {
+                let p = tc.join("bin").join(name); fs::write(&p, body)?; fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
+            let lakefile = "import Lake\nopen Lake DSL\npackage «app» where\n  packagesDir := \".lake/packages\"\n  leanOptions := #[⟨`autoImplicit, false⟩, ⟨`pp.unicode.fun, true⟩]\n  moreLeanArgs := #[\"-DwarningAsError=true\"]\ninput_file extra where\n  path := \"extra.txt\"\ninput_dir extra_dir where\n  path := \"in\"\n  filter := .extension \"txt\"\nlean_lib «App» where\n  needs := #[`extra, `extra_dir]\n";
+            for (p, b) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.lean", lakefile), ("lake-manifest.json", r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":".lake/packages/dep"}]}"#), (".lake/packages/dep/lakefile.lean", "import Lake\nopen Lake DSL\npackage «dep»\nlean_lib «Dep»\n"), ("extra.txt", "LITERAL-ONE\n"), ("in/a.txt", "A1\n"), ("in/b.txt", "B1\n"), ("in/skip.md", "not selected\n")] { fs::write(proj.join(p), b)?; }
+            let guard = P4H1EnvGuard::new(&["TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", "TURBO_LEAN_BIN", "ELAN_HOME", "TURBO_LEAN_ELAN_ROOTS", "LEAN_CC", "TURBO_LEAN_STRICT_TOOLCHAIN", "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK"]);
+            for (k, v) in [("TURBO_LEAN_HOME", store.as_os_str()), ("ELAN_HOME", elan.as_os_str()), ("TURBO_LEAN_ELAN_ROOTS", elan.as_os_str()), ("TURBO_LEAN_STRICT_TOOLCHAIN", std::ffi::OsStr::new("1"))] { guard.set(k, v); }
+            for k in ["TURBO_LEAN_CACHE_DIR", "TURBO_LEAN_BIN", "LEAN_CC", "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK"] { guard.remove(k); }
+            clear_project_config_memo();
+            clear_p4_h1_in_process_memos_for_test();
+            let _ = take_recipe_cert_counters();
+            Ok(Self { root, proj: proj.canonicalize()?, lake_log, _guard: guard })
+        }
+        fn lake_calls(&self) -> usize { fs::read_to_string(&self.lake_log).map(|s| s.lines().count()).unwrap_or(0) }
+        fn cert_path(&self) -> PathBuf { self.root.join("store/recipe_v1").join(recipe_cert_locator(&self.proj)) }
+    }
+
+    fn recipe_input_digest(cfg: &ProjectConfig, name: &str) -> String {
+        cfg.root_pkg.inputs.iter().find(|i| i.name == name).map(|i| i.blake3.clone()).unwrap_or_default()
+    }
+
+    /// Cold-prime the workspace so a fresh certificate is in the store, then clear memos and counters.
+    fn publish_and_clear(fx: &RecipeCertFixture) {
+        let _ = fs::remove_file(fx.cert_path());
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let _ = resolve_project_config(&fx.proj);
+        assert!(fx.cert_path().is_file(), "baseline must publish a certificate");
+        let _ = take_recipe_cert_counters();
+    }
+
+    /// A mutated workspace must miss and resolve identically to a cold resolve of the same state (certificate removed).
+    fn expect_recipe_cold_miss(fx: &RecipeCertFixture, mutated: Result<ProjectConfig>, label: &str) -> Result<ProjectConfig> {
+        let (probes, hits, parsers) = take_recipe_cert_counters();
+        assert_eq!((probes, hits), (1, 0), "{label}: must miss the certificate");
+        assert!(parsers > 0, "{label}: must re-parse lakefiles");
+        let cold = { let _ = fs::remove_file(fx.cert_path()); clear_project_config_memo(); let c = resolve_project_config(&fx.proj);
+            let (p2, h2, _) = take_recipe_cert_counters(); assert_eq!((p2, h2), (1, 0), "{label}: the reference resolve must be cold"); c };
+        match (mutated, cold) {
+            (Ok(m), Ok(c)) => { assert_eq!(serde_json::to_vec(&m)?, serde_json::to_vec(&c)?, "{label}: must be cold-equivalent"); Ok(c) }
+            (Err(e), Err(c)) => { assert_eq!(e.to_string(), c.to_string(), "{label}: must raise the cold error"); Err(anyhow::anyhow!("{label}: cold error")) }
+            (m, c) => anyhow::bail!("{label}: warm/cold disagreement: {:?} vs {:?}", m.map(|_| "ok").map_err(|e| e.to_string()), c.map(|_| "ok").map_err(|e| e.to_string())),
+        }
+    }
+
+    #[test]
+    fn recipe_certificate_warm_hit() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let fx = RecipeCertFixture::new("warm")?;
+        let cold = resolve_project_config(&fx.proj)?;
+        let lake_cold = fx.lake_calls();
+        assert_eq!(lake_cold, 0, "the fixture has no recipes, so lake must never run");
+        assert!(fx.cert_path().is_file(), "cold resolution must publish the certificate");
+        let extra = cold.root_pkg.inputs.iter().find(|i| i.name == "extra").ok_or_else(|| anyhow::anyhow!("missing extra input"))?;
+        assert_eq!(recipe_input_digest(&cold, "extra"), hash_input_target(&cold.root_pkg.pkg_root, extra)?.0);
+        assert_eq!(cold.root_pkg.lean_options.get(&LeanName::from_str_to_name("autoImplicit")?), Some(&LeanOptionValue::Bool(false)));
+        let _ = take_recipe_cert_counters();
+        clear_project_config_memo();
+        let warm = resolve_project_config(&fx.proj)?;
+        assert_eq!(take_recipe_cert_counters(), (1, 1, 0), "warm resolution must hit without parsing lakefiles");
+        assert_eq!(fx.lake_calls(), lake_cold, "warm hit must not run lake");
+        assert_eq!(serde_json::to_vec(&warm)?, serde_json::to_vec(&cold)?, "warm hit must return the identical config");
+        let ownership: Vec<_> = std::iter::once(&warm.root_pkg).chain(&warm.dep_pkgs).map(|p| (p.output_ownership_known, p.output_dirs_known)).collect();
+        assert_eq!(ownership, vec![(true, true); ownership.len()], "ownership flags must be restored");
+        let pkg_cfg = recipe_cert_config(&fx.proj).ok_or_else(|| anyhow::anyhow!("env config reuse must hit"))?;
+        assert_eq!(pkg_cfg.canonical_config_digest, cold.canonical_config_digest);
+        assert_eq!(take_recipe_cert_counters(), (1, 1, 1));
+        // Corrupt payloads fail closed to the cold resolver (never stale).
+        let good = fs::read(fx.cert_path())?;
+        fs::write(fx.cert_path(), b"{not json")?;
+        clear_project_config_memo();
+        assert!(recipe_cert_config(&fx.proj).is_none() && take_recipe_cert_counters().1 == 0);
+        let cold_again = resolve_project_config(&fx.proj)?;
+        assert_eq!(serde_json::to_vec(&cold_again)?, serde_json::to_vec(&cold)?);
+        assert_eq!(take_recipe_cert_counters().1, 0);
+        fs::write(fx.cert_path(), &good)?;
+        Ok(())
+    }
+
+    /// Manifest, root/dependency lakefile, toolchain, literal-file and directory-membership
+    /// mutations (including same-length edits) must each force a cold miss with a cold-equivalent
+    /// result or error, and restored bytes must hit the republished certificate with the baseline
+    /// digest; a missing required literal input must fail closed.
+    #[test]
+    fn recipe_certificate_invalidation() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let fx = RecipeCertFixture::new("inv")?;
+        let base = resolve_project_config(&fx.proj)?;
+        assert!(fx.cert_path().is_file(), "cold resolution must publish the certificate");
+        let (file0, dir0) = (recipe_input_digest(&base, "extra"), recipe_input_digest(&base, "extra_dir"));
+        assert!(!file0.is_empty() && !dir0.is_empty(), "fixture must declare both literal inputs");
+        let digest_of = |cfg: &ProjectConfig, name: &str| -> Result<String> {
+            Ok(hash_input_target(&cfg.root_pkg.pkg_root, cfg.root_pkg.inputs.iter().find(|i| i.name == name).ok_or_else(|| anyhow::anyhow!("missing input {name}"))?)?.0)
+        };
+        let mutate = |name: &str, from: &str, to: &str| -> Result<()> {
+            let path = fx.proj.join(name);
+            let old = fs::read(&path)?;
+            let new = String::from_utf8(old.clone())?.replacen(from, to, 1).into_bytes();
+            assert_ne!(old, new, "{name}: mutation must change bytes");
+            fs::write(&path, &new)?;
+            clear_project_config_memo();
+            let _ = take_recipe_cert_counters();
+            let _ = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), name);
+            fs::write(&path, &old)?; // restored bytes restore the identity: republish, then hit
+            publish_and_clear(&fx);
+            clear_project_config_memo();
+            let _ = take_recipe_cert_counters();
+            let restored = resolve_project_config(&fx.proj)?;
+            assert_eq!(take_recipe_cert_counters(), (1, 1, 0), "{name}: restored bytes must hit the republished certificate");
+            assert_eq!(restored.canonical_config_digest, base.canonical_config_digest);
+            Ok(())
+        };
+        for (name, from, to) in [("lake-manifest.json", "1.1.0", "1.1.1"), ("lakefile.lean", "autoImplicit, false", "autoImplicit, true_"), (".lake/packages/dep/lakefile.lean", "«Dep»", "«Fep»"), ("lean-toolchain", "v4.37.1\n", "v4.37.1 ")] {
+            mutate(name, from, to)?;
+        }
+        // Literal file bytes change (same length): miss with a refreshed file digest.
+        fs::write(fx.proj.join("extra.txt"), b"LITERAL-TWO\n")?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let cold = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), "extra.txt")?;
+        assert_ne!(recipe_input_digest(&cold, "extra"), file0, "changed bytes must refresh the file digest");
+        assert_eq!(recipe_input_digest(&cold, "extra_dir"), dir0);
+        assert_eq!(recipe_input_digest(&cold, "extra"), digest_of(&cold, "extra")?);
+        // Selected directory membership: adding a member refreshes the directory digest.
+        fs::write(fx.proj.join("in/c.txt"), "C1\n")?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let cold = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), "in/c.txt added")?;
+        assert_ne!(recipe_input_digest(&cold, "extra_dir"), dir0, "added member must refresh the directory digest");
+        assert_eq!(recipe_input_digest(&cold, "extra_dir"), digest_of(&cold, "extra_dir")?);
+        // A missing required literal input fails closed on the cold path too.
+        fs::remove_file(fx.proj.join("extra.txt"))?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        assert!(resolve_project_config(&fx.proj).is_err(), "missing required literal input must fail");
+        let (probes, hits, parsers) = take_recipe_cert_counters();
+        assert_eq!((probes, hits), (1, 0));
+        assert!(parsers > 0);
         Ok(())
     }
 }
