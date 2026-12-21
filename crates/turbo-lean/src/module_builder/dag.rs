@@ -9286,7 +9286,7 @@ fn resolve_project_config_impl(
             // must be read with the root's gates (a package-qualified `needs` fails closed there).
             let mut dep_cfg = match resolve_package_config_file(&dep_dir, dep_dir == canon_dir, config_file) {
                 Ok(c) => c,
-                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
+                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && dep_dir != canon_dir && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
                 Err(e) => return Err(e),
             };
             if let Some(mn) = manifest_name {

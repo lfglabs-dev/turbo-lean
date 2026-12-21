@@ -2725,6 +2725,41 @@ lean_lib Later where
     }
 
     #[test]
+    fn test_leaving_needs_never_pass_the_extra_dep_fast_path() {
+        // A stale or forged `.trace` whose `extraDep` hash matches must still fail closed when the
+        // candidate's `needs` leaves the package: no fall-through to the plain hash comparison.
+        let cand = freshness::TraceTargetCandidate {
+            target_name: "Slides".to_string(),
+            platform_independent: None,
+            lean_options: BTreeMap::new(),
+            strong_args: Vec::new(),
+            needs_entries: Vec::new(),
+            has_custom_target_needs: true,
+            needs_leave_package: true,
+        };
+        assert!(!freshness::candidate_extra_dep_ok(&cand, || true, true));
+        let inside = freshness::TraceTargetCandidate {
+            needs_leave_package: false,
+            ..cand
+        };
+        assert!(freshness::candidate_extra_dep_ok(&inside, || true, false));
+    }
+
+    #[test]
+    fn test_root_aliasing_manifest_entry_is_never_deferred() {
+        // A manifest entry that canonicalizes to the root is read with the root's gates, and its
+        // refusal is never deferred: the whole workspace resolution fails closed.
+        let dir = make_temp_test_dir("w0_root_alias");
+        let lf = "import Lake\nopen Lake DSL\npackage deck\ninput_file slides where\n  path := \"Slides.md\"\nlean_lib Slides where\n  globs := #[.one `Slides]\n";
+        fs::write(dir.join("Slides.md"), "s").unwrap();
+        fs::write(dir.join("lakefile.lean"), lf).unwrap();
+        fs::write(dir.join("alt.lean"), lf.replace("`Slides]\n", "`Slides]\n  needs := #[slides, `@other/Gen]\n")).unwrap();
+        fs::write(dir.join("lake-manifest.json"), "{\"version\":7,\"packagesDir\":\".lake/packages\",\"packages\":[{\"name\":\"self\",\"type\":\"path\",\"dir\":\".\",\"configFile\":\"alt\"}]}").unwrap();
+        assert!(resolve_project_config(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_issue355_dependency_configuration_syntax_and_security() {
         let dir = make_temp_test_dir("issue355_config");
         let lf = dir.join("lakefile.lean");

@@ -1827,6 +1827,20 @@ pub(super) struct TraceTargetCandidate {
     pub(super) needs_leave_package: bool,
 }
 
+/// `extraDep` acceptance for one candidate: a `needs` that leaves the package is never vouched for
+/// by a clean pinned checkout, and never falls through to the plain hash comparison.
+pub(super) fn candidate_extra_dep_ok(
+    cand: &TraceTargetCandidate,
+    pinned_ok: impl FnOnce() -> bool,
+    hash_matches: bool,
+) -> bool {
+    if cand.has_custom_target_needs {
+        !cand.needs_leave_package && pinned_ok()
+    } else {
+        hash_matches
+    }
+}
+
 pub(super) fn needs_trace_entries_for_names(
     pkg: &PackageConfig,
     needs: &[String],
@@ -3440,13 +3454,12 @@ pub(super) fn lake_closure_export_info_inner(
                     if !libs_ok {
                         continue;
                     }
-                    let extra_dep_ok = if cand.has_custom_target_needs && !cand.needs_leave_package
-                    {
-                        spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
-                    } else {
+                    let extra_dep_ok = candidate_extra_dep_ok(
+                        cand,
+                        || spec_in_clean_git_pinned_manifest_package(cfg, spec, cache),
                         expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
-                            == Some(actual_extra_dep_h)
-                    };
+                            == Some(actual_extra_dep_h),
+                    );
                     if !extra_dep_ok
                         || inputs_arr.len() != base_idx + 7
                         || inputs_arr
