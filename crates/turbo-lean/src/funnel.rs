@@ -95,6 +95,10 @@ pub fn falsify(file: Option<&Path>, decl: Option<&str>, stmt_src: Option<&str>, 
             // when the context cannot be reconstructed.
             let ctx = crate::splitter::reconstruct_prefix_and_closers_for_decl(&src_text, &d.name, "_turbo_falsify_neg").ok().flatten();
             let Some((prefix, closers, qual)) = ctx else { return unknown("stage2_context_unresolved") };
+            if prefix.lines().any(|l| {
+                let t = l.trim_start();
+                ["variable", "variables", "include"].iter().any(|kw| t.strip_prefix(kw).is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | '{' | '['))))
+            }) { return unknown("stage2_section_variables"); }
             let snippet = format!("{prefix}\ntheorem _turbo_falsify_neg : ¬ {goal} := by\n  decide\n{closers}\n");
             let decided = run_bounded(remaining(), move || {
                 crate::fast_check::eval_refutation_snippet_via_lean_kernel(None, None, None, &snippet, &qual)
@@ -282,6 +286,9 @@ mod tests {
         let outcome = falsify(None, Some("t"), Some(variable_src), 60_000).expect("falsify variable");
         assert_ne!(outcome.verdict, Verdict::Falsified, "{outcome:?}");
         assert!(!outcome.kernel_certified && outcome.witness.is_none());
+        let include_src = "section\nvariable (h : 1 = 2)\ninclude h\ntheorem t : (∀ n : Fin 2, n.val = 5) := by sorry\nend\n";
+        let outcome = falsify(None, Some("t"), Some(include_src), 60_000).expect("falsify include");
+        assert_eq!((outcome.verdict, outcome.reason), (Verdict::Unknown, "stage2_section_variables"));
     }
 
     #[test]
