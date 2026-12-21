@@ -3534,6 +3534,163 @@ pub(super) fn run_audit_chunk_subprocess_with_csimp(
     )
 }
 
+/// W1 (PR-C2) sharded audit dispatch: one `turbo-zygote` parent exec per sealed batch,
+/// importing the exact replayed batch once and CoW-forking `shards` hash-bucket children,
+/// instead of one sibling exec per policy chunk. Purely an execution-shape change: the
+/// replay frontier, duplicate checks and authority minting stay with the stock ladder.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AuditFanout {
+    pub(super) shards: usize,
+}
+
+#[cfg(test)]
+pub(crate) static AUDIT_FANOUT_TEST_FAULT: std::sync::OnceLock<std::sync::Mutex<Option<&'static str>>> =
+    std::sync::OnceLock::new();
+
+/// Admission for the sharded audit parent: opt-in (`TURBO_LEAN_AUDIT_ZYGOTE=1`, default
+/// off), Linux POSIX fork build, trusted automatic batching (checked by the caller), pinned
+/// FD, pre-replayed batch, empty custom-axiom allowlist, `2 ≤ chunks ≤ parallelism` and
+/// budget for parent + children (`N = min(chunks, parallelism - 1)` keeps every slot under
+/// the existing jobs/memory caps). Anything unsupported declines to the stock path.
+pub(super) fn audit_fanout(
+    pre_replayed: bool,
+    chunks: usize,
+    parallelism: usize,
+    pinned: bool,
+) -> Option<AuditFanout> {
+    let opted_in = std::env::var("TURBO_LEAN_AUDIT_ZYGOTE").ok().as_deref() == Some("1");
+    if !opted_in || cfg!(not(target_os = "linux")) || !pinned || !pre_replayed
+        || !crate::splitter::extra_allowed_axiom_patterns().is_empty()
+        || chunks < 2 || chunks > parallelism {
+        return None;
+    }
+    let shards = chunks.min(parallelism.saturating_sub(1));
+    (shards >= 2).then_some(AuditFanout { shards })
+}
+
+/// Build and run one `--audit-modules` worker exec. `None` is the stock worker; `Some(n)`
+/// passes the internal `--audit-forks=n` flag and pins `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`
+/// (the strict halves/singles inherit it by environment). Same path, binds, RLIMIT, process
+/// group and pinned-FD timeout as the stock exec.
+#[allow(clippy::too_many_arguments)]
+fn spawn_audit_worker(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    skip_child_replay: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+    audit_forks: Option<usize>,
+) -> Result<std::process::Output> {
+    record_scheduler_test_event("audit_subprocess_start", mod_names);
+    let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
+        store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted,
+    )?;
+    // The budget-derived hard cap reaches `--audit-modules` workers too, so
+    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
+    let applied_rlimit_mb = if is_untrusted { None } else { per_worker_rlimit_mb };
+    if let Some(mb) = applied_rlimit_mb {
+        crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+    }
+    cmd.arg("--audit-modules");
+    if skip_child_replay {
+        cmd.arg("--skip-child-replay");
+    }
+    if let Some(n) = audit_forks {
+        cmd.arg(format!("--audit-forks={n}"));
+        cmd.env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+    }
+    for a in crate::zygote::pinned_ffi_allow_args(cfg, mod_names) {
+        cmd.arg(a);
+    }
+    for m in mod_names {
+        cmd.arg(m);
+    }
+    let out =
+        run_command_with_timeout_pinned_fd(&mut cmd, timeout, is_untrusted, pinned_dir_raw_fd);
+    record_scheduler_test_event("audit_subprocess_end", mod_names);
+    #[cfg(test)]
+    if audit_forks.is_some() {
+        let fault = AUDIT_FANOUT_TEST_FAULT.get().and_then(|l| l.lock().ok()).and_then(|g| *g);
+        if fault == Some("hang") {
+            anyhow::bail!("injected audit fanout parent hang (timeout)");
+        }
+        if let Some(f) = fault {
+            return inject_audit_fanout_fault(f, out, mod_names, audit_forks);
+        }
+    }
+    out
+}
+
+/// Test-only fanout-parent fault injection (`w1_audit_fallback`): the fault replaces the
+/// real exec output; `hang` is handled by the caller above, other faults pass `out` through.
+#[cfg(test)]
+fn inject_audit_fanout_fault(
+    fault: &'static str,
+    out: Result<std::process::Output>,
+    mod_names: &[String],
+    audit_forks: Option<usize>,
+) -> Result<std::process::Output> {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |status: i32, stdout: Vec<u8>| std::process::Output {
+        status: std::process::ExitStatus::from_raw(status << 8),
+        stdout,
+        stderr: Vec::new(),
+    };
+    match fault {
+        "exit" => Ok(output(9, Vec::new())), // a fanout parent that dies before any verdict
+        "truncated" => out.map(|mut o| { o.stdout.truncate(o.stdout.len().saturating_sub(28)); o }),
+        // A well-formed negative on an otherwise clean batch: the all-pass stock re-audit
+        // must contradict it into a hard dispatch discrepancy, never an authority upgrade.
+        "negative" => Ok(output(1, format!(
+            "{{\"ok\":false,\"audited\":[{}],\"violations\":[\"injected negative\"],\"audit_forks\":{n},\"shards_completed\":{n}}}",
+            mod_names.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(","),
+            n = audit_forks.unwrap_or(0),
+        ).into_bytes())),
+        _ => out,
+    }
+}
+
+/// Parse a sharded fast reply: one clean JSON record confirming `audit_forks == shards`,
+/// then the stock reply validation. `Ok(Some(..))` is the all-shards clean pass with the
+/// per-module CSimp posture; `Ok(None)` is the well-formed negative verdict (every shard
+/// completed and validated, the batch is rejected); `Err` is an infrastructure failure
+/// (no verdict) that must fall back to the stock ladder.
+pub(super) fn parse_audit_fanout_reply(
+    out: &std::process::Output,
+    mod_names: &[String],
+    shards: usize,
+) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout_str.lines().rev().map(str::trim)
+        .find(|l| l.starts_with('{') && l.ends_with('}')).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(json_line)
+        .map_err(|_| anyhow::anyhow!("audit fanout: no clean JSON reply record (exit={})", out.status))?;
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    anyhow::ensure!(
+        num("audit_forks") == Some(shards as u64),
+        "audit fanout: worker never confirmed `--audit-forks={shards}`: {json_line}"
+    );
+    let has_violations = v.get("violations").and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty());
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
+        // Well-formed negative: every shard completed and validated, the batch is rejected.
+        anyhow::ensure!(
+            num("shards_completed") == Some(shards as u64) && has_violations,
+            "audit fanout: malformed negative verdict: {json_line}"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        num("shards_completed") == Some(shards as u64),
+        "audit fanout: only {:?} of {shards} shards completed: {json_line}",
+        num("shards_completed")
+    );
+    parse_worker_audit_reply_with_csimp(out, mod_names).map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audit_chunk_subprocess_inner(
     store_root: &Path,
@@ -3550,40 +3707,8 @@ fn run_audit_chunk_subprocess_inner(
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
-    record_scheduler_test_event("audit_subprocess_start", mod_names);
-    let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
-        store_root,
-        cfg,
-        lean_path_env,
-        extra_ro_binds,
-        is_untrusted,
-    )?;
-    // The budget-derived hard cap reaches `--audit-modules` workers too, so
-    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
-    // The caller computes one cap from the budget's clamped parallelism and threads it
-    // to every chunk, half and single, so the whole ladder runs under the same share;
-    // untrusted audits keep the sandbox's own fixed RLIMIT_DATA instead.
-    let applied_rlimit_mb = if is_untrusted {
-        None
-    } else {
-        per_worker_rlimit_mb
-    };
-    if let Some(mb) = applied_rlimit_mb {
-        crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
-    }
-    cmd.arg("--audit-modules");
-    if skip_child_replay {
-        cmd.arg("--skip-child-replay");
-    }
-    for a in crate::zygote::pinned_ffi_allow_args(cfg, mod_names) {
-        cmd.arg(a);
-    }
-    for m in mod_names {
-        cmd.arg(m);
-    }
-    let out =
-        run_command_with_timeout_pinned_fd(&mut cmd, timeout, is_untrusted, pinned_dir_raw_fd);
-    record_scheduler_test_event("audit_subprocess_end", mod_names);
+    let out = spawn_audit_worker(store_root, cfg, mod_names, lean_path_env, extra_ro_binds,
+        is_untrusted, skip_child_replay, pinned_dir_raw_fd, per_worker_rlimit_mb, None);
     let chunk_status = out.as_ref().ok().map(|o| o.status);
     // An allocation failure under the worker cap names the knob inside the error
     // message itself, so `error_names_memory_cap` can classify it and a `{}` display
@@ -3594,7 +3719,7 @@ fn run_audit_chunk_subprocess_inner(
                 e,
                 &o.status,
                 &String::from_utf8_lossy(&o.stderr),
-                applied_rlimit_mb,
+                if is_untrusted { None } else { per_worker_rlimit_mb },
             )
         })
     });
@@ -4175,6 +4300,8 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         Ok(chunk_outcomes)
     };
 
+    let mut fanout_rejected: Option<String> = None;
+    'audit_chunks: {
     if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
         // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
         // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
@@ -4201,6 +4328,32 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         let chunk_sz = audit.len().div_ceil(parallelism).clamp(min_chunk, 64);
         let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
         if chunks.len() > 1 && parallelism > 1 {
+            // W1 (PR-C2): one shared parent exec instead of sibling execs. A complete clean
+            // pass bypasses the chunk loop; a well-formed negative runs the stock ladder once
+            // for attribution; any infrastructure failure discards the attempt and falls back
+            // (the pin revalidation stays fatal on changed bytes).
+            if let Some(fan) = audit_fanout(pre_replayed, chunks.len(), parallelism, pinned_fd.is_some()) {
+                let fanout_attempt = || -> Result<Option<BTreeMap<String, Vec<String>>>> {
+                    let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
+                    let out = spawn_audit_worker(store_root, cfg, &audit, &snap_lp, &snap_binds,
+                        is_untrusted, true, pinned_fd, audit_rlimit_mb, Some(fan.shards));
+                    let verdict = out.and_then(|o| parse_audit_fanout_reply(&o, &audit, fan.shards));
+                    let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
+                    verdict
+                };
+                match fanout_attempt() {
+                    Ok(Some(mod_csimp)) => {
+                        record_mod_csimp(mod_csimp);
+                        for m in &audit {
+                            record_snapshot_pass(&mut per_mod, m);
+                        }
+                        break 'audit_chunks;
+                    }
+                    Ok(None) => fanout_rejected = Some(format!(
+                        "sharded audit parent rejected the batch (--audit-forks={})", fan.shards)),
+                    Err(_) => {}
+                }
+            }
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -4241,6 +4394,16 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 per_mod.insert(m, outcome);
             }
         }
+    }
+    } // 'audit_chunks
+
+    // A well-formed sharded negative is never an upgrade: the stock re-audit attributes the
+    // failures, and a clean all-pass contradicts it — a hard discrepancy, never authority.
+    if let Some(rejection) = &fanout_rejected {
+        anyhow::ensure!(
+            !audit.iter().all(|m| per_mod.get(m).is_some_and(|(r, _)| r.is_ok())),
+            "audit fanout dispatch discrepancy: {rejection}, but the stock re-audit passed every module; refusing to mint authority"
+        );
     }
 
     for m in &replay_sorted {
