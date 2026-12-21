@@ -1036,7 +1036,11 @@ impl Drop for TurboStore {
     }
 }
 
-fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+fn sqlite_busy_retry<T>(op: impl FnMut() -> Result<T>) -> Result<T> { sqlite_busy_retry_until(op, None) }
+
+/// Bounded retry for `SQLITE_BUSY`/`SQLITE_LOCKED`: gives up once `deadline` passes so a
+/// bounded drain path can never block on a contended store past its own budget.
+fn sqlite_busy_retry_until<T>(mut op: impl FnMut() -> Result<T>, deadline: Option<std::time::Instant>) -> Result<T> {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let start = std::time::Instant::now();
     for attempt in 0..8 {
@@ -1046,7 +1050,7 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
                     err.downcast_ref::<rusqlite::Error>()
                         .and_then(rusqlite::Error::sqlite_error_code),
                     Some(DatabaseBusy | DatabaseLocked)
-                ) && start.elapsed().as_secs() < 30 =>
+                ) && start.elapsed().as_secs() < 30 && deadline.is_none_or(|d| std::time::Instant::now() < d) =>
             {
                 let delay = 1 << attempt;
                 let jitter = SystemTime::now()
@@ -1072,6 +1076,15 @@ pub(crate) fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
             rusqlite::TransactionBehavior::Immediate,
         )?)
     })
+}
+
+/// [`write_tx`] that additionally caps the connection's SQLite busy wait at `deadline`
+/// (the 30 s default is restored before returning) so `BEGIN IMMEDIATE` honors the budget.
+pub(crate) fn write_tx_deadline(conn: &Connection, deadline: Option<std::time::Instant>) -> Result<rusqlite::Transaction<'_>> {
+    if let Some(budget) = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now())) { let _ = conn.busy_timeout(budget); }
+    let res = sqlite_busy_retry_until(|| Ok(rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?), deadline);
+    if deadline.is_some() { let _ = conn.busy_timeout(std::time::Duration::from_secs(30)); }
+    res
 }
 
 fn begin_bulk_write<'a>(
@@ -2631,9 +2644,10 @@ impl TurboStore {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
-        // Seal any epoch a previous batch left open; its rows register after this commit.
-        let mut to_register = Vec::new();
-        if let Some(se) = self.seal_epoch_if(|w| w.should_seal())? { to_register.push(se); }
+        // Every seal happens before any lock; the sealed epochs register atomically with this
+        // batch's `blobs` rows inside the one `write_tx` below (SPEC_CARDS_WAVE1.md:23).
+        let mut sealed = Vec::new();
+        if let Some(se) = self.seal_epoch_if(|w| w.should_seal())? { sealed.push(se); }
         let mut plan: Vec<(String, &[u8], String, StagedPlan)> = Vec::new();
         let (mut planned_seen, mut borrowed, mut kinds) = (
             std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashMap::new(),
@@ -2680,6 +2694,9 @@ impl TurboStore {
             entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
         }
 
+        // Seal this batch's epoch before taking any lock: the pack bytes become durable
+        // (1 fdatasync + linkat + 1 dir fsync) with no `BEGIN IMMEDIATE` / stripe lock held.
+        if let Some(se) = self.seal_epoch_if(|w| !w.is_empty())? { sealed.push(se); }
         let tx = write_tx(&self.conn)?;
         let stripe_locks = {
             let r = self.lock_cas_stripes_for_hashes(entries.iter().map(|e| e.blob_hash.as_str()));
@@ -2699,9 +2716,6 @@ impl TurboStore {
                 };
                 seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
             }
-            // Drain this batch's appends into a sealed epoch: the pack bytes become durable
-            // (1 fdatasync + rename + 1 dir fsync) before the rows referencing them commit.
-            if let Some(se) = self.seal_epoch_if(|w| !w.is_empty())? { to_register.push(se); }
             if guarded {
                 for out in &entries {
                     let hash = &out.blob_hash;
@@ -2725,14 +2739,15 @@ impl TurboStore {
             for (hash, (inode, size, kind)) in &seen_blobs {
                 ins_blob.execute(params![hash, kind, size, inode, now, pin_level, trust_domain])?;
             }
+            // `epoch_blobs` rows commit in this same transaction: no concurrent reader can
+            // observe a `blobs` row (inode 0) without its sealed-pack backing row, or vice versa.
+            let mut ins_epoch = tx.prepare_cached("INSERT OR IGNORE INTO epoch_blobs (blob_hash, epoch_id, off, len) VALUES (?1, ?2, ?3, ?4)")?;
+            for se in &sealed { for e in &se.entries { ins_epoch.execute(params![e.blob_hash, se.epoch_id as i64, e.off as i64, e.len as i64])?; } }
             Ok(())
         })();
         let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
         drop(stripe_locks);
         commit_res?;
-        for se in to_register {
-            crate::epoch_pack::register_sealed_epoch(&self.conn, &se)?;
-        }
         if let Some((_, lease)) = ingest {
             stage.borrowed = borrowed;
             lease.unit_stage = Some(stage);

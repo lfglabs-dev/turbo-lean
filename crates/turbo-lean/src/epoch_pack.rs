@@ -21,7 +21,7 @@ use crate::db::{
     canonical_digest, c_store_leaf, durability_barrier, durability_barrier_data,
     is_regular_in_dir_nofollow, list_dir_entries_fd, next_staging_nanos, open_store_dir_fd,
     open_store_regular_nofollow, open_store_subdir_fd, open_unique_staging_file_at,
-    unlink_in_store_subdir, unlinkat_in_dir, write_tx, TurboStore,
+    unlink_in_store_subdir, unlinkat_in_dir, write_tx_deadline, TurboStore,
 };
 
 const EPOCH_PACK_MAGIC: &[u8; 8] = b"TLEP\x00\x00\x00\x01";
@@ -133,20 +133,22 @@ pub(crate) fn read_epoch_index(store_root: &Path, path: &Path) -> Option<(u64, V
     let (mut f, meta) = open_store_regular_nofollow(store_root, path).ok()?;
     let size = meta.len() as usize;
     if size < 16 + 24 + EPOCH_ENTRY_BYTES + EPOCH_FOOTER_BYTES { return None; }
+    let mut header = [0u8; 16]; f.read_exact(&mut header).ok()?; let header_epoch_id = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    if &header[..8] != EPOCH_PACK_MAGIC { return None; }
     f.seek(SeekFrom::Start((size - EPOCH_FOOTER_BYTES) as u64)).ok()?;
     let mut footer = [0u8; EPOCH_FOOTER_BYTES];
     f.read_exact(&mut footer).ok()?;
     let body_len = u64::from_le_bytes(footer[0..8].try_into().ok()?) as usize;
     if body_len < 24 || (body_len - 24) % EPOCH_ENTRY_BYTES != 0 { return None; }
     let n = (body_len - 24) / EPOCH_ENTRY_BYTES;
-    let body_start = size - EPOCH_FOOTER_BYTES - body_len;
+    let body_start = size.checked_sub(EPOCH_FOOTER_BYTES)?.checked_sub(body_len)?;
     if n == 0 || n > EPOCH_SEAL_MAX_BLOBS || body_start < 16 { return None; }
     f.seek(SeekFrom::Start(body_start as u64)).ok()?;
     let mut body = vec![0u8; body_len];
     f.read_exact(&mut body).ok()?;
     let sum: [u8; 32] = footer[8..].try_into().ok()?;
     let epoch_id = u64::from_le_bytes(body[8..16].try_into().ok()?);
-    if &body[..8] != EPOCH_TRAILER_MAGIC || blake3::hash(&body).as_bytes() != &sum
+    if header_epoch_id != epoch_id || &body[..8] != EPOCH_TRAILER_MAGIC || blake3::hash(&body).as_bytes() != &sum
         || u64::from_le_bytes(body[16..24].try_into().ok()?) as usize != n { return None; }
     let mut entries = Vec::with_capacity(n);
     for i in 0..n {
@@ -158,9 +160,10 @@ pub(crate) fn read_epoch_index(store_root: &Path, path: &Path) -> Option<(u64, V
     Some((epoch_id, entries))
 }
 
-/// Read a blob digest-verified out of a sealed epoch pack (bounds `len` against corrupt rows).
+/// Read a blob digest-verified out of a sealed epoch pack (bounds `len` against corrupt rows;
+/// zero-length blobs round-trip as `Some(vec![])` once their offset is read and hash verified).
 pub(crate) fn read_blob_in_epoch(store_root: &Path, epoch_id: u64, hash: &str, off: u64, len: u64) -> Option<Vec<u8>> {
-    if !canonical_digest(hash) || len == 0 || len > (256 << 20) { return None; }
+    if !canonical_digest(hash) || len > (256 << 20) { return None; }
     let (mut f, _) = open_store_regular_nofollow(store_root, &store_root.join("epochs").join(format!("{epoch_id:016x}.tlepoch"))).ok()?;
     f.seek(SeekFrom::Start(off)).ok()?;
     let mut buf = vec![0u8; len as usize];
@@ -169,9 +172,10 @@ pub(crate) fn read_blob_in_epoch(store_root: &Path, epoch_id: u64, hash: &str, o
 }
 
 /// Batched SQLite registration of one sealed epoch: the WAL is the only reader-visible authority.
-pub(crate) fn register_sealed_epoch(conn: &Connection, se: &SealedEpoch) -> Result<()> {
+/// A `deadline` caps the SQLite busy wait so a bounded drain never blocks past its budget.
+pub(crate) fn register_sealed_epoch(conn: &Connection, se: &SealedEpoch, deadline: Option<Instant>) -> Result<()> {
     conn.execute_batch(EPOCH_BLOBS_DDL)?;
-    let tx = write_tx(conn)?;
+    let tx = write_tx_deadline(conn, deadline)?;
     {
         let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO epoch_blobs (blob_hash, epoch_id, off, len) VALUES (?1, ?2, ?3, ?4)")?;
         for e in &se.entries { ins.execute(params![e.blob_hash, se.epoch_id as i64, e.off as i64, e.len as i64])?; }
@@ -195,7 +199,7 @@ pub(crate) fn replay_unindexed_epochs(store: &TurboStore) -> Result<()> {
         let committed: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM epoch_blobs WHERE epoch_id = ?1)", params![epoch_id as i64], |r| r.get(0)).unwrap_or(true);
         if committed { continue; }
         match read_epoch_index(&store.root, &epochs_dir.join(&name)) {
-            Some((trailer_id, entries)) if trailer_id == epoch_id => register_sealed_epoch(&store.conn, &SealedEpoch { epoch_id, entries })?,
+            Some((trailer_id, entries)) if trailer_id == epoch_id => register_sealed_epoch(&store.conn, &SealedEpoch { epoch_id, entries }, None)?,
             _ => quarantine(&epochs_dir, &name),
         }
     }
@@ -234,15 +238,17 @@ impl TurboStore {
         if slot.as_ref().is_some_and(|w| pred(w)) { slot.take().map(|w| w.seal()).transpose() } else { Ok(None) }
     }
 
-    /// Bounded writer drain: seal + register the open epoch, or (zero deadline / empty pack)
-    /// abort it — the pack never outlives the store unaccounted. Returns `(sealed, aborted)`.
+    /// Bounded writer drain: seal + register the open epoch within `deadline` (a lapsed or zero
+    /// deadline, or an empty pack, aborts it) — the pack never outlives the store unaccounted.
+    /// Returns `(sealed, aborted)`.
     pub(crate) fn drain_open_epoch(&self, deadline: Duration) -> (u64, u64) {
         let Some(w) = self.epoch.borrow_mut().take() else { return (0, 0) };
-        if w.idx.is_empty() || deadline.is_zero() {
+        let end = Instant::now().checked_add(deadline);
+        if w.idx.is_empty() || end.is_none_or(|end| Instant::now() >= end) {
             if let Ok(fd) = open_store_dir_fd(&self.root, &self.root.join("staging"), false) { let _ = unlinkat_in_dir(&fd, &w.staging_leaf); }
             return (0, 1);
         }
-        if w.seal().is_ok_and(|se| register_sealed_epoch(&self.conn, &se).is_ok()) { (1, 0) } else { (0, 1) }
+        if w.seal().is_ok_and(|se| register_sealed_epoch(&self.conn, &se, end).is_ok()) { (1, 0) } else { (0, 1) }
     }
 }
 
@@ -267,14 +273,16 @@ mod tests {
         store.conn.query_row("SELECT count(*) FROM epoch_blobs", [], |r| r.get::<_, i64>(0)).unwrap() as usize
     }
 
-    /// (a) epoch pack write + atomic commit + read-back parity through the committed index.
+    /// (a) epoch pack write + atomic commit + read-back parity through the committed index,
+    /// including a zero-length blob (`len == 0` must round-trip out of the pack).
     #[test]
     fn test_epoch_pack_commit_and_read_back_parity() -> Result<()> {
         let dir = tmp_dir("parity");
         let mut store = TurboStore::open(Some(&dir))?;
-        let its = items(8, "parity", "thm:parity");
-        assert_eq!(store.batch_store_immutable_blobs(&its, "local_unaudited", 0)?.len(), 8);
-        assert_eq!(epoch_rows(&store), 8, "epoch index commits with the batch");
+        let mut its = items(8, "parity", "thm:parity");
+        its.push((String::new(), Vec::new(), "olean".into(), "thm:parity-empty".to_string(), 0));
+        assert_eq!(store.batch_store_immutable_blobs(&its, "local_unaudited", 0)?.len(), 9);
+        assert_eq!(epoch_rows(&store), 9, "epoch index commits with the batch");
         for (h, b) in its.iter().map(|(_, b, ..)| (blake3::hash(b).to_hex().to_string(), b)) {
             assert_eq!(store.read_verified_blob(&h).as_deref(), Some(b.as_slice()));
         }
@@ -312,7 +320,7 @@ mod tests {
         assert!(store.root.join("staging").read_dir()?.next().is_none());
         let its = items(4, "fault", "thm:fault");
         assert!(its.iter().all(|(_, b, ..)| store.read_verified_blob(&blake3::hash(b).to_hex()).is_none()));
-        for (tag, corrupt) in [("reindex", None), ("truncate", Some(0u8)), ("magic", Some(1)), ("checksum", Some(2))] {
+        for (tag, corrupt) in [("reindex", None), ("truncate", Some(0u8)), ("magic", Some(1)), ("checksum", Some(2)), ("header", Some(3)), ("bodylen", Some(4))] {
             let dir = tmp_dir(tag);
             let mut w = EpochWriter::create(&dir)?;
             let mut hs = Vec::new();
@@ -328,9 +336,12 @@ mod tests {
                 match mode {
                     0 => bytes.truncate(bytes.len() - 10),
                     1 => { let pos = bytes.windows(8).rposition(|w| w == EPOCH_TRAILER_MAGIC.as_slice()).unwrap(); bytes[pos] ^= 0xFF; }
-                    _ => { let n = bytes.len(); bytes[n - 1] ^= 0xFF; }
+                    2 => { let n = bytes.len(); bytes[n - 1] ^= 0xFF; }
+                    3 => bytes[0] ^= 0xFF, // corrupt the leading EPOCH_PACK_MAGIC + epoch_id header
+                    _ => { let n = bytes.len() - EPOCH_FOOTER_BYTES; bytes[n..n + 8].copy_from_slice(&u64::MAX.to_le_bytes()); } // crafted huge body_len
                 }
                 fs::write(&path, bytes)?;
+                if corrupt.is_some() { assert!(read_epoch_index(&dir, &path).is_none(), "corrupt pack fails closed"); }
             }
             let store = TurboStore::open(Some(&dir))?;
             if corrupt.is_none() {
@@ -354,11 +365,14 @@ mod tests {
         Ok(())
     }
 
-    /// (d) bounded writer drain on shutdown: zero lost artifacts and zero lingering packs.
+    /// (d) bounded writer drain on shutdown: zero lost artifacts and zero lingering packs. A zero
+    /// deadline aborts (no seal, no rows); a real budget seals + registers.
     #[test]
     fn test_epoch_drain_on_shutdown_zero_lingering() -> Result<()> {
         let dir = tmp_dir("drain");
         let store = TurboStore::open(Some(&dir))?;
+        store.epoch_append(&blake3::hash(b"abort-me").to_hex().to_string(), b"abort-me")?;
+        assert_eq!(store.drain_open_epoch(Duration::ZERO), (0, 1), "zero deadline aborts without sealing");
         let mut hs = Vec::new();
         for i in 0..10 {
             let b = format!("drain-{i}").into_bytes();

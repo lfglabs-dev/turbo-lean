@@ -902,6 +902,10 @@ pub fn serve_cas_http_with_auth(
                     let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
                     drop(state);
                     crate::zygote::shutdown_local_daemon(&lifecycle);
+                    // Bounded writer drain on shutdown (`W1-EPOCH`): seal + register open epoch
+                    // packs; `lingering > 0` exits non-zero instead of shutting down silently.
+                    let drain = TurboStore::open(store_root_buf.as_deref()).map(|s| drain_writers(&s, crate::epoch_pack::EPOCH_DRAIN_BUDGET)).unwrap_or(DrainReport { sealed: 0, aborted: 1, lingering: 1 });
+                    if drain.lingering > 0 { anyhow::bail!("turbo-lean: shutdown drain left {} lingering epoch writer pack(s) (sealed {}, aborted {})", drain.lingering, drain.sealed, drain.aborted); }
                     break;
                 }
                 drop(state);
