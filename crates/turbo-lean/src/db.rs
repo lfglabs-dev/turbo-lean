@@ -4560,24 +4560,31 @@ impl TurboStore {
     }
 
     /// The bytes of blob `blob_hash`, decompressed in memory and checked against its BLAKE3,
-    /// without rewriting the stored file: for small metadata blobs a build only reads.
+    /// without rewriting the stored file: for small metadata blobs a build only reads. Falls back
+    /// to the committed epoch pack when no intact loose file backs the blob (`W1-EPOCH`).
     pub fn read_blob_verified(&self, blob_hash: &str) -> Result<Vec<u8>> {
-        let src = self.blob_path(blob_hash);
-        let (mut f, _) = open_store_regular_nofollow(&self.root, &src).with_context(|| {
-            format!("CAS blob {} at {} is not a regular file", blob_hash, src.display())
-        })?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        if bytes.starts_with(b"TLZ1") {
-            bytes = decompress_tlz1(&bytes)
-                .with_context(|| format!("Failed to decompress TLZ1 blob {}", blob_hash))?;
+        let read_loose = || -> Result<Vec<u8>> {
+            let src = self.blob_path(blob_hash);
+            let (mut f, _) = open_store_regular_nofollow(&self.root, &src).with_context(|| {
+                format!("CAS blob {} at {} is not a regular file", blob_hash, src.display())
+            })?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            if bytes.starts_with(b"TLZ1") {
+                bytes = decompress_tlz1(&bytes)
+                    .with_context(|| format!("Failed to decompress TLZ1 blob {}", blob_hash))?;
+            }
+            anyhow::ensure!(
+                blake3::hash(&bytes).to_hex().as_str() == blob_hash,
+                "CAS blob {} does not match its hash",
+                blob_hash
+            );
+            Ok(bytes)
+        };
+        match read_loose() {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => self.read_blob_epoch(blob_hash).ok_or(e),
         }
-        anyhow::ensure!(
-            blake3::hash(&bytes).to_hex().as_str() == blob_hash,
-            "CAS blob {} does not match its hash",
-            blob_hash
-        );
-        Ok(bytes)
     }
 
     /// Ensure a CAS blob on disk is uncompressed (if it was cold-compressed with `TLZ1`),
