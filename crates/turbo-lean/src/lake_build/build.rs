@@ -2224,6 +2224,7 @@ fn run_build(
     anyhow::ensure!(!seed_shards || audit, "`turbo-lean build --seed-shards` requires `--audit` so seeded theorem shards carry full kernel replay attestation");
     crate::module_builder::reset_lake_inputs_tag_memo();
     let (t0, canon_dir) = (Instant::now(), project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone()));
+    crate::module_builder::census_begin_run();
     let project_name = canon_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-project".to_string());
     let toolchain = detect_toolchain(&canon_dir);
     let emit_build_telemetry = |ev: serde_json::Value| {
@@ -2308,6 +2309,7 @@ fn run_build(
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
                     build_report.modules_cached, build_report.modules_compiled, dur_ms);
             }
+            crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, None);
             return Ok(Some(build_report));
         }
         if !targets.is_empty() {
@@ -2458,6 +2460,8 @@ fn run_build(
             } else {
                 println!("[turbo-lean] CACHE HIT (coalesced={}) for {} ({} artifacts linked in {} ms)", coalesced, project_name, linked, elapsed_ms);
             }
+            crate::module_builder::census_whole_build_hit(elapsed_ms, linked);
+            crate::module_builder::census_emit_summary(elapsed_ms as u64, None);
         }
         leader_opt => {
             let lease_opt = match leader_opt { Some(SingleflightOutcome::Leader(lease)) => Some(lease), _ => None };
@@ -2579,6 +2583,7 @@ fn run_build(
             } else {
                 println!("[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)", project_name, linked, &interface_hash[..12], dur_ms);
             }
+            crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, Some(link_ms as u64));
         }
     }
     Ok(None)

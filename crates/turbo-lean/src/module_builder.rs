@@ -24291,4 +24291,96 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    // ---- W1.5-WARM-A: opt-in `TURBO_LEAN_REFUSAL_CENSUS=1` refusal census.
+
+    #[test]
+    fn test_refusal_census_primary_precedence_and_strict_opt_in() {
+        // Hard > dep_hard > policy > dep_policy > miss > hit, in the locked order.
+        assert_eq!(census_primary(&["no_action", "dep_hard", "host_read"]), "host_read");
+        assert_eq!(census_primary(&["dep_policy", "wrong_domain", "policy_csimp"]), "policy_csimp");
+        assert_eq!(census_primary(&["posture_mismatch", "dep_policy"]), "dep_policy");
+        assert_eq!(census_primary(&["artifact_mismatch", "key_changed"]), "key_changed");
+        assert_eq!(census_primary(&["missing_blob", "no_action"]), "no_action");
+        assert_eq!(census_primary(&[]), "hit");
+        // Strict opt-in: only the exact value "1" enables the census.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        assert!(!census_enabled());
+        {
+            let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+            assert!(census_enabled());
+        }
+        let _zero = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "0");
+        assert!(!census_enabled());
+    }
+
+    #[test]
+    fn test_refusal_census_count_conservation_and_no_change_when_disabled() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_conservation");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("FastLoc"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n",
+        )?;
+        fs::write(proj.join("FastLoc/A.lean"), "theorem thm_a : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/B.lean"), "import FastLoc.A\ntheorem thm_b : True := thm_a\n")?;
+        let store2 = dir.join("store2");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |s: &mut TurboStore, root: &Path| {
+            build_project_modules_native_with_audit(s, root, &[], "local_unaudited", 1, false, true, None, false)
+        };
+        let reconcile = |rep: &NativeBuildReport, recs: &[CensusRecord]| {
+            assert_eq!(recs.len(), rep.modules_total, "one record per scheduled module");
+            let count = |o: &str| recs.iter().filter(|r| r.get("outcome").and_then(|v| v.as_str()) == Some(o)).count();
+            assert_eq!(count("compiled"), rep.modules_compiled);
+            assert_eq!(count("cas"), rep.modules_cached);
+            assert_eq!(count("up_to_date"), rep.modules_up_to_date_reused);
+            assert_eq!(
+                rep.modules_compiled + rep.modules_cached + rep.modules_up_to_date_reused,
+                rep.modules_total,
+                "scheduler counters reconcile with census outcomes"
+            );
+            for r in recs {
+                assert_eq!(r.get("v").and_then(|v| v.as_u64()), Some(1));
+                assert!(r.get("package").and_then(|v| v.as_str()).is_some());
+                assert!(r.get("key").and_then(|v| v.as_str()).is_some());
+                assert!(r.get("elapsed_us").and_then(|v| v.as_u64()).is_some());
+            }
+        };
+        // Census OFF: zero records and zero output; keys/hit decisions unchanged.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        let rep_off_cold = build(&mut store, &proj)?;
+        assert_eq!(rep_off_cold.modules_compiled, 2);
+        assert!(census_last_flush().is_empty());
+        // Census ON, warm: must still hit the keys the OFF run created (no key drift), one
+        // record per module, outcomes reconcile.
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let rep_on_warm = build(&mut store, &proj)?;
+        assert_eq!(rep_on_warm.modules_compiled, 0, "{rep_on_warm:?}");
+        reconcile(&rep_on_warm, &census_last_flush());
+        // Census ON, cold (independent store): wipe `.lake/build` so the fresh store forces real
+        // compiles; a fresh miss probes `no_action` from the read-only db metadata probe.
+        let _ = fs::remove_dir_all(proj.join(".lake/build"));
+        let mut store_b = TurboStore::open(Some(&store2))?;
+        let rep_on_cold = build(&mut store_b, &proj)?;
+        assert_eq!(rep_on_cold.modules_compiled, 2, "{rep_on_cold:?}");
+        let recs_cold = census_last_flush();
+        reconcile(&rep_on_cold, &recs_cold);
+        for r in &recs_cold {
+            assert_eq!(r.get("primary").and_then(|v| v.as_str()), Some("no_action"), "{r:?}");
+            assert_eq!(r.get("outcome").and_then(|v| v.as_str()), Some("compiled"), "{r:?}");
+            assert!(r.get("parents").and_then(|v| v.as_array()).is_some());
+        }
+        // Census OFF, warm again: the ON run's keys still hit (census never changed a key).
+        drop(_on);
+        let rep_off_warm = build(&mut store_b, &proj)?;
+        assert_eq!(rep_off_warm.modules_compiled, 0, "{rep_off_warm:?}");
+        assert_eq!(rep_off_warm.modules_cached, 2, "{rep_off_warm:?}");
+        assert!(census_last_flush().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

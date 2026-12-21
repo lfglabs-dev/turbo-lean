@@ -392,9 +392,11 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if analysis.hygiene.waived_as_test_module(module_name)
         || crate::splitter::hygiene_negative_control_module(module_name)
     {
+        census_cause(module_name, "test_or_waiver");
         return true;
     }
     let Some(pkg_root_canon) = canonicalize_dir_cached(pkg_root) else {
+        census_cause(module_name, "unknown_input");
         return true;
     };
     let clean_pinned = pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root_canon);
@@ -411,21 +413,26 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
         analysis.reads_host_state
     };
     if reads_host {
+        census_cause(module_name, "host_read");
         return true;
     }
     if !analysis.uses_include_str {
         // When the source contains no `include_str` / `include_bytes`, `module_includes_all_covered_by_lake_inputs`
         // returns `true` whenever `pkg_root` matches a package in `cfg`.
-        return !std::iter::once(&cfg.root_pkg)
+        let in_cfg = std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
             .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
+        if !in_cfg { census_cause(module_name, "unknown_input"); }
+        return !in_cfg;
     }
     // Rare path: file actually uses `include_str!` — read source text to verify lake input coverage.
     let Ok(src_raw) = fs::read_to_string(src_path) else {
+        census_cause(module_name, "invalid_source");
         return true;
     };
     // Every decision below judges exactly the bytes the analysis describes (review B04-p2a).
     if *blake3::hash(src_raw.as_bytes()).as_bytes() != analysis.blake3 {
+        census_cause(module_name, "invalid_source");
         return true;
     }
     let covered = std::iter::once(&cfg.root_pkg)
@@ -434,7 +441,9 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
         .is_some_and(|pkg| {
             module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
         });
-    !(covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw)))
+    let embedded = covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw));
+    if !embedded { census_cause(module_name, "uncovered_include"); }
+    !embedded
 }
 
 /// H-B11a' Mechanism A (review B04-p2a): whether the single file a clean git-pinned dependency module
@@ -773,54 +782,61 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     src_path: &Path,
     analysis: &CachedSourceAnalysis,
 ) -> bool {
-    // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
-    // its importers are built but never cached.
-    if analysis.hygiene.waived_as_test_module(module_name)
-        || crate::splitter::hygiene_negative_control_module(module_name)
-    {
-        return true;
-    }
-    // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
-    // file rewritten after it was analysed fails closed instead of being judged on other text.
-    let analysed_src = || {
-        fs::read(src_path)
-            .ok()
-            .filter(|raw| *blake3::hash(raw).as_bytes() == analysis.blake3)
-            .and_then(|raw| String::from_utf8(raw).ok())
-    };
-    if source_ineligible_for_stamp_reuse_from_analysis(
-        cfg,
-        pkg_root,
-        module_name,
-        src_path,
-        analysis,
-    ) {
-        true
-    } else if is_root_pkg {
-        root_runtime_replacement_disallowed(
+    let refused = (|| {
+        // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
+        // its importers are built but never cached.
+        if analysis.hygiene.waived_as_test_module(module_name)
+            || crate::splitter::hygiene_negative_control_module(module_name)
+        {
+            return true;
+        }
+        // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
+        // file rewritten after it was analysed fails closed instead of being judged on other text.
+        let analysed_src = || {
+            fs::read(src_path)
+                .ok()
+                .filter(|raw| *blake3::hash(raw).as_bytes() == analysis.blake3)
+                .and_then(|raw| String::from_utf8(raw).ok())
+        };
+        if source_ineligible_for_stamp_reuse_from_analysis(
             cfg,
             pkg_root,
             module_name,
-            analysis.root_runtime_flags,
-            analysed_src,
-        )
-    } else if is_git_pinned {
-        false
-    } else {
-        let allowed_ffi_only = || {
-            !cfg.is_untrusted
-                && crate::splitter::module_has_allowed_ffi(module_name)
-                && analysed_src().is_some_and(|src_raw| {
-                    !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
-                        module_name,
-                        &src_raw,
-                    )
-                })
-        };
-        analysis.elab_host_effects_allow_pure_macros
-            && !allowed_ffi_only()
-            && pure_elab_trust_refuses(cfg, module_name, analysed_src)
+            src_path,
+            analysis,
+        ) {
+            true
+        } else if is_root_pkg {
+            root_runtime_replacement_disallowed(
+                cfg,
+                pkg_root,
+                module_name,
+                analysis.root_runtime_flags,
+                analysed_src,
+            )
+        } else if is_git_pinned {
+            false
+        } else {
+            let allowed_ffi_only = || {
+                !cfg.is_untrusted
+                    && crate::splitter::module_has_allowed_ffi(module_name)
+                    && analysed_src().is_some_and(|src_raw| {
+                        !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                            module_name,
+                            &src_raw,
+                        )
+                    })
+            };
+            analysis.elab_host_effects_allow_pure_macros
+                && !allowed_ffi_only()
+                && pure_elab_trust_refuses(cfg, module_name, analysed_src)
+        }
+    })();
+    // W1.5-WARM-A: on refusal, retain all direct causes derivable from the frozen analysis.
+    if census_enabled() && refused {
+        census_note_analysis_causes(module_name, analysis);
     }
+    refused
 }
 
 pub(crate) fn spec_source_has_disallowed_elab_host_effects_from_analysis(
@@ -1401,6 +1417,99 @@ pub(super) fn probe_bwrap_candidates(project: &Path, candidates: &[&str]) -> Opt
         }
     }
     None
+}
+
+// ---- W1.5-WARM-A: opt-in module refusal census (`TURBO_LEAN_REFUSAL_CENSUS=1`). Diagnostics
+// only: every helper below is a read-only side channel; when the variable is unset (or not
+// exactly "1") nothing is recorded, nothing is emitted, and no decision, key or output changes.
+
+pub(crate) type CensusRecord = serde_json::Map<String, serde_json::Value>;
+
+/// Locked primary precedence: the first applicable code wins (hard > dep_hard > policy >
+/// dep_policy > miss > hit).
+pub(crate) const CENSUS_PRECEDENCE: [&str; 20] = [
+    "invalid_source", "test_or_waiver", "host_read", "uncovered_include", "elab_effect",
+    "extern_or_unsafe_io", "unknown_input", "dep_hard", "policy_csimp", "policy_implemented_by",
+    "dep_policy", "key_changed", "no_action", "wrong_domain", "incomplete", "missing_blob",
+    "corrupt_blob", "artifact_mismatch", "posture_mismatch", "hit",
+];
+
+#[derive(Default)]
+pub(crate) struct CensusState {
+    pub(crate) run: String, pub(crate) records: BTreeMap<String, CensusRecord>,
+    pub(crate) ready: HashMap<String, Instant>, pub(crate) done: HashMap<String, Instant>,
+    pub(crate) summary: Option<CensusRecord>, pub(crate) whole_build_hit: bool, pub(crate) last_flush: Option<Vec<CensusRecord>>,
+}
+
+static CENSUS: OnceLock<Mutex<CensusState>> = OnceLock::new();
+
+pub(crate) fn census_enabled() -> bool { std::env::var("TURBO_LEAN_REFUSAL_CENSUS").as_deref() == Ok("1") }
+
+pub(crate) fn census_primary<'a>(causes: &[&'a str]) -> &'a str {
+    CENSUS_PRECEDENCE.iter().find(|p| causes.contains(p)).copied().unwrap_or("hit")
+}
+
+pub(crate) fn census_state() -> std::sync::MutexGuard<'static, CensusState> {
+    CENSUS.get_or_init(|| Mutex::new(CensusState::default())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start a fresh census run id (called by the build driver and again by the native scheduler).
+pub(crate) fn census_begin_run() -> Option<String> {
+    if !census_enabled() { return None; }
+    let mut st = census_state();
+    *st = CensusState { run: format!("run-{}-{}", std::process::id(), crate::db::now_unix()), ..CensusState::default() };
+    Some(st.run.clone())
+}
+
+/// Merge `fields` into a module's record. A `key` merge stamps ready-time (ready-queue lookup)
+/// and an `outcome` merge stamps terminal-time; `elapsed_us` = terminal − ready at flush.
+pub(crate) fn census_update(module: &str, fields: serde_json::Value) {
+    if !census_enabled() { return; }
+    let Some(fields) = fields.as_object().cloned() else { return; };
+    let mut st = census_state();
+    let name = module.to_string();
+    let (is_lookup, is_terminal) = (fields.contains_key("key"), fields.contains_key("outcome"));
+    let rec = st.records.entry(name.clone()).or_default();
+    for (k, v) in fields { rec.insert(k, v); }
+    if is_lookup { st.ready.entry(name.clone()).or_insert_with(Instant::now); }
+    if is_terminal { st.done.entry(name).or_insert_with(Instant::now); }
+}
+
+/// Accumulate one applicable reason code (dedup); finalized into sorted `causes` + `primary`.
+pub(crate) fn census_cause(module: &str, code: &'static str) {
+    if !census_enabled() { return; }
+    let mut st = census_state();
+    let causes = st.records.entry(module.to_string()).or_default().entry("causes".to_string()).or_insert_with(|| serde_json::json!([]));
+    if let Some(arr) = causes.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(code)) { arr.push(serde_json::json!(code)); }
+    }
+}
+
+/// Record one µs timing measured since `started` (probe/restore/compile/finalize).
+pub(crate) fn census_us(module: &str, field: &str, started: Instant) {
+    let mut m = CensusRecord::new(); m.insert(field.to_string(), serde_json::Value::from(started.elapsed().as_micros() as u64));
+    census_update(module, serde_json::Value::Object(m));
+}
+
+/// A whole-build CAS hit short-circuited the scheduler: record it separately, with no invented
+/// module events.
+pub(crate) fn census_whole_build_hit(elapsed_ms: u128, linked: usize) {
+    if !census_enabled() { return; }
+    let mut st = census_state();
+    st.whole_build_hit = true;
+    let rec = serde_json::json!({"v": 1, "run": st.run.clone(), "kind": "whole_build_hit", "outcome": "cas", "elapsed_ms": elapsed_ms as u64, "materialized_files": linked});
+    if let Ok(line) = serde_json::to_string(&rec) { eprintln!("{line}"); }
+}
+
+/// Attribute the direct refusal causes derivable from the frozen source analysis.
+fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis) {
+    let (h, f) = (&analysis.hygiene, analysis.root_runtime_flags);
+    if h.waived_as_test_module(module_name) || crate::splitter::hygiene_negative_control_module(module_name) { census_cause(module_name, "test_or_waiver"); }
+    if analysis.reads_host_state || analysis.pinned_reads_host_state { census_cause(module_name, "host_read"); }
+    if analysis.elab_host_effects_allow_pure_macros { census_cause(module_name, "elab_effect"); }
+    if f.has_extern_or_unsafe_io { census_cause(module_name, "extern_or_unsafe_io"); }
+    if f.has_csimp && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { census_cause(module_name, "policy_csimp"); }
+    if f.has_implemented_by && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") { census_cause(module_name, "policy_implemented_by"); }
 }
 
 #[cfg(test)]
@@ -3268,6 +3377,7 @@ pub(crate) fn compute_cache_exclusions(
                 })
         });
         if self_tainted || dag_dep_tainted || ext_dep_tainted {
+            if dag_dep_tainted || ext_dep_tainted { census_cause(mod_name, "dep_hard"); }
             tainted.insert(mod_name.clone());
         }
     }

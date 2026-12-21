@@ -2105,6 +2105,35 @@ impl TurboStore {
         dur.filter(|&d| d > 0).map(|d| d as u64)
     }
 
+    /// W1.5-WARM-A census-only miss metadata probe (`TURBO_LEAN_REFUSAL_CENSUS=1`): read-only,
+    /// never materializes a disallowed row, never writes. Distinguishes why `action_key` has no
+    /// consumable row in `trust_domain`: `no_action` (absent everywhere), `wrong_domain` (present
+    /// only under other domains), `incomplete` (in-domain row exists but is not completed or has
+    /// no outputs), `missing_blob` (completed in-domain row whose output blobs fail the digest
+    /// re-check). `None`: the row looks consumable, so the miss has another cause.
+    pub fn probe_action_miss_reason(&self, action_key: &str, trust_domain: &str) -> Option<&'static str> {
+        let rows: Vec<(String, String)> = self.conn.prepare_cached("SELECT status, trust_domain FROM actions WHERE action_key = ?1").ok()?
+            .query_map(params![action_key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?
+            .collect::<std::result::Result<Vec<_>, _>>().ok()?;
+        if rows.is_empty() { return Some("no_action"); }
+        let in_domain = |d: &str| d == trust_domain || (trust_domain == "local_unaudited" && d == "trusted");
+        if !rows.iter().any(|(_, d)| in_domain(d)) { return Some("wrong_domain"); }
+        if !rows.iter().any(|(s, d)| in_domain(d) && s == "completed") { return Some("incomplete"); }
+        let outs: Vec<BlobEntry> = self.conn.prepare_cached(
+            "SELECT b.blob_hash, b.kind, b.size_bytes, ao.rel_path FROM actions a \
+             JOIN action_outputs ao ON ao.action_key = a.action_key JOIN blobs b ON b.blob_hash = ao.blob_hash \
+             WHERE a.action_key = ?1 AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted')) \
+             AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')",
+        ).ok()?
+        .query_map(params![action_key, trust_domain], |r| Ok(BlobEntry {
+            blob_hash: r.get(0)?, kind: r.get(1)?, size_bytes: r.get::<_, i64>(2)? as u64, rel_path: r.get(3)?,
+        })).ok()?
+        .collect::<std::result::Result<Vec<_>, _>>().ok()?;
+        if outs.is_empty() { return Some("incomplete"); }
+        if !self.entries_intact_on_disk(&outs) { return Some("missing_blob"); }
+        None
+    }
+
     pub fn get_cached_action(
         &self,
         action_key: &str,
