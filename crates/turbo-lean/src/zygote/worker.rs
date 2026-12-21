@@ -175,7 +175,7 @@ fn selected_lean(
     }
     let out = Command::new(lean)
         .env_clear()
-        .envs(zygote_compile_env(lean, env, None))
+        .envs(zygote_compile_env(lean, env, None)?)
         .arg("--print-prefix")
         .output()?;
     let prefix = PathBuf::from(std::str::from_utf8(&out.stdout)?.trim());
@@ -503,12 +503,17 @@ fn remember_failed_worker_build(bin_name: &str, error: &str) {
 /// toolchain's `bin`, then fixed system directories), `HOME`, `TMPDIR`, `LEAN_PATH` (the given
 /// scratch dir, then the toolchain's `lib/lean`) and `LEAN_SYSROOT` (the toolchain root `leanc`
 /// infers anyway). A `lean` outside a toolchain layout (an elan proxy, keyed with the toolchain
-/// it selects) also gets `ELAN_HOME` and the caller's `ELAN_TOOLCHAIN`.
+/// it selects) also gets `ELAN_HOME` and the caller's `ELAN_TOOLCHAIN`. Both `LEAN_PATH` dirs
+/// take the hard LEAN_PATH arm (`checked_lean_path_entry`), the toolchain's `lib/lean` the arm
+/// every toolchain-append site shares: a `:` in either dir would split the joined value into
+/// a relative piece resolved against the compiler's cwd, and a non-UTF-8 one would join as
+/// replacement text naming no dir, so either fails the step with the dir named. This env
+/// builds no loader path, so the LD arm is not taken.
 pub(super) fn zygote_compile_env(
     lean_bin: &Path,
     env_vars: &std::collections::HashMap<String, String>,
     scratch_dir: Option<&Path>,
-) -> std::collections::HashMap<String, String> {
+) -> Result<std::collections::HashMap<String, String>> {
     let tc_root = lean_bin
         .parent()
         .and_then(Path::parent)
@@ -523,13 +528,11 @@ pub(super) fn zygote_compile_env(
             env.insert(name.to_string(), value);
         }
     }
-    let lean_path = scratch_dir
-        .into_iter()
-        .chain(tc_lib_lean.as_deref())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
-    env.insert("LEAN_PATH".to_string(), lean_path);
+    let mut lean_path = Vec::new();
+    for dir in scratch_dir.into_iter().chain(tc_lib_lean.as_deref()) {
+        lean_path.extend(crate::module_builder::checked_lean_path_entry(dir)?);
+    }
+    env.insert("LEAN_PATH".to_string(), lean_path.join(":"));
     if let Some(tc) = tc_root {
         env.insert(
             "LEAN_SYSROOT".to_string(),
@@ -550,7 +553,7 @@ pub(super) fn zygote_compile_env(
             }
         }
     }
-    env
+    Ok(env)
 }
 
 /// Appended to worker and plugin compile failures: a toolchain whose `leanc` is a wrapper
@@ -745,6 +748,68 @@ pub struct ZygoteEvalReply {
     /// Effective fork concurrency cap parsed and honored by `ZygoteWorker.lean` in `race_candidates` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub race_fork_jobs: Option<usize>,
+}
+
+/// One error line a strict check writes for a sorry the modulo-sorry check tolerates: a head,
+/// a tail, and between them a declaration name when `names_a_decl`, else nothing.
+pub(crate) struct StrictSorryRefusalLine {
+    pub(crate) head: &'static str,
+    pub(crate) tail: &'static str,
+    pub(crate) names_a_decl: bool,
+}
+
+impl StrictSorryRefusalLine {
+    fn matches(&self, line: &str) -> bool {
+        match line.strip_prefix(self.head).and_then(|rest| rest.strip_suffix(self.tail)) {
+            Some(name) if self.names_a_decl => !name.is_empty() && !name.contains(['`', '\n']),
+            Some(name) => name.is_empty(),
+            None => false,
+        }
+    }
+}
+
+/// The worker's own lines for every sorry the modulo-sorry check tolerates and the strict
+/// check refuses (pinned against the worker source by
+/// `strict_sorry_refusal_lines_are_the_workers_own`). The modulo run differs from the strict
+/// one only in admitting `sorryAx` at three sites: a new declaration's axiom closure
+/// (`auditNewKernelDecls`), the partial/`_unsafe_rec` pairing audit (its strict line is the
+/// same as a genuine forgery's, so a forgery keyed here pays a second run that fails the
+/// same way), and the stubbed-prefix gate (which the modulo run replaces with a prefix
+/// sorry scan).
+pub(crate) const STRICT_SORRY_REFUSAL_LINES: [StrictSorryRefusalLine; 3] = [
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] declaration `",
+        tail: "` transitively depends on disallowed axiom `sorryAx`",
+        names_a_decl: true,
+    },
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `",
+        tail: "` is forbidden",
+        names_a_decl: true,
+    },
+    StrictSorryRefusalLine {
+        head: "[TurboLean.KernelGate] stubbed prefix holds a `sorry` theorem this check does not exempt",
+        tail: "",
+        names_a_decl: false,
+    },
+];
+
+/// Whether a strict check refused at its verdict for sorry alone: every error line is one
+/// of `STRICT_SORRY_REFUSAL_LINES`. A Lean diagnostic among them means the proof itself
+/// failed (its declaration still carries a synthetic sorry, so the axiom line can sit beside
+/// it), and no structured field tells the two apart: `used_sorry` and `sorry_decls` are
+/// filled only under `--allow-sorry`, and `target_axioms` holds `sorryAx` for a broken proof
+/// too. A missed sorry reads as a proof failure, which is loud.
+pub(crate) fn strict_refusal_is_sorry_caused(reply: &ZygoteEvalReply) -> bool {
+    !reply.ok
+        && reply.import_ok
+        && !reply.crashed
+        && !reply.timed_out
+        && !reply.errors.is_empty()
+        && reply
+            .errors
+            .iter()
+            .all(|e| STRICT_SORRY_REFUSAL_LINES.iter().any(|l| l.matches(e)))
 }
 
 /// Version of the host-side reply vetting (`StderrScan` + `mark_runtime_panic` + `decl_types`).
@@ -4274,7 +4339,7 @@ pub(crate) fn ensure_poison_gate_plugin_at(
         .and_then(|b| b.parent())
         .map(|tc| tc.join("lib").join("lean"))
         .filter(|p| p.exists());
-    let compile_env = zygote_compile_env(lean_bin, env_vars, None);
+    let compile_env = zygote_compile_env(lean_bin, env_vars, None)?;
     let built: Result<()> = (|| {
         let c_gen_out = zygote_compile_command(lean_bin, &scratch_dir, &compile_env)
             .arg(format!("--root={}", scratch_dir.display()))
@@ -4370,7 +4435,7 @@ pub(super) fn compile_embedded_zygote_modules(
         .filter(|p| p.exists());
     // Worker imports resolve from the scratch dir and the toolchain only (never a project's
     // `LEAN_PATH`), and no other inherited variable reaches the compilers.
-    let compile_env = zygote_compile_env(lean_bin, env_vars, Some(scratch_dir));
+    let compile_env = zygote_compile_env(lean_bin, env_vars, Some(scratch_dir))?;
     let command = |program: &Path| zygote_compile_command(program, scratch_dir, &compile_env);
 
     let lean_files = write_zygote_scratch_sources(scratch_dir, modules, tmp_id)?;
@@ -5312,6 +5377,63 @@ cat "${0%/*}/${ELAN_TOOLCHAIN:-default}"
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Reads `zygote_compile_env`'s answer as a `Result` whether the function returns one or
+    /// a bare map, so the cell below also compiles against the signature that returned a bare
+    /// map, where its RED is the split value it joined.
+    trait CompileEnvAnswer {
+        fn into_answer(self) -> Result<std::collections::HashMap<String, String>>;
+    }
+    impl CompileEnvAnswer for std::collections::HashMap<String, String> {
+        fn into_answer(self) -> Result<std::collections::HashMap<String, String>> {
+            Ok(self)
+        }
+    }
+    impl CompileEnvAnswer for Result<std::collections::HashMap<String, String>> {
+        fn into_answer(self) -> Result<std::collections::HashMap<String, String>> {
+            self
+        }
+    }
+
+    /// The compile env's LEAN_PATH joins checked entries only: a toolchain root carrying a
+    /// `:` is refused with its `lib/lean` named, never joined into a value that splits it into
+    /// a relative piece resolved against the compiler's cwd; a scratch dir carrying one is
+    /// refused the same way. Control: a clean toolchain and scratch dir join.
+    #[test]
+    #[cfg(unix)]
+    fn zygote_compile_env_refuses_a_separator_search_dir() {
+        let root = fake_root("env_sep");
+        let empty = std::collections::HashMap::new();
+        let clean = fake_toolchain(&root);
+        zygote_compile_env(&clean, &empty, Some(&root))
+            .into_answer()
+            .expect("control: a clean toolchain and scratch dir join");
+        let sep_root = root.join("a:b");
+        fs::create_dir_all(&sep_root).unwrap();
+        let sep_lean = fake_toolchain(&sep_root);
+        let sep_lib = sep_lean.parent().unwrap().parent().unwrap().join("lib/lean");
+        let sep_lib_s = sep_lib.display().to_string();
+        let err = zygote_compile_env(&sep_lean, &empty, None)
+            .into_answer()
+            .expect_err("a `:`-carrying toolchain root was joined into the compile LEAN_PATH");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&sep_lib_s, crate::module_builder::SearchPathVar::LeanPath);
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{sep_lib_s}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+        let sep_scratch = root.join("s:x");
+        let scratch_err = zygote_compile_env(&clean, &empty, Some(&sep_scratch))
+            .into_answer()
+            .expect_err("a `:`-carrying scratch dir was joined into the compile LEAN_PATH");
+        let scratch_s = sep_scratch.display().to_string();
+        assert!(
+            format!("{scratch_err:#}").contains(&format!("`{scratch_s}` cannot be a LEAN_PATH entry")),
+            "{scratch_err:#}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Only the allowlisted environment reaches the compilers, whatever the caller's map or
     /// this process's environment holds.
     #[test]
@@ -5325,7 +5447,7 @@ cat "${0%/*}/${ELAN_TOOLCHAIN:-default}"
             ("LEAN_PATH".to_string(), "/evil/oleans".to_string()),
             ("CPATH".to_string(), "/evil/include".to_string()),
         ]);
-        let env = zygote_compile_env(&lean, &hostile, Some(&root));
+        let env = zygote_compile_env(&lean, &hostile, Some(&root)).unwrap();
         let out = zygote_compile_command(Path::new("/usr/bin/env"), &root, &env)
             .output()
             .unwrap();

@@ -6483,6 +6483,7 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
                 panic!("parse_config_str silently ignored a typo key in [audit_spec]")
             }
             Err(payload) => {
+                // `&payload` is the `&Box` `panic_message` takes, so its downcasts see the payload.
                 let msg = panic_message(&payload);
                 assert!(
                     msg.contains("reject_identity_stub"),
@@ -6492,13 +6493,13 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
         }
 
         // The file-based convenience loader must not silently degrade a
-        // project config with a typo key to the default policy.
-        let root = std::env::temp_dir().join(format!(
-            "turbo_a1_audit_spec_typo_{}_{}",
-            std::process::id(),
-            crate::pack::next_tmp_id()
-        ));
+        // project config with a typo key to the default policy. The fixture sits under the
+        // per-process root, out of reach of a test that moves TMPDIR and deletes the dir it
+        // pointed at, and its guard removes it when an assert panics.
+        let root = crate::pack::tests::session_fixture_root()
+            .join(format!("audit-spec-typo-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&root).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
         let spec = root.join("Spec.lean");
         fs::write(&spec, "theorem good_spec (n : Nat) (h : n > 0) : n >= 1 := by omega\n").unwrap();
         fs::write(root.join("turbo-lean.toml"), typo_toml).unwrap();
@@ -6507,7 +6508,6 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
         });
         match loaded {
             Ok(cfg) => {
-                let _ = fs::remove_dir_all(&root);
                 panic!(
                     "load_for_target silently degraded a typo'd turbo-lean.toml to default policy {:?}",
                     cfg.policy
@@ -6515,17 +6515,11 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
             }
             Err(_) => {}
         }
-        let _ = fs::remove_dir_all(&root);
     }
 
-    fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
-        payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("")
-            .to_string()
-    }
+    // One payload-message reader for the whole crate's tests; the guard-restore tests in
+    // `pack::tests` read their planted panics through the same fn.
+    use crate::pack::tests::panic_message;
 
     #[test]
     fn audit_spec_project_toml_near_miss_table_name_fails_closed() {
@@ -6595,13 +6589,12 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
         );
 
         // The file loader must fail closed on the same typo'd JSON config
-        // instead of silently running the audit with the parsed policy.
-        let root = std::env::temp_dir().join(format!(
-            "turbo_a1j_audit_spec_json_{}_{}",
-            std::process::id(),
-            crate::pack::next_tmp_id()
-        ));
+        // instead of silently running the audit with the parsed policy. The fixture sits
+        // under the per-process root with a drop guard, as the TOML wrapper test's does.
+        let root = crate::pack::tests::session_fixture_root()
+            .join(format!("audit-spec-json-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&root).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
         let spec = root.join("Spec.lean");
         fs::write(&spec, "theorem good_spec (n : Nat) (h : n > 0) : n >= 1 := by omega\n").unwrap();
         let cfg_path = root.join("audit-spec.json");
@@ -6622,7 +6615,6 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
             msg.contains("reject_identity_stub"),
             "fail-closed loader error must name the sibling key, got: {msg}"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

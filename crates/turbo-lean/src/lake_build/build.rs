@@ -1878,6 +1878,12 @@ impl OutputTxn {
 }
 
 /// Publishes `target`'s Lake link under `key` when its inputs did not change while Lake linked it.
+/// Answers whether the link was recorded in the worktree. It reads `false` when the link
+/// is not cacheable here (no linked paths, or a closure that moved), when the store already
+/// shows the publish would be refused (the exe-link key does not bind the trust domain, so
+/// a trusted row can hold it; nothing is staged then), and on a degrade refusal, which the
+/// bare hex exe-link key never meets. A refusal the pre-read did not see still records the
+/// link, since its worktree rows land.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_linked_executable(
     store: &mut TurboStore, canon_dir: &Path, project_name: &str, cfg: &crate::module_builder::ProjectConfig, toolchain: &str,
@@ -1887,12 +1893,15 @@ pub(super) fn publish_linked_executable(
     let _fresh = ExeTxnHashScope::enter();
     let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
     if !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
+    if crate::module_builder::refusal_foreseen(store.publish_would_be_refused(key, domain), key) { return Ok(false); }
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
     let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
     anyhow::ensure!(outputs.len() == paths.len() && paths.iter().all(|p| staged.contains(p)), "incomplete executable staging for `{}`", target.lake_spec);
-    store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None, None)?;
-    Ok(true)
+    Ok(!matches!(
+        store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?,
+        crate::db::WorktreePublish::Degraded
+    ))
 }
 
 pub(super) fn linked_executable_paths(
@@ -2098,11 +2107,17 @@ impl BuildCoverage {
         crate::module_builder::ensure_caller_lean_path_utf8()?;
         let mut prefixes = Vec::new();
         let Some(raw) = crate::module_builder::raw_caller_lean_path_os() else { return Ok(prefixes) };
+        // The base is read only when an entry needs it, so an all-absolute value never fails
+        // on a base it does not use. An empty segment needs one too: `split_lean_path_entries`
+        // drops it, but Lake and Lean keep it and read it against their cwd, so a value
+        // carrying one (a trailing `:`) fails closed on a bad base. It plans no prefix.
+        let entries: Vec<PathBuf> = std::env::split_paths(&raw).collect();
+        if entries.iter().all(|p| p.is_absolute()) { return Ok(prefixes) }
         let base = crate::module_builder::default_lean_path_anchor_cwd()?.ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
         let resolve = |p: &Path| -> Result<Option<PathBuf>> {
             match p.canonicalize() { Ok(path) => Ok(Some(path)), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None), Err(e) => Err(e.into()) }
         };
-        for dir in crate::module_builder::split_lean_path_entries(&raw).filter(|p| p.is_relative()) {
+        for dir in entries.into_iter().filter(|p| !p.as_os_str().is_empty() && p.is_relative()) {
             let caller = resolve(&base.join(&dir))?;
             for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
                 anyhow::ensure!(resolve(&pkg.pkg_root.join(&dir))? == caller, "inconsistent LEAN_PATH prefix {} for package {}", dir.display(), pkg.name);
@@ -2214,6 +2229,57 @@ impl BuildCoverage {
     }
 }
 
+/// Resolve (and thereby persist) the project's Lake env after a build, then
+/// best-effort warm the local zygote daemon from it.
+///
+/// The resolve runs on every publishing build, NOT only when the daemon is
+/// enabled: `resolve_lake_env_for_dir` is what writes the project's env row
+/// into the cache, so a daemon-disabled build with a RESOLVABLE CALLER ENV
+/// still leaves that row for the readers that resolve from the cache instead
+/// of spawning Lake (a bad caller `LEAN_PATH` refuses before any side effect,
+/// the write included — the wrappers' refuse-before-mutate contract — so that
+/// one failure shape leaves no row, by design). Only the warm itself is
+/// daemon-gated. Both halves are best-effort and run after the action's
+/// recorded duration (the cone arm calls this after its prints, the leader
+/// arm before its own, timing it separately as the profile's `env=`), so a
+/// resolve failure never aborts a finished build and never skews the recorded
+/// duration. The failure is NAMED without guessing what persisted: an `Err`
+/// can follow the persist (the serve half fails after the fresh arm's write,
+/// or on a pre-existing SQLite hit), so the warning claims only what it
+/// knows, and its warm clause appears only when a warm was actually owed
+/// (the daemon enabled).
+pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: &Path) {
+    // The mint (`ProjectDir`) runs HERE, not at the build's entry, so a refusal (a
+    // separator-carrying project path, an unreadable cwd) is this helper's to absorb, per
+    // the doc above: the resolve never aborts a finished build.
+    // The warm clause tells the reader only what was really lost: with the daemon
+    // disabled no warm was owed, so claiming one was "skipped" would read as a second
+    // failure. Stderr is the whole record here — the build already printed its result,
+    // so no JSON field changes shape over a best-effort cache warm.
+    let warm_note = if crate::zygote::daemon_disabled() {
+        ""
+    } else {
+        "; the zygote warm was skipped"
+    };
+    let canon_dir = match absolute_project_dir(project_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[turbo-lean] warning: the post-build Lake env resolve failed{warm_note}: {e:#}");
+            return;
+        }
+    };
+    match resolve_lake_env_for_dir(store, &canon_dir) {
+        Ok(ev) => {
+            if !crate::zygote::daemon_disabled() {
+                pack::warm_local_zygote_daemon_nonblocking(store, &ev);
+            }
+        }
+        Err(e) => eprintln!(
+            "[turbo-lean] warning: the post-build Lake env resolve failed{warm_note}: {e:#}"
+        ),
+    }
+}
+
 /// Builds `targets`; returns the native module builder's report when it settled them.
 #[allow(clippy::too_many_arguments)]
 fn run_build(
@@ -2223,7 +2289,16 @@ fn run_build(
     let _ = ensure_materialized_outputs_replayed_in_store;
     anyhow::ensure!(!seed_shards || audit, "`turbo-lean build --seed-shards` requires `--audit` so seeded theorem shards carry full kernel replay attestation");
     crate::module_builder::reset_lake_inputs_tag_memo();
-    let (t0, canon_dir) = (Instant::now(), project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone()));
+    // The build's own dir only needs a usable path (config reads, telemetry, the worktree
+    // link), so it derives NON-fatally: a cache-hit or preserve build that never resolves
+    // an env must finish whatever the spelling. The cache-KEY derivation — the one place
+    // the absolute rule is load-bearing — runs inside `resolve_and_warm_after_build`,
+    // which absorbs its own failure into the post-build warning instead of aborting a
+    // finished build.
+    let (t0, canon_dir) = (
+        Instant::now(),
+        project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone()),
+    );
     let project_name = canon_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-project".to_string());
     let toolchain = detect_toolchain(&canon_dir);
     let emit_build_telemetry = |ev: serde_json::Value| {
@@ -2263,20 +2338,12 @@ fn run_build(
             )?;
             let mut audited = effective_audit && build_report.modules_total > 0 && build_report.modules_outside_publication_gate.is_empty();
             let mut seeded_shards = 0;
-            if !is_untrusted {
+            if !is_untrusted && audited {
+                let cov = planned.as_ref().context("missing trusted audit plan")?;
+                audited = cov.prepared(&build_report);
                 if audited {
-                    let cov = planned.as_ref().context("missing trusted audit plan")?;
-                    audited = cov.prepared(&build_report);
-                    if audited {
-                        cov.verify(store, &cfg)?;
-                        seeded_shards = cov.seed(store, &cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
-                    }
-                }
-                let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-                let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
-                if let Some((ref env_vars, is_new)) = resolved_env {
-                    if is_new { let _ = store.put_lake_env(&env_key, env_vars); }
-                    if !crate::zygote::daemon_disabled() { pack::warm_local_zygote_daemon_nonblocking(store, env_vars); }
+                    cov.verify(store, &cfg)?;
+                    seeded_shards = cov.seed(store, &cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
                 }
             }
             let dur_ms = t0.elapsed().as_millis() as i64;
@@ -2307,6 +2374,9 @@ fn run_build(
                 println!("[turbo-lean] BUILT TARGET CONE {} ({} modules: {} reused, {} cached, {} compiled in {} ms)",
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
                     build_report.modules_cached, build_report.modules_compiled, dur_ms);
+            }
+            if !is_untrusted && !preserve {
+                resolve_and_warm_after_build(store, &canon_dir);
             }
             return Ok(Some(build_report));
         }
@@ -2351,6 +2421,15 @@ fn run_build(
         Ok(())
     };
     let outcome = if local_only { None } else { Some(store.acquire_singleflight(&action_key, &toolchain, "module_full", &effective_trust_domain)?) };
+    // A degrade-marked action key answers `VerifyOnly`: it builds and verifies with no
+    // lease, and joins the local-only set for ORPHAN PREVENTION — the local-only path
+    // stages nothing (`break 'stage` with empty outputs), where staging and then never
+    // publishing would strand CAS bytes with no row and still report
+    // `artifacts_stored = N`. The fold follows acquire's own answer, so the publisher's
+    // gate stays a backstop.
+    if matches!(outcome, Some(SingleflightOutcome::VerifyOnly)) {
+        local_only = true;
+    }
     let link_resolved_executables = |exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<()> {
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(()); }
         let specs: Vec<String> = exe_targets.iter().map(|t| t.lake_spec.clone()).collect();
@@ -2395,8 +2474,10 @@ fn run_build(
         let link: Vec<_> = misses.iter().map(|(t, _)| t.clone()).collect();
         link_resolved_executables(&link)?;
         for (t, key) in misses.iter().filter_map(|(t, k)| Some((t, k.as_ref()?))) {
-            if let Err(e) = publish_linked_executable(store, &canon_dir, &project_name, cfg, &toolchain, key, t, &effective_trust_domain, pin_level, trusted_audit) {
-                eprintln!("[turbo-lean] executable `{}` linked but not cached: {e:#}", t.lake_spec);
+            match publish_linked_executable(store, &canon_dir, &project_name, cfg, &toolchain, key, t, &effective_trust_domain, pin_level, trusted_audit) {
+                Ok(true) => {}
+                Ok(false) => eprintln!("[turbo-lean] executable `{}` linked but not cached: its link is not cacheable here, or the store refuses the publish", t.lake_spec),
+                Err(e) => eprintln!("[turbo-lean] executable `{}` linked but not cached: {e:#}", t.lake_spec),
             }
         }
         Ok(restored)
@@ -2459,8 +2540,14 @@ fn run_build(
                 println!("[turbo-lean] CACHE HIT (coalesced={}) for {} ({} artifacts linked in {} ms)", coalesced, project_name, linked, elapsed_ms);
             }
         }
-        leader_opt => {
-            let lease_opt = match leader_opt { Some(SingleflightOutcome::Leader(lease)) => Some(lease), _ => None };
+        // Local-only (`None`) and a degrade-marked key (`VerifyOnly`) build and verify with
+        // no lease, like a leader; each variant is named so a new one cannot fall in here.
+        leader_opt @ (None | Some(SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly)) => {
+            let lease_opt = match leader_opt {
+                Some(SingleflightOutcome::Leader(lease)) => Some(lease),
+                None | Some(SingleflightOutcome::VerifyOnly) => None,
+                Some(SingleflightOutcome::CacheHit { .. }) => unreachable!("hits are answered above"),
+            };
             let profile_phases = std::env::var("TURBO_LEAN_PROFILE_PHASES").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let t_native = std::time::Instant::now();
             ensure_clean_pkg_build_dirs(&canon_dir, cfg, is_untrusted);
@@ -2505,15 +2592,19 @@ fn run_build(
                 }
             }
 
-            let t_env = std::time::Instant::now();
-            let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-            let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
-            let env_ms = t_env.elapsed().as_millis();
-
             let t_stage = std::time::Instant::now();
             let dur_ms = t0.elapsed().as_millis() as i64;
             let (outputs, manifest_hash, linked) = 'stage: {
                 if local_only || has_out_of_tree_dep_build_dir(&canon_dir) {
+                    break 'stage (Vec::new(), String::new(), 0usize);
+                }
+                // A publish the store already shows it would refuse stages nothing: its
+                // bytes would sit in the CAS with no row pointing at them until GC.
+                // (`TurboStore::publish_would_be_refused`; a failed read stages anyway.)
+                if crate::module_builder::refusal_foreseen(
+                    store.publish_would_be_refused(&action_key, &effective_trust_domain),
+                    &action_key,
+                ) {
                     break 'stage (Vec::new(), String::new(), 0usize);
                 }
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -2530,19 +2621,30 @@ fn run_build(
                 if !coverage.matches(&canon_dir, &outputs) {
                     break 'stage (Vec::new(), String::new(), 0usize);
                 }
-                let lake_env_to_put = resolved_env.as_ref().filter(|(_, is_new)| *is_new).map(|(m, _)| (env_key.as_str(), m));
-                let (manifest_hash, linked) = store.publish_ingested_worktree_action(
+                // The resolver persists the raw env itself; publishing the SERVED map here
+                // would cache the caller's merged LEAN_PATH under the project's own key.
+                // A refusal published no action, so the report says nothing was published, in
+                // the same empty spelling as the skip paths above. A run refused over a
+                // trusted row that landed after the pre-read still recorded its worktree
+                // files, and the report counts them.
+                let (manifest_hash, linked) = match store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
-                    &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, lake_env_to_put, None,
-                )?;
+                    &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,
+                )? {
+                    crate::db::WorktreePublish::Published { manifest, linked } => (manifest, linked),
+                    crate::db::WorktreePublish::Degraded => break 'stage (Vec::new(), String::new(), 0usize),
+                    crate::db::WorktreePublish::TrustRefused { linked } => break 'stage (Vec::new(), String::new(), linked),
+                };
                 drop(_pub_guard);
                 (outputs, manifest_hash, linked)
             };
             let stage_ms = t_stage.elapsed().as_millis();
 
-            if !crate::zygote::daemon_disabled() {
-                if let Some((ref env_vars, _)) = resolved_env { pack::warm_local_zygote_daemon_nonblocking(store, env_vars); }
+            let t_env = std::time::Instant::now();
+            if !preserve {
+                resolve_and_warm_after_build(store, &canon_dir);
             }
+            let env_ms = t_env.elapsed().as_millis();
             let t_shards = std::time::Instant::now();
             let seeded_shards = coverage.seed(store, cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
             let shards_ms = t_shards.elapsed().as_millis();
@@ -3120,7 +3222,12 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
             for bad in ["missing/../rogue", "app/App.lean/../rogue", "sym_file/../rogue", "sym_broken/../rogue"] {
                 assert_eq!(anchor_lean_path_entry_with_base(PathBuf::from(bad), Some(&base))?, base.join(bad));
             }
-            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()), Some(base.clone()));
+            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                lean_path: Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()),
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd: Some(base.clone()),
+            });
             assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
             drop(_sc);
         }
@@ -3130,8 +3237,18 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
         let dirs: Vec<_> = split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect();
         assert!(!dirs.contains(&shadow) && resolve_olean_along_search_dirs(&dirs, "Std") == Some(cfg.toolchain_lib_lean.join("Std.olean")));
         assert!(!split_lean_path_entries(std::ffi::OsStr::new(&resolve_remote_lean_path(&root, None))).any(|p| p == shadow));
-        let mut ev = std::collections::HashMap::from([("LEAN_PATH".into(), String::new())]);
-        merge_caller_lean_path(&mut ev);
+        // A map whose LEAN_PATH entry is valid and absolute, so the serve succeeds and the
+        // shadow-exclusion assert reads a really-served value (an entry the serve's own
+        // validation rejects would error the serve through `?`, and only LEAN_PATH is
+        // checked by this call — the other keys ride along unchecked here).
+        let mut ev = std::collections::HashMap::from([
+            ("LEAN_PATH".to_string(), cfg.toolchain_lib_lean.display().to_string()),
+            ("LEAN_SRC_PATH".to_string(), root.display().to_string()),
+            ("LD_LIBRARY_PATH".to_string(), cfg.toolchain_lib.display().to_string()),
+        ]);
+        let ev_caller = crate::module_builder::caller_lean_path_utf8()?;
+        let ev_pairs = crate::lake_build::validate_project_lean_path_entries(&ev)?;
+        crate::lake_build::finish_serve_untied(&mut ev, &ev_pairs, ev_caller.as_deref())?;
         assert!(!split_lean_path_entries(std::ffi::OsStr::new(&ev["LEAN_PATH"])).any(|p| p == shadow));
         std::env::set_var("LEAN_PATH", &lit);
         assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![lit.clone()]);
@@ -3184,4 +3301,69 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+/// The build plan's relative-prefix read takes the anchor base only when an entry needs it:
+/// under a scope whose cwd is relative, an all-absolute caller value plans with no prefixes.
+/// A trailing `:` (an empty segment, which Lake and Lean read against their cwd) reaches the
+/// plan's own base read and fails closed with the bad scope named. A relative entry fails
+/// closed earlier, at the caller-value check the plan runs first
+/// (`ensure_caller_lean_path_utf8`), so its message is that check's, never the bad-scope one.
+#[cfg(test)]
+#[test]
+fn relative_prefixes_read_the_base_only_for_a_relative_entry() -> Result<()> {
+    use crate::module_builder::{resolve_project_config, ScopedCallerEnv, ScopedCallerEnvGuard};
+    // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+    let fixture_root = crate::pack::tests::session_fixture_root();
+    let dir = fixture_root.join(format!("relpfx-{}", crate::pack::next_tmp_id()));
+    fs::create_dir_all(dir.join("abs-entry"))?;
+    let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+    fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+    fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+    let dir = dir.canonicalize()?;
+    let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+    let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+    if !crate::pack::tests::skip_unless_toolchain(&dir) {
+        return Ok(());
+    }
+    let cfg = resolve_project_config(&dir)?;
+    let scope = |lean_path: String| {
+        ScopedCallerEnvGuard::new(ScopedCallerEnv {
+            lean_path: Some(lean_path),
+            ld_library_path: None,
+            lean_stack_size_kb: None,
+            caller_cwd: Some(PathBuf::from("rel/caller")),
+        })
+    };
+    {
+        let _s = scope(dir.join("abs-entry").display().to_string());
+        assert_eq!(
+            BuildCoverage::relative_prefixes(&cfg)?,
+            Vec::new(),
+            "an all-absolute caller value needs no base, so a bad scope must not fail the plan"
+        );
+    }
+    let bad_scope = "the scoped caller cwd `rel/caller` is not an absolute path, so it cannot anchor an entry";
+    {
+        let _s = scope(format!("{}:", dir.join("abs-entry").display()));
+        let msg = format!(
+            "{:#}",
+            BuildCoverage::relative_prefixes(&cfg)
+                .expect_err("an empty segment under a bad scope must fail closed at the plan's base read")
+        );
+        assert!(msg.contains(bad_scope), "{msg}");
+    }
+    let _s = scope("rel-entry".to_string());
+    let msg = format!(
+        "{:#}",
+        BuildCoverage::relative_prefixes(&cfg)
+            .expect_err("a relative caller entry under a bad scope must fail closed")
+    );
+    assert!(
+        msg.contains("relative LEAN_PATH requires a valid absolute caller cwd") && !msg.contains(bad_scope),
+        "a relative entry must fail at the caller-value check, before the plan's base read: {msg}"
+    );
+    Ok(())
 }

@@ -16,6 +16,154 @@ fn evidence(message: String) {
     writeln!(std::io::stdout().lock(), "{message}").unwrap();
 }
 
+/// The toolchain every fixture in this file pins (the fixture writer below writes it;
+/// the ELAN cases name it too). Every test in this file requires it installed, the gate
+/// tests included: a skip-on-missing arm would report `ok` from libtest with nothing run.
+const FIXTURE_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+
+/// The separator wordings the colon-path pins read. This file builds against the binary
+/// alone, so they are literals here; the crate's `separator_rules_emit_the_cli_test_needles`
+/// pins each to what its rule emits. The lake-entry rule's context line, then its separator
+/// cause (`LakeEnvEntryError::describe`); a non-UTF-8 entry carries the first and not the
+/// second.
+const ENTRY_RULE_NEEDLE: &str = "cannot be a LEAN_PATH entry";
+const ENTRY_SEPARATOR_NEEDLE: &str = "one of its list separators";
+/// The project-dir rule's refusal (`absolute_project_dir`).
+const PROJECT_DIR_SEPARATOR_NEEDLE: &str = "a path-list separator";
+/// The text every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_WARNING`), a
+/// literal here for the same reason; the crate's
+/// `lake_env_discard_warning_is_the_cli_test_needle` pins it. The heal test's positive and
+/// negative checks both read it, so a moved prefix fails the positive instead of passing the
+/// negative.
+const LAKE_ENV_DISCARD_NEEDLE: &str = "[turbo-lean] warning: discarding";
+
+/// A log with the warning lines removed — BOTH prefixes the binary emits
+/// (`[turbo-lean] warning:` from the library's sinks, `turbo-lean: warning:` from the
+/// CLI's own at `main.rs`) — for asserts that must read the GATE'S OWN lines: the heal
+/// and skip warnings carry the same error texts the gates print (`non-UTF8 LEAN_PATH is
+/// unsupported`, `cannot be a LEAN_PATH entry`, the path-list wording), so an unscoped
+/// `contains()` can pass — or a `!contains()` fail — on a warning while the asserted
+/// refusal never fired. The filter is LINE-keyed and relies on every warning sink
+/// printing ONE line per warning (the sinks format their causes with `{e:#}`): a
+/// multi-line `{e:?}`/`Caused by:` warning would leak its unprefixed cause lines through
+/// this filter and could satisfy a gate assert. The gate's own anyhow report (the CLI's
+/// `Result` main) IS multi-line, which is why the eval-gate asserts read the cause only
+/// past the gate's context line.
+fn non_warning_lines(log: &str) -> String {
+    log.lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("[turbo-lean] warning:") && !t.starts_with("turbo-lean: warning:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// True when `needle` appears in `gated` AT OR AFTER the gate's own context line: the
+/// gate's anyhow report prints its `Caused by:` chain below that line, and every warning
+/// is one prefixed line (removed by `non_warning_lines`), so a cause found past the gate
+/// line belongs to the gate's error block rather than to some earlier print.
+fn in_gate_block(gated: &str, needle: &str) -> bool {
+    gated
+        .find("fail-closed eval gate")
+        .is_some_and(|p| gated[p..].contains(needle))
+}
+
+/// Replace `lib` with a symlink to a sibling non-UTF-8 dir (`<root>/lib_\xff`) — the
+/// poisoning both eval-gate tests apply: the resolver's UTF-8 gate rejects the project
+/// on a cache hit and on a fresh spawn alike.
+fn poison_lib_with_non_utf8_symlink(root: &Path, lib: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut raw = root.as_os_str().as_bytes().to_vec();
+    raw.extend_from_slice(b"/lib_\xff");
+    let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+    fs::create_dir_all(&non_utf8).unwrap();
+    if lib.exists() {
+        fs::remove_dir_all(lib).unwrap();
+    }
+    std::os::unix::fs::symlink(&non_utf8, lib).unwrap();
+}
+
+/// A fixture whose root carries NO Lake config, plus a `:`-carrying project dir under
+/// it — the setup both colon-path pins share, so neither can rebind to a configured
+/// ancestor inside the fixture under a root-walking derivation.
+fn colon_fixture(dir_name: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    // `Fixture::new` plants the fixture kit's own `lakefile.toml` at the root — exactly
+    // the configured ancestor both premises forbid — so it is shed here. The root's
+    // `lean-toolchain` stays: toolchain discovery is not Lake-config binding, and the
+    // builds still need it.
+    fs::remove_file(f.root.join("lakefile.toml")).unwrap();
+    let proj = f.root.join(dir_name);
+    fs::create_dir_all(&proj).unwrap();
+    // The project carries its own `lean-toolchain`, one of the four root markers a
+    // root-walking derivation (`find_project_root`) stops at, so such a walk stops AT the
+    // project instead of binding the fixture root through the root's `lean-toolchain`,
+    // and the toolchain read finds the fixture's pin without walking up.
+    fs::copy(f.root.join("lean-toolchain"), proj.join("lean-toolchain")).unwrap();
+    (f, proj)
+}
+
+/// One `eval` of `file` under `--project-dir <project_dir>`, with no daemon and a non-zero
+/// timeout (so the stateless eval cache cannot answer before the env resolves), the
+/// caller's `LEAN_PATH` set to `lean_path_env` or removed, and `extra` appended (the
+/// `--lean-path` flag arm). Answers the exit status and the run's combined log.
+fn eval_in(
+    f: &Fixture,
+    file: &str,
+    project_dir: &str,
+    lean_path_env: Option<&Path>,
+    extra: &[&std::ffi::OsStr],
+) -> (std::process::ExitStatus, String) {
+    let mut cmd = f.command();
+    cmd.args([
+        "eval",
+        file,
+        "--project-dir",
+        project_dir,
+        "--no-daemon",
+        "--timeout-ms",
+        "60000",
+    ]);
+    match lean_path_env {
+        Some(lp) => {
+            cmd.env("LEAN_PATH", lp);
+        }
+        None => {
+            cmd.env_remove("LEAN_PATH");
+        }
+    }
+    cmd.args(extra);
+    let out = f.run(cmd);
+    (out.status, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The `--lean-path <dir>` flag, as `eval_in`'s extra arguments.
+fn lean_path_flag(dir: &Path) -> [&std::ffi::OsStr; 2] {
+    [std::ffi::OsStr::new("--lean-path"), dir.as_os_str()]
+}
+
+/// The broken project the eval-gate tests share: a configured root (`import App` in `F.lean`,
+/// two toolchain-only files) whose project lib dir is a symlink to a non-UTF-8 dir, which the
+/// UTF-8 gate rejects on a fresh spawn too, so no eval against it resolves the project env.
+fn eval_gate_fixture() -> Fixture {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("lakefile.toml"),
+        "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("App.lean"), "def appValue : Nat := 1\n").unwrap();
+    fs::write(f.root.join("F.lean"), "import App\n#eval appValue\n").unwrap();
+    fs::write(f.root.join("Core.lean"), "#eval 1 + 1\n").unwrap();
+    fs::write(f.root.join("CoreImp.lean"), "import Init\n#eval 1 + 1\n").unwrap();
+    let lib = f.root.join(".lake/build/lib/lean");
+    fs::create_dir_all(f.root.join(".lake/build/lib")).unwrap();
+    fs::create_dir_all(f.root.join(".lake/packages")).unwrap();
+    poison_lib_with_non_utf8_symlink(&f.root, &lib);
+    f
+}
+
 fn wait_until(
     child: &mut std::process::Child,
     deadline: Instant,
@@ -108,7 +256,7 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(root.join("lean-toolchain"), format!("{FIXTURE_TOOLCHAIN}\n")).unwrap();
         fs::write(
             root.join("lakefile.toml"),
             "name = \"lifecycle\"\nversion = \"0.1.0\"\n",
@@ -255,6 +403,529 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_dir_all(&self.staging);
     }
+}
+
+/// When `resolve_lake_env` fails for a project that has a Lake config (here: a cached env whose
+/// `.lake/build/lib/lean` has since become a symlink to a non-UTF-8 dir), `eval` must fail
+/// closed with the resolver's own error. Two phases run: the CALLER-SET cache HIT (the hit's
+/// revalidation rejects and heals the seeded row — falling back would run Lean on the caller's
+/// path alone and resolve `import App` against whatever it holds, a planted `App.olean` here),
+/// then the no-caller FRESH-SPAWN floor on the healed-away cache. The no-caller cache-HIT
+/// family is deliberately NOT re-run here: it is pinned at unit level by
+/// `cached_lake_env_heals_a_symlinked_non_utf8_lib_entry`, where re-planting the row is cheap,
+/// and an e2e re-seed would buy duplicate coverage for one more toolchain run.
+/// `--timeout-ms` is non-zero so the stateless eval cache cannot answer before the env is
+/// resolved.
+#[test]
+fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("lakefile.toml"),
+        "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("App.lean"), "def appValue : Nat := 1\n").unwrap();
+    fs::write(f.root.join("F.lean"), "import App\n#eval appValue\n").unwrap();
+    let lib = f.root.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(f.root.join(".lake/packages")).unwrap();
+    let ext = f.root.join("caller/ext");
+    fs::create_dir_all(&ext).unwrap();
+    let planted = ext.join("App.olean");
+    fs::write(&planted, b"planted-caller-olean").unwrap();
+    let eval = |lean_path: Option<&Path>| eval_in(&f, "F.lean", ".", lean_path, &[]);
+    // 1. Seed the Lake env cache (SQLite under TURBO_LEAN_HOME) with LEAN_PATH unset; the
+    //    Lean outcome of this run does not matter, but the RESOLVE must succeed, or every
+    //    later phase silently exercises only the fresh tier instead of a cache hit.
+    let (seed_status, seed_log) = eval(None);
+    assert!(
+        !seed_log.contains("fail-closed eval gate"),
+        "the seed eval did not resolve, so the cache was never seeded — either a resolve \
+         defect, or a toolchain/environment failure (this file requires the fixture \
+         toolchain installed; read the log before blaming the resolver): {seed_log}"
+    );
+    evidence(format!("lake env seed eval: {seed_status}"));
+    // 2. The cached project lib entry becomes a symlink to a non-UTF-8 dir, so the next
+    //    resolve (cache hit or fresh) is rejected by the UTF-8 gate.
+    poison_lib_with_non_utf8_symlink(&f.root, &lib);
+    // 3. Eval with the caller's LEAN_PATH set, against the still-seeded row: the HIT's
+    //    revalidation rejects the poisoned project (the discarding warning proves the seed
+    //    really seeded the SQLite row; a one-shot run leaves nothing in staging at exit,
+    //    as `check_no_daemon_leaves_no_processes_or_staging` pins in this file, so the
+    //    shared-memory heal arm is pinned in-process by the unit heal test), eval
+    //    fails closed through its gate, and the planted olean on the caller's path is never
+    //    touched.
+    let (status, log) = eval(Some(ext.as_path()));
+    // Matched by the STABLE SUFFIX, not `planted.display()`: a subprocess that prints
+    // canonicalized paths (the fixture root under a symlinked TMPDIR) would break a
+    // full-path compare while the file is the same.
+    let planted_named = log.contains("caller/ext/App.olean");
+    evidence(format!(
+        "eval with caller LEAN_PATH after the env became unresolvable: {status}, planted olean named in output: {planted_named}"
+    ));
+    assert!(
+        log.contains(&format!("{LAKE_ENV_DISCARD_NEEDLE} an invalid cached Lake env")),
+        "the bad HIT must heal the SEEDED SQLite row (did the seed eval really seed?):\n{log}"
+    );
+    // Warning lines removed, and the cause read only past the gate's own context line
+    // (`in_gate_block`): the heal warnings carry the same UTF-8 text, and the gate's
+    // report is the one multi-line block left.
+    let gated = non_warning_lines(&log);
+    assert!(
+        !status.success()
+            && in_gate_block(&gated, "non-UTF8 LEAN_PATH is unsupported")
+            && !planted_named,
+        "eval must fail closed on the unresolvable CACHED env instead of running Lean with the caller's LEAN_PATH alone ({status}):\n{log}"
+    );
+    // 4. Eval with no caller LEAN_PATH: the SQLite row is healed away and no staging copy
+    //    outlived the seed's one-shot exit, so this is the fresh-spawn floor rejecting the
+    //    project with nothing cached and no caller set.
+    let (status, log) = eval(None);
+    evidence(format!(
+        "eval with no caller LEAN_PATH after the env became unresolvable: {status}"
+    ));
+    let gated = non_warning_lines(&log);
+    assert!(
+        !status.success() && in_gate_block(&gated, "non-UTF8 LEAN_PATH is unsupported"),
+        "eval must fail closed on the unresolvable project env with no caller LEAN_PATH set ({status}):\n{log}"
+    );
+    // Phase 3's heal must have STUCK: a discard warning in THIS phase means the delete left
+    // the row behind (or re-materialized it) and the "heal" re-fires on every resolve — the
+    // permanent-churn shape the compare-and-delete exists to prevent. Matched on the text
+    // every Lake-env discard warning starts with (`LAKE_ENV_DISCARD_NEEDLE`, the prefix phase
+    // 3's positive reads), so an unreadable-row heal fails this phase as an invalid-row or
+    // shared-memory one does.
+    assert!(
+        !log.contains(LAKE_ENV_DISCARD_NEEDLE),
+        "phase 3's discard did not stick — a row is still being healed in phase 4:\n{log}"
+    );
+}
+
+/// The fail-closed eval gate fires for a file with a PROJECT import (`import App`) when the
+/// project's Lake env does not resolve, and its error names the `--lean-path` escape.
+#[test]
+fn eval_gate_error_names_the_lean_path_escape() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    let (status, log) = eval_in(&f, "F.lean", ".", None, &[]);
+    evidence(format!("gate eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && log.contains("pass --lean-path to evaluate against an explicit search path"),
+        "the gate error must fire and name the --lean-path escape ({status}):\n{log}"
+    );
+}
+
+/// The gate's cost complement: a TOOLCHAIN-ONLY file (no explicit import; a module-less source
+/// still imports Init implicitly) evaluates on the caller's path instead of gating, with ONE
+/// warning line that says the env did not resolve and carries the resolver's cause. Its
+/// imports cannot resolve against the wrong search path, so refusing it would buy no safety.
+/// This test RUNS Lean, so it needs the fixture toolchain installed, like every other test in
+/// this file.
+#[test]
+fn eval_gate_lets_a_toolchain_only_file_fall_back_to_the_caller_path() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    // The caller's path is empty here (LEAN_PATH removed). The discriminating pair: the RAW
+    // log holds the UTF-8 cause (inside the warning), while the warning-stripped log holds
+    // neither it nor any gate block, so the cause was spoken by the warning and nowhere else.
+    let (status, log) = eval_in(&f, "Core.lean", ".", None, &[]);
+    evidence(format!("toolchain-only fallback eval: {status}"));
+    let gated = non_warning_lines(&log);
+    assert!(
+        status.success()
+            && log.contains("did not resolve")
+            && log.contains("on the caller's path, since its imports need only the toolchain")
+            && log.contains("non-UTF8 LEAN_PATH is unsupported")
+            && !gated.contains("fail-closed eval gate")
+            && !gated.contains("non-UTF8 LEAN_PATH is unsupported"),
+        "the toolchain-only file must evaluate on the caller's path with the one-line \
+         warning naming the unresolved env, and must not gate ({status}):\n{log}"
+    );
+    // The same fallback under a caller LEAN_PATH holding only an EMPTY dir, for an explicit
+    // builtin import: the gate keys on the SHADOW, not on LEAN_PATH being set or on the
+    // import being explicit. The shadow test runs this control beside its shadows too.
+    let clean_dir = f.root.join("clean-lp");
+    fs::create_dir_all(&clean_dir).unwrap();
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(clean_dir.as_path()), &[]);
+    evidence(format!("unshadowed toolchain-only eval: {status}"));
+    assert!(
+        status.success()
+            && log.contains("on the caller's path, since its imports need only the toolchain"),
+        "an explicit builtin import with no shadow must still take the fallback \
+         ({status}):\n{log}"
+    );
+}
+
+/// The SHADOW flank of the cost complement: toolchain-only is a property of what Lean would
+/// LOAD, not of an import's name. The fallback runs on the caller's LEAN_PATH verbatim, and
+/// Lean's search takes the first dir holding the module's root package, so a caller dir that
+/// shadows a toolchain import must GATE, never evaluate over the shadow.
+#[test]
+fn eval_gate_refuses_a_caller_path_that_shadows_a_toolchain_import() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    // A planted `Init.olean`. The bytes are garbage on purpose: the gate refuses before any
+    // eval, so nothing ever loads them.
+    let shadow_dir = f.root.join("shadow-lp");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::write(shadow_dir.join("Init.olean"), b"not an olean").unwrap();
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(shadow_dir.as_path()), &[]);
+    evidence(format!("shadowed toolchain-only eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && !log.contains("on the caller's path, since its imports need only the toolchain"),
+        "a caller dir shadowing a builtin import must gate, never evaluate over the \
+         shadow ({status}):\n{log}"
+    );
+    // The implicit-import flank: an import-less file still implicitly imports Init
+    // (the header parser pushes the implicit spec whenever `prelude` is absent), so
+    // the SAME shadow must gate it too — a vacuous written-imports check would have
+    // evaluated it over the planted olean.
+    let (status, log) = eval_in(&f, "Core.lean", ".", Some(shadow_dir.as_path()), &[]);
+    evidence(format!("shadowed implicit-Init eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && !log.contains("on the caller's path, since its imports need only the toolchain"),
+        "a caller dir shadowing the implicit Init must gate an import-less file \
+         ({status}):\n{log}"
+    );
+    // The TRANSITIVE flank: Lean resolves the whole import CLOSURE through the served path,
+    // so a caller dir that merely CLAIMS a toolchain root package (an empty `Std/` subdir,
+    // no olean any written import names) must gate `import Lean`: the toolchain's own
+    // Lean.olean imports Std.* internally, and the claiming tree would win that search.
+    let shadow_tree = f.root.join("shadow-tree");
+    fs::create_dir_all(shadow_tree.join("Std")).unwrap();
+    fs::write(f.root.join("CoreLean.lean"), "import Lean\n#eval 1 + 1\n").unwrap();
+    let (status, log) = eval_in(&f, "CoreLean.lean", ".", Some(shadow_tree.as_path()), &[]);
+    evidence(format!("transitive-shadow eval: {status}"));
+    assert!(
+        !status.success() && log.contains("fail-closed eval gate"),
+        "a caller dir claiming a toolchain root package must gate the closure \
+         ({status}):\n{log}"
+    );
+    // The control, in this test so a red names the shadow route: the same explicit builtin
+    // import under a caller LEAN_PATH holding only an EMPTY dir takes the fallback, so the
+    // gates above keyed on the shadow, not on LEAN_PATH being set.
+    let clean_dir = f.root.join("clean-lp");
+    fs::create_dir_all(&clean_dir).unwrap();
+    let (status, log) = eval_in(&f, "CoreImp.lean", ".", Some(clean_dir.as_path()), &[]);
+    evidence(format!("unshadowed control eval: {status}"));
+    assert!(
+        status.success()
+            && log.contains("on the caller's path, since its imports need only the toolchain"),
+        "control: an explicit builtin import with no shadow must take the fallback \
+         ({status}):\n{log}"
+    );
+}
+
+/// A workspace that DECLARES Lake file inputs gates even a toolchain-only file: declared
+/// inputs wire files into elaboration, the fallback would evaluate without them, and the
+/// remote arm already excludes such workspaces, so the two arms must agree. The flag arm
+/// agrees with the gate's silence about `--lean-path`: on the declaring workspace the flag
+/// is refused by the arm itself (declared inputs are wired by the resolved Lake env, not a
+/// search path), so no hint teaches a bypass.
+#[test]
+fn eval_gate_and_flag_refuse_a_workspace_that_declares_inputs() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    let declproj = f.root.join("declproj");
+    fs::create_dir_all(declproj.join(".lake/build/lib")).unwrap();
+    fs::create_dir_all(declproj.join(".lake/packages")).unwrap();
+    fs::copy(f.root.join("lean-toolchain"), declproj.join("lean-toolchain")).unwrap();
+    // The declaration must be the MODELED lakefile.lean form: the TOML parser reads no
+    // `[[input_file]]` out on purpose (it fails closed), and the pre-gate inputs-tag
+    // pass (`try_project_lake_inputs_tag`) must parse and digest this workspace
+    // cleanly so the eval reaches the gate itself.
+    fs::write(
+        declproj.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\npackage decl\ninput_file seedInput where\n  \
+         path := \"seed.txt\"\n  text := true\nlean_lib Decl where\n  \
+         needs := #[seedInput]\n",
+    )
+    .unwrap();
+    fs::write(declproj.join("seed.txt"), "x\n").unwrap();
+    fs::write(declproj.join("Core3.lean"), "#eval 1 + 1\n").unwrap();
+    poison_lib_with_non_utf8_symlink(&declproj, &declproj.join(".lake/build/lib/lean"));
+    let (status, log) = eval_in(&f, "declproj/Core3.lean", "declproj", None, &[]);
+    evidence(format!("declared-inputs toolchain-only eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && log.contains("which declares Lake file inputs")
+            && !log.contains("pass --lean-path"),
+        "a declaring workspace must gate even a toolchain-only file, and its refusal \
+         must NOT offer the --lean-path escape the flag arm refuses it ({status}):\n{log}"
+    );
+    // The flag arm: `lean_path_flag_evaluates_past_the_gate_with_no_resolve` proves the same
+    // flag still escapes for the NON-declaring population.
+    let decl_lp = f.root.join("decl-lp");
+    fs::create_dir_all(&decl_lp).unwrap();
+    let (status, log) = eval_in(
+        &f,
+        "declproj/Core3.lean",
+        "declproj",
+        None,
+        &lean_path_flag(&decl_lp),
+    );
+    evidence(format!("declared-inputs --lean-path eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("--lean-path cannot evaluate")
+            && log.contains("declared inputs are wired by the resolved Lake environment")
+            && log.contains("nothing ties the oleans an explicit path names"),
+        "--lean-path on a declaring workspace must be refused by the flag arm, and the \
+         refusal must say why ({status}):\n{log}"
+    );
+}
+
+/// The declaring refusal keys on the PRECISE parse-level signal, so a SCAN false positive (the
+/// may-declare text scan matches comments and strings) neither refuses the flag nor mislabels
+/// the gate error: a workspace whose lakefile only MENTIONS `input_file` in a comment gates
+/// with the hint and WITHOUT the declaring claim, and `--lean-path` still escapes (a broken
+/// env plus a refused flag would leave no route).
+#[test]
+fn eval_gate_keys_the_declaring_claim_on_the_parse_not_the_scan() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    let scanfp = f.root.join("scanfp");
+    fs::create_dir_all(scanfp.join(".lake/build/lib")).unwrap();
+    fs::create_dir_all(scanfp.join(".lake/packages")).unwrap();
+    fs::copy(f.root.join("lean-toolchain"), scanfp.join("lean-toolchain")).unwrap();
+    fs::write(
+        scanfp.join("lakefile.toml"),
+        "name = \"scanfp\"\n[[lean_lib]]\nname = \"Scanfp\"\n# input_file: named here in a comment only\n",
+    )
+    .unwrap();
+    fs::write(scanfp.join("Core4.lean"), "#eval 1 + 1\n").unwrap();
+    poison_lib_with_non_utf8_symlink(&scanfp, &scanfp.join(".lake/build/lib/lean"));
+    let (status, log) = eval_in(&f, "scanfp/Core4.lean", "scanfp", None, &[]);
+    evidence(format!("scan-false-positive gate eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && !log.contains("which declares Lake file inputs")
+            && log.contains("pass --lean-path"),
+        "a scan-only match must gate WITHOUT the declaring claim and WITH the hint \
+         ({status}):\n{log}"
+    );
+    let scanfp_lp = f.root.join("scanfp-lp");
+    fs::create_dir_all(&scanfp_lp).unwrap();
+    let (status, log) = eval_in(
+        &f,
+        "scanfp/Core4.lean",
+        "scanfp",
+        None,
+        &lean_path_flag(&scanfp_lp),
+    );
+    evidence(format!("scan-false-positive --lean-path eval: {status}"));
+    assert!(
+        status.success() && !log.contains("--lean-path cannot evaluate"),
+        "--lean-path must still escape a workspace the scan merely suspects \
+         ({status}):\n{log}"
+    );
+}
+
+/// A workspace that declares NO file inputs but whose dependency declares a custom `target`
+/// sets the inputs tag too (a native recipe binds into the module keys), so it gates without
+/// the hint and the flag is refused, and both refusals say what the workspace really
+/// declares, never "declares Lake file inputs".
+#[test]
+fn eval_gate_names_a_native_recipe_workspace_in_both_refusals() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    let natproj = f.root.join("natproj");
+    let natdep = natproj.join(".lake/packages/natdep");
+    fs::create_dir_all(&natdep).unwrap();
+    fs::create_dir_all(natproj.join(".lake/build/lib")).unwrap();
+    fs::copy(f.root.join("lean-toolchain"), natproj.join("lean-toolchain")).unwrap();
+    fs::write(
+        natproj.join("lakefile.toml"),
+        "name = \"natproj\"\n[[lean_lib]]\nname = \"Natproj\"\n",
+    )
+    .unwrap();
+    fs::write(
+        natdep.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL System\npackage natdep\ntarget widgetJsAll pkg : Unit :=\n  \
+         pure ()\n@[default_target]\nlean_lib NatDep\n",
+    )
+    .unwrap();
+    fs::write(natproj.join("Core5.lean"), "#eval 1 + 1\n").unwrap();
+    poison_lib_with_non_utf8_symlink(&natproj, &natproj.join(".lake/build/lib/lean"));
+    let native_claim = "whose workspace declares a native Lake recipe";
+    let (status, log) = eval_in(&f, "natproj/Core5.lean", "natproj", None, &[]);
+    evidence(format!("native-recipe gate eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("fail-closed eval gate")
+            && log.contains(native_claim)
+            && !log.contains("which declares Lake file inputs")
+            && !log.contains("pass --lean-path"),
+        "a native-recipe workspace must gate without the hint and name its native recipe \
+         ({status}):\n{log}"
+    );
+    let natproj_lp = f.root.join("natproj-lp");
+    fs::create_dir_all(&natproj_lp).unwrap();
+    let (status, log) = eval_in(
+        &f,
+        "natproj/Core5.lean",
+        "natproj",
+        None,
+        &lean_path_flag(&natproj_lp),
+    );
+    evidence(format!("native-recipe --lean-path eval: {status}"));
+    assert!(
+        !status.success()
+            && log.contains("--lean-path cannot evaluate")
+            && log.contains(native_claim)
+            && !log.contains("which declares Lake file inputs"),
+        "--lean-path on a native-recipe workspace must be refused with its own reason \
+         ({status}):\n{log}"
+    );
+}
+
+/// The named escape works: a toolchain-only file evaluates past the broken project when
+/// `--lean-path` supplies an explicit search path, a DEDICATED EMPTY dir rather than the
+/// poisoned fixture root, so the pass proves the flag's bypass rather than whatever the root
+/// holds. The flag arm sits ABOVE the gate and resolves nothing, so the pass carries NO
+/// fallback warning and no swallowed resolver cause anywhere in the log: that absence is what
+/// tells this arm from the caller-path fallback, whose pass carries the warning.
+#[test]
+fn lean_path_flag_evaluates_past_the_gate_with_no_resolve() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = eval_gate_fixture();
+    let escape_lp = f.root.join("escape-lp");
+    fs::create_dir_all(&escape_lp).unwrap();
+    let (status, log) = eval_in(&f, "Core.lean", ".", None, &lean_path_flag(&escape_lp));
+    evidence(format!("escape eval: {status}"));
+    let gated = non_warning_lines(&log);
+    assert!(
+        status.success()
+            && !gated.contains("fail-closed eval gate")
+            && !log.contains("on the caller's path, since its imports need only the toolchain")
+            && !log.contains("non-UTF8 LEAN_PATH is unsupported"),
+        "--lean-path must bypass the gate with no resolve underneath: no gate block, no \
+         fallback warning, no resolver cause anywhere ({status}):\n{log}"
+    );
+}
+
+/// A `:`-carrying project path with an explicit target fails a configured build with a
+/// NAMED separator refusal. WHICH layer refuses may move (the module search-path builder
+/// today; an up-front derivation is a legitimate future), so the pin accepts either
+/// layer's whole refusal. One is the per-entry rule (`checked_lean_path_entry` on the root
+/// lib dir), whose one error composes its context ("cannot be a LEAN_PATH entry") over the
+/// rule's separator cause ("one of its list separators"), so the pin reads both. The other
+/// is the project-dir check ("a path-list separator"). The layers alternate: whichever
+/// refuses first ends the build. The entry-never-refuses property is pinned by the
+/// no-config test below, red when `run_build` derives its own dir fatally at the entry.
+#[test]
+fn colon_path_build_fails_on_a_named_separator_refusal() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // The shared no-config-root setup: with the fixture kit's root `lakefile.toml` shed,
+    // a root-walking derivation could not rebind `sep:proj` to a configured ancestor and
+    // fail for a reason unrelated to the `:` rule this test pins.
+    let (f, proj) = colon_fixture("sep:proj");
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("App.lean"), "def appValue : Nat := 1\n").unwrap();
+    let mut cmd = f.command();
+    cmd.args(["build", "--project-dir", "sep:proj", "App"]);
+    cmd.env("TURBO_LEAN_NO_DAEMON", "1");
+    cmd.env_remove("LEAN_PATH");
+    let out = f.run(cmd);
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    evidence(format!("colon-path build: {}", out.status));
+    // Non-warning lines only: `warn_declared_absent_skip_once` prints the SAME
+    // "cannot be a LEAN_PATH entry" words for this very fixture (the project's own
+    // declared lib dir is absent under a `:` path), so an unscoped contains() would pass
+    // on the warning with the build's refusal never read.
+    let gated = non_warning_lines(&log);
+    let entry_rule_refused =
+        gated.contains(ENTRY_RULE_NEEDLE) && gated.contains(ENTRY_SEPARATOR_NEEDLE);
+    let project_dir_refused = gated.contains(PROJECT_DIR_SEPARATOR_NEEDLE);
+    assert!(
+        !out.status.success() && (entry_rule_refused || project_dir_refused),
+        "a ':'-path module build must fail with either layer's whole named separator refusal ({}):\n{log}",
+        out.status
+    );
+}
+
+/// The build's own dir derivation is NON-fatal whatever the path spelling: a NO-CONFIG
+/// project under a `:`-carrying dir must reach the build's OWN refusal ("missing Lake
+/// configuration for full build"), never the entry's path-list refusal — a cache-hit or
+/// read-only build on such a path must finish, and this arm is the cheapest proof that the
+/// entry refuses nothing. Red when `run_build` derives its own dir FATALLY at the entry
+/// (an entry-point `absolute_project_dir?`), under which the entry text appears and the
+/// config refusal is never reached.
+#[test]
+fn colon_path_no_config_build_reaches_its_own_refusal() {
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (f, proj) = colon_fixture("sep:cfgless");
+    // Premise guard over all four root markers a root-WALKING derivation
+    // (`find_project_root`-shaped) stops at: the project's own `lean-toolchain` stops such
+    // a walk at `sep:cfgless` itself, and no Lake config (either lakefile or
+    // `lake-manifest.json`) sits at or above it INSIDE the fixture (the `take_while`
+    // stops at `f.root`), so the walk binds the no-config project and nothing else.
+    // Folders ABOVE the fixture root are the host's and unchecked; the project's own
+    // marker stops the walk before it reaches them.
+    assert!(
+        proj.join("lean-toolchain").is_file(),
+        "fixture premise: the project must carry its own root marker: {}",
+        proj.display()
+    );
+    for anc in proj.ancestors().take_while(|a| a.starts_with(&f.root)) {
+        for config in ["lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+            assert!(
+                !anc.join(config).exists(),
+                "fixture premise: a `{config}` would rebind the no-config build: {}",
+                anc.display()
+            );
+        }
+    }
+    let mut cmd = f.command();
+    cmd.args(["build", "--project-dir", "sep:cfgless"]);
+    cmd.env("TURBO_LEAN_NO_DAEMON", "1");
+    cmd.env_remove("LEAN_PATH");
+    let out = f.run(cmd);
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    evidence(format!("no-config colon build: {}", out.status));
+    // Non-warning lines only, in BOTH directions: a skip warning could carry separator
+    // wording this test must not read as the entry refusing.
+    let gated = non_warning_lines(&log);
+    assert!(
+        !out.status.success()
+            && gated.contains("missing Lake configuration")
+            && !gated.contains(PROJECT_DIR_SEPARATOR_NEEDLE),
+        "a no-config build must reach its own missing-config refusal, past the entry ({}):\n{log}",
+        out.status
+    );
 }
 
 #[test]
@@ -839,7 +1510,7 @@ fn crashed_zygote_worker_fails_closed_without_stock_lean_fallback() {
     seed.env("TMPDIR", &private_tmp);
     seed.args(["--decl", "quick", "--no-daemon"]);
     assert!(f.run(seed).status.success());
-    for elan_tc in [None, Some("leanprover/lean4:v4.36.0")] {
+    for elan_tc in [None, Some(FIXTURE_TOOLCHAIN)] {
         let mut seed_eval = f.command();
         seed_eval.env("TMPDIR", &private_tmp);
         if let Some(tc) = elan_tc {

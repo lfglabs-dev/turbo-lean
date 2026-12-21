@@ -3073,6 +3073,11 @@ pub(super) fn compute_search_path_oleans_digest_with_toolchain(
         let Ok((anchored, s)) = crate::module_builder::anchor_lean_path_entry(dir_pb.clone())
             .and_then(|a| crate::module_builder::path_to_utf8_lean_path_entry(&a).map(|s| (a, s)))
         else {
+            // Every entry the anchor or the conversion refuses lands here: a non-UTF-8 dir,
+            // and also a separator the lake-entry rule refuses or a relative entry with no
+            // anchor base. None is reachable from a joined `LEAN_PATH` that passed the
+            // resolve-side check. The tag bytes are hash input, kept as they are so this
+            // fingerprint's domain does not move; they name the first refusal only.
             hasher.update(b"\0non-utf8-dir:");
             hasher.update(dir_pb.as_os_str().as_encoded_bytes());
             continue;

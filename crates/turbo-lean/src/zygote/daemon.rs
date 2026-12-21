@@ -8,8 +8,6 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(not(test))]
-use super::mcp_caller_policy;
 use super::{
     clear_zygote_pool, invocation_timeout_ms, request_policy, MCP_RUNTIME_POLICY_KEYS,
     REQUEST_POLICY_KEYS,
@@ -2141,6 +2139,106 @@ pub(crate) fn open_store_with_retry(cache_dir: Option<&Path>) -> Result<TurboSto
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to open TurboStore")))
 }
 
+/// The caller-env carry of a forwarded MCP request: ONE struct serialized by the client
+/// (`forward_mcp_request`) and serde-flattened into the server handler's request shape,
+/// so the wire names live in exactly one place: the forwarder is compiled out of tests
+/// and the server deserializes with serde defaults, so a name renamed on one side would
+/// drop the carry with no error. A round-trip test pins them.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct McpCallerCarry {
+    /// REQUIRED on the wire (an absent cwd answers 400): every consumer anchors on this
+    /// path, and the handler's raw-request leniency covers only the optional fields. The
+    /// optional cwd at the eval fast path is a different surface (an env variable, not
+    /// this wire).
+    pub(crate) caller_cwd: PathBuf,
+    #[serde(default)]
+    pub(crate) lean_path: Option<String>,
+    #[serde(default)]
+    pub(crate) ld_library_path: Option<String>,
+    #[serde(default)]
+    pub(crate) lean_stack_size_kb: Option<String>,
+}
+
+/// The part of a forwarded `/mcp` request's wire body that the server handler reads: the
+/// carry plus the request's other four fields, ONE struct the client serializes (inside
+/// [`McpForwardWire`]) and the server handler deserializes, so every name it carries lives
+/// in exactly one place (`McpCallerCarry`'s doc).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct McpForwardBody {
+    #[serde(flatten)]
+    pub(crate) carry: McpCallerCarry,
+    pub(crate) request: serde_json::Value,
+    #[serde(default)]
+    pub(crate) project_dir: Option<PathBuf>,
+    pub(crate) cache_dir: PathBuf,
+    /// The raw peek tolerates `"timeout_ms": "5000"`, `-1` or `1.5` by reading its default,
+    /// so the typed field does too.
+    #[serde(default, deserialize_with = "lenient_timeout_ms")]
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+/// The WHOLE wire body of a forwarded `/mcp` request, as the client writes it: the shared
+/// [`McpForwardBody`] plus `policy_tags`, the one field no typed reader takes. It is
+/// serialize-only and the server's struct has no such field, so serve-side code cannot
+/// read the policy through a type: the server's raw-body peek (`inbound_policy_from_body`,
+/// which serves every POST path) is its one read, and no second read can disagree with
+/// it. Each wire name lives in exactly one place: `policy_tags` here, the rest in the
+/// shared struct.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpForwardWire {
+    #[serde(flatten)]
+    pub(crate) body: McpForwardBody,
+    pub(crate) policy_tags: std::collections::BTreeMap<String, String>,
+}
+
+/// The policy-tags leniency is DELIBERATE and fail-safe: an unreadable map reads as
+/// EMPTY, the forced untrusted posture, never a widened one. One line per process names
+/// it, so a trusted caller whose tags arrive wrong-typed learns why it ran untrusted
+/// (once, not per request: a client that sends one malformed body tends to send
+/// thousands).
+pub(crate) fn warn_malformed_policy_tags_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[turbo-lean] warning: a request carried a `policy_tags` value that is not a \
+             string-to-string map; it reads as EMPTY (the untrusted posture)"
+        );
+    });
+}
+
+/// Any wire shape that is not a non-negative integer reads as `None` (the env-derived
+/// default applies), matching the raw peek.
+fn lenient_timeout_ms<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+/// Assemble the forwarded body from its parts — ungated (the forwarder itself is compiled
+/// out of tests) so the round-trip test exercises the exact construction the wire sees,
+/// the policy and timeout derivations included.
+pub(crate) fn mcp_forward_body(
+    req: &serde_json::Value,
+    project_dir: Option<PathBuf>,
+    cache_dir: PathBuf,
+    carry: McpCallerCarry,
+) -> McpForwardWire {
+    McpForwardWire {
+        body: McpForwardBody {
+            carry,
+            request: req.clone(),
+            project_dir,
+            cache_dir,
+            timeout_ms: req
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .or_else(invocation_timeout_ms),
+        },
+        policy_tags: super::mcp_caller_policy(),
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) fn forward_mcp_request(
     req: &serde_json::Value,
@@ -2160,19 +2258,47 @@ pub(crate) fn forward_mcp_request(
     };
     let caller_cwd = std::env::current_dir()?;
     let caller_lean_path = crate::module_builder::caller_lean_path_utf8()?;
-    let body = serde_json::to_vec(&serde_json::json!({
-        "request": req,
-        "project_dir": project_dir.map(absolute).transpose()?,
-        "cache_dir": absolute(&cache_root)?,
-        "caller_cwd": caller_cwd,
-        "lean_path": caller_lean_path,
-        "policy_tags": mcp_caller_policy(),
-        "timeout_ms": req.get("timeout_ms").and_then(|v| v.as_u64()).or_else(invocation_timeout_ms),
-    }))?;
-    let timeout = req
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .or_else(invocation_timeout_ms);
+    // The client's library path travels WITH the request, split-filtered HERE so the
+    // per-entry drop warnings print on the terminal of the user who exported the value
+    // (kept entries are absolute or `$ORIGIN` and separator-free, so the `:`-join is
+    // JSON-safe and the serve-side re-split is a no-op). An all-dropped or empty value
+    // travels as nothing. The stack override rides the same way: a non-UTF-8 value is read
+    // lossily, fails the chokepoint's parse, and travels as the DEFAULT, with the warning
+    // naming it printed here. Both values come from the same ONE-decision helpers the
+    // builders read, so a daemon-spawned forwarder (no request scope, `TURBO_LEAN_DAEMON`
+    // set) carries None for both, as `caller_lean_path_utf8` above drops `LEAN_PATH`.
+    let caller_ld_library_path = crate::module_builder::inherited_ld_library_path()
+        .map(|v| {
+            crate::module_builder::split_inherited_utf8_env_entries(
+                &v,
+                crate::module_builder::SearchPathVar::LdLibraryPath,
+            )
+            .join(":")
+        })
+        .filter(|s| !s.is_empty());
+    // Validate the carried override in the FORWARDER, through the one chokepoint rule,
+    // so the invalid-value warning prints on the CLIENT's stderr (the user who exported
+    // it), not in a daemon log nobody reads; the carry then travels already valid. None
+    // stays None: "the client had no value" must not become a carried default.
+    let caller_lean_stack_size_kb = crate::module_builder::inherited_lean_stack_size_kb()
+        .map(|_| crate::module_builder::resolved_lean_stack_size_kb());
+    // The whole wire body goes through the one wire type (`McpForwardWire`; the docs there
+    // and on the shared struct have the why).
+    let forward = mcp_forward_body(
+        req,
+        project_dir.map(absolute).transpose()?,
+        absolute(&cache_root)?,
+        McpCallerCarry {
+            caller_cwd,
+            lean_path: caller_lean_path,
+            ld_library_path: caller_ld_library_path,
+            lean_stack_size_kb: caller_lean_stack_size_kb,
+        },
+    );
+    let body = serde_json::to_vec(&forward)?;
+    // The HTTP deadline is the BODY's own timeout field: one derivation, so it cannot
+    // drift from what the server was told.
+    let timeout = forward.body.timeout_ms;
     let route = LocalDaemonRoute {
         home: cache_root,
         store_dir: cache_dir.map(Path::to_path_buf),

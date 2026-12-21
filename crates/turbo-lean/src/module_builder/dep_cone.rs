@@ -944,7 +944,13 @@ pub struct DepConeInstallReport {
     /// build replays them.
     #[serde(default)]
     pub modules_without_authority: usize,
+    /// Installed modules that carried a `@[csimp]` observation the install could parse,
+    /// whether or not a row was written for it.
     pub csimp_observations: usize,
+    /// Observation rows this install wrote, one per trust domain: an observation already
+    /// stored, or a publish refused over a trusted row, adds none.
+    #[serde(default)]
+    pub csimp_observation_rows: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_modules: Vec<String>,
 }
@@ -1186,8 +1192,16 @@ pub(crate) fn install_dep_cones(
                 continue;
             }
             let full = compute_module_artifact_tier_digests_with_policy(olean, true)?.full;
+            // Count rows actually written, as the replay rows above: an observation already
+            // stored, or a publish refused over a trusted row, adds none.
             for domain in csimp_domains {
-                store_csimp_observation_bytes(store, &cfg.lean_githash, &full, bytes, domain)?;
+                report.csimp_observation_rows += usize::from(store_csimp_observation_bytes(
+                    store,
+                    &cfg.lean_githash,
+                    &full,
+                    bytes,
+                    domain,
+                )?);
             }
             report.csimp_observations += 1;
         }
@@ -1195,19 +1209,23 @@ pub(crate) fn install_dep_cones(
     Ok(report)
 }
 
+/// Stores a compiled module's `@[csimp]` observation under its `csimp_obs:` key in
+/// `trust_domain`. Answers whether THIS call wrote the action row: `false` when the key
+/// already holds one (cached, or a peer published it meanwhile) and when the publish
+/// would be refused (a publish that is not trusted, over a trusted row).
 pub(crate) fn store_csimp_observation_bytes(
     store: &mut TurboStore,
     toolchain: &str,
     olean_digest: &str,
     bytes: &[u8],
     trust_domain: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let action_key = crate::zygote::csimp_observation_cache_action_key(olean_digest);
     if store
         .get_cached_action(&action_key, trust_domain)?
         .is_some()
     {
-        return Ok(());
+        return Ok(false);
     }
     let blob_hash = blake3::hash(bytes).to_hex().to_string();
     let items = vec![(
@@ -1217,26 +1235,43 @@ pub(crate) fn store_csimp_observation_bytes(
         "thm:csimp_posture".to_string(),
         bytes.len() as u64,
     )];
-    if let SingleflightOutcome::Leader(mut lease) =
-        store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
-    {
-        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-        let ingest = (trust_domain == "trusted")
-            .then(|| store.native_ingest_guard())
-            .transpose()?;
-        let entries = store.stage_blob_batch(
-            &items,
-            trust_domain,
-            0,
-            ingest.as_ref().map(|g| (g, &mut lease)),
-        )?;
-        if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
-            store.remove_singleflight_done(&lease.action_key);
+    let mut lease = match store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)? {
+        SingleflightOutcome::Leader(lease) => lease,
+        // A peer published it meanwhile.
+        SingleflightOutcome::CacheHit { .. } => return Ok(false),
+        // Cannot occur for a `csimp_obs:` key (a hex mint that never carries the degrade
+        // marker); if it ever does, skipping the persist is the designed answer.
+        SingleflightOutcome::VerifyOnly => return Ok(false),
+    };
+    // The key does not bind the trust domain, so read a refusal before staging (see
+    // `TurboStore::publish_would_be_refused`): staged bytes no row points at are GC's.
+    // A failed read stages anyway and lets the publish decide (`refusal_foreseen`).
+    if super::refusal_foreseen(store.publish_would_be_refused(lease.action_key(), trust_domain), lease.action_key()) {
+        return Ok(false);
+    }
+    let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+    let ingest = (trust_domain == "trusted")
+        .then(|| store.native_ingest_guard())
+        .transpose()?;
+    // A `None` is the stager's own belt refusing a marked trusted lease
+    // (unreachable: acquire never mints one): publish nothing, no CAS bytes behind.
+    let Some(entries) = store.stage_blob_batch(
+        &items,
+        trust_domain,
+        0,
+        ingest.as_ref().map(|g| (g, &mut lease)),
+    )?
+    else {
+        return Ok(false);
+    };
+    match store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
+        Ok(published) => Ok(published.is_some()),
+        Err(e) => {
+            store.remove_singleflight_done(lease.action_key());
             drop(lease);
-            return Err(e);
+            Err(e)
         }
     }
-    Ok(())
 }
 
 /// One module the trusted producer publishes in a dependency cone.
@@ -1604,6 +1639,55 @@ pub(crate) fn decode_dep_cone_pack_shard(
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+
+    /// The csimp-observation store answers whether it wrote the row, so the install report
+    /// counts real writes: a first store writes, a repeat finds it cached, and a publish
+    /// that is not trusted over a trusted row for the key is refused before any staging.
+    #[test]
+    fn csimp_observation_store_answers_whether_it_wrote() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tl_csimp_obs_writes_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert!(
+            store_csimp_observation_bytes(&mut store, "tc", "digest_a", b"obs-a", "untrusted:ci")?,
+            "a first store writes the row"
+        );
+        assert!(
+            !store_csimp_observation_bytes(&mut store, "tc", "digest_a", b"obs-a", "untrusted:ci")?,
+            "a repeat finds the row cached and writes nothing"
+        );
+        let key_b = crate::zygote::csimp_observation_cache_action_key("digest_b");
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES (?1, 'tc', 'csimp_obs', 'completed', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [&key_b],
+        )?;
+        let hash_b = blake3::hash(b"obs-b").to_hex().to_string();
+        assert!(
+            !store_csimp_observation_bytes(&mut store, "tc", "digest_b", b"obs-b", "untrusted:ci")?,
+            "a publish refused over the trusted row writes nothing"
+        );
+        let staged: i64 = store.conn.query_row(
+            "SELECT count(*) FROM blobs WHERE blob_hash = ?1",
+            [&hash_b],
+            |r| r.get(0),
+        )?;
+        assert_eq!(staged, 0, "a refusal seen before staging registers no blob");
+        let hash_a = blake3::hash(b"obs-a").to_hex().to_string();
+        let staged_a: i64 = store.conn.query_row(
+            "SELECT count(*) FROM blobs WHERE blob_hash = ?1",
+            [&hash_a],
+            |r| r.get(0),
+        )?;
+        assert_eq!(staged_a, 1, "control: the written observation's blob is registered");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn package_library_paths_match_search_paths() -> Result<()> {

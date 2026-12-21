@@ -670,14 +670,54 @@ pub(crate) enum ImportSite {
 
 pub(crate) const INVALID_LEAN_PATH_SENTINEL: &str = "\0__TURBO_INVALID_NON_UTF8_LEAN_PATH__\0";
 
-thread_local! {
-    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<(Option<String>, Option<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+/// True when `lean_path` is the remote search-path sentinel, or any value that carries it:
+/// the one test every site that receives a resolved search path applies. It tests for a NUL
+/// byte rather than for equality, since no real `LEAN_PATH` can hold one (the env read
+/// refuses it), so a value that concatenated the sentinel with real entries still reads
+/// invalid instead of slipping past an equality test.
+pub(crate) fn is_invalid_lean_path(lean_path: &str) -> bool {
+    lean_path.contains('\0')
 }
 
-pub(crate) struct ScopedCallerEnvGuard(Option<(Option<String>, Option<PathBuf>)>);
+/// The per-request caller environment a daemon serve answers under: the values the CLIENT
+/// process sent with its request, held on this thread for the request's duration so every
+/// per-process read inside the serve answers with the SERVED caller's values instead of the
+/// daemon's own (those belong to whichever client spawned the daemon). `lean_path` plus
+/// `caller_cwd` anchor the caller's module search path; `ld_library_path` is the client's
+/// split-filtered library path (absolute and `$ORIGIN` entries only, `:`-joined, so the
+/// serve-side re-split is a no-op); `lean_stack_size_kb` is the client's stack override. A
+/// None field means the client carried no value — never "fall through to this process's
+/// env". These four fields are the WHOLE carry: every other environment read a serve makes
+/// (`LEAN_NUM_THREADS`, `TURBO_LEAN_MODULE_TIMEOUT_SECS`) is deliberately still per
+/// process, so widening the carry means a field here, a funnel send, and a request field —
+/// never a quiet extra thread-local.
+#[derive(Clone)]
+pub(crate) struct ScopedCallerEnv {
+    pub(crate) lean_path: Option<String>,
+    pub(crate) ld_library_path: Option<String>,
+    pub(crate) lean_stack_size_kb: Option<String>,
+    pub(crate) caller_cwd: Option<PathBuf>,
+}
+
+thread_local! {
+    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<ScopedCallerEnv>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The guard is `!Send` (the raw-pointer marker): it restores a THREAD-local, so it must
+/// drop on the thread that set it, and the marker refuses a move to another thread. It
+/// does not carry the scope anywhere: a read on a pool thread sees no carry, which is why
+/// the compile values are resolved on the request thread (`ModuleCompileEnv`).
+#[must_use = "the scope ends when this guard drops: an unbound guard un-scopes immediately"]
+pub(crate) struct ScopedCallerEnvGuard(
+    Option<ScopedCallerEnv>,
+    std::marker::PhantomData<*const ()>,
+);
 impl ScopedCallerEnvGuard {
-    pub(crate) fn new(lean_path: Option<String>, caller_cwd: Option<PathBuf>) -> Self {
-        Self(SCOPED_CALLER_ENV.with(|c| c.replace(Some((lean_path, caller_cwd)))))
+    pub(crate) fn new(env: ScopedCallerEnv) -> Self {
+        Self(
+            SCOPED_CALLER_ENV.with(|c| c.replace(Some(env))),
+            std::marker::PhantomData,
+        )
     }
 }
 impl Drop for ScopedCallerEnvGuard {
@@ -692,14 +732,349 @@ pub(crate) fn apply_scoped_caller_lean_path(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
-    if let Some((_, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return Ok(cwd_opt);
+/// The ONE scoped-value decision every per-process read goes through — the security-relevant
+/// rule lives here and nowhere else: under a scoped caller env, the SERVED client's carried
+/// value (the carry is CLONED out first, so the thread-local borrow never spans `scoped`'s
+/// work; the body says why); in the daemon outside any request scope, the fixed `daemon` value (the
+/// daemon's own environment belongs to whichever client spawned it, and no caller is being
+/// answered); and in an ordinary process, the process's own value (`process`). The five
+/// readers below are thin wrappers; a sixth carried field adds one closure here instead of
+/// a sixth copy of the three-arm rule.
+fn caller_env<T>(
+    scoped: impl FnOnce(&ScopedCallerEnv) -> T,
+    daemon: T,
+    process: impl FnOnce() -> T,
+) -> T {
+    // The carry is cloned out (four small Options) so the RefCell borrow is RELEASED
+    // before `scoped` runs: a reader's closure can do real I/O (the anchor's
+    // canonicalize/read_link walk), and a guard created or dropped inside that window
+    // would otherwise panic BorrowMutError.
+    let carried = SCOPED_CALLER_ENV.with(|c| c.borrow().clone());
+    if let Some(s) = carried {
+        return scoped(&s);
     }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return daemon;
+    }
+    process()
+}
+
+/// The inherited `LD_LIBRARY_PATH` to fold into a built or served env — `caller_env`'s
+/// decision, shared with the module-compile builder, so a daemon-served run honors the same
+/// libraries a local run would (the request travels with the client's split-filtered
+/// library path beside its `LEAN_PATH`). A daemon path OUTSIDE a request scope reads
+/// `None` BY DESIGN, like the stack twin below: the daemon's own environment belongs to
+/// whichever client spawned it, and serving it would freeze that client's host dirs into
+/// every other client's runs. Every
+/// client-triggered compile runs under the `/mcp` scope (the one request entrance), with
+/// pool threads taking the request-thread-resolved values as parameters; the unscoped
+/// daemon reads are warms and spawns whose env outcome is never persisted or
+/// client-served.
+pub(crate) fn inherited_ld_library_path() -> Option<std::ffi::OsString> {
+    caller_env(
+        |s| s.ld_library_path.clone().map(std::ffi::OsString::from),
+        None,
+        || std::env::var_os("LD_LIBRARY_PATH"),
+    )
+}
+
+/// The `LEAN_STACK_SIZE_KB` to apply to a built or served env, the stack-size twin of the
+/// library-path read above. Callers fold None to the default, so an un-scoped daemon path
+/// runs the default instead of the first client's stale override.
+pub(crate) fn inherited_lean_stack_size_kb() -> Option<String> {
+    caller_env(
+        |s| s.lean_stack_size_kb.clone(),
+        None,
+        // `var_os`, read lossily: a non-UTF-8 value reaches the chokepoint as a value (its
+        // lossy spelling cannot parse, so it falls back WITH the warning naming it), where
+        // `var().ok()` would fold it into `None` and apply the default silently.
+        || {
+            std::env::var_os("LEAN_STACK_SIZE_KB")
+                .map(|v| v.to_string_lossy().into_owned())
+        },
+    )
+}
+
+/// The resolved serve-time stack size with the default applied — the string the module
+/// compile commands take as a PARAMETER, resolved on the REQUEST thread beside the
+/// search-path strings: the scheduler's pool threads have no scoped caller env to read, so
+/// a read made there would silently fall through to the daemon arm and drop a daemon-served
+/// caller's carried override.
+pub(crate) fn resolved_lean_stack_size_kb() -> String {
+    // The carried value is caller input crossing a process boundary, validated at this ONE
+    // chokepoint: a NUL-carrying value fails every spawn in the request at env insertion,
+    // and an exported-but-empty or non-numeric one is no override Lean can read — a
+    // default applied only on None would pass both through. A trimmed positive
+    // integer within the cap passes, re-spelled CANONICALLY (`n.to_string()`, so `+512`
+    // and `0512` reach no downstream parser); anything else falls back to the default
+    // with a warning naming the value, once per DISTINCT value (the
+    // `warn_dropped_ld_entry_once` shape), so a daemon serving many clients names each
+    // client's distinct bad value, not only the first.
+    // 16 GiB in KB: no real proof needs more stack, and an unbounded value would turn
+    // the KB-to-bytes conversion in a downstream consumer into an overflow.
+    const LEAN_STACK_SIZE_KB_CAP: u64 = 16 * 1024 * 1024;
+    match inherited_lean_stack_size_kb() {
+        Some(raw) => {
+            let v = raw.trim();
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 && n <= LEAN_STACK_SIZE_KB_CAP {
+                    // The CANONICAL spelling, not the raw text: `u64::from_str` accepts
+                    // `+512` and `0512`, which a stricter or base-detecting downstream
+                    // parser (a digits-only `toNat?`, a `strtoul(…, 0)` reading `0512`
+                    // as octal) would reject or misread behind this check's back.
+                    return n.to_string();
+                }
+            }
+            {
+                // BOUNDED (`WarnOnce`): the value can arrive from a daemon client's
+                // carry, so ever-new bad values must not grow the set without limit.
+                static WARNED: WarnOnce = WarnOnce::new();
+                if WARNED.first_time(raw.clone(), "invalid-LEAN_STACK_SIZE_KB") {
+                    eprintln!(
+                        "[turbo-lean] warning: ignoring invalid LEAN_STACK_SIZE_KB {:?}{}; using the default {DEFAULT_LEAN_STACK_SIZE_KB}",
+                        warn_echo(&raw),
+                        warn_echo_note(&raw)
+                    );
+                }
+                DEFAULT_LEAN_STACK_SIZE_KB.to_string()
+            }
+        }
+        None => DEFAULT_LEAN_STACK_SIZE_KB.to_string(),
+    }
+}
+
+/// The one spelling of the default module-compile stack size, shared by the chokepoint
+/// above, the untrusted pin (`ModuleCompileEnv::from_paths`), its enforcement belt in the
+/// command builder, the identity probes' sandbox pins, and the tests that assert the
+/// fallback — so the value cannot drift between the rule and its pins.
+pub(crate) const DEFAULT_LEAN_STACK_SIZE_KB: &str = "262144";
+
+/// The hard LEAN_PATH entry arm shared by every builder that mints its own entries (the
+/// module-compile builder and both overlay builders): the ancestor-chasing UTF-8
+/// conversion, then the lake-entry rule with the offending dir named — LEAN_PATH is the
+/// builder's own product, so a rejected dir fails the build rather than degrading it. An
+/// empty conversion (an unset toolchain dir) is nothing to push, not an entry to check.
+pub(crate) fn checked_lean_path_entry(dir: &Path) -> Result<Option<String>> {
+    use anyhow::Context as _;
+    // The conversion's own message is cause-shaped and names no path; this helper owns
+    // the dir, so the context names it in the same wording as the rule arm below —
+    // otherwise a non-UTF-8 dir here is indistinguishable from a caller-env failure.
+    let s = path_to_utf8_lean_path_entry(dir)
+        .with_context(|| format!("`{}` cannot be a LEAN_PATH entry", dir.display()))?;
+    if s.is_empty() {
         return Ok(None);
     }
-    Ok(Some(std::env::current_dir()?))
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+        return Err(anyhow::anyhow!("{}", err.describe(&s, SearchPathVar::LeanPath))
+            .context(format!("`{}` cannot be a LEAN_PATH entry", dir.display())));
+    }
+    Ok(Some(s))
+}
+
+/// The canonicalize-then-check arm for entries RESOLVED before joining (the zygote
+/// dispatch path): `fs::canonicalize` follows symlinks, so the resolved target's own
+/// text can reintroduce what a pre-resolve check refused — a `:`-carrying component
+/// splits the joined LEAN_PATH at an alien boundary, and a non-UTF-8 segment feeds the
+/// NUL sentinel — which means the post-resolve text is the only read that sees what
+/// actually joins. One helper owns the canonicalize+check pair so no call site can
+/// resolve without re-checking. Takes the pre-resolve path by value (the sites own it);
+/// a failed canonicalize keeps that spelling. Inputs
+/// are anchored absolute paths, so the conversion is never empty here (unlike the
+/// unset-toolchain case `checked_lean_path_entry` folds to `None`).
+pub(crate) fn canonicalized_checked_lean_path_entry(anchored: std::path::PathBuf) -> Result<String> {
+    use anyhow::Context as _;
+    let norm_pb = std::fs::canonicalize(&anchored).unwrap_or(anchored);
+    let s = path_to_utf8_lean_path_entry(&norm_pb)
+        .with_context(|| format!("`{}` cannot be a LEAN_PATH entry", norm_pb.display()))?;
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+        return Err(anyhow::anyhow!("{}", err.describe(&s, SearchPathVar::LeanPath))
+            .context(format!("`{}` cannot be a LEAN_PATH entry", norm_pb.display())));
+    }
+    Ok(s)
+}
+
+/// The best-effort LD_LIBRARY_PATH dir arm the same builders share: a dir whose path
+/// cannot become a UTF-8 entry, or whose entry the lake-entry rule rejects, is DROPPED
+/// with the once-per-path warning (`builder` names the dropper), never a hard failure —
+/// the library path is best-effort augmentation, and a hard `?` here would fail the whole
+/// build over the one variable whose own rule drops. An empty conversion is nothing to
+/// drop. Returns the entry to push, or `None` when it was dropped or empty.
+pub(crate) fn checked_ld_dir_entry(dir: &Path, builder: &str) -> Option<String> {
+    let s = match path_to_utf8_env_entry(dir, SearchPathVar::LdLibraryPath) {
+        Ok(s) => s,
+        Err(e) => {
+            warn_dropped_ld_entry_once(dir, &format!("{e:#}"), builder);
+            return None;
+        }
+    };
+    if s.is_empty() {
+        return None;
+    }
+    checked_declared_ld_entry(s, dir, builder)
+}
+
+/// A toolchain's search-path entries through the arms its variables' builders share: its
+/// `lib/lean` takes the hard LEAN_PATH arm (`checked_lean_path_entry`), and its `lib/lean`
+/// and `lib` take the best-effort LD arm (`checked_ld_dir_entry`, `builder` naming the
+/// dropper). The sites that append a toolchain's dirs to a value they join themselves take
+/// these arms in one of three shapes, so a `:`-carrying toolchain root is refused with the
+/// dir named the same way everywhere, never hand-joined into a value that splits it into a
+/// relative piece. A site that builds both variables goes through this helper (the Lake-env
+/// spawn, the trusted identity reader, the parser gate). A site that builds LEAN_PATH alone
+/// takes the hard arm itself (the server's toolchain append, the zygote worker's compile
+/// env), since the LD arm warns as it drops and such a site builds no loader path. A site
+/// that joins its entries' RESOLVED text (the zygote's request-time resolve and its pool)
+/// takes the resolve-then-check helper instead (`canonicalized_checked_lean_path_entry`),
+/// since a symlink target's text is what it joins.
+pub(crate) fn checked_toolchain_search_entries(
+    tc_lib_lean: &Path,
+    tc_lib: &Path,
+    builder: &str,
+) -> Result<(Option<String>, Vec<String>)> {
+    let lean_path = checked_lean_path_entry(tc_lib_lean)?;
+    let ld = [tc_lib_lean, tc_lib]
+        .into_iter()
+        .filter_map(|d| checked_ld_dir_entry(d, builder))
+        .collect();
+    Ok((lean_path, ld))
+}
+
+/// The one anchor base a relative entry or project dir joins against (the `caller_env`
+/// rule): the scoped caller's cwd under a daemon serve, the process cwd otherwise. `Some` is
+/// NON-EMPTY and ABSOLUTE, so no join site can mint a relative join that would re-create the
+/// cross-cwd hazard the anchor exists to close. `Ok(None)` means no base is in scope: an
+/// unscoped daemon, or a request that carried no cwd. A scope that carries an empty or
+/// relative cwd is a bad scope, not an absent base, so it is its own `Err` naming the value;
+/// the `/mcp` entrance checks absoluteness before it scopes a request, so that arm is a
+/// belt. An unreadable process cwd is an `Err` too. Callers pick their own disposition. The
+/// strict sites read the base only for a relative input, and fail closed when that input
+/// meets no base or a bad one: the hash resolver, the project-dir rule, the serving anchor,
+/// and the build's relative-prefix plan. An absolute input never reads it. The zygote
+/// dispatch and audit read it up front, into a cache key and a request base, so a bad scope
+/// fails them whatever the entries. The tolerant readers fold both shapes to no base and
+/// need one only for a relative entry. Of the two MCP launch sites, the isolated fast check
+/// declines on a bad base, and pr-verify declines on a bad base and on a missing or
+/// relative project dir with no base.
+pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
+    caller_env(
+        |s| match &s.caller_cwd {
+            Some(b) if b.as_os_str().is_empty() || !b.is_absolute() => Err(anyhow::anyhow!(
+                "the scoped caller cwd `{}` is not an absolute path, so it cannot anchor an entry",
+                b.display()
+            )),
+            carried => Ok(carried.clone()),
+        },
+        Ok(None),
+        || Ok(Some(std::env::current_dir()?)),
+    )
+}
+
+#[cfg(test)]
+mod anchor_base_tests {
+    use super::*;
+
+    /// A scope that carries an empty or relative cwd is its own error naming the value,
+    /// never the absent base an unscoped daemon reads as. Controls: a scope with no cwd
+    /// reads as no base, and an absolute one is the base. The scope is thread-local, so
+    /// no env lock is needed.
+    #[test]
+    fn a_scoped_non_absolute_cwd_is_its_own_error() {
+        let scope = |caller_cwd: Option<PathBuf>| {
+            ScopedCallerEnvGuard::new(ScopedCallerEnv {
+                lean_path: None,
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd,
+            })
+        };
+        {
+            let _s = scope(None);
+            assert!(
+                matches!(default_lean_path_anchor_cwd(), Ok(None)),
+                "control: a scope with no cwd reads as no base"
+            );
+        }
+        {
+            let _s = scope(Some(PathBuf::from("/abs/caller")));
+            assert_eq!(
+                default_lean_path_anchor_cwd().ok().flatten(),
+                Some(PathBuf::from("/abs/caller")),
+                "control: an absolute scoped cwd is the base"
+            );
+        }
+        for bad in [PathBuf::new(), PathBuf::from("rel/caller")] {
+            let _s = scope(Some(bad.clone()));
+            let msg = format!(
+                "{:#}",
+                default_lean_path_anchor_cwd()
+                    .expect_err("a non-absolute scoped cwd must be an error, not an absent base")
+            );
+            assert!(
+                msg.contains("not an absolute path") && msg.contains(&bad.display().to_string()),
+                "{msg}"
+            );
+        }
+    }
+
+    /// The serving anchor reads the base only for a relative entry: under a scope whose cwd
+    /// is relative, an absolute entry still anchors, while a relative one fails closed
+    /// naming the bad scope.
+    #[test]
+    fn an_absolute_entry_anchors_under_a_bad_scope() {
+        let _s = ScopedCallerEnvGuard::new(ScopedCallerEnv {
+            lean_path: None,
+            ld_library_path: None,
+            lean_stack_size_kb: None,
+            caller_cwd: Some(PathBuf::from("rel/caller")),
+        });
+        assert_eq!(
+            anchor_lean_path_entry(PathBuf::from("/abs/entry")).ok(),
+            Some(PathBuf::from("/abs/entry")),
+            "an absolute entry needs no base, so a bad scope must not fail it"
+        );
+        let msg = format!(
+            "{:#}",
+            anchor_lean_path_entry(PathBuf::from("rel/entry"))
+                .expect_err("a relative entry under a bad scope must fail closed")
+        );
+        assert!(
+            msg.contains(
+                "the scoped caller cwd `rel/caller` is not an absolute path, so it cannot anchor an entry"
+            ),
+            "the relative entry must fail at the base read, naming the bad scope: {msg}"
+        );
+    }
+
+    /// The process arm reads the base the same way: in an ordinary process (no scope, no
+    /// daemon) whose cwd was deleted, an absolute entry still anchors, while a relative one
+    /// fails closed, since it has no cwd to join against.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_entry_anchors_under_a_deleted_process_cwd() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _daemon = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let doomed = fixture_root.join(format!("anchor-doomed-cwd-{}", crate::pack::next_tmp_id()));
+        std::fs::create_dir_all(&doomed)?;
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        std::env::set_current_dir(&doomed)?;
+        std::fs::remove_dir(&doomed)?;
+        let absolute = anchor_lean_path_entry(PathBuf::from("/abs/entry"));
+        let relative = anchor_lean_path_entry(PathBuf::from("rel/entry"));
+        drop(cwd_guard);
+        assert_eq!(
+            absolute.ok(),
+            Some(PathBuf::from("/abs/entry")),
+            "an absolute entry needs no base, so a deleted process cwd must not fail it"
+        );
+        assert!(
+            relative.is_err(),
+            "a relative entry under a deleted process cwd must fail closed"
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
@@ -718,17 +1093,416 @@ pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
     Ok(p.to_str().unwrap().to_owned())
 }
 
-pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
-    anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
-    let anchored = if p.is_absolute() {
-        p
+/// Convert a dir the tool itself derives (project, package or toolchain lib dirs) into a `var`
+/// entry. The env maps are `String -> String`, so a non-UTF-8 path cannot be represented
+/// there; this checks exactly that the path's own bytes are valid UTF-8 and otherwise fails
+/// closed, instead of pushing a lossy (U+FFFD) entry that names no directory. That is a weaker
+/// check than `path_to_utf8_lean_path_entry`'s (no NUL or symlink-target chasing), and enough
+/// for `LD_LIBRARY_PATH`: the entry string is what the map must represent, and the dynamic
+/// loader treats entries as raw bytes and resolves symlinks itself, while the `LEAN_PATH`
+/// checker's extra steps guard Lean's own path handling. The message names the path, not only
+/// the variable: the cause is a dir on disk, not something the user set. Inherited values are
+/// not vetted this way; see `split_inherited_utf8_env_entries`.
+pub(crate) fn path_to_utf8_env_entry(p: &Path, var: SearchPathVar) -> Result<String> {
+    p.to_str().map(str::to_owned).with_context(|| {
+        format!("non-UTF8 path cannot be put on {}: {}", var.as_str(), p.display())
+    })
+}
+
+/// The three search-path variables the lake-entry rule governs. The rule's semantics hang
+/// off the VARIANT, so a misspelled or new variable name cannot silently inherit
+/// `LEAN_PATH`'s semantics (no `;` split, no loader-token exemption) the way a raw string
+/// could: a new variable is a compile-visible decision at every site that matches on it.
+/// Env-map KEYS stay strings (`as_str`); this types the rule's parameter only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SearchPathVar {
+    LeanPath,
+    LeanSrcPath,
+    LdLibraryPath,
+}
+
+impl SearchPathVar {
+    /// Every variable, in the order the cache-form check walks them.
+    pub(crate) const ALL: [SearchPathVar; 3] = [
+        SearchPathVar::LeanPath,
+        SearchPathVar::LeanSrcPath,
+        SearchPathVar::LdLibraryPath,
+    ];
+
+    /// The variable's name, as an env-map key and in messages.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SearchPathVar::LeanPath => "LEAN_PATH",
+            SearchPathVar::LeanSrcPath => "LEAN_SRC_PATH",
+            SearchPathVar::LdLibraryPath => "LD_LIBRARY_PATH",
+        }
+    }
+
+    /// The separators that fragment an entry of this variable at consumption time: Lean
+    /// splits `LEAN_PATH` and `LEAN_SRC_PATH` on `:`; the dynamic loader splits
+    /// `LD_LIBRARY_PATH` on `:` AND `;` (glibc's ld.so treats both as separators). The
+    /// first element is always `:`, the separator every consumer shares.
+    pub(crate) fn separators(self) -> &'static [char] {
+        match self {
+            SearchPathVar::LdLibraryPath => &[':', ';'],
+            SearchPathVar::LeanPath | SearchPathVar::LeanSrcPath => &[':'],
+        }
+    }
+
+    /// Whether an `$ORIGIN` loader-token entry counts as absolute (`is_loader_token_entry`):
+    /// only to ld.so; to Lean's module search it is a relative dir named `$ORIGIN...`.
+    pub(crate) fn admits_loader_tokens(self) -> bool {
+        matches!(self, SearchPathVar::LdLibraryPath)
+    }
+
+    /// The cache-form check's empty rule (`check_cache_form`): a present, empty
+    /// `LD_LIBRARY_PATH` is a legitimate spawn product, since its entries are
+    /// drop-with-warning (`checked_ld_dir_entry`) and a project whose every candidate dir
+    /// drops spawns one. `LEAN_PATH` hard-fails before its join and `LEAN_SRC_PATH` carries
+    /// a literal `:`, so empty in either is corruption.
+    pub(crate) fn may_be_empty_in_cache_form(self) -> bool {
+        matches!(self, SearchPathVar::LdLibraryPath)
+    }
+}
+
+/// An `$ORIGIN` loader-token entry (brace form included): ld.so expands `$ORIGIN` to the
+/// loading object's own ABSOLUTE directory, so such an entry never resolves against the cwd
+/// although `is_absolute` is false for it. `$LIB` and `$PLATFORM` get no exemption: ld.so
+/// expands those to RELATIVE strings (`lib` or `lib64`, a CPU name), so an entry led by one
+/// is a relative path with extra steps; inside an absolute entry (`/usr/$LIB`) they ride
+/// through on `is_absolute`. The unbraced form here counts only before `/` or the end of
+/// the entry — NARROWER than glibc, which ends an unbraced token at any character outside
+/// `[A-Za-z0-9_]` — so a form like `$ORIGIN-libs` reads as relative; rejecting is the safe
+/// direction, since a rejected entry never adds a search path. `$ORIGINAL/lib` is not a
+/// token at all and reads the same way.
+pub(crate) fn is_loader_token_entry(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("$ORIGIN") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return true;
+        }
+    }
+    s.starts_with("${ORIGIN}")
+}
+
+/// Why a search-path entry is unusable for its variable; `lake_env_entry_error` is the one
+/// place that decides. Sites choose their own DISPOSITION around it — fail the resolve
+/// (`LEAN_PATH` is the resolve's product), drop with a warning (`LD_LIBRARY_PATH` is
+/// best-effort augmentation; a scan-only stray is not a dependency), or drop silently (an
+/// inherited empty) — and `describe` is the shared wording for the sites that keep the
+/// plain sentence, so no two of them drift apart.
+pub(crate) enum LakeEnvEntryError {
+    Empty,
+    Nul,
+    Separator(char),
+    Relative,
+}
+
+impl LakeEnvEntryError {
+    pub(crate) fn describe(&self, entry: &str, var: SearchPathVar) -> String {
+        // Neutral wording: the same rule runs in the Lake-env spawn AND the module-compile
+        // builder, and the callers' own contexts name the source.
+        let var = var.as_str();
+        match self {
+            Self::Empty => format!("{var} entry is empty"),
+            Self::Nul => format!("{var} entry contains a NUL byte"),
+            Self::Separator(sep) => format!(
+                "{var} entry contains `{sep}`, one of its list separators: `{entry}`"
+            ),
+            Self::Relative => format!("{var} entry must be absolute: `{entry}`"),
+        }
+    }
+}
+
+/// THE lake-entry rule, in one place so no two sites can disagree: an entry of `var` is
+/// usable when it is non-empty, carries no NUL byte, carries none of `var`'s own list
+/// separators (`SearchPathVar::separators`), and is an absolute path — or, on
+/// `LD_LIBRARY_PATH` only (`SearchPathVar::admits_loader_tokens`), an `$ORIGIN`
+/// loader-token entry (`is_loader_token_entry`; the token means nothing to Lean's module
+/// search, so on `LEAN_PATH` it is a relative dir named `$ORIGIN...`).
+/// The callers: the spawn's declared pushes and final backstop, the cache-form validator,
+/// the `.lake/packages` scan skips, the module-compile builder's pushes, the per-entry
+/// `LEAN_PATH` anchor (`anchor_lean_path_entry_with_base`, which every anchoring site
+/// goes through), and the inherited-value splitter below.
+/// UTF-8 is a precondition, not a clause: callers hold a `&str` because the OS-string
+/// boundary (`path_to_utf8_env_entry`, `path_to_utf8_lean_path_entry`, the splitter's
+/// conversion) already failed or dropped a non-UTF-8 value with its own named reason.
+/// Why empties fail: the tool-derived builders never produce one (`spawn_lake_env` joins
+/// validated non-empty entries), so an empty element in a cached row is corruption; and
+/// Lean's own search-path parse KEEPS an empty element, making a module lookup through it a
+/// relative path against the cwd — the exact hazard the absolute clause exists for (the
+/// loader reads an empty `LD_LIBRARY_PATH` entry as the cwd the same way). The splitter
+/// alone drops an inherited empty SILENTLY (a trailing `:` in an exported value is routine,
+/// not a defect to warn about); every other site treats empty as invalid.
+pub(crate) fn lake_env_entry_error(entry: &str, var: SearchPathVar) -> Option<LakeEnvEntryError> {
+    if entry.is_empty() {
+        return Some(LakeEnvEntryError::Empty);
+    }
+    if entry.contains('\0') {
+        return Some(LakeEnvEntryError::Nul);
+    }
+    if let Some(sep) = entry.chars().find(|c| var.separators().contains(c)) {
+        return Some(LakeEnvEntryError::Separator(sep));
+    }
+    if !Path::new(entry).is_absolute()
+        && !(var.admits_loader_tokens() && is_loader_token_entry(entry))
+    {
+        return Some(LakeEnvEntryError::Relative);
+    }
+    None
+}
+
+/// Gate a tool-derived `LD_LIBRARY_PATH` entry through the lake-entry rule: Some(entry) to
+/// push, None when the rule rejected it — dropped with the once-per-path warning, never a
+/// hard failure, because the library path is best-effort augmentation where `LEAN_PATH` is
+/// the resolve's product (a separator-carrying package root fails there first, through the
+/// package's own lean-lib entry). Shared by the Lake-env spawn's declared pushes and the
+/// module-compile builder's, so the two cannot disagree on what a servable LD entry is;
+/// `builder` names which of the two dropped the entry in the warning, so a reader of the
+/// line knows whether a resolve or a module compile lost it.
+pub(crate) fn checked_declared_ld_entry(s: String, dir: &Path, builder: &str) -> Option<String> {
+    match lake_env_entry_error(&s, SearchPathVar::LdLibraryPath) {
+        None => Some(s),
+        Some(e) => {
+            warn_dropped_ld_entry_once(dir, &e.describe(&s, SearchPathVar::LdLibraryPath), builder);
+            None
+        }
+    }
+}
+
+/// One BOUNDED warn-once latch per warning family. Several families deduplicate values
+/// that daemon clients feed (an inherited library path, a carried stack size), so a
+/// client streaming ever-new bad values must not grow a process-lifetime set without
+/// limit: past the cap, one line says further keys of this family go unnamed, then the
+/// family is silent. The set holds a digest of each key, never the key, so a multi-MB
+/// value a client sends costs the set 64 bytes for the process's life. Each family holds
+/// its OWN latch, so two warnings about one path in different families cannot suppress
+/// each other. A poisoned lock reads as the panicked holder's set (`into_inner`), never as
+/// warn-on-every-call.
+pub(crate) struct WarnOnce {
+    seen: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>>,
+    // Its own flag, never a sentinel KEY in the set: families key on raw caller values
+    // (the stack-size family carries a daemon client's bytes), so any in-set sentinel is
+    // spellable by a hostile or garbled key, which would silently eat the cap line.
+    cap_named: std::sync::atomic::AtomicBool,
+}
+
+impl WarnOnce {
+    pub(crate) const CAP: usize = 64;
+    pub(crate) const fn new() -> Self {
+        Self {
+            seen: std::sync::OnceLock::new(),
+            cap_named: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    /// True exactly once per key, up to the cap. The first UNSEEN key past the cap
+    /// prints one line naming `family` (gated by the flag beside the set), then every
+    /// unseen key reads false silently. A key already named reads false SILENTLY at any
+    /// fill — a repeat suppresses nothing new, so it must neither print the cap line nor
+    /// spend its once-only latch on a non-event.
+    pub(crate) fn first_time(&self, key: String, family: &str) -> bool {
+        let key = blake3::hash(key.as_bytes()).to_hex().to_string();
+        let seen = self
+            .seen
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.contains(&key) {
+            return false;
+        }
+        if seen.len() < Self::CAP {
+            seen.insert(key)
+        } else {
+            if !self
+                .cap_named
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!(
+                    "[turbo-lean] warning: further {family} warnings are not named ({} distinct already named)",
+                    Self::CAP
+                );
+            }
+            false
+        }
+    }
+}
+
+/// How much of a caller-supplied value a warning line echoes.
+pub(crate) const WARN_ECHO_MAX_BYTES: usize = 256;
+
+/// The part of a caller-supplied value a warning echoes: the whole value up to
+/// `WARN_ECHO_MAX_BYTES`, else its first bytes cut on a char boundary, so one hostile or
+/// garbled value cannot flood the log. `warn_echo_note` names the cut.
+pub(crate) fn warn_echo(value: &str) -> &str {
+    if value.len() <= WARN_ECHO_MAX_BYTES {
+        return value;
+    }
+    let mut end = WARN_ECHO_MAX_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// What a warning appends after `warn_echo`'s part: nothing for a whole value, else the
+/// value's full length.
+pub(crate) fn warn_echo_note(value: &str) -> String {
+    if value.len() <= WARN_ECHO_MAX_BYTES {
+        String::new()
     } else {
-        let base = base_opt.filter(|b| !b.as_os_str().is_empty() && b.is_absolute())
-            .ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
-        path_to_utf8_lean_path_entry(base)?;
-        base.join(p)
+        format!(" (cut; {} bytes in all)", value.len())
+    }
+}
+
+#[cfg(test)]
+mod warn_once_tests {
+    use super::*;
+
+    /// The latch holds digests: a key far past the echo cut is still named exactly once,
+    /// and two long keys that differ only past any prefix stay two keys.
+    #[test]
+    fn warn_once_names_each_long_key_once() {
+        let latch = WarnOnce::new();
+        let long_a = format!("{}a", "x".repeat(1 << 20));
+        let long_b = format!("{}b", "x".repeat(1 << 20));
+        assert!(latch.first_time(long_a.clone(), "test-family"));
+        assert!(!latch.first_time(long_a, "test-family"), "a repeat must stay quiet");
+        assert!(
+            latch.first_time(long_b, "test-family"),
+            "a key that differs only at its end is its own key"
+        );
+    }
+
+    /// A value within the cut echoes whole with no note; a longer one echoes its first
+    /// `WARN_ECHO_MAX_BYTES` and names its length, cut on a char boundary.
+    #[test]
+    fn warn_echo_cuts_long_values_on_a_char_boundary() {
+        assert_eq!(warn_echo("short"), "short");
+        assert_eq!(warn_echo_note("short"), "");
+        let exact = "y".repeat(WARN_ECHO_MAX_BYTES);
+        assert_eq!(warn_echo(&exact), exact);
+        assert_eq!(warn_echo_note(&exact), "");
+        let long = "z".repeat(10 * WARN_ECHO_MAX_BYTES);
+        assert_eq!(warn_echo(&long).len(), WARN_ECHO_MAX_BYTES);
+        assert!(warn_echo_note(&long).contains(&long.len().to_string()));
+        // A multi-byte char straddling the cut is dropped whole, never split.
+        let straddle =
+            format!("{}\u{e9}{}", "w".repeat(WARN_ECHO_MAX_BYTES - 1), "v".repeat(8));
+        assert_eq!(warn_echo(&straddle), "w".repeat(WARN_ECHO_MAX_BYTES - 1));
+    }
+}
+
+/// Warn once per path per process about a declared dir whose `LD_LIBRARY_PATH` entry was
+/// dropped (`checked_declared_ld_entry`'s reject arm). Once per path for the same reason
+/// the scan skip's warning is: the builders re-run on every fresh resolve and module
+/// compile. The dedup is keyed by path alone, so when both builders drop the same dir the
+/// first to run names itself and the second stays quiet — one line per hazard, not one per
+/// builder. The key spells the path's exact bytes (`{:?}` of the `OsStr`), so two dirs
+/// differing only in non-UTF-8 bytes each get their line.
+pub(crate) fn warn_dropped_ld_entry_once(dir: &Path, reason: &str, builder: &str) {
+    static WARNED: WarnOnce = WarnOnce::new();
+    if WARNED.first_time(
+        format!("{:?}", dir.as_os_str()),
+        "dropped-LD_LIBRARY_PATH-entry",
+    ) {
+        eprintln!(
+            "[turbo-lean] warning: dropping {builder} LD_LIBRARY_PATH entry: `{}`: {reason}",
+            dir.display()
+        );
+    }
+}
+
+/// Split an INHERITED `var` value into entries, keeping the ones the lake-entry rule
+/// (`lake_env_entry_error`) admits. An inherited value is not a vetted input the way the
+/// tool's own dirs are: one stray entry in a caller's shell must not turn every build into
+/// an error, and must not silently empty the valid entries beside it. A dropped non-UTF-8
+/// or relative entry is named
+/// in a warning, once per process per (variable, entry). Empty entries are dropped
+/// deliberately and silently: a trailing `:` in an exported value is routine, and an empty
+/// entry means the cwd to the loader — the relative hazard again. The value splits on ALL
+/// of `var`'s separators: kept whole, `/opt/lib;rel` would read as one absolute
+/// `LD_LIBRARY_PATH` entry here while the loader still searches `rel` from the cwd. The
+/// split runs on the raw bytes, before any UTF-8 read, so a non-UTF-8 piece is dropped
+/// alone: its valid neighbors are kept, and the warning names only that piece.
+pub(crate) fn split_inherited_utf8_env_entries(
+    value: &std::ffi::OsStr,
+    var: SearchPathVar,
+) -> Vec<String> {
+    // BOUNDED (`WarnOnce`): the value can be a daemon client's carried library path, so
+    // ever-new bad entries must not grow the set without limit. Keyed per (variable,
+    // exact entry bytes), NUL-joined — a NUL can sit in neither half, and the escaped
+    // spelling is one-to-one with the bytes.
+    static WARNED: WarnOnce = WarnOnce::new();
+    let (parts, dropped) = classify_inherited_env_entries(value, var);
+    let var = var.as_str();
+    for (reason, bytes) in dropped {
+        if WARNED.first_time(
+            format!("{var}\u{0}{}", bytes.escape_ascii()),
+            "dropped-inherited-entry",
+        ) {
+            let shown = String::from_utf8_lossy(&bytes);
+            eprintln!(
+                "[turbo-lean] warning: dropping a {reason} inherited {var} entry: {}{}",
+                warn_echo(&shown),
+                warn_echo_note(&shown)
+            );
+        }
+    }
+    parts
+}
+
+/// The splitter's decision without its warnings: the kept entries, and every dropped
+/// non-empty piece as (reason, exact bytes), both in input order. The warning loop above
+/// is its only production reader; tests read the dropped pieces here, where stderr is out
+/// of reach.
+pub(crate) fn classify_inherited_env_entries(
+    value: &std::ffi::OsStr,
+    var: SearchPathVar,
+) -> (Vec<String>, Vec<(&'static str, Vec<u8>)>) {
+    // `split_paths` handles `:`, the separator every consumer shares; the variable's EXTRA
+    // separators (the loader's `;`; none for LEAN_PATH, where `;` is a literal) split here.
+    let extra: &[char] = match var.separators() {
+        [_, rest @ ..] => rest,
+        [] => &[],
     };
-    let raw_s = path_to_utf8_lean_path_entry(&anchored)?;
+    // The byte split below compares single bytes, which is exact only for ASCII separators
+    // (every one `SearchPathVar::separators` names).
+    debug_assert!(extra.iter().all(char::is_ascii), "list separators must be ASCII");
+    let (mut parts, mut dropped) = (Vec::new(), Vec::new());
+    for p in std::env::split_paths(value) {
+        // Split the RAW bytes on the extra separators FIRST, then read each piece as UTF-8
+        // on its own, so a non-UTF-8 piece drops alone and is the only thing named:
+        // `/opt/good;/bad<0xff>` keeps `/opt/good`. An ASCII byte never occurs inside a
+        // multi-byte UTF-8 sequence, so this cuts exactly where a string split would.
+        let bytes = p.as_os_str().as_encoded_bytes();
+        for piece in bytes.split(|b| extra.iter().any(|c| u32::from(*c) == u32::from(*b))) {
+            let Ok(piece_str) = std::str::from_utf8(piece) else {
+                dropped.push(("non-UTF8", piece.to_vec()));
+                continue;
+            };
+            match lake_env_entry_error(piece_str, var) {
+                None => parts.push(piece_str.to_owned()),
+                Some(LakeEnvEntryError::Empty) => {}
+                Some(LakeEnvEntryError::Relative) => dropped.push(("relative", piece.to_vec())),
+                // Unreachable from real env input (an env value cannot carry a NUL byte,
+                // and every separator was just split on), kept total so a new rule clause
+                // cannot slip through here silently.
+                Some(LakeEnvEntryError::Nul) => dropped.push(("NUL-carrying", piece.to_vec())),
+                Some(LakeEnvEntryError::Separator(_)) => {
+                    dropped.push(("separator-carrying", piece.to_vec()));
+                }
+            }
+        }
+    }
+    (parts, dropped)
+}
+
+/// The INFALLIBLE anchor half: normalize an already-anchored entry's `.`/`..`
+/// components the way the serving anchor does (symlink-aware `..`: a symlink parent is
+/// resolved before popping; an unreadable or non-dir parent goes DEAD and keeps the raw
+/// components). No UTF-8 read, no entry rule, no filesystem requirement beyond the
+/// metadata probes. BOTH consumers of a caller entry call this — the serving anchor
+/// below and the hash resolver's accept filter (`push_lean_path`) — so the search set
+/// the hashes record cannot drift in SPELLING from the set Lean really searches.
+pub(crate) fn normalize_lean_path_components(anchored: &Path) -> (PathBuf, bool) {
     let (mut norm, mut dead) = (PathBuf::new(), false);
     for c in anchored.components() {
         if dead { norm.push(c); continue; }
@@ -745,21 +1519,75 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
             other => norm.push(other),
         }
     }
+    (norm, dead)
+}
+
+/// Anchor one caller `LEAN_PATH` entry (a relative one against `base_opt`) and normalize
+/// it; the result is the entry as it joins. THE lake-entry rule runs HERE, on the
+/// anchored text, so every caller inherits it — the string anchor below, the caller
+/// merge, the remote resolve, the module-compile builder and the zygote paths alike — and
+/// none can join what it rejects. A `:` in the anchored text that the raw entry does not
+/// carry was introduced by the anchoring itself (a `:`-carrying base, or `..` resolved
+/// through a symlink whose target carries one), and a later `join(":")` would silently
+/// fragment it into bogus lookups; the hint rides only that case and names the raw entry.
+/// A raw entry that carries its own `:` (a caller passing an unsplit value) gets the
+/// rule's plain wording. The rule reads the SPELLED anchored text, so a site that joins
+/// only the resolved form still refuses a spelled `:` whose symlink target is clean: the
+/// one rule for every caller, the stricter reading on purpose. Resolve-time symlink
+/// rewrites past this point are the resolving sites' own recheck
+/// (`canonicalized_checked_lean_path_entry`).
+pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
+    anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
+    let raw_entry = p.clone();
+    let anchored = if p.is_absolute() {
+        p
+    } else {
+        let base = base_opt.filter(|b| !b.as_os_str().is_empty() && b.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
+        path_to_utf8_lean_path_entry(base)?;
+        base.join(p)
+    };
+    let raw_s = path_to_utf8_lean_path_entry(&anchored)?;
+    let (mut norm, dead) = normalize_lean_path_components(&anchored);
     if !dead && (raw_s.ends_with('/') || raw_s.ends_with("/.")) && fs::metadata(&norm).is_ok_and(|m| !m.is_dir()) {
         norm.push(".");
     }
-    path_to_utf8_lean_path_entry(&norm)?;
+    let s = path_to_utf8_lean_path_entry(&norm)?;
+    if let Some(err) = lake_env_entry_error(&s, SearchPathVar::LeanPath) {
+        let introduced = raw_entry.to_str().is_some_and(|raw| !raw.contains(':'));
+        let hint = if matches!(err, LakeEnvEntryError::Separator(_)) && introduced {
+            format!(
+                "; the anchored or resolved form of `{}` contains a separator — use a base path and symlink targets without `:`",
+                raw_entry.display()
+            )
+        } else {
+            String::new()
+        };
+        anyhow::bail!("{}{hint}", err.describe(&s, SearchPathVar::LeanPath));
+    }
     Ok(norm)
 }
 
+/// `anchor_lean_path_entry_with_base` against the request's anchor base, read only for a
+/// relative entry: an absolute entry needs no base, so a bad scoped cwd or an unreadable
+/// process cwd cannot fail it.
 pub(crate) fn anchor_lean_path_entry(p: PathBuf) -> Result<PathBuf> {
+    if p.is_absolute() {
+        return anchor_lean_path_entry_with_base(p, None);
+    }
     anchor_lean_path_entry_with_base(p, default_lean_path_anchor_cwd()?.as_deref())
 }
 
 pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result<String> {
     anyhow::ensure!(!raw.contains('\0'), "non-UTF8 LEAN_PATH is unsupported");
     split_lean_path_entries(std::ffi::OsStr::new(raw))
-        .map(|p| anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| path_to_utf8_lean_path_entry(&a)))
+        .map(|p| {
+            // FAIL CLOSED on anything the RESOLUTION introduced that the lake-entry rule
+            // rejects: the per-entry anchor applies THE rule itself (with the separator
+            // hint naming the raw entry), so the `join` below never fragments a minted
+            // `:` back into bogus lookups and this site cannot drift from the rule.
+            anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| path_to_utf8_lean_path_entry(&a))
+        })
         .collect::<Result<Vec<_>>>()
         .map(|v| v.join(":"))
 }
@@ -767,35 +1595,48 @@ pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result
 static INITIAL_CALLER_LEAN_PATH: std::sync::OnceLock<(Option<std::ffi::OsString>, Option<String>)> = std::sync::OnceLock::new();
 
 pub(crate) fn raw_caller_lean_path_os() -> Option<std::ffi::OsString> {
-    if let Some((lp_opt, _)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return lp_opt.map(std::ffi::OsString::from);
-    }
-    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() { return None; }
-    let cur = std::env::var_os("LEAN_PATH");
-    #[cfg(not(test))]
-    if let Some((raw, Some(anchored))) = INITIAL_CALLER_LEAN_PATH.get() {
-        if cur.as_deref() == Some(std::ffi::OsStr::new(anchored)) { return raw.clone(); }
-    }
-    cur
+    caller_env(
+        |s| s.lean_path.clone().map(std::ffi::OsString::from),
+        None,
+        || {
+            let cur = std::env::var_os("LEAN_PATH");
+            #[cfg(not(test))]
+            if let Some((raw, Some(anchored))) = INITIAL_CALLER_LEAN_PATH.get() {
+                if cur.as_deref() == Some(std::ffi::OsStr::new(anchored)) {
+                    return raw.clone();
+                }
+            }
+            cur
+        },
+    )
 }
 
 pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
-    if let Some((lp_opt, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return lp_opt.map(|raw| anchor_lean_path_str(&raw, cwd_opt.as_deref())).transpose();
-    }
-    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
-        return Ok(None);
-    }
-    let (cwd, raw_os) = (std::env::current_dir().ok(), std::env::var_os("LEAN_PATH"));
-    let res = raw_os.clone()
-        .map(|os| {
-            let raw = os.into_string().ok().filter(|s| !s.contains('\0'))
-                .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
-            anchor_lean_path_str(&raw, cwd.as_deref())
-        })
-        .transpose()?;
-    let _ = INITIAL_CALLER_LEAN_PATH.set((raw_os, res.clone()));
-    Ok(res)
+    caller_env(
+        |s| {
+            s.lean_path
+                .as_deref()
+                .map(|raw| anchor_lean_path_str(raw, s.caller_cwd.as_deref()))
+                .transpose()
+        },
+        Ok(None),
+        || {
+            let (cwd, raw_os) = (std::env::current_dir().ok(), std::env::var_os("LEAN_PATH"));
+            let res = raw_os
+                .clone()
+                .map(|os| {
+                    let raw = os
+                        .into_string()
+                        .ok()
+                        .filter(|s| !s.contains('\0'))
+                        .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
+                    anchor_lean_path_str(&raw, cwd.as_deref())
+                })
+                .transpose()?;
+            let _ = INITIAL_CALLER_LEAN_PATH.set((raw_os, res.clone()));
+            Ok(res)
+        },
+    )
 }
 
 pub(crate) fn ensure_caller_lean_path_utf8() -> Result<()> { caller_lean_path_utf8().map(|_| ()) }
@@ -811,10 +1652,6 @@ pub(crate) fn try_trusted_lean_path_dirs(cfg: &ProjectConfig) -> Result<Vec<Path
         .flat_map(|lp| split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect::<Vec<_>>())
         .filter(|p| p.is_dir() && !crate::zygote::is_toolchain_dir_match(p, tc_opt))
         .collect())
-}
-
-pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
-    try_trusted_lean_path_dirs(cfg).unwrap_or_default()
 }
 
 pub(crate) fn pkg_lean_lib_dir(pkg: &PackageConfig) -> PathBuf {
@@ -2248,6 +3085,46 @@ pub(crate) fn mark_trusted_snapshot_git_pinned_dir(pkg_root: &Path, expected_rev
     }
 }
 
+/// Package directories of a trusted statement snapshot that the snapshot's seeder made as links
+/// to a worktree package, keyed by the link (its directory canonical, its own name as written)
+/// and the canonical directory it names. A link anyone else put there has no entry, and one
+/// repointed after the seeder recorded it fails to match its key.
+pub(super) static TRUSTED_SNAPSHOT_SEEDED_LINKS: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> =
+    OnceLock::new();
+
+fn trusted_snapshot_seeded_link_key(link: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !std::fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let parent = link.parent()?.canonicalize().ok()?;
+    Some((parent.join(link.file_name()?), link.canonicalize().ok()?))
+}
+
+/// Records `link`, a package directory the trusted snapshot seeder just made as a link to a
+/// worktree package, so the trusted stock-lake guard can tell it from a link a tree supplied.
+pub(crate) fn mark_trusted_snapshot_seeded_link(link: &Path) {
+    if let Some(key) = trusted_snapshot_seeded_link_key(link) {
+        let set = TRUSTED_SNAPSHOT_SEEDED_LINKS.get_or_init(|| Mutex::new(HashSet::new()));
+        if let Ok(mut g) = set.lock() {
+            if g.len() >= 1024 {
+                g.clear();
+            }
+            g.insert(key);
+        }
+    }
+}
+
+/// Whether `link` is a link the trusted snapshot seeder recorded, still naming the directory it
+/// named then.
+pub(crate) fn is_trusted_snapshot_seeded_link(link: &Path) -> bool {
+    trusted_snapshot_seeded_link_key(link).is_some_and(|key| {
+        TRUSTED_SNAPSHOT_SEEDED_LINKS
+            .get()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| g.contains(&key))
+    })
+}
+
 pub(crate) fn clear_clean_git_pin_memo() {
     if let Some(memo) = CLEAN_GIT_PIN_MEMO.get() {
         if let Ok(mut g) = memo.lock() {
@@ -2263,6 +3140,11 @@ pub(crate) fn unmark_trusted_snapshot_root(snapshot_root: &Path) {
     if let Some(set) = TRUSTED_SNAPSHOT_GIT_PIN_DIRS.get() {
         if let Ok(mut g) = set.lock() {
             g.retain(|(p, _)| !p.starts_with(&canon));
+        }
+    }
+    if let Some(set) = TRUSTED_SNAPSHOT_SEEDED_LINKS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.retain(|(link, _)| !link.starts_with(&canon));
         }
     }
 }
@@ -2394,6 +3276,53 @@ pub(crate) fn is_clean_pinned_git_checkout(
     expected_rev: &str,
     pkg_opt: Option<&PackageConfig>,
 ) -> bool {
+    clean_pinned_git_checkout_in_scope(pkg_root, expected_rev, PinScope::Root(pkg_opt))
+}
+
+/// The part of a Git checkout a clean-pin check vouches for.
+#[derive(Clone, Copy)]
+enum PinScope<'a> {
+    /// The checkout root is the package root. With `None` (no resolved package config) every
+    /// gitlink fails and no build directory is exempt.
+    Root(Option<&'a PackageConfig>),
+    /// The package is the Lake package at `dir`, a manifest `subDir` relative to the checkout
+    /// root. Every gitlink in the checkout fails. Untracked non-`.lean` files under
+    /// `dir/<buildDir>` are exempt the way a root package's own build directory is; everything
+    /// else in the whole checkout must be clean, since the pin covers the whole repository.
+    /// `dir` must also be a tree of the pinned commit. The whole verdict shares one memo entry,
+    /// so every module of the package after the first runs no Git.
+    ///
+    /// Only `dir/<buildDir>` is exempt, nothing else under `dir/.lake`. That covers a built
+    /// `lakefile.lean` package too: Lake 4.35 to 4.37 cache the compiled config (`.olean`,
+    /// `.olean.trace`, `.olean.lock`) under the workspace's own `.lake/config/<package index>/`
+    /// (`LoadConfig.configDir` is built from the workspace directory, not the package's), and
+    /// leave only an empty `.lake` directory in the package, which `git status` does not list.
+    /// The pin fixtures below use `lakefile.toml`, so they do not observe that case; the Lake
+    /// test `lake_builds_a_lean_config_dependency_without_writes_outside_its_build_dir` does.
+    SubDir {
+        dir: &'a Path,
+        pkg: Option<&'a PackageConfig>,
+    },
+}
+
+/// `p` without `.` components, if it is relative and has no `..`, root or prefix component.
+fn plain_relative_path(p: &Path) -> Option<PathBuf> {
+    let mut norm = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(c) => norm.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(norm)
+}
+
+fn clean_pinned_git_checkout_in_scope(
+    checkout_root: &Path,
+    expected_rev: &str,
+    scope: PinScope<'_>,
+) -> bool {
     let expected = expected_rev.trim();
     if expected.is_empty()
         || expected.starts_with('-')
@@ -2402,16 +3331,34 @@ pub(crate) fn is_clean_pinned_git_checkout(
     {
         return false;
     }
-    let Some(canon) = canonicalize_dir_cached(pkg_root) else {
+    let Some(canon) = canonicalize_dir_cached(checkout_root) else {
         return false;
     };
     if !canon.join(".git").exists() {
-        return TRUSTED_SNAPSHOT_GIT_PIN_DIRS
-            .get()
-            .and_then(|s| s.lock().ok())
-            .is_some_and(|g| g.contains(&(canon, expected.to_ascii_lowercase())));
+        // A trusted snapshot is recorded for a package root, never for the repository around a
+        // `subDir` package.
+        return matches!(scope, PinScope::Root(_))
+            && TRUSTED_SNAPSHOT_GIT_PIN_DIRS
+                .get()
+                .and_then(|s| s.lock().ok())
+                .is_some_and(|g| g.contains(&(canon, expected.to_ascii_lowercase())));
     }
-    let cfg_tag = pkg_opt.map(|p| p.config_digest.clone()).unwrap_or_default();
+    let (pkg_opt, gitlink_pkg) = match scope {
+        PinScope::Root(pkg) => (pkg, pkg),
+        PinScope::SubDir { pkg, .. } => (pkg, None),
+    };
+    // The key says whether a package config was given: without one nothing is exempt, so a
+    // verdict computed with a config (even one whose digest is empty) must not serve that call.
+    let pkg_tag = |pkg: Option<&PackageConfig>| match pkg {
+        Some(p) => format!("some:{}", p.config_digest),
+        None => "none".to_string(),
+    };
+    let cfg_tag = match scope {
+        PinScope::Root(pkg) => pkg_tag(pkg),
+        PinScope::SubDir { dir, pkg } => {
+            format!("\0subdir\0{}\0{}", dir.to_string_lossy(), pkg_tag(pkg))
+        }
+    };
     let window = current_memo_window();
     let key = (
         canon.clone(),
@@ -2425,27 +3372,36 @@ pub(crate) fn is_clean_pinned_git_checkout(
             }
         }
     }
+    // `None`: Git could not be run on this checkout (no trusted Git, a command that could not be
+    // set up or spawned). That may pass on the next call, so it is never memoized and reads as not
+    // clean only for this call. `Some(false)` is Git's own answer (a refused gitlink, a failed
+    // listing, a moved HEAD, a dirty tree) and holds for the memo window.
     let computed = (|| -> Option<bool> {
+        // Set up the first command before any Git runs, so a Git that cannot be set up for this
+        // checkout reads as `None`, not as the gitlink check's refusal.
+        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
-        if crate::trusted_tools::reject_gitlinks_readonly(
+        if let Err(err) = crate::trusted_tools::reject_gitlinks_readonly(
             &canon,
             &[expected],
             Path::new("."),
             |rel| {
-                let touches = pkg_opt.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg));
+                let touches = gitlink_pkg.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg));
                 if !touches {
                     allowed_gitlinks.push(rel.to_path_buf());
                 }
                 touches
             },
-        )
-        .is_err()
-        {
-            return Some(false);
+        ) {
+            // The check marks a Git it could not set up or spawn; any other error is its refusal.
+            return if err.downcast_ref::<crate::trusted_tools::GitNotRun>().is_some() {
+                None
+            } else {
+                Some(false)
+            };
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
-        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let rev_out = rev_cmd
             .args([
                 "--no-optional-locks",
@@ -2480,16 +3436,17 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !st_out.status.success() {
             return Some(false);
         }
+        // The package's own Lake build directory, relative to the checkout root.
         let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
-            let mut norm = PathBuf::new();
-            for comp in pkg.build_dir.components() {
-                match comp {
-                    std::path::Component::Normal(c) => norm.push(c),
-                    std::path::Component::CurDir => {}
-                    _ => return None,
+            let build_dir =
+                plain_relative_path(&pkg.build_dir).filter(|b| !b.as_os_str().is_empty())?;
+            match scope {
+                PinScope::Root(_) => Some(build_dir),
+                PinScope::SubDir { dir, .. } => {
+                    let dir = plain_relative_path(dir).filter(|d| !d.as_os_str().is_empty())?;
+                    Some(dir.join(build_dir))
                 }
             }
-            (!norm.as_os_str().is_empty()).then_some(norm)
         });
         let entries = st_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
         for rec in entries {
@@ -2518,15 +3475,30 @@ pub(crate) fn is_clean_pinned_git_checkout(
                 return Some(false);
             }
         }
+        // A subDir must be a directory of the pinned commit: a gitignored directory or a file
+        // there passes `git status` but is not covered by the pin.
+        if let PinScope::SubDir { dir, .. } = scope {
+            let Some(dir) = dir.to_str() else {
+                return Some(false);
+            };
+            let spec = format!("{expected}:{dir}");
+            let mut tree_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
+            let tree_out = tree_cmd
+                .args(["-C", &canon.to_string_lossy(), "cat-file", "-t", &spec])
+                .output()
+                .ok()?;
+            if !tree_out.status.success() || tree_out.stdout != b"tree\n" {
+                return Some(false);
+            }
+        }
         Some(true)
-    })()
-    .unwrap_or(false);
-    if let Ok(mut guard) = memo.lock() {
+    })();
+    if let (Some(ok), Ok(mut guard)) = (computed, memo.lock()) {
         if current_memo_window() == window {
-            guard.insert(key, (window, computed));
+            guard.insert(key, (window, ok));
         }
     }
-    computed
+    computed.unwrap_or(false)
 }
 
 pub(super) fn spec_in_clean_git_pinned_manifest_package(
@@ -4797,11 +5769,15 @@ pub(super) fn is_clean_git_pinned_pkg(
     if is_root_pkg { return false; }
     let Some(rev) = manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root)
         else { return false };
-    if is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)) {
+    let pkg = package_by_root(cfg, pkg_root);
+    if is_clean_pinned_git_checkout(pkg_root, rev, pkg) {
         return true;
     }
     // A subDir is clean only if its exact manifest checkout is clean, the
     // package is a tree in that commit, and no link redirects the package.
+    // The checkout is the whole repository: every gitlink in it fails, and only
+    // the package's own build directory under the subDir may hold untracked
+    // build outputs, as for a package at the root of its checkout.
     let Some(mp) = cfg.manifest_packages.iter().find(|mp| mp.pkg_type == "git"
         && mp.dir == pkg_root && mp.rev.as_deref() == Some(rev)) else { return false };
     let repo = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)
@@ -4809,12 +5785,11 @@ pub(super) fn is_clean_git_pinned_pkg(
     let Ok(prefix) = pkg_root.strip_prefix(&repo) else { return false };
     let Some(path) = prefix.to_str() else { return false };
     if path.is_empty() || pkg_root.canonicalize().ok().as_deref() != Some(pkg_root)
-        || !repo.join(".git").is_dir() || !is_clean_pinned_git_checkout(&repo, rev, None)
+        || !repo.join(".git").is_dir()
     { return false; }
-    crate::trusted_tools::git_readonly_checkout(&repo).is_ok_and(|mut git| {
-        git.arg("-C").arg(&repo).args(["cat-file", "-t", &format!("{rev}:{path}")])
-            .output().is_ok_and(|out| out.status.success() && out.stdout == b"tree\n")
-    })
+    // The checkout and tree checks are memoized per checkout, subDir and pin for the memo
+    // window, so a package with many modules runs Git once, not once per module.
+    clean_pinned_git_checkout_in_scope(&repo, rev, PinScope::SubDir { dir: prefix, pkg })
 }
 
 pub(super) fn is_git_pinned_manifest_package(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) -> bool {
@@ -10210,7 +11185,7 @@ mod tests {
             text: true,
             blake3: format!("blake3_{name}"),
             lake_hash: lake_hash.to_string(),
-            unsupported: unsupported.map(str::to_string),
+            unsupported: unsupported.map(|w| (crate::module_builder::RefusalClass::CantModel, w.to_string())),
         }
     }
 
@@ -11268,6 +12243,753 @@ lean_lib Smoke where
         );
 
         let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// A manifest-pinned Git checkout `<proj>/.lake/packages/plainlib` whose Lake package is the
+    /// `subDir` `lean/` of a larger repository. The pinned commit also holds `README.md`,
+    /// `docs/notes.txt`, a committed symlink `alias -> lean`, a `.gitignore` that ignores `/gen/`,
+    /// and a tracked `lean/.lake/build/kept.txt`. Removed on drop.
+    #[cfg(unix)]
+    struct SubdirPinFixture {
+        dir: PathBuf,
+        proj: PathBuf,
+        repo: PathBuf,
+        rev: String,
+    }
+
+    #[cfg(unix)]
+    impl Drop for SubdirPinFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn subdir_pin_git(repo: &Path, args: &[&str]) -> Result<String> {
+        let git_bin = std::env::var_os("TURBO_LEAN_GIT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("git"));
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(repo)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    /// `packages_link`: `<proj>/.lake/packages` is a symlink to the directory that holds the
+    /// checkout. `gitlink`: the pinned commit also records a gitlink at `vendor/tests`.
+    #[cfg(unix)]
+    fn subdir_pin_fixture(tag: &str, packages_link: bool, gitlink: bool) -> Result<SubdirPinFixture> {
+        let base = std::env::temp_dir().join(format!(
+            "turbo_subdir_pin_{tag}_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        let dir = base.canonicalize()?;
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join(".lake"))?;
+        let pkgs = if packages_link {
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere)?;
+            std::os::unix::fs::symlink(&elsewhere, proj.join(".lake/packages"))?;
+            elsewhere
+        } else {
+            proj.join(".lake/packages")
+        };
+        let real_repo = pkgs.join("plainlib");
+        for (rel, body) in [
+            ("lean/lakefile.toml", "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n"),
+            ("lean/PlainLib.lean", "def plainConst : Nat := 1\n"),
+            ("lean/.lake/build/kept.txt", "tracked\n"),
+            ("README.md", "monorepo\n"),
+            ("docs/notes.txt", "notes\n"),
+            (".gitignore", "/gen/\n"),
+        ] {
+            let path = real_repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        std::os::unix::fs::symlink("lean", real_repo.join("alias"))?;
+        // `add -f`: a user's global excludes file must not leave a fixture file untracked.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "-f", "."],
+            &["commit", "-q", "--no-gpg-sign", "-m", "base"],
+        ] {
+            subdir_pin_git(&real_repo, args)?;
+        }
+        if gitlink {
+            let first = subdir_pin_git(&real_repo, &["rev-parse", "HEAD"])?;
+            let entry = format!("160000,{first},vendor/tests");
+            subdir_pin_git(&real_repo, &["update-index", "--add", "--cacheinfo", &entry])?;
+            subdir_pin_git(&real_repo, &["commit", "-q", "--no-gpg-sign", "-m", "gitlink"])?;
+            fs::create_dir_all(real_repo.join("vendor/tests"))?;
+        }
+        let rev = subdir_pin_git(&real_repo, &["rev-parse", "HEAD"])?;
+        Ok(SubdirPinFixture {
+            repo: proj.join(".lake/packages/plainlib"),
+            dir,
+            proj,
+            rev,
+        })
+    }
+
+    /// A workspace whose manifest pins `plainlib` at the fixture's commit with package directory
+    /// `<checkout>/<sub>`, and that package's root.
+    #[cfg(unix)]
+    fn subdir_pin_cfg(fx: &SubdirPinFixture, sub: &str) -> (ProjectConfig, PathBuf) {
+        let pkg_root = fx.repo.join(sub);
+        let mut root = make_test_pkg(fx.proj.clone(), Vec::new(), Vec::new());
+        root.name = "app".to_string();
+        root.base_name = "app".to_string();
+        let lib = make_test_lean_lib(
+            "PlainLib",
+            vec![GlobSpec::One("PlainLib".to_string())],
+            Vec::new(),
+        );
+        let mut dep = make_test_pkg(pkg_root.clone(), vec![lib], Vec::new());
+        dep.name = "plainlib".to_string();
+        dep.base_name = "plainlib".to_string();
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.36.0".to_string(),
+            lean_bin: PathBuf::from("lean"),
+            lean_githash: String::new(),
+            toolchain_lib_lean: PathBuf::new(),
+            toolchain_lib: PathBuf::new(),
+            root_pkg: root,
+            manifest_packages: vec![ManifestPackageEntry {
+                name: "plainlib".to_string(),
+                pkg_type: "git".to_string(),
+                dir: pkg_root.clone(),
+                rev: Some(fx.rev.clone()),
+                url: None,
+                config_file: None,
+                inherited: false,
+            }],
+            dep_pkgs: vec![dep],
+            canonical_config_digest: String::new(),
+            is_untrusted: false,
+        };
+        (cfg, pkg_root)
+    }
+
+    #[cfg(unix)]
+    fn subdir_pin_verdict(fx: &SubdirPinFixture, sub: &str) -> bool {
+        subdir_pin_verdict_with(fx, sub, |_| {})
+    }
+
+    /// `subdir_pin_verdict` with the workspace config changed by `tweak` first.
+    #[cfg(unix)]
+    fn subdir_pin_verdict_with(
+        fx: &SubdirPinFixture,
+        sub: &str,
+        tweak: impl FnOnce(&mut ProjectConfig),
+    ) -> bool {
+        let (mut cfg, pkg_root) = subdir_pin_cfg(fx, sub);
+        tweak(&mut cfg);
+        is_clean_git_pinned_pkg(&cfg, false, "plainlib", "plainlib", &pkg_root)
+    }
+
+    /// Building a `subDir` package leaves untracked outputs under `<subDir>/.lake/build`. The
+    /// whole-repository check exempts them the way it exempts a root package's own build dir.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_with_build_outputs_is_clean() -> Result<()> {
+        let unbuilt = subdir_pin_fixture("unbuilt", false, false)?;
+        assert!(
+            subdir_pin_verdict(&unbuilt, "lean"),
+            "control: an unbuilt subDir package at its pin is clean"
+        );
+        let built = subdir_pin_fixture("built", false, false)?;
+        let out = built.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        for name in ["PlainLib.olean", "PlainLib.ilean", "PlainLib.trace", "PlainLib.olean.hash"] {
+            fs::write(out.join(name), b"artifact")?;
+        }
+        assert!(
+            subdir_pin_verdict(&built, "lean"),
+            "untracked build outputs under the subDir's build dir must not make the pin dirty"
+        );
+        Ok(())
+    }
+
+    /// Inside the `subDir` package only build outputs are exempt: an untracked `.lean` source,
+    /// a `.lean` file under the build dir, and any modified tracked file still fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_untracked_source_or_modified_file_is_dirty() -> Result<()> {
+        for (rel, body) in [
+            ("lean/Extra.lean", "def extra : Nat := 2\n"),
+            ("lean/.lake/build/lib/lean/Gen.lean", "def gen : Nat := 3\n"),
+            ("lean/PlainLib.lean", "def plainConst : Nat := 10\n"),
+            ("lean/.lake/build/kept.txt", "tracked, then edited\n"),
+        ] {
+            let fx = subdir_pin_fixture("dirty", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, body)?;
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "{rel} must make the subDir pin dirty"
+            );
+        }
+        Ok(())
+    }
+
+    /// The pin covers the whole repository, so the rule for a package at the root of its
+    /// checkout (anything untracked outside the package's own build dir fails) also holds for
+    /// the files beside a `subDir` package, including a build dir at the repository root.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_untracked_file_elsewhere_in_repo_is_dirty() -> Result<()> {
+        for rel in ["docs/draft.txt", "Sibling.lean", ".lake/build/lib/lean/Root.olean"] {
+            let fx = subdir_pin_fixture("elsewhere", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "untracked\n")?;
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "untracked {rel} outside the subDir's build dir must make the pin dirty"
+            );
+        }
+        Ok(())
+    }
+
+    /// A `subDir` package reached through a link fails closed: a committed symlink naming the
+    /// package directory, and a checkout reached through a symlinked packages directory.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_through_symlink_fails_closed() -> Result<()> {
+        let fx = subdir_pin_fixture("alias", false, false)?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "control: the package directory itself is clean"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "alias"),
+            "a committed symlink to the package directory must not pass"
+        );
+        let linked = subdir_pin_fixture("pkgs_link", true, false)?;
+        assert!(linked.repo.join("lean/PlainLib.lean").is_file());
+        assert!(
+            !subdir_pin_verdict(&linked, "lean"),
+            "a checkout reached through a symlinked packages dir must not pass"
+        );
+        Ok(())
+    }
+
+    /// The package must be a directory of the pinned commit: a gitignored directory (which
+    /// `git status` reports clean but the commit lacks) and a tracked file both fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_path_not_a_tree_fails_closed() -> Result<()> {
+        let fx = subdir_pin_fixture("not_tree", false, false)?;
+        fs::create_dir_all(fx.repo.join("gen"))?;
+        fs::write(fx.repo.join("gen/lakefile.toml"), "name = \"plainlib\"\n")?;
+        fs::write(fx.repo.join("gen/Gen.lean"), "def gen : Nat := 4\n")?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "control: ignored files leave the checkout clean"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "gen"),
+            "a directory the pinned commit does not contain must not pass"
+        );
+        assert!(
+            !subdir_pin_verdict(&fx, "README.md"),
+            "a file of the pinned commit is not a package tree"
+        );
+        Ok(())
+    }
+
+    /// Every gitlink in the repository around a `subDir` package still fails closed, including
+    /// one that a filter scoped to the package's own paths would admit. The gitlink listing is the
+    /// check that refuses: it lists exactly this gitlink, and `git status` sees a clean checkout,
+    /// so a status failure cannot stand in for it. The gitlink is refused whether or not its
+    /// directory exists on disk.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_any_gitlink_fails_closed() -> Result<()> {
+        for with_dir in [true, false] {
+            let fx = subdir_pin_fixture("gitlink", false, true)?;
+            if !with_dir {
+                fs::remove_dir(fx.repo.join("vendor/tests"))?;
+            }
+            let canon = fx.repo.canonicalize()?;
+            let (cfg, _) = subdir_pin_cfg(&fx, "lean");
+            assert!(
+                !package_gitlink_touches_lean(Path::new("vendor/tests"), &cfg.dep_pkgs[0]),
+                "control: a package-scoped gitlink filter would admit this gitlink"
+            );
+            let mut listed = Vec::new();
+            crate::trusted_tools::reject_gitlinks_readonly(
+                &canon,
+                &[fx.rev.as_str()],
+                Path::new("."),
+                |rel| {
+                    listed.push(rel.to_path_buf());
+                    false
+                },
+            )?;
+            assert!(
+                !listed.is_empty() && listed.iter().all(|p| p == Path::new("vendor/tests")),
+                "control: the gitlink listing runs and sees only this gitlink: {listed:?}"
+            );
+            let refusal = crate::trusted_tools::reject_gitlinks_readonly(
+                &canon,
+                &[fx.rev.as_str()],
+                Path::new("."),
+                |_| true,
+            )
+            .expect_err("the gitlink listing must refuse the gitlink");
+            assert!(format!("{refusal:#}").contains("vendor/tests"), "{refusal:#}");
+            if with_dir {
+                let mut st = crate::trusted_tools::git_readonly_checkout(&canon)?;
+                let out = st
+                    .args([
+                        "--no-optional-locks",
+                        "-C",
+                        &canon.to_string_lossy(),
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "-uall",
+                        crate::trusted_tools::NO_SUBMODULES,
+                    ])
+                    .output()?;
+                assert!(
+                    out.status.success() && out.stdout.is_empty(),
+                    "control: git status sees a clean checkout: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "a gitlink anywhere in the subDir package's repository must fail closed \
+                 (gitlink directory on disk: {with_dir})"
+            );
+        }
+        Ok(())
+    }
+
+    /// The exemption follows the package's own `buildDir`. With `buildDir = "out"`, untracked
+    /// outputs under `<subDir>/out` pass, while the same file under the default `.lake/build`
+    /// and a `.lean` file under `out` do not.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_exemption_follows_a_custom_build_dir() -> Result<()> {
+        for (rel, clean) in [
+            ("lean/out/lib/lean/PlainLib.olean", true),
+            ("lean/.lake/build/lib/lean/PlainLib.olean", false),
+            ("lean/out/lib/lean/Gen.lean", false),
+        ] {
+            let fx = subdir_pin_fixture("build_dir", false, false)?;
+            let path = fx.repo.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, b"artifact")?;
+            assert_eq!(
+                subdir_pin_verdict_with(&fx, "lean", |cfg| {
+                    cfg.dep_pkgs[0].build_dir = PathBuf::from("out")
+                }),
+                clean,
+                "untracked {rel} with buildDir = \"out\""
+            );
+        }
+        Ok(())
+    }
+
+    /// With no resolved config for the `subDir` package nothing is exempt: the package at its pin
+    /// is clean while unbuilt, and its build outputs make the pin dirty.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_without_a_config_exempts_nothing() -> Result<()> {
+        let unbuilt = subdir_pin_fixture("no_cfg_unbuilt", false, false)?;
+        assert!(
+            subdir_pin_verdict_with(&unbuilt, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "control: without a config an unbuilt subDir package at its pin is clean"
+        );
+        let built = subdir_pin_fixture("no_cfg_built", false, false)?;
+        let out = built.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("PlainLib.olean"), b"artifact")?;
+        assert!(
+            !subdir_pin_verdict_with(&built, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "without a config the default build dir is not exempt"
+        );
+        Ok(())
+    }
+
+    /// Within one memo window a `subDir` verdict, the tree check included, is computed once per
+    /// checkout and pin: asking again for another module of the package runs no Git. When Git
+    /// could not be run there is no verdict, so nothing is memoized and the next call runs Git.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_pinned_package_verdict_is_memoized_unless_git_could_not_run() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // With the object store moved away every Git read fails, so a pass can only come from
+        // the memo. A concurrent memo reset forces a recomputation, so retry on a fresh checkout.
+        let mut served_from_memo = false;
+        for _ in 0..5 {
+            let fx = subdir_pin_fixture("memo", false, false)?;
+            assert!(subdir_pin_verdict(&fx, "lean"), "control: the subDir package is clean");
+            let objects = fx.repo.join(".git/objects");
+            let moved = fx.repo.join(".git/objects.moved");
+            fs::rename(&objects, &moved)?;
+            let again = subdir_pin_verdict(&fx, "lean");
+            fs::rename(&moved, &objects)?;
+            if again {
+                served_from_memo = true;
+                break;
+            }
+        }
+        assert!(
+            served_from_memo,
+            "a same-window subDir verdict must be served from the memo without running Git"
+        );
+
+        // A Git that cannot be set up for the checkout (here, over a broken repository config)
+        // gives no verdict to keep: the call fails closed, and once the config is repaired the
+        // next call in the same window runs Git again and passes.
+        let fx = subdir_pin_fixture("memo_no_git", false, false)?;
+        let config = fx.repo.join(".git/config");
+        let good = fs::read(&config)?;
+        let mut broken = good.clone();
+        broken.extend_from_slice(b"[broken\n");
+        fs::write(&config, &broken)?;
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "a checkout Git cannot be run on must fail closed"
+        );
+        fs::write(&config, &good)?;
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a verdict Git could not produce must not be memoized, so the repaired checkout passes"
+        );
+
+        // An unreadable object store fails closed, and a new memo window reads Git again.
+        let fx = subdir_pin_fixture("memo_err", false, false)?;
+        let objects = fx.repo.join(".git/objects");
+        let moved = fx.repo.join(".git/objects.moved");
+        fs::rename(&objects, &moved)?;
+        assert!(
+            !subdir_pin_verdict(&fx, "lean"),
+            "an unreadable object store must fail closed"
+        );
+        fs::rename(&moved, &objects)?;
+        reset_lake_inputs_tag_memo();
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a new memo window reads Git again"
+        );
+        Ok(())
+    }
+
+    /// The memo gate at the gitlink listing, in both directions. Git's own refusal holds for the
+    /// window, so the next call is served from the memo even once the listing would pass. A
+    /// listing Git could not run is not kept, so the next call runs Git and passes. Both failures
+    /// are planted in the listing itself, after the first Git command was set up, so this is the
+    /// gate at the listing and not the setup check before it.
+    #[cfg(unix)]
+    #[test]
+    fn pin_memo_keeps_a_gitlink_refusal_and_drops_a_git_that_could_not_run() -> Result<()> {
+        use crate::trusted_tools::{PlantedGitlinkFailure, PlantedGitlinkFailureGuard};
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A concurrent memo reset starts a new window and forces a recomputation, so retry on a
+        // fresh checkout.
+        let mut kept = false;
+        for _ in 0..5 {
+            let fx = subdir_pin_fixture("memo_refusal", false, false)?;
+            {
+                let _planted = PlantedGitlinkFailureGuard::new(PlantedGitlinkFailure::Refusal);
+                assert!(
+                    !subdir_pin_verdict(&fx, "lean"),
+                    "a refused gitlink listing fails closed"
+                );
+            }
+            if !subdir_pin_verdict(&fx, "lean") {
+                kept = true;
+                break;
+            }
+        }
+        assert!(kept, "Git's own refusal must be served from the memo for the window");
+
+        let fx = subdir_pin_fixture("memo_not_run", false, false)?;
+        {
+            let _planted = PlantedGitlinkFailureGuard::new(PlantedGitlinkFailure::NotRun);
+            assert!(
+                !subdir_pin_verdict(&fx, "lean"),
+                "a gitlink listing Git could not run fails closed"
+            );
+        }
+        assert!(
+            subdir_pin_verdict(&fx, "lean"),
+            "a gitlink listing Git could not run must not be memoized, so the next call passes"
+        );
+        Ok(())
+    }
+
+    /// Which gitlink-check errors carry `GitNotRun`, on real checkouts: a refused gitlink and a
+    /// listing Git fails are Git's answers and do not; a Git that cannot be set up for the
+    /// checkout does, and its error reads exactly as the cause. Uses the plain trusted Git, whose
+    /// setup always reads the repository's config, so the result does not depend on the Git
+    /// version.
+    #[cfg(unix)]
+    #[test]
+    fn gitlink_check_marks_only_a_git_that_could_not_run() -> Result<()> {
+        use crate::trusted_tools::{reject_gitlinks, GitNotRun};
+        let clean = subdir_pin_fixture("not_run_clean", false, false)?;
+        let canon = clean.repo.canonicalize()?;
+        reject_gitlinks(&canon, &[clean.rev.as_str()], Path::new("."))?;
+
+        let gitlink = subdir_pin_fixture("not_run_gitlink", false, true)?;
+        let err = reject_gitlinks(
+            &gitlink.repo.canonicalize()?,
+            &[gitlink.rev.as_str()],
+            Path::new("."),
+        )
+        .expect_err("a gitlink must be refused");
+        assert!(format!("{err:#}").contains("vendor/tests"), "{err:#}");
+        assert!(err.downcast_ref::<GitNotRun>().is_none(), "a refused gitlink is Git's answer");
+
+        let missing = "1".repeat(clean.rev.len());
+        let err = reject_gitlinks(&canon, &[missing.as_str()], Path::new("."))
+            .expect_err("listing an unknown commit must fail");
+        assert!(format!("{err:#}").contains("Cannot list Git entries"), "{err:#}");
+        assert!(err.downcast_ref::<GitNotRun>().is_none(), "a failed listing is Git's answer");
+
+        let config = clean.repo.join(".git/config");
+        let mut broken = fs::read(&config)?;
+        broken.extend_from_slice(b"[broken\n");
+        fs::write(&config, &broken)?;
+        let err = reject_gitlinks(&canon, &[clean.rev.as_str()], Path::new("."))
+            .expect_err("a Git that cannot be set up must fail");
+        assert!(
+            err.downcast_ref::<GitNotRun>().is_some(),
+            "a Git that cannot be set up carries the marker: {err:#}"
+        );
+        assert!(
+            err.to_string().starts_with("Cannot isolate repository Git filters"),
+            "the marker leaves the cause's text unchanged: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// One memo window, two callers: a verdict computed with the package's config (here one whose
+    /// digest is empty) exempts the build dir, so it must not be served to a caller with no config,
+    /// which exempts nothing. Checked for a `subDir` package and for a package at the root of its
+    /// checkout.
+    #[cfg(unix)]
+    #[test]
+    fn pin_memo_tells_no_package_config_from_an_empty_digest() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fx = subdir_pin_fixture("memo_key_subdir", false, false)?;
+        let out = fx.repo.join("lean/.lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("PlainLib.olean"), b"artifact")?;
+        assert!(
+            subdir_pin_verdict_with(&fx, "lean", |cfg| cfg.dep_pkgs[0].config_digest.clear()),
+            "control: with the package config the subDir build outputs are exempt"
+        );
+        assert!(
+            !subdir_pin_verdict_with(&fx, "lean", |cfg| cfg.dep_pkgs.clear()),
+            "with no package config the same subDir build outputs make the pin dirty"
+        );
+
+        let root = subdir_pin_fixture("memo_key_root", false, false)?;
+        let out = root.repo.join(".lake/build/lib/lean");
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("Root.olean"), b"artifact")?;
+        let mut pkg = make_test_pkg(root.repo.clone(), Vec::new(), Vec::new());
+        pkg.config_digest.clear();
+        assert!(
+            is_clean_pinned_git_checkout(&root.repo, &root.rev, Some(&pkg)),
+            "control: with the package config the root build outputs are exempt"
+        );
+        assert!(
+            !is_clean_pinned_git_checkout(&root.repo, &root.rev, None),
+            "with no package config the same root build outputs make the pin dirty"
+        );
+        Ok(())
+    }
+
+    /// The Lake fact the `subDir` pin check rests on: building a dependency whose config is a
+    /// `lakefile.lean` writes no file into the dependency's directory outside its build dir. Lake
+    /// caches the compiled config under the workspace's `.lake/config/`. And the check itself
+    /// agrees after a real build: a Git checkout around the dependency (the dependency as its
+    /// `subDir`), committed before the build, still reads clean at its pin under the package's
+    /// config, and reads dirty with no package config, which shows the build left untracked
+    /// outputs that only the build-dir exemption covers.
+    ///
+    /// It runs the `lake` of the project's pinned toolchain by path, found under `ELAN_HOME` or
+    /// `$HOME/.elan`, never the `lake` on `PATH`: that one may be Elan's proxy, which can
+    /// download a toolchain. The child gets a cleared environment with that toolchain's `bin`
+    /// first on `PATH`, so Lake uses its own `lean` and finds no Elan. When the pinned toolchain
+    /// is not installed, or its `lake` cannot be spawned, the test says so and passes.
+    #[cfg(unix)]
+    #[test]
+    fn lake_builds_a_lean_config_dependency_without_writes_outside_its_build_dir() -> Result<()> {
+        let toolchain = include_str!("../../../../lean/lean-toolchain");
+        let tc_dir_name = toolchain.trim().replace('/', "--").replace(':', "---");
+        // Read the environment under the lock, then release it before the build: the child's
+        // environment is built from these values alone, so a concurrent test's `set_var` cannot
+        // reach it, and a long build does not hold up tests that need the lock.
+        let (base, tc_bin, path) = {
+            let _guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let elan_roots = [
+                std::env::var_os("ELAN_HOME").map(PathBuf::from),
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")),
+            ];
+            let tc_bin = elan_roots
+                .into_iter()
+                .flatten()
+                .map(|root| root.join("toolchains").join(&tc_dir_name).join("bin"))
+                .find(|bin| bin.join("lake").is_file() && bin.join("lean").is_file());
+            let base = std::env::temp_dir().join(format!(
+                "turbo_lean_config_cache_{}_{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            (base, tc_bin, std::env::var_os("PATH").unwrap_or_default())
+        };
+        let Some(tc_bin) = tc_bin else {
+            eprintln!(
+                "skipping: toolchain `{}` is not installed under ELAN_HOME or $HOME/.elan",
+                toolchain.trim()
+            );
+            return Ok(());
+        };
+        let mut child_path = vec![tc_bin.clone()];
+        child_path.extend(std::env::split_paths(&path));
+        let child_path = std::env::join_paths(child_path)?;
+        let _ = fs::remove_dir_all(&base);
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let ws = base.join("ws");
+        let dep = ws.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        for (path, body) in [
+            (ws.join("lean-toolchain"), toolchain),
+            (
+                ws.join("lakefile.toml"),
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n[[lean_lib]]\nname = \"App\"\n",
+            ),
+            (ws.join("App.lean"), "import Dep\ndef app : Nat := dep + 1\n"),
+            (dep.join("lean-toolchain"), toolchain),
+            (
+                dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage dep\n@[default_target]\nlean_lib Dep\n",
+            ),
+            (dep.join("Dep.lean"), "def dep : Nat := 1\n"),
+        ] {
+            fs::write(path, body)?;
+        }
+        let files_under = |root: &Path| -> Result<BTreeSet<PathBuf>> {
+            let mut out = BTreeSet::new();
+            for entry in walkdir::WalkDir::new(root) {
+                let entry = entry?;
+                if !entry.file_type().is_dir() {
+                    out.insert(entry.path().strip_prefix(root)?.to_path_buf());
+                }
+            }
+            Ok(out)
+        };
+        let sources = files_under(&dep)?;
+        // The checkout around the dependency, committed before the build. Git runs under the
+        // env lock, since `subdir_pin_git` and the pin check below read the environment.
+        let vendor = ws.join("vendor");
+        let rev = {
+            let _guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // `add -f`: a user's global excludes file must not leave a fixture file untracked.
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"],
+                &["config", "user.name", "Test"],
+                &["add", "-f", "."],
+                &["commit", "-q", "--no-gpg-sign", "-m", "base"],
+            ] {
+                subdir_pin_git(&vendor, args)?;
+            }
+            subdir_pin_git(&vendor, &["rev-parse", "HEAD"])?
+        };
+        let out = match std::process::Command::new(tc_bin.join("lake"))
+            .arg("build")
+            .current_dir(&ws)
+            .env_clear()
+            .env("PATH", &child_path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("skipping: `{}` could not be spawned: {e}", tc_bin.join("lake").display());
+                return Ok(());
+            }
+        };
+        anyhow::ensure!(
+            out.status.success(),
+            "lake build: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = files_under(&dep)?;
+        assert!(
+            after.contains(Path::new(".lake/build/lib/lean/Dep.olean")),
+            "control: the dependency was built into its own build dir: {after:?}"
+        );
+        let outside: Vec<&PathBuf> = after
+            .iter()
+            .filter(|p| !sources.contains(*p) && !p.starts_with(".lake/build"))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "Lake wrote into the dependency outside its build dir: {outside:?}"
+        );
+        let config_dir = ws.join(".lake/config");
+        assert!(
+            config_dir.is_dir(),
+            "control: Lake made the workspace's `.lake/config/` for the compiled config"
+        );
+        let cached = files_under(&config_dir)?;
+        assert!(
+            cached.iter().any(|p| p.file_name().is_some_and(|n| n == "lakefile.olean")),
+            "control: the compiled `lakefile.lean` is cached in the workspace: {cached:?}"
+        );
+        // The pin check over the built checkout. A verdict is memoized per checkout, subDir and
+        // config for the memo window, so neither form is asked before the build.
+        let pkg = make_test_pkg(dep.clone(), Vec::new(), Vec::new());
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pinned = |pkg: Option<&PackageConfig>| {
+            let scope = PinScope::SubDir { dir: Path::new("dep"), pkg };
+            clean_pinned_git_checkout_in_scope(&vendor, &rev, scope)
+        };
+        assert!(
+            pinned(Some(&pkg)),
+            "the built `subDir` dependency must still read clean at its pin"
+        );
+        assert!(
+            !pinned(None),
+            "control: with no package config the build's untracked outputs make the pin dirty"
+        );
         Ok(())
     }
 }

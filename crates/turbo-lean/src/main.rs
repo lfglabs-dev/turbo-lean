@@ -997,6 +997,15 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
     }
 }
 
+/// Warn, once per run, about a user telemetry config the policy just read that does not
+/// parse (read line by line) or whose `telemetry` is not a table (ignored), so neither is
+/// read in silence (`mcp::telemetry_config_warning`).
+fn warn_about_user_telemetry_config(policy: &mcp::EffectiveTelemetryPolicy) {
+    if let Some(warning) = mcp::telemetry_config_warning(&policy.user_config_path) {
+        eprintln!("turbo-lean: warning: {warning}");
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
@@ -1121,6 +1130,7 @@ fn run(cli: Cli) -> Result<()> {
         && std::env::var("TURBO_LEAN_TELEMETRY").is_err()
     {
         let pol = mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml);
+        warn_about_user_telemetry_config(&pol);
         if !pol.enabled {
             std::env::set_var("TURBO_LEAN_TELEMETRY", "off");
             std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
@@ -1132,10 +1142,12 @@ fn run(cli: Cli) -> Result<()> {
         } else if pol.mode == "local" {
             std::env::set_var("TURBO_LEAN_TELEMETRY", "local");
         }
-    } else if !is_telemetry_cmd
-        && !mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml).enabled
-    {
-        std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
+    } else if !is_telemetry_cmd {
+        let pol = mcp::resolve_telemetry_policy_with_trust(tel_dir, trust_proj_toml);
+        warn_about_user_telemetry_config(&pol);
+        if !pol.enabled {
+            std::env::set_var("LEAN_NATIVE_TELEMETRY", "off");
+        }
     }
 
     if let Commands::Telemetry {
@@ -2666,9 +2678,36 @@ fn run(cli: Cli) -> Result<()> {
             let proj_dir = project_dir
                 .map(|p| lake_build::find_project_root(&p))
                 .unwrap_or_else(|| lake_build::find_project_root(&file));
-            if lake_build::has_lake_config(&proj_dir) {
-                module_builder::try_project_lake_inputs_tag(&proj_dir)?;
-            }
+            // The PRECISE declared-inputs signal: the parse-level inputs tag, read by
+            // the same pass the per-file keys trust. It reads the RESOLVED workspace,
+            // not the root alone: Some when the root or any dependency the resolve
+            // adopts declares `input_file`/`input_dir`, and also when any of them
+            // declares a custom `target` or an `extern_lib`, or a dependency's
+            // recipes were deferred (`workspace_lake_inputs_digest`). The SCAN
+            // (`may_declare_inputs` below) over-approximates by design — it matches
+            // comments and strings, reads candidate configs the resolve may not
+            // adopt, and reads an unreadable candidate as true — which is the safe
+            // direction for the FALLBACK gate (a false positive only refuses a
+            // scratch eval) but far too blunt to hard-refuse an EXPLICIT flag on.
+            let declared_inputs_tag = if lake_build::has_lake_config(&proj_dir) {
+                module_builder::try_project_lake_inputs_tag(&proj_dir)?
+            } else {
+                None
+            };
+            let declares_inputs = declared_inputs_tag.is_some();
+            // What the tag stands for, so both refusals below say what the workspace really
+            // declares. It is read only when one of them fires: the reason resolves the
+            // workspace again, which a tagged evaluation that goes on never needs (that resolve
+            // is not memoized for every workspace). The neutral wording covers a resolve that no
+            // longer answers.
+            let declared_reason = || {
+                module_builder::resolve_project_config(&proj_dir)
+                    .ok()
+                    .and_then(|cfg| module_builder::workspace_lake_inputs_reason(&cfg))
+            };
+            let declared_claim = |reason: Option<module_builder::LakeInputsReason>| {
+                reason.map_or("whose Lake workspace declares inputs or recipes", |r| r.claim())
+            };
             let toolchain = lake_build::detect_toolchain(&proj_dir);
             if !server::is_toolchain_installed(&toolchain) {
                 eprintln!("error: toolchain '{}' is not installed", toolchain);
@@ -2679,6 +2718,34 @@ fn run(cli: Cli) -> Result<()> {
             let caller_cwd = std::env::current_dir()?;
             let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
             let (mut env_vars, lean_bin, req_lp) = if let Some(raw_lp) = lean_path {
+                // A project whose inputs tag is set (declared Lake file inputs, a native
+                // recipe or a deferred dependency recipe; the message names which) is
+                // refused HERE, before the gate below can even be reached: the resolved
+                // Lake environment binds those into the module keys (input_file/input_dir
+                // contents feed module builds), so no caller-supplied search path can
+                // stand in for it. Without
+                // this check, --lean-path would be exactly the bypass the gate's own
+                // rationale says it prevents — and the gate's error text would be
+                // teaching it (it offers the flag only for non-declaring projects).
+                // The refusal keys on the PRECISE parse-level signal, never the text
+                // scan: hard-refusing an explicit flag on a scan that matches comments
+                // and reads an unreadable DEP config as true would strand exactly the
+                // broken workspaces the flag exists to escape. The SPLIT is deliberate:
+                // the fallback gate below keeps the scan, so the two differ only on a
+                // scan false positive, which gates there, is offered this flag by the
+                // hint (keyed on this same tag), and evaluates here.
+                if declares_inputs {
+                    let reason = declared_reason();
+                    anyhow::bail!(
+                        "--lean-path cannot evaluate `{}`, {}: {}",
+                        proj_dir.display(),
+                        declared_claim(reason),
+                        reason.map_or(
+                            "the resolved Lake environment binds them into the module keys, not a search path, and nothing ties the oleans an explicit path names to them",
+                            |r| r.why_not_a_search_path()
+                        )
+                    );
+                }
                 let lp = module_builder::anchor_lean_path_str(&raw_lp, Some(&caller_cwd))?;
                 let (mut ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
                 ev.insert("LEAN_PATH".to_string(), lp.clone());
@@ -2698,21 +2765,81 @@ fn run(cli: Cli) -> Result<()> {
                     lp,
                 )
             } else if lake_build::has_lake_config(&proj_dir) {
-                if let Ok((ev, _)) = lake_build::resolve_lake_env(&store, &proj_dir) {
-                    let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
-                    let (_, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
-                    (ev, lb, lp)
-                } else if may_declare_inputs {
-                    anyhow::bail!(
-                        "Failed to resolve Lake environment for `{}` which declares Lake file inputs: fail-closed eval gate",
-                        proj_dir.display()
-                    );
-                } else {
-                    let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
-                    let (ev, lb) =
-                        pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
-                    let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
-                    (ev, lb, lp)
+                // Fail closed when the project's Lake env does not resolve — a CORRECTNESS
+                // rule: falling back to the caller's LEAN_PATH alone drops the project's
+                // own lib dirs, so imports resolve against whatever stale or unrelated
+                // oleans happen to sit on the caller's path (or fail as unknown modules),
+                // silently evaluating something other than the project. The gate's COST
+                // COMPLEMENT: a file whose imports the TOOLCHAIN alone serves (none, or
+                // only Init/Std/Lean/Lake) evaluates exactly what the user asked for
+                // whatever the project's lib dirs hold, so such a scratch eval keeps the
+                // caller-path arm, with the unresolved env said out loud. A file outside
+                // any Lake config keeps the caller-path arm below unconditionally: there
+                // the caller's path IS the declared search space, not a fallback.
+                match lake_build::resolve_lake_env(&store, &proj_dir) {
+                    Ok((ev, _)) => {
+                        let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                        let (_, lb) =
+                            pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
+                        (ev, lb, lp)
+                    }
+                    Err(e) => {
+                        let hdr = module_builder::parse_header_info(&source);
+                        // The SCAN, never the tag the --lean-path refusal keys on: here a
+                        // false positive costs only a scratch eval.
+                        let toolchain_only = eval_imports_need_only_toolchain(
+                            may_declare_inputs,
+                            &hdr,
+                            || {
+                                module_builder::resolve_toolchain_compiler_with_trust(
+                                    &proj_dir, &toolchain, false,
+                                )
+                                .map(|(_, githash, tc_lib_lean, _)| (githash, tc_lib_lean))
+                            },
+                            module_builder::caller_lean_path_utf8,
+                        );
+                        // The path the gate read and vetted is the one this arm evaluates
+                        // on: the caller's LEAN_PATH is read once, so the gate and the
+                        // evaluation cannot act on two different values.
+                        let caller_lp = match toolchain_only {
+                            Ok(vetted_lp) => vetted_lp.unwrap_or_default(),
+                            Err(gate_reason) => {
+                                // The --lean-path hint rides only the refusals that flag can
+                                // actually serve: a DECLARING project is refused by the
+                                // --lean-path arm itself (declared inputs are wired by the
+                                // resolved env, not a search path), so offering the flag
+                                // here would spell out the gate's own bypass. Both the
+                                // declaring claim and the hint's omission key on the
+                                // PRECISE signal, so a scan false positive (a comment, a
+                                // string, a config the resolve does not adopt) neither
+                                // mislabels the project nor hides the escape that works.
+                                return Err(e.context(format!(
+                                    "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate ({gate_reason}){}",
+                                    proj_dir.display(),
+                                    if declares_inputs {
+                                        format!(" {}", declared_claim(declared_reason()))
+                                    } else {
+                                        String::new()
+                                    },
+                                    if declares_inputs {
+                                        ""
+                                    } else {
+                                        "; pass --lean-path to evaluate against an explicit search path"
+                                    }
+                                )));
+                            }
+                        };
+                        eprintln!(
+                            "[turbo-lean] warning: the Lake environment for `{}` did not resolve ({:#}); evaluating `{}` on the caller's path, since its imports need only the toolchain",
+                            proj_dir.display(),
+                            e,
+                            file.display()
+                        );
+                        let (ev, lb) =
+                            pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
+                        let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                        (ev, lb, lp)
+                    }
                 }
             } else {
                 let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
@@ -2919,6 +3046,77 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Whether `eval` may still run a file on the caller's LEAN_PATH when its project's Lake
+/// environment did not resolve: `Ok` when its imports need only the toolchain, carrying the
+/// caller's path the gate read and vetted (the value the fallback evaluates on, so nothing
+/// reads it a second time), else the reason the fail-closed gate holds. The toolchain and
+/// the caller's path are read lazily, in order, and only when the checks before them pass.
+///
+/// Toolchain-only is decided by RESOLUTION, never by name prefix: each import must BE a
+/// builtin of the RESOLVED toolchain (githash-bound), so a project's own `Lean.*`/`Std.*`
+/// module (the same prefix over different bytes, the stale-olean shape this gate exists
+/// for) still gates, and a toolchain that does not resolve proves nothing and gates too.
+/// `import_specs` is the authoritative header read: it carries the implicit `Init` pair
+/// whenever `prelude` is absent, so an import-less file is checked too.
+///
+/// BEING a builtin is not enough: the fallback evaluates on the caller's LEAN_PATH verbatim,
+/// and Lean resolves the whole import CLOSURE through it. The toolchain's own oleans import
+/// across the `Init`/`Std`/`Lean`/`Lake` roots, so a caller dir that CLAIMS any of the four
+/// shadows modules no written import names (`import Lean` over a caller `Std/` tree loads
+/// the caller's Std). The claims check over the four roots therefore covers every builtin,
+/// written or transitive; a claiming dir that IS the toolchain lib itself is no shadow. An
+/// unreadable caller path proves nothing about shadows, so it gates. A workspace that may
+/// declare Lake file inputs gates whatever the imports say: declared inputs wire files into
+/// elaboration, and the fallback would evaluate without them.
+fn eval_imports_need_only_toolchain(
+    may_declare_inputs: bool,
+    hdr: &module_builder::HeaderInfo,
+    resolve_toolchain: impl FnOnce() -> Result<(String, PathBuf)>,
+    caller_lean_path: impl FnOnce() -> Result<Option<String>>,
+) -> std::result::Result<Option<String>, String> {
+    if may_declare_inputs {
+        return Err(
+            "a Lake config may declare file inputs, which the caller's path cannot supply"
+                .to_string(),
+        );
+    }
+    if let Some(e) = &hdr.header_error {
+        return Err(format!("the file's header does not parse: {e}"));
+    }
+    let (githash, tc_lib_lean) =
+        resolve_toolchain().map_err(|e| format!("the toolchain does not resolve: {e:#}"))?;
+    let lp = caller_lean_path()
+        .map_err(|e| format!("the caller's LEAN_PATH cannot be read: {e:#}"))?;
+    let caller_dirs: Vec<PathBuf> =
+        module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp.as_deref().unwrap_or("")))
+            .collect();
+    for head in ["Init", "Std", "Lean", "Lake"] {
+        if let Some(d) = caller_dirs.iter().find(|d| {
+            module_builder::dir_claims_module_prefix(d, head)
+                && !zygote::is_toolchain_dir_match(d, Some(tc_lib_lean.as_path()))
+        }) {
+            return Err(format!(
+                "the caller's search dir `{}` claims `{head}`, shadowing the toolchain's own",
+                d.display()
+            ));
+        }
+    }
+    if let Some(spec) = hdr.import_specs.iter().find(|spec| {
+        !zygote::is_resolved_toolchain_builtin_with_githash(
+            &caller_dirs,
+            &spec.module,
+            Some(tc_lib_lean.as_path()),
+            Some(githash.as_str()),
+        )
+    }) {
+        return Err(format!(
+            "`{}` is not a builtin of the resolved toolchain",
+            spec.module
+        ));
+    }
+    Ok(lp)
+}
+
 /// Directory whose `turbo-lean.toml` configures `export`: the `--cone` project (as resolved by
 /// the cone export), none for a whole-store export.
 fn export_config_dir(cone: Option<&str>, project_dir: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -2961,5 +3159,207 @@ mod export_cli_tests {
         assert_eq!(cfg.as_deref(), Some(std::path::Path::new(".")));
         assert_eq!(parse(&["turbo-lean", "export", "-o", "x", "--allow-empty"]), (None, true));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod eval_gate_tests {
+    use super::*;
+
+    /// A resolved toolchain whose lib dir holds no oleans: no import is its builtin.
+    fn empty_toolchain(root: &std::path::Path) -> impl FnOnce() -> Result<(String, PathBuf)> {
+        let lib = root.join("tc/lib/lean");
+        std::fs::create_dir_all(&lib).unwrap();
+        move || Ok(("0123abcd".to_string(), lib))
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tl_eval_gate_{tag}_{}", pack::next_tmp_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn gate(
+        may_declare_inputs: bool,
+        src: &str,
+        tc: impl FnOnce() -> Result<(String, PathBuf)>,
+        lp: impl FnOnce() -> Result<Option<String>>,
+    ) -> std::result::Result<Option<String>, String> {
+        let hdr = module_builder::parse_header_info(src);
+        eval_imports_need_only_toolchain(may_declare_inputs, &hdr, tc, lp)
+    }
+
+    #[test]
+    fn a_caller_dir_claiming_std_gates_with_the_dir_named() {
+        let root = scratch("claims_std");
+        let shadow = root.join("shadow");
+        std::fs::create_dir_all(shadow.join("Std")).unwrap();
+        let lp = shadow.to_str().unwrap().to_string();
+        let reason = gate(false, "import Lean\n", empty_toolchain(&root), move || Ok(Some(lp)))
+            .expect_err("a caller dir claiming `Std` must gate");
+        assert!(reason.contains("claims `Std`") && reason.contains("shadow"), "{reason}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The toolchain's own lib dir on the caller's path claims every root, and it is no
+    /// shadow: the claims check passes it, so the file reaches the import check (which
+    /// refuses here only because this toolchain holds no oleans).
+    #[test]
+    fn the_toolchain_lib_on_the_caller_path_is_no_shadow() {
+        let root = scratch("tc_on_path");
+        let tc = empty_toolchain(&root);
+        let tc_lib = root.join("tc/lib/lean");
+        std::fs::create_dir_all(tc_lib.join("Std")).unwrap();
+        let lp = tc_lib.to_str().unwrap().to_string();
+        let reason = gate(false, "import Lean\n", tc, move || Ok(Some(lp)))
+            .expect_err("an empty toolchain still refuses at the import check");
+        assert!(
+            reason.contains("is not a builtin of the resolved toolchain") && !reason.contains("claims"),
+            "the toolchain lib dir must pass the claims check: {reason}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_local_lean_module_gates_by_name() {
+        let root = scratch("local_lean");
+        let reason = gate(
+            false,
+            "prelude\nimport Lean.ProjectLocal\n",
+            empty_toolchain(&root),
+            || Ok(None),
+        )
+        .expect_err("a module the toolchain does not hold must gate, whatever its prefix");
+        assert!(
+            reason.contains("`Lean.ProjectLocal` is not a builtin of the resolved toolchain"),
+            "{reason}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_prelude_less_file_is_checked_for_its_implicit_init() {
+        let root = scratch("implicit_init");
+        let reason = gate(false, "#eval 1\n", empty_toolchain(&root), || Ok(None))
+            .expect_err("the implicit `Init` import must be checked like a written one");
+        assert!(reason.contains("`Init` is not a builtin"), "{reason}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_caller_path_gates() {
+        let root = scratch("unreadable_lp");
+        let reason = gate(false, "import Lean\n", empty_toolchain(&root), || {
+            Err(anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))
+        })
+        .expect_err("an unreadable caller path proves nothing about shadows");
+        assert!(
+            reason.contains("the caller's LEAN_PATH cannot be read")
+                && reason.contains("non-UTF8 LEAN_PATH is unsupported"),
+            "{reason}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The checks run in order and read lazily: a declaring workspace gates before the
+    /// toolchain or the caller's path is read, an unparsable header before the toolchain,
+    /// and a failed toolchain resolve before the caller's path.
+    #[test]
+    fn the_gate_reads_lazily_and_names_each_earlier_refusal() {
+        let unreached_tc = || -> Result<(String, PathBuf)> { panic!("toolchain read too early") };
+        let unreached_lp = || -> Result<Option<String>> { panic!("caller path read too early") };
+        let reason = gate(true, "import Lean\n", unreached_tc, unreached_lp).unwrap_err();
+        assert!(reason.contains("may declare file inputs"), "{reason}");
+        let hdr = module_builder::HeaderInfo {
+            header_error: Some("unexpected token".to_string()),
+            ..Default::default()
+        };
+        let reason =
+            eval_imports_need_only_toolchain(false, &hdr, unreached_tc, unreached_lp).unwrap_err();
+        assert!(reason.contains("header does not parse: unexpected token"), "{reason}");
+        let reason = gate(
+            false,
+            "import Lean\n",
+            || Err(anyhow::anyhow!("no such toolchain")),
+            unreached_lp,
+        )
+        .unwrap_err();
+        assert!(reason.contains("the toolchain does not resolve: no such toolchain"), "{reason}");
+    }
+
+    /// Control: with nothing on the caller's path and an unset toolchain lib dir (no
+    /// sysroot to check against, so every builtin name resolves), a toolchain-only file
+    /// passes.
+    #[test]
+    fn a_toolchain_only_file_passes() {
+        assert_eq!(
+            gate(
+                false,
+                "import Lean\n",
+                || Ok((String::new(), PathBuf::new())),
+                || Ok(None)
+            ),
+            Ok(None)
+        );
+    }
+
+    /// The githash-bound route end to end: a toolchain lib holding an `Init.olean` the
+    /// toolchain's own compiler stamped passes for the githash in that header, and the same
+    /// lib under another githash refuses. So a githash check that always fails (eval always
+    /// refused) fails the first half, and one that ignores the githash fails the second.
+    #[test]
+    fn a_stamped_toolchain_init_passes_only_for_its_githash() {
+        let root = scratch("stamped_init");
+        let tc_lib = root.join("tc/lib/lean");
+        std::fs::create_dir_all(&tc_lib).unwrap();
+        std::fs::write(tc_lib.join("Init.lean"), "prelude\n").unwrap();
+        // The spawn resolves `lean` through the env, so it runs under the env lock that
+        // every env-moving test holds.
+        let output = {
+            let _guard = pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::process::Command::new("lean")
+                .args(["-o", "Init.olean", "Init.lean"])
+                .current_dir(&tc_lib)
+                .output()
+                .expect("the toolchain's `lean` runs")
+        };
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let (_, githash) =
+            module_builder::read_olean_header_version_and_githash(&tc_lib.join("Init.olean"))
+                .expect("compiled Init.olean header");
+        let resolved = |gh: String| {
+            let lib = tc_lib.clone();
+            move || -> Result<(String, PathBuf)> { Ok((gh, lib)) }
+        };
+        // A prelude-less file: its one import is the implicit `Init`.
+        assert_eq!(gate(false, "#eval 1\n", resolved(githash.clone()), || Ok(None)), Ok(None));
+        let other = if githash.starts_with('0') { "1" } else { "0" }.repeat(40);
+        let reason = gate(false, "#eval 1\n", resolved(other), || Ok(None))
+            .expect_err("an `Init.olean` stamped with another githash is no builtin");
+        assert!(reason.contains("`Init` is not a builtin"), "{reason}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pass hands back the caller's path the gate read and vetted, so the fallback
+    /// evaluates on that value and nothing reads the environment a second time.
+    #[test]
+    fn a_pass_hands_back_the_caller_path_it_vetted() {
+        let root = scratch("vetted_lp");
+        let caller = root.join("caller");
+        std::fs::create_dir_all(&caller).unwrap();
+        let lp = caller.to_str().unwrap().to_string();
+        let read = lp.clone();
+        assert_eq!(
+            gate(
+                false,
+                "import Lean\n",
+                || Ok((String::new(), PathBuf::new())),
+                move || Ok(Some(read))
+            ),
+            Ok(Some(lp))
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

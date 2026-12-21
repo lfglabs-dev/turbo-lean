@@ -4,11 +4,1087 @@ use crate::check::identity::{
 };
 use crate::check::single_decl::extract_decl_source_from_file;
 use crate::lake_build::{
-    compute_shard_key, compute_shard_key_with_args, resolve_lean_bin, resolve_remote_lean_path,
+    compact_split_for_shm_cache, compute_shard_key, compute_shard_key_with_args, resolve_lean_bin,
+    resolve_remote_lean_path,
 };
 use crate::pack;
 use crate::pack::tests::session_fixture_root;
 use std::collections::HashSet;
+
+/// The whole-file fresh read's degrade gate, all four cells: the agreeing cells proceed,
+/// and each MISMATCH cell bails NAMING both sides (`ensure_fresh_read_degrade_states_agree`).
+#[test]
+fn whole_file_fresh_read_degrade_mismatch_bails() {
+    let f = Path::new("/p/File.lean");
+    // Agreeing cells pass through: both healthy (the full compare runs after), both
+    // degraded (the relaxed compare runs after).
+    crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, false, None)
+        .expect("both healthy must proceed to the full compare");
+    crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, true, Some("r"))
+        .expect("both degraded must proceed to the relaxed compare");
+    // Mismatch cells bail, each naming the cached side and the fresh side.
+    let fresh_degraded =
+        crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, false, Some("no-dirs"))
+            .expect_err("fresh-degraded over a healthy cached split must bail");
+    let msg = format!("{fresh_degraded:#}");
+    assert!(
+        msg.contains("cannot be re-verified against its cached split")
+            && msg.contains("resolved when the split was cached")
+            && msg.contains("do not resolve now (no-dirs)"),
+        "the bail names both sides and the fresh reason: {msg}"
+    );
+    let cached_degraded =
+        crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, true, None)
+            .expect_err("a healthy fresh read over a degraded cached split must bail");
+    let msg = format!("{cached_degraded:#}");
+    // "but resolve now on this read" pins the healthy-fresh WORDING: a bare "resolve now"
+    // is also a substring of the other side's "do not resolve now (…)", so it would pass
+    // whichever side the message named.
+    assert!(
+        msg.contains("did not resolve when the split was cached")
+            && msg.contains("but resolve now on this read"),
+        "the reverse mismatch names the degrade, never the source: {msg}"
+    );
+}
+
+/// The persistence fields every summary carries, and the pairing the helper allows.
+fn assert_receipts_fields(out: &serde_json::Value, want_persisted: bool, want_state: &str) {
+    assert_eq!(
+        out["receipts_persisted"], want_persisted,
+        "receipts_persisted of {out}"
+    );
+    assert_eq!(
+        out["receipts_persistence"], want_state,
+        "receipts_persistence of {out}"
+    );
+    assert_eq!(
+        out.get("degrade_reason").is_some(),
+        want_state == "skipped_degraded",
+        "the degrade reason rides exactly the skipped state: {out}"
+    );
+}
+
+fn marked_test_key(reason: &str) -> String {
+    format!(
+        "{}:{reason}:fixture-hex",
+        crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+    )
+}
+
+/// Each legal (persisted, state) pairing sets both fields, and only the skipped state
+/// carries the reason into the JSON.
+#[test]
+fn note_receipts_persisted_sets_both_fields_for_every_legal_pairing() {
+    let subject = Path::new("Pairing.lean");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    for (persisted, state, degrade_reason, want) in [
+        (true, ReceiptsPersistence::Stored, None, "stored"),
+        (true, ReceiptsPersistence::NotDue, None, "not_due"),
+        (false, ReceiptsPersistence::NotDue, None, "not_due"),
+        (false, ReceiptsPersistence::SkippedDegraded, Some(reason), "skipped_degraded"),
+        (false, ReceiptsPersistence::Partial, None, "partial"),
+    ] {
+        let mut out = serde_json::json!({});
+        assert_eq!(
+            note_receipts_persisted(&mut out, persisted, state, degrade_reason, subject),
+            persisted
+        );
+        assert_receipts_fields(&out, persisted, want);
+        assert_eq!(out.get("degrade_reason").and_then(|v| v.as_str()), degrade_reason);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_false_stored_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        false,
+        ReceiptsPersistence::Stored,
+        None,
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_true_skipped_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        true,
+        ReceiptsPersistence::SkippedDegraded,
+        Some("r"),
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "illegal receipts pairing")]
+fn note_receipts_persisted_refuses_a_true_partial_claim() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        true,
+        ReceiptsPersistence::Partial,
+        None,
+        Path::new("Illegal.lean"),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the degrade reason rides exactly the skipped_degraded state")]
+fn note_receipts_persisted_refuses_a_reason_without_the_skip() {
+    let mut out = serde_json::json!({});
+    note_receipts_persisted(
+        &mut out,
+        false,
+        ReceiptsPersistence::NotDue,
+        Some("r"),
+        Path::new("Illegal.lean"),
+    );
+}
+
+/// The remote-decl summary reports the outcome its caller computed, typed: a false that is
+/// not a degrade keeps its own state and names no reason, the degraded skip names its
+/// reason, and a stored publish reads stored.
+#[test]
+fn remote_decl_result_reports_the_typed_outcome() -> Result<()> {
+    let prov = test_kernel_prov(crate::kernel::ResolvedKernelEngine::Standard, false);
+    let reply = serde_json::json!({});
+    let emit = |persistence, reason| {
+        super::remote::emit_remote_decl_result(
+            super::remote::RemoteDeclStdout {
+                json_output: true,
+                emit_stdout: false,
+            },
+            &prov,
+            &reply,
+            "remote_theorem_verified",
+            "T.a",
+            "key",
+            "http://127.0.0.1:1",
+            false,
+            "ih",
+            "peh",
+            1,
+            0,
+            persistence,
+            reason,
+            Path::new("Remote.lean"),
+        )
+        .map(|(_, out)| out)
+    };
+    let partial = emit((false, ReceiptsPersistence::Partial), None)?;
+    assert_eq!(partial["receipts_persistence"], "partial");
+    assert_eq!(partial["receipts_persisted"], false);
+    assert!(partial.get("degrade_reason").is_none(), "a non-degrade false names no reason");
+    let skipped = emit((false, ReceiptsPersistence::SkippedDegraded), Some("invalid_project_lib_dirs"))?;
+    assert_eq!(skipped["receipts_persistence"], "skipped_degraded");
+    assert_eq!(skipped["degrade_reason"], "invalid_project_lib_dirs");
+    let stored = emit((true, ReceiptsPersistence::Stored), None)?;
+    assert_eq!(stored["receipts_persistence"], "stored");
+    assert_eq!(stored["receipts_persisted"], true);
+    Ok(())
+}
+
+/// A remote decl arm reports what its publish left in the store, read back, never the
+/// gate's prediction: stored only when the plain key holds a row whose receipt names the
+/// shard's `decl_name()` and the attested kernel type hash. A key with no row, a row that
+/// records another type hash, a row only under the client-attested form (the arms write
+/// the plain key alone) and a marked key the store refused all read partial, the last one
+/// even when the caller's binding missed the marker. A degrade decides first, with a row
+/// present. No toolchain is involved.
+#[test]
+fn remote_decl_read_back_reports_what_landed() -> Result<()> {
+    use super::remote::remote_decl_receipts_outcome;
+    use ReceiptsPersistence::{Partial, SkippedDegraded, Stored};
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_remote_decl_read_back_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let split = split_lean_source(
+        "namespace RB\ntheorem landed : True := True.intro\nend RB\n",
+        &[],
+    );
+    let shard = split
+        .shards
+        .iter()
+        .find(|s| s.decl_name() == "RB.landed")
+        .expect("fixture: the split names its shard by namespace");
+    let kth = "5".repeat(64);
+    let other_kth = "6".repeat(64);
+    let tc = "leanprover/lean4:v4.36.0";
+    let subject = dir.join("ReadBack.lean");
+    // The publish both arms make: the plain key, a receipt naming the shard's decl.
+    let publish = |store: &mut TurboStore, key: &str| -> Result<()> {
+        let receipt = make_attested_shard_receipt_bytes(
+            shard.decl_name(),
+            &shard.prefix_env_hash,
+            &shard.stmt_hash,
+            &shard.proof_hash,
+            db::now_unix(),
+            Some(&kth),
+        )?;
+        store.batch_publish_theorem_shards(
+            tc,
+            "trusted",
+            &[(key.to_string(), shard.decl_name().to_string(), receipt, 1)],
+        )
+    };
+    let outcome = |store: &TurboStore, key: &str, kth: &str, degraded: bool| {
+        remote_decl_receipts_outcome(store, shard, key, kth, degraded, &subject)
+    };
+    assert_eq!(
+        outcome(&store, "unpublished-key", &kth, false),
+        (false, Partial),
+        "a key with no row is not a stored receipt"
+    );
+    publish(&mut store, "landed-key")?;
+    assert_eq!(
+        outcome(&store, "landed-key", &kth, false),
+        (true, Stored),
+        "control: the row the publish left reads back as stored"
+    );
+    assert_eq!(
+        outcome(&store, "landed-key", &other_kth, false),
+        (false, Partial),
+        "a row whose receipt records another type hash is one the lookup re-verifies"
+    );
+    assert_eq!(
+        outcome(&store, "landed-key", &kth, true),
+        (false, SkippedDegraded),
+        "a degrade decides before the read-back"
+    );
+    publish(&mut store, &pack::client_attested_receipt_key("attested-only-key"))?;
+    assert!(
+        store.has_theorem_shard(&pack::client_attested_receipt_key("attested-only-key")),
+        "fixture: the attested-form row landed"
+    );
+    assert_eq!(
+        outcome(&store, "attested-only-key", &kth, false),
+        (false, Partial),
+        "the arms write the plain key, so only that form counts"
+    );
+    let marked_key =
+        marked_test_key(crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str());
+    publish(&mut store, &marked_key)?;
+    assert!(
+        !store.has_theorem_shard(&marked_key),
+        "fixture: the entrance refused the marked key"
+    );
+    assert_eq!(
+        outcome(&store, &marked_key, &kth, false),
+        (false, Partial),
+        "a binding that missed the marker still reads what landed, which is nothing"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A row an older binary wrote carries only the degraded flag and no recorded reason; the
+/// summary still names the cause, off the shards' marked keys (the store-enforced carrier).
+/// A split this binary builds records its reason, and the field and the keys agree.
+#[test]
+fn split_degrade_reason_reads_a_legacy_flag_only_row_off_its_keys() -> Result<()> {
+    let src = "theorem a : True := trivial\ntheorem b : True := trivial\n";
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let fresh = split_lean_source(src, &[marked_test_key(reason)]);
+    assert!(!fresh.shards.is_empty(), "fixture: the source must split into shards");
+    assert_eq!(split_degrade_reason(&fresh), Some(reason), "control: a fresh split");
+    let mut row = serde_json::to_value(&fresh)?;
+    let obj = row.as_object_mut().expect("a split serializes as an object");
+    obj.remove("deps_degrade_reason");
+    obj.insert("deps_degraded".to_string(), serde_json::Value::Bool(true));
+    let legacy: splitter::SplitResult = serde_json::from_value(row)?;
+    assert!(legacy.deps_degraded(), "a flag-only row still reads degraded");
+    assert_eq!(legacy.deps_degrade_reason(), None, "fixture: no recorded reason");
+    assert_eq!(
+        split_degrade_reason(&legacy),
+        Some(reason),
+        "a flag-only row must still name its cause off its marked keys"
+    );
+    Ok(())
+}
+
+/// The single-class owed-first rule, all eight cells, with the arm each stands for:
+/// nothing owed reads true whatever the env; a policy gate dominates a degrade (a hygiene
+/// deferral, the kernel-audit arm, a sorry-bearing `--decl`), and reads false because the
+/// next run verifies again; only an owed, storable publish the degrade skipped reads
+/// skipped.
+#[test]
+fn receipts_outcome_is_owed_first_then_policy_then_degrade() {
+    use ReceiptsPersistence::{NotDue, SkippedDegraded, Stored};
+    for ((owed, policy_stores, degraded), want) in [
+        ((false, false, false), (true, NotDue)),
+        ((false, true, false), (true, NotDue)),
+        ((false, true, true), (true, NotDue)),
+        ((false, false, true), (true, NotDue)),
+        ((true, false, false), (false, NotDue)),
+        ((true, false, true), (false, NotDue)),
+        ((true, true, true), (false, SkippedDegraded)),
+        ((true, true, false), (true, Stored)),
+    ] {
+        assert_eq!(
+            receipts_outcome(owed, policy_stores, degraded),
+            want,
+            "owed={owed} policy_stores={policy_stores} degraded={degraded}"
+        );
+    }
+}
+
+/// The two-class storable/policy core the outcome rules delegate to, all eight cells:
+/// `receipts_outcome` folds an arm's one class into it, and `receipts_outcome_by_classes`,
+/// the rule the sharded modulo-sorry arm reports by, falls back to it when it has no
+/// uncertified verify to report. A degrade decides whenever a storable verify was skipped,
+/// even beside policy verifies; a policy verify otherwise reads (false, not_due), even
+/// beside stored storable ones, because the next run verifies it again.
+#[test]
+fn receipts_outcome_by_class_lets_a_degrade_blame_only_the_storable_class() {
+    use ReceiptsPersistence::{NotDue, SkippedDegraded, Stored};
+    for ((storable, policy, degraded), want) in [
+        ((false, false, false), (true, NotDue)),
+        ((false, false, true), (true, NotDue)),
+        ((false, true, false), (false, NotDue)),
+        ((false, true, true), (false, NotDue)),
+        ((true, false, false), (true, Stored)),
+        ((true, false, true), (false, SkippedDegraded)),
+        ((true, true, false), (false, NotDue)),
+        ((true, true, true), (false, SkippedDegraded)),
+    ] {
+        assert_eq!(
+            receipts_outcome_by_class(storable, policy, degraded),
+            want,
+            "storable={storable} policy={policy} degraded={degraded}"
+        );
+    }
+}
+
+/// The after-publish rule, all sixteen cells: a verify the gate expected to store that left
+/// no row the next run's lookup serves turns only the gate's `stored` into `partial`, and
+/// leaves every state that already claims no store as it was. The whole-file shard loop, the
+/// `--decl` CAS path, the parallel arm and the sharded modulo-sorry arm report by it, and the
+/// whole-file arm over its keyed shards (`whole_file_receipts_outcome`). This is coverage of
+/// the predicate alone, so it makes no red-first claim. The flag itself is driven by a receipt
+/// minted with no kernel type hash through the publish helpers of the parallel and sharded
+/// modulo-sorry arms (`parallel_deferral_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
+/// `parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash`,
+/// `sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`); the
+/// whole-file arm publishes no such receipt
+/// (`whole_file_arm_reads_policy_for_a_shard_its_lookup_can_never_serve`). Only its lease and
+/// empty-write causes are belts no cell drives (only a degrade-marked key goes without a lease
+/// or writes nothing, and both lease-publishing arms skip their publishes on a degrade); for
+/// those causes these cells are green by design.
+#[test]
+fn receipts_outcome_after_publish_turns_only_an_unbacked_store_into_partial() {
+    for owed in [false, true] {
+        for policy_stores in [false, true] {
+            for degraded in [false, true] {
+                let gate = receipts_outcome(owed, policy_stores, degraded);
+                assert_eq!(
+                    receipts_outcome_after_publish(owed, policy_stores, degraded, false),
+                    gate,
+                    "every publish landed: the gate's state stands (owed={owed} policy_stores={policy_stores} degraded={degraded})"
+                );
+                let want = if gate == (true, ReceiptsPersistence::Stored) {
+                    (false, ReceiptsPersistence::Partial)
+                } else {
+                    gate
+                };
+                assert_eq!(
+                    receipts_outcome_after_publish(owed, policy_stores, degraded, true),
+                    want,
+                    "a publish left no row (owed={owed} policy_stores={policy_stores} degraded={degraded})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        receipts_outcome_after_publish(true, true, false, true),
+        (false, ReceiptsPersistence::Partial),
+        "the one cell the flag moves, spelled out"
+    );
+    assert_eq!(
+        receipts_outcome_after_publish(true, true, true, true),
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade still decides first, spelled out"
+    );
+}
+
+/// The whole-file arm's stored answer, all thirty-two cells. Over keyed verifies alone it is
+/// the after-publish rule, so a file whose lookup has its hashes reads as before. A hashless
+/// verify (a shard the lookup has no kernel type hash for, so no run of the arm can serve it)
+/// is the policy class on every env: (false, not_due). The arm once read it as `partial` on
+/// every warm run, or as `skipped_degraded` under a degrade that blocked nothing it would
+/// have stored. A keyed verify beside it (no input mixes the two today: the hashes come for every
+/// shard of a file or for none) still lets a degrade decide first.
+#[test]
+fn whole_file_receipts_outcome_classes_a_hashless_verify_as_policy() {
+    use super::single_file::whole_file_receipts_outcome;
+    use ReceiptsPersistence::{NotDue, SkippedDegraded};
+    for clean in [false, true] {
+        for degraded in [false, true] {
+            for left in [false, true] {
+                for keyed in [false, true] {
+                    assert_eq!(
+                        whole_file_receipts_outcome(keyed, false, clean, degraded, left),
+                        receipts_outcome_after_publish(keyed, clean, degraded, left),
+                        "keyed verifies alone keep the after-publish rule (keyed={keyed} clean={clean} degraded={degraded} left={left})"
+                    );
+                }
+                assert_eq!(
+                    whole_file_receipts_outcome(false, true, clean, degraded, left),
+                    (false, NotDue),
+                    "a hashless verify is the policy class (clean={clean} degraded={degraded} left={left})"
+                );
+                let mixed = if clean && degraded {
+                    (false, SkippedDegraded)
+                } else {
+                    (false, NotDue)
+                };
+                assert_eq!(
+                    whole_file_receipts_outcome(true, true, clean, degraded, left),
+                    mixed,
+                    "a keyed verify beside a hashless one (clean={clean} degraded={degraded} left={left})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        whole_file_receipts_outcome(false, true, true, false, true),
+        (false, NotDue),
+        "the cell the old fold read as `partial` on every warm run, spelled out"
+    );
+    assert_eq!(
+        whole_file_receipts_outcome(false, false, true, true, false),
+        (true, NotDue),
+        "nothing owed reads true whatever the env, spelled out"
+    );
+}
+
+/// The reason rides the skip only: a supplied reason reaches the JSON, the unknown-tag
+/// belt fills in when the arm has none, and a policy gate over a degraded env names no
+/// reason.
+#[test]
+fn note_receipts_outcome_names_a_reason_only_on_the_skip() {
+    let subject = Path::new("Outcome.lean");
+    let reason = crate::lake_build::DegradeReason::InvalidCallerLeanPath.as_str();
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, true, true, Some(reason), subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, true, true, None, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+    let mut out = serde_json::json!({});
+    assert!(!note_receipts_outcome(&mut out, true, false, true, Some("r"), subject));
+    assert_receipts_fields(&out, false, "not_due");
+    let mut out = serde_json::json!({});
+    assert!(note_receipts_outcome(&mut out, false, true, true, Some("r"), subject));
+    assert_receipts_fields(&out, true, "not_due");
+}
+
+/// A keyed remote arm's note reads the wire keys, never a split flag: a marker sitting
+/// mid-key (the client-attested form) is found and its reason named, a marker whose
+/// reason segment is no known tag still reads skipped and names the unknown tag, a
+/// healthy batch whose read-back found every row reads stored, and one whose read-back
+/// missed a row reads partial (a degrade still decides ahead of a shortfall).
+#[test]
+fn wire_receipts_note_derives_from_the_keys() {
+    let subject = Path::new("Wire.lean");
+    let item = |k: &str| pack::CheckShardBatchItem {
+        shard_key: k.to_string(),
+        decl_name: "W.t".to_string(),
+        prefix_env_hash: String::new(),
+        stmt_hash: String::new(),
+        proof_hash: String::new(),
+        expected_kernel_type_hash: None,
+    };
+    let mut out = serde_json::json!({});
+    assert!(note_wire_receipts_persisted(&mut out, &[item("healthy-key")], 0, subject));
+    assert_receipts_fields(&out, true, "stored");
+    let healthy = [item("healthy-key"), item("other-healthy-key")];
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &healthy, 1, subject));
+    assert_receipts_fields(&out, false, "partial");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mid_string = pack::client_attested_receipt_key(&marked_test_key(reason));
+    let items = [item("healthy-key"), item(&mid_string)];
+    assert!(wire_items_degraded(&items));
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &items, 1, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+    let foreign = [item(&marked_test_key(FOREIGN_DEGRADE_TAG))];
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(&mut out, &foreign, 0, subject));
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+}
+
+/// The directory summary's persistence JSON, driven through the fold and the shared note
+/// exactly as both directory summaries call them: each case folds its sub-run summaries,
+/// adds the shard-batch facts, and asserts the emitted fields.
+#[test]
+fn directory_receipts_note_emits_the_folded_truth() {
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
+    let subject = Path::new("Dir");
+    let first = crate::lake_build::DegradeReason::InvalidCallerLeanPath.as_str();
+    let second = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let stored = serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "stored"
+    });
+    let nothing_owed = serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "not_due"
+    });
+    let policy = serde_json::json!({
+        "receipts_persisted": false, "receipts_persistence": "not_due"
+    });
+    let skip = |reason: &str| {
+        serde_json::json!({
+            "receipts_persisted": false,
+            "receipts_persistence": "skipped_degraded",
+            "degrade_reason": reason
+        })
+    };
+    // (sub-runs, deferred files, shard batch degraded + reason, unmirrored, batch stored)
+    let note = |runs: &[&serde_json::Value],
+                deferred: usize,
+                batch_degraded: Option<&str>,
+                unmirrored: usize,
+                batch_stored: bool|
+     -> serde_json::Value {
+        let mut fold = WholeRunsPersistence::default();
+        for r in runs {
+            fold.absorb(r);
+        }
+        let mut out = serde_json::json!({});
+        let receipts = note_directory_receipts(
+            &mut out,
+            &fold,
+            deferred,
+            ShardBatchFacts {
+                degraded: batch_degraded.is_some(),
+                reason: batch_degraded,
+                unmirrored,
+                stored: batch_stored,
+            },
+            subject,
+        );
+        assert_eq!(
+            out["receipts_persisted"], receipts.persisted,
+            "the bool returned is the bool written"
+        );
+        assert_eq!(
+            out["policy_gated_unpersisted"], receipts.policy_gated_unpersisted,
+            "the count returned is the count written"
+        );
+        out
+    };
+
+    // Nothing owed anywhere: true, not_due, no counts.
+    let out = note(&[&nothing_owed], 0, None, 0, false);
+    assert_receipts_fields(&out, true, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 0);
+    assert!(out.get("remote_unmirrored").is_none());
+    // A stored sub-run beside a nothing-owed one: stored.
+    let out = note(&[&nothing_owed, &stored], 0, None, 0, false);
+    assert_receipts_fields(&out, true, "stored");
+    // The shard batch stored its misses: stored.
+    let out = note(&[], 0, None, 0, true);
+    assert_receipts_fields(&out, true, "stored");
+    // A policy-gated sub-run beside stored work: the per-file signature, with the count.
+    let out = note(&[&stored, &policy], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 1);
+    // A kernel-gate deferral counts the same way.
+    let out = note(&[&stored], 2, None, 0, false);
+    assert_receipts_fields(&out, false, "not_due");
+    assert_eq!(out["policy_gated_unpersisted"], 2);
+    // A remote shortfall alone flips the bool: partial, with its count.
+    let out = note(&[], 0, None, 2, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 2);
+    // ... and it reads partial ahead of a policy-gated file.
+    let out = note(&[&policy], 0, None, 3, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 3);
+    assert_eq!(out["policy_gated_unpersisted"], 1);
+    // A sub-run's own partial (its remote verify left rows missing) makes the directory
+    // partial beside stored work, with no shard-batch count to report.
+    let partial_run = serde_json::json!({
+        "receipts_persisted": false, "receipts_persistence": "partial"
+    });
+    let out = note(&[&stored, &partial_run], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "partial");
+    assert!(out.get("remote_unmirrored").is_none());
+    // A stored sub-run mixed with a later skip: the skip decides, with the FIRST reason a
+    // sub-run carried, and a skip is never counted as policy.
+    let out = note(&[&stored, &skip(first), &skip(second)], 0, None, 0, true);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], first);
+    assert_eq!(out["policy_gated_unpersisted"], 0);
+    // A marked shard batch decides ahead of a remote shortfall, and its own reason is named
+    // ahead of a sub-run's.
+    let out = note(&[&skip(first)], 0, Some(second), 3, true);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], second);
+}
+
+/// A sub-run summary with no persistence field broke the coverage rule: debug builds fail
+/// on it (with the egress belt's own wording) rather than reading it as persisted (the
+/// old fold's default).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a check arm emitted a summary without its persistence fields")]
+fn directory_fold_fails_on_a_summary_without_the_field() {
+    super::directory::WholeRunsPersistence::default()
+        .absorb(&serde_json::json!({ "status": "file_verified" }));
+}
+
+/// An illegal pair from a sub-run (here a skip claimed as persisted) broke the pairing
+/// rule: debug builds fail on it rather than folding a guess.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a sub-run summary carried an illegal persistence pair")]
+fn directory_fold_fails_on_an_illegal_pair() {
+    super::directory::WholeRunsPersistence::default().absorb(&serde_json::json!({
+        "receipts_persisted": true, "receipts_persistence": "skipped_degraded"
+    }));
+}
+
+/// The fold's pair reader, every legal pair and the broken ones: a missing field and an
+/// illegal pair (a partial claimed as persisted among them) classify as `None`, which
+/// `absorb` folds as partial in release builds (fail closed, never persisted).
+#[test]
+fn directory_fold_classifies_only_the_legal_per_file_pairs() {
+    use super::directory::{sub_run_persistence, SubRunPersistence as P};
+    for ((persisted, state), want) in [
+        ((Some(true), Some("stored")), Some(P::Stored)),
+        ((Some(true), Some("not_due")), Some(P::NothingOwed)),
+        ((Some(false), Some("not_due")), Some(P::PolicyGated)),
+        ((Some(false), Some("skipped_degraded")), Some(P::SkippedDegraded)),
+        ((Some(false), Some("partial")), Some(P::Partial)),
+        ((None, Some("stored")), None),
+        ((Some(true), None), None),
+        ((None, None), None),
+        ((Some(false), Some("stored")), None),
+        ((Some(true), Some("skipped_degraded")), None),
+        ((Some(true), Some("partial")), None),
+        ((Some(false), Some("unknown")), None),
+    ] {
+        assert_eq!(
+            sub_run_persistence(persisted, state),
+            want,
+            "persisted={persisted:?} state={state:?}"
+        );
+    }
+}
+
+/// The release fold of an unreadable sub-run summary (`absorb_class(None, ..)`, the step
+/// `absorb` takes once its debug belts are compiled out): it is counted as a contract
+/// violation on its own flag, never as a sub-run's own partial and never as a degrade
+/// skip, and the note reads partial with the count and no reason, even when the broken
+/// summary carries a stray `degrade_reason` field. A real skip beside it still decides,
+/// with its own reason.
+#[test]
+fn directory_fold_reads_an_unreadable_summary_as_partial_without_a_reason() {
+    use super::directory::{
+        note_directory_receipts, ShardBatchFacts, SubRunPersistence, WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let broken = serde_json::json!({ "file": "Sub.lean", "degrade_reason": "stray" });
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(None, &broken);
+    assert_eq!(fold.contract_violations, 1);
+    assert!(!fold.any_partial && !fold.skipped_degraded && fold.degrade_reason.is_none());
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject).persisted);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["contract_violations"], 1);
+    assert!(out.get("degrade_reason").is_none());
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let skip = serde_json::json!({
+        "receipts_persisted": false,
+        "receipts_persistence": "skipped_degraded",
+        "degrade_reason": reason
+    });
+    fold.absorb_class(Some(SubRunPersistence::SkippedDegraded), &skip);
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject).persisted);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+}
+
+/// The release-build path through `absorb` itself (its debug belts compiled out): an empty
+/// summary, the bare shape a broken arm would emit, folds as a contract violation and the
+/// note reads (false, partial) with no reason, never a degrade skip. It runs where the
+/// tests are built without debug assertions: the CI test legs (`scripts/ci_rust_tests.py`
+/// runs `cargo test --release`, and the release profile keeps Cargo's default of no debug
+/// assertions). A default `cargo test` skips it; the two debug-only tests above cover the
+/// same summaries there, as the panics the belts raise.
+#[cfg(not(debug_assertions))]
+#[test]
+fn directory_fold_absorbs_an_empty_summary_in_release_as_a_contract_violation() {
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb(&serde_json::json!({ "file": "Sub.lean" }));
+    fold.absorb(&serde_json::json!({}));
+    assert_eq!(fold.contract_violations, 2);
+    assert!(!fold.skipped_degraded && !fold.any_partial && fold.degrade_reason.is_none());
+    let mut out = serde_json::json!({});
+    assert!(
+        !note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), Path::new("Dir"))
+            .persisted
+    );
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["contract_violations"], 2);
+    assert!(out.get("degrade_reason").is_none());
+}
+
+/// A degraded shard batch whose arm handed the note no reason still names one: the first
+/// reason a skipped sub-run carried when there is one, and the unknown-reason text
+/// otherwise, so a skip never reaches the summary without its reason field.
+#[test]
+fn directory_note_names_a_reason_for_a_degraded_batch_with_none() {
+    use super::directory::{
+        note_directory_receipts, ShardBatchFacts, SubRunPersistence, WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let degraded_batch = ShardBatchFacts {
+        degraded: true,
+        ..ShardBatchFacts::default()
+    };
+    let fold = WholeRunsPersistence::default();
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, degraded_batch, subject).persisted);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], crate::lake_build::UNKNOWN_DEGRADE_REASON);
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(
+        Some(SubRunPersistence::SkippedDegraded),
+        &serde_json::json!({
+            "receipts_persisted": false,
+            "receipts_persistence": "skipped_degraded",
+            "degrade_reason": reason
+        }),
+    );
+    let mut out = serde_json::json!({});
+    assert!(!note_directory_receipts(&mut out, &fold, 0, degraded_batch, subject).persisted);
+    assert_eq!(out["degrade_reason"], reason, "the sub-run's reason stands in for the batch's");
+}
+
+/// A marker whose reason tag this build does not know is decided degraded on every side
+/// that decides on the marker, because each side reads the one marker fold and the fold
+/// detects the marker, not the tag: the key predicate, the list fold (which labels it the
+/// unknown reason), the untrusted-cut key (which keeps the marker through its hash), the
+/// remote entrance the file, `--decl` and directory arms share, and the directory note
+/// (which reads a degraded batch as skipped even when the batch stored rows). There is no
+/// separate label rule to drift from the decision. Control: a clean list reads healthy on
+/// every side.
+#[test]
+fn a_foreign_tagged_degrade_marker_is_decided_degraded() {
+    use super::directory::{
+        directory_remote, note_directory_receipts, DirectoryRemote, ShardBatchFacts,
+        WholeRunsPersistence,
+    };
+    use crate::lake_build::{
+        degrade_reason_in, key_carries_degrade, list_degrade_reason, INVALID_SEARCH_DIRS_PREFIX,
+        UNKNOWN_DEGRADE_REASON,
+    };
+    let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+    let clean = vec!["abc123".to_string()];
+    let marked = vec!["abc123".to_string(), foreign.clone()];
+    assert!(key_carries_degrade(&foreign), "the key predicate detects the marker: {foreign}");
+    assert!(!key_carries_degrade(&clean[0]), "control: a clean key carries no marker");
+    assert_eq!(list_degrade_reason(&marked), Some(UNKNOWN_DEGRADE_REASON));
+    assert_eq!(list_degrade_reason(&clean), None, "control: a clean list names no reason");
+    let cut = untrusted_cut_store_key("tc", &marked, "env", "step", "src");
+    assert!(key_carries_degrade(&cut), "the cut key keeps the marker: {cut}");
+    assert_eq!(degrade_reason_in(&cut), Some(UNKNOWN_DEGRADE_REASON));
+    let clean_cut = untrusted_cut_store_key("tc", &clean, "env", "step", "src");
+    assert!(!key_carries_degrade(&clean_cut), "control: {clean_cut}");
+    let url = "http://127.0.0.1:1";
+    let degraded = degrade_reason_in(&foreign).is_some();
+    assert_eq!(remote_entrance(Some(url), degraded), RemoteEntrance::DeclinedForDegrade);
+    assert_eq!(
+        directory_remote(Some(url), degraded, ""),
+        DirectoryRemote::DeclinedForDegrade,
+        "the directory declines a foreign-tagged batch the same way"
+    );
+    assert_eq!(
+        remote_entrance(Some(url), degrade_reason_in(&clean[0]).is_some()),
+        RemoteEntrance::Send(url),
+        "control: a clean key goes to the remote"
+    );
+    let batch = ShardBatchFacts {
+        degraded,
+        reason: list_degrade_reason(&marked),
+        unmirrored: 0,
+        stored: true,
+    };
+    let fold = WholeRunsPersistence::default();
+    let mut out = serde_json::json!({});
+    let receipts = note_directory_receipts(&mut out, &fold, 0, batch, Path::new("Dir"));
+    assert!(!receipts.persisted && receipts.shortfall, "{out}");
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], UNKNOWN_DEGRADE_REASON);
+}
+
+/// The zero-miss directory path's human line, read off the same fold and note bool its
+/// JSON carries: a sub-run shortfall (`partial`) says "NOT all persisted" whether or not
+/// the run verified anything, and never "all cached"; a degrade skip says the same; a
+/// policy-gated file or a deferral keeps the plain verified line; only a run that verified
+/// nothing and owed nothing says "all cached".
+#[test]
+fn directory_zero_miss_line_honors_the_persistence_note() {
+    use super::directory::{
+        note_directory_receipts, zero_miss_line, ShardBatchFacts, SubRunPersistence,
+        WholeRunsPersistence, ZeroMissLine,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    let cases = [
+        (SubRunPersistence::NothingOwed, 0, 0, ZeroMissLine::AllCached),
+        (SubRunPersistence::Partial, 1, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::Partial, 0, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::SkippedDegraded, 1, 0, ZeroMissLine::NotAllPersisted),
+        (SubRunPersistence::PolicyGated, 1, 0, ZeroMissLine::Verified),
+        (SubRunPersistence::NothingOwed, 0, 1, ZeroMissLine::Verified),
+        (SubRunPersistence::Stored, 2, 0, ZeroMissLine::Verified),
+    ];
+    for (run, whole_misses, deferred, want) in cases {
+        let label = format!("{run:?}");
+        let mut fold = WholeRunsPersistence::default();
+        fold.absorb_class(Some(run), &empty);
+        let mut out = serde_json::json!({});
+        let receipts = note_directory_receipts(
+            &mut out,
+            &fold,
+            deferred,
+            ShardBatchFacts::default(),
+            subject,
+        );
+        assert_eq!(
+            zero_miss_line(whole_misses, deferred, &receipts),
+            want,
+            "run={label} whole_misses={whole_misses} deferred={deferred} receipts={receipts:?}"
+        );
+    }
+    // A summary the fold could not read is a shortfall on the line too, though it is
+    // counted on its own flag rather than as a sub-run's partial.
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb_class(None, &empty);
+    let mut out = serde_json::json!({});
+    let receipts =
+        note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject);
+    assert_eq!(zero_miss_line(1, 0, &receipts), ZeroMissLine::NotAllPersisted);
+}
+
+/// The zero-miss JSON status reads the same decision as the human line. A sub-run shortfall
+/// on a run with no whole-file misses and no deferral, where the status used to say every
+/// shard was cached beside receipts read as not persisted, reads "file_verified"; only the
+/// all-cached line reads "all_shards_cached"; a sorry run keeps its own status.
+#[test]
+fn directory_zero_miss_status_follows_the_line() {
+    use super::directory::{
+        note_directory_receipts, zero_miss_line, zero_miss_status, ShardBatchFacts,
+        SubRunPersistence, WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    for (run, want) in [
+        (SubRunPersistence::NothingOwed, "all_shards_cached"),
+        (SubRunPersistence::Partial, "file_verified"),
+        (SubRunPersistence::SkippedDegraded, "file_verified"),
+    ] {
+        let label = format!("{run:?}");
+        let mut fold = WholeRunsPersistence::default();
+        fold.absorb_class(Some(run), &empty);
+        let mut out = serde_json::json!({});
+        let receipts =
+            note_directory_receipts(&mut out, &fold, 0, ShardBatchFacts::default(), subject);
+        let line = zero_miss_line(0, 0, &receipts);
+        assert_eq!(zero_miss_status(false, &line), want, "run={label} receipts={receipts:?}");
+        assert_eq!(zero_miss_status(true, &line), "verified_modulo_sorry", "run={label}");
+    }
+}
+
+/// The words both directory paths print beside their verifies, read off the note: a
+/// policy-gated file alone (a sorry file, or a kernel-gate deferral) makes the summary's
+/// bool false but is no shortfall, so the miss-path word stays "cached" and the
+/// modulo-sorry line adds nothing (the re-verify line names those files); a degrade skip,
+/// a remote or sub-run shortfall, or an unreadable sub-run summary is a shortfall on both.
+#[test]
+fn directory_line_words_name_only_a_real_shortfall() {
+    use super::directory::{
+        note_directory_receipts, DirectoryReceipts, ShardBatchFacts, SubRunPersistence,
+        WholeRunsPersistence,
+    };
+    let subject = Path::new("Dir");
+    let empty = serde_json::json!({});
+    let stored_batch = ShardBatchFacts {
+        stored: true,
+        ..ShardBatchFacts::default()
+    };
+    let note = |runs: Vec<Option<SubRunPersistence>>,
+                deferred: usize,
+                batch: ShardBatchFacts<'_>|
+     -> DirectoryReceipts {
+        let mut fold = WholeRunsPersistence::default();
+        for run in runs {
+            fold.absorb_class(run, &empty);
+        }
+        note_directory_receipts(&mut serde_json::json!({}), &fold, deferred, batch, subject)
+    };
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let cases: [(&str, DirectoryReceipts, bool); 8] = [
+        ("stored batch", note(vec![], 0, stored_batch), false),
+        (
+            "sorry file beside a stored batch",
+            note(vec![Some(SubRunPersistence::PolicyGated)], 0, stored_batch),
+            false,
+        ),
+        ("kernel-gate deferral beside a stored batch", note(vec![], 2, stored_batch), false),
+        (
+            "sub-run partial",
+            note(vec![Some(SubRunPersistence::Partial)], 0, stored_batch),
+            true,
+        ),
+        (
+            "sub-run degrade skip",
+            note(vec![Some(SubRunPersistence::SkippedDegraded)], 0, stored_batch),
+            true,
+        ),
+        ("unreadable sub-run summary", note(vec![None], 0, stored_batch), true),
+        (
+            "degraded batch",
+            note(
+                vec![],
+                0,
+                ShardBatchFacts {
+                    degraded: true,
+                    reason: Some(reason),
+                    ..stored_batch
+                },
+            ),
+            true,
+        ),
+        (
+            "remote shortfall",
+            note(
+                vec![],
+                0,
+                ShardBatchFacts {
+                    unmirrored: 3,
+                    ..ShardBatchFacts::default()
+                },
+            ),
+            true,
+        ),
+    ];
+    for (label, receipts, shortfall) in cases {
+        assert_eq!(receipts.shortfall, shortfall, "{label}: {receipts:?}");
+        assert_eq!(
+            receipts.misses_word(),
+            if shortfall { "NOT all persisted" } else { "cached" },
+            "{label}: the miss-path word"
+        );
+        assert_eq!(
+            receipts.shortfall_clause(),
+            if shortfall { ", NOT all persisted" } else { "" },
+            "{label}: the modulo-sorry clause"
+        );
+    }
+    // The policy-gated cases still read false on the summary's bool: the word follows the
+    // shortfall, not the bool.
+    let policy = note(vec![Some(SubRunPersistence::PolicyGated)], 0, stored_batch);
+    assert!(!policy.persisted);
+    assert_eq!(policy.policy_gated_unpersisted, 1);
+}
+
+/// A summary noted twice keeps no reason beside a state other than the skipped one: a
+/// skip's reason is dropped when a later note writes another state, and a later skip
+/// writes its own.
+#[test]
+fn receipts_renote_drops_a_stale_degrade_reason() {
+    let subject = Path::new("Sub.lean");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mut out = serde_json::json!({});
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    assert_eq!(out["degrade_reason"], reason);
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::Partial,
+        None,
+        subject,
+    );
+    assert_receipts_fields(&out, false, "partial");
+    assert!(out.get("degrade_reason").is_none(), "stale reason kept: {out}");
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    assert_eq!(out["degrade_reason"], reason);
+}
+
+/// The `--emit-olean` con-leche fallback's re-note: a summary the verifier wrote as
+/// stored reads (false, partial) once the fallback published any shard under the standard
+/// keys, which a repeat con-leche run does not read; a fallback that published nothing
+/// leaves the summary as it was, and so does a summary already reading a degrade skip.
+#[test]
+fn con_leche_fallback_reports_standard_keyed_receipts_as_not_persisted() {
+    let subject = Path::new("Sub.lean");
+    let stored = || {
+        serde_json::json!({
+            "receipts_persisted": true, "receipts_persistence": "stored"
+        })
+    };
+    let mut out = stored();
+    super::note_con_leche_fallback_receipts(&mut out, 2, subject);
+    assert_receipts_fields(&out, false, "partial");
+    let mut out = stored();
+    super::note_con_leche_fallback_receipts(&mut out, 0, subject);
+    assert_receipts_fields(&out, true, "stored");
+    let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+    let mut out = serde_json::json!({});
+    super::note_receipts_persisted(
+        &mut out,
+        false,
+        super::ReceiptsPersistence::SkippedDegraded,
+        Some(reason),
+        subject,
+    );
+    super::note_con_leche_fallback_receipts(&mut out, 2, subject);
+    assert_receipts_fields(&out, false, "skipped_degraded");
+    assert_eq!(out["degrade_reason"], reason);
+}
 
 #[test]
 fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() {
@@ -198,6 +1274,23 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
 
 const CUTS_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
+/// A reason tag OUTSIDE `KNOWN_DEGRADE_REASONS`, on purpose and shared by every test here
+/// that needs one: detection is the marker alone (structural), so a foreign tag must still
+/// mark the derived key and be refused by the store's gates — these tests prove the gates
+/// never key on the tag text. The reason parse names such a tag `unknown_degrade_reason`.
+const FOREIGN_DEGRADE_TAG: &str = "no-usable-search-dirs";
+
+/// The foreign tag must stay foreign, or the tests that use it stop testing that the
+/// refusal is structural: it is a plausible real tag name, so a future variant could take
+/// it. This fails the day the allowlist admits it.
+#[test]
+fn foreign_degrade_tag_stays_outside_the_allowlist() {
+    assert!(
+        !crate::lake_build::KNOWN_DEGRADE_REASONS.contains(&FOREIGN_DEGRADE_TAG),
+        "FOREIGN_DEGRADE_TAG must stay outside the allowlist or these tests stop testing foreignness"
+    );
+    assert!(crate::lake_build::DegradeReason::from_tag(FOREIGN_DEGRADE_TAG).is_none());
+}
 const CUTS_SIGNATURE: &str =
     "theorem pair_double (a b : Nat) : doubleNat a + doubleNat b = (a + b) + (a + b)";
 const EQ_A: &str = "doubleNat a = a + a";
@@ -400,6 +1493,20 @@ fn cut_gate_rejects_hash_commands_and_effects_before_replay() {
     }
     gate_cut_shard("c", "theorem c : True := trivial", "target").unwrap();
     assert!(untrusted_cut_store_key("tc", &[], "", "c", "").starts_with("untrusted-cuts-v5:"));
+    // The derivation re-prepends the degraded marker (`key_carries_degrade`'s doc). The
+    // tag is deliberately foreign (`FOREIGN_DEGRADE_TAG`): the mark must not depend on the
+    // reason being known.
+    assert!(untrusted_cut_store_key(
+        "tc",
+        &[format!(
+            "{}:{FOREIGN_DEGRADE_TAG}:feed-1:call0",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+        )],
+        "",
+        "c",
+        ""
+    )
+    .starts_with(crate::lake_build::INVALID_SEARCH_DIRS_PREFIX));
 }
 
 /// Reject effects before replay because the worker reports its verdict on stdout.
@@ -551,6 +1658,147 @@ fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
     // The honest chain still replays under the strict audit.
     let honest = fx.replay(CUTS_PREFIX, &honest_cuts()[..1]).unwrap();
     assert_eq!(honest, (0, 1));
+}
+
+/// A replay whose item key carries the degrade marker VERIFIES but stores nothing: the
+/// marker means the key was built over a DEGRADED import-hash list
+/// (`untrusted_cut_store_key` re-prepends it), whose per-call belt entry no later run can
+/// re-derive — the verified count moves while the store gains no row for the marked key.
+/// The healthy-key control over the same fixture really stores, proven by the hit its
+/// re-replay serves.
+#[test]
+fn test_untrusted_cut_replay_marked_key_stores_nothing() {
+    let Some(mut fx) = CutsFixture::open("marked_key") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    // The key production builds under a degrade: one import digest carries the marker
+    // (`<prefix>:<reason>:<nonce>`), so the derived key carries it too. The shared
+    // foreign tag proves the refusal is structural, never a tag-text match.
+    let degraded_import = format!(
+        "{}:{FOREIGN_DEGRADE_TAG}:fixture-nonce",
+        crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+    );
+    let items: Vec<_> = shards[..1]
+        .iter()
+        .map(|(label, source)| {
+            let key = untrusted_cut_store_key(
+                CUTS_TOOLCHAIN,
+                std::slice::from_ref(&degraded_import),
+                CUTS_PREFIX,
+                label,
+                source,
+            );
+            assert!(
+                key.contains(crate::lake_build::INVALID_SEARCH_DIRS_PREFIX),
+                "fixture: a degraded import digest must mark the key: {key}"
+            );
+            (label.clone(), key, source.clone())
+        })
+        .collect();
+    let sandbox = fx.sandbox();
+    let replayed = replay_untrusted_cuts_audited(
+        &mut fx.store,
+        CUTS_TOOLCHAIN,
+        "",
+        &fx.env_vars,
+        &fx.lean_bin,
+        &sandbox,
+        CUTS_PREFIX,
+        &items,
+        None,
+    )
+    .expect("an honest cut must replay under a marked key");
+    assert_eq!(replayed, (0, 1), "verified, not hit");
+    assert!(
+        !fx.store.has_theorem_shard(&items[0].1),
+        "a marked key must leave no row for the verified cut"
+    );
+    // The replay's own hit probe, read directly: a repeat replay of the marked items asks
+    // exactly this, so it would verify again, without a second sandboxed replay.
+    assert!(
+        !store_has_provenanced_subshard(&fx.store, &items[0].1),
+        "the replay's hit probe finds nothing under the marked key"
+    );
+    // Store-is-alive control through the same fixture, isolating the marker as the only
+    // variable: the same cut keyed over a fresh, unmarked import digest (`fixture-nonce`)
+    // verifies once and stores, so a repeat replay serves a HIT.
+    // The skip above was the key's marker, not a dead store and not the other imports.
+    let unmarked_import = "fixture-nonce".to_string();
+    let control_items: Vec<_> = shards[..1]
+        .iter()
+        .map(|(label, source)| {
+            let key = untrusted_cut_store_key(
+                CUTS_TOOLCHAIN,
+                std::slice::from_ref(&unmarked_import),
+                CUTS_PREFIX,
+                label,
+                source,
+            );
+            (label.clone(), key, source.clone())
+        })
+        .collect();
+    let replay_control = |fx: &mut CutsFixture| {
+        let sandbox = fx.sandbox();
+        replay_untrusted_cuts_audited(
+            &mut fx.store,
+            CUTS_TOOLCHAIN,
+            "",
+            &fx.env_vars,
+            &fx.lean_bin,
+            &sandbox,
+            CUTS_PREFIX,
+            &control_items,
+            None,
+        )
+    };
+    let stored = replay_control(&mut fx).expect("control replay");
+    assert_eq!(stored, (0, 1), "the unmarked key's first replay verifies");
+    assert!(
+        fx.store.has_theorem_shard(&control_items[0].1),
+        "control: the unmarked key stores the verified cut"
+    );
+    let hit = replay_control(&mut fx).expect("control re-replay");
+    assert_eq!(hit, (1, 0), "control: the persisted row serves the re-replay as a hit");
+    // The no-store verdict read straight from the tables: raw counts of the rows under the
+    // marked key, with no lookup in between that could filter them, are zero, so the
+    // lookup above found nothing because nothing was written, and it turns red only if
+    // both write belts go (the replay's own key skip and the batch entrance's marked-key
+    // filter). The replay's hit probe reads these same two tables by key with no key
+    // filter, so a repeat replay of the marked items would verify again; no second
+    // sandboxed replay is needed to show it. Control: the same counts over the key the
+    // control replay stored under find its rows. That key is the control item's own: the
+    // key hashes the import list it was built over (`fixture-nonce`), so a key rebuilt over
+    // no imports names a row nobody wrote.
+    let healthy_key = control_items[0].1.clone();
+    let marked_key = &items[0].1;
+    let rows_under = |key: &str| -> (i64, i64) {
+        let count = |sql: &str| -> i64 {
+            fx.store
+                .conn
+                .query_row(sql, rusqlite::params![key], |r| r.get(0))
+                .expect("count rows by key")
+        };
+        (
+            count("SELECT COUNT(*) FROM actions WHERE action_key = ?1"),
+            count("SELECT COUNT(*) FROM action_outputs WHERE action_key = ?1"),
+        )
+    };
+    let (healthy_actions, healthy_outputs) = rows_under(&healthy_key);
+    assert!(
+        healthy_actions == 1 && healthy_outputs >= 1,
+        "control: the healthy key's action and output rows count ({healthy_actions}, {healthy_outputs})"
+    );
+    assert!(
+        store_has_provenanced_subshard(&fx.store, &healthy_key),
+        "control: the hit probe read above finds the healthy key's row"
+    );
+    assert_eq!(
+        rows_under(marked_key),
+        (0, 0),
+        "no action or output row exists under the marked key"
+    );
 }
 
 /// P1-1 end to end: `theorem target : False` is not verified by a cut over a `sorry` premise.
@@ -2011,11 +3259,9 @@ fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spi
 
     let store = TurboStore::open(Some(&store_root))?;
     assert_eq!(store.fast_staging_dir(), store_staging);
-    let canon_project = project.canonicalize()?;
-    let proj_key = TurboStore::compute_lake_env_key(&canon_project);
-    let mut fake_env = HashMap::new();
-    fake_env.insert("LEAN_PATH".to_string(), String::new());
-    store.put_lake_env(&proj_key, &fake_env)?;
+    // No planted lake-env row: under the cache form's key-presence rule a partial row heals
+    // away on first resolve anyway, so the worker seeds its own env through the
+    // subprocess-free spawn — same behavior, without a misleading heal warning every run.
     drop(store);
 
     // Pre-warm the declaration-identity / shard auditor binary BEFORE spawning the timed
@@ -2363,7 +3609,9 @@ fn test_identity_probe_hardening_escaped_aux_inferred_module_werror_readonly_and
     let ext_src = ext_pkg.join("ExtIdDep.lean");
     let ext_olean = ext_pkg.join("ExtIdDep.olean");
     fs::write(&ext_src, "def ext_magic : Nat := 7\n")?;
-    let base_env = crate::lake_build::spawn_lake_env(&project)?;
+    // Spawn output is the cache form; a process env is a SERVED map (the per-process halves
+    // folded in), so spawn-and-serve it before handing it to a Lean child.
+    let base_env = crate::lake_build::spawn_and_serve_lake_env(&project)?;
     let lean_bin = resolve_lean_bin(&project)?;
     let ext_out = Command::new(&lean_bin)
         .envs(&base_env)
@@ -3600,10 +4848,12 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
     let Ok((_ev, lean_bin)) =
         crate::pack::resolve_server_lean_env_and_bin(&probe_store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -4069,6 +5319,9 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
                 .to_string(),
             ));
         }
+        // The positive control for the entry probe below: a remote --decl request derives
+        // its search path on this thread, so the probe counts it.
+        let resolve_probe = RemoteLeanPathProbe::new(false);
         let ok_decl_val = run_check_command_inner(
             &mut warm_store,
             true,
@@ -4083,7 +5336,15 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             Some(remote_url.clone()),
             false,
         )?;
+        assert!(
+            resolve_probe.entries() >= 1,
+            "a remote --decl request must derive its search path where the probe counts it"
+        );
+        drop(resolve_probe);
         assert_eq!(ok_decl_val["status"], "remote_theorem_verified");
+        // The remote --decl summary carries the persistence fields from its one
+        // emission site.
+        assert_receipts_fields(&ok_decl_val, true, "stored");
         assert_eq!(count_db_rows(&warm_store), (1, 1));
         assert_eq!(count_blob_files(&warm_decl_cache), 1);
 
@@ -4132,6 +5393,7 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_eq!(first_file_val["mode"], "remote_coalesced_shards");
         assert_eq!(first_file_val["shard_hits"], 0);
         assert_eq!(first_file_val["shard_misses"], 2);
+        assert_receipts_fields(&first_file_val, true, "stored");
 
         let raw_keys: Vec<String> = split
             .shards
@@ -4164,7 +5426,13 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         assert_eq!(second_file_val["status"], "all_shards_cached");
         assert_eq!(second_file_val["shard_hits"], 2);
         assert_eq!(second_file_val["shard_misses"], 0);
+        // Every shard hit: nothing owed, and the arm still reports its persistence field.
+        assert_receipts_fields(&second_file_val, true, "not_due");
 
+        // A warm hit answers before the remote search path is derived: with that
+        // derivation failing as a store error would, the hit still answers, and the
+        // derivation is never entered.
+        let resolve_probe = RemoteLeanPathProbe::new(true);
         let warm_remote_decl_hit = run_check_command_inner(
             &mut reuse_store,
             true,
@@ -4179,7 +5447,14 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             Some(remote_url.clone()),
             false,
         )?;
+        assert_eq!(
+            resolve_probe.entries(),
+            0,
+            "a warm --decl hit must not derive the remote search path"
+        );
+        drop(resolve_probe);
         assert_eq!(warm_remote_decl_hit["status"], "theorem_cache_hit");
+        assert_receipts_fields(&warm_remote_decl_hit, true, "not_due");
 
         let warm_local_decl_hit = run_check_command_inner(
             &mut reuse_store,
@@ -4196,6 +5471,139 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
             false,
         )?;
         assert_eq!(warm_local_decl_hit["status"], "theorem_cache_hit");
+        assert_receipts_fields(&warm_local_decl_hit, true, "not_due");
+
+        // 5) A degraded split never goes remote, and its summary says why. Both calls go
+        //    straight to `check_single_file` with the SAME argument list (jobs 2, the
+        //    mock remote), each on a fresh store with one ok reply queued; only the split
+        //    differs.
+        let push_ok_batch_reply = || {
+            let mut q = scripted.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            q.push_back(MockReply::StatusBody(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "verified_count": 2,
+                    "cache_hits": 0,
+                    "elapsed_ms": 3.0,
+                    "exit_code": 0,
+                    "stdout": "",
+                    "stderr": "",
+                    "error": null,
+                    "verified_decl_types": {
+                        "PostAtt.thm1": kth1,
+                        "PostAtt.thm2": kth2
+                    }
+                })
+                .to_string(),
+            ));
+        };
+        let queued = || scripted.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let kernel_prov = crate::kernel::resolve_kernel_engine(
+            crate::kernel::resolve_kernel_selection_from_env(None)?,
+            &detect_toolchain(&canon_proj),
+        )?;
+        // `check_single_file` is called directly, past the run's one kernel decision
+        // (`remote_for_kernel`), so the remote below is real only under a kernel a remote
+        // verify stands for.
+        assert!(
+            remote_serves_kernel(&kernel_prov),
+            "fixture: the environment's kernel must be one a remote serves, or 5a tests nothing"
+        );
+        let direct_check = |st: &mut TurboStore, the_split: &splitter::SplitResult| {
+            let mut the_src = src.to_string();
+            let the_t0 = Instant::now();
+            super::single_file::check_single_file(
+                st,
+                true,
+                true,
+                false,
+                &kernel_prov,
+                &the_t0,
+                &mod_file,
+                &mod_file,
+                &canon_file,
+                &canon_proj,
+                toolchain,
+                &mut the_src,
+                None,
+                the_split,
+                0,
+                Some(2),
+                true,
+                Some(remote_url.as_str()),
+                false,
+                None,
+                None,
+            )
+        };
+        // 5a) Positive control: the healthy split through this argument list DOES go
+        //     remote (the queued reply is consumed, the mode is the remote one) and stores
+        //     rows, so the degraded call's untouched queue below is the degrade's doing,
+        //     never a gate this argument list turns off.
+        let healthy_direct_cache = tmp_dir.join("healthy_direct_cache");
+        let mut healthy_direct_store = TurboStore::open(Some(&healthy_direct_cache))?;
+        let rows_before_healthy = count_db_rows(&healthy_direct_store);
+        push_ok_batch_reply();
+        let healthy_val = direct_check(&mut healthy_direct_store, &split)?;
+        assert_eq!(queued(), 0, "control: the healthy split sends its request");
+        assert_eq!(healthy_val["mode"], "remote_coalesced_shards");
+        assert_receipts_fields(&healthy_val, true, "stored");
+        assert_ne!(
+            count_db_rows(&healthy_direct_store),
+            rows_before_healthy,
+            "control: the healthy remote verify mints rows"
+        );
+        // 5b) The degraded split: the one the check builds when its dep list folded a
+        //     degraded hash, so every shard key carries the marker. The call has 5a's
+        //     remote shape, so the decline lands in the parallel-shards block, which
+        //     reports `coalesced_shards` when its batch attempt succeeds and
+        //     `parallel_shards` otherwise; neither reads a fresh dep list, so the split's
+        //     own flag is the only degrade input, as in a production run whose dep list
+        //     degraded.
+        let degraded_cache = tmp_dir.join("degraded_split_cache");
+        let mut degraded_store = TurboStore::open(Some(&degraded_cache))?;
+        let reason = crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str();
+        let degraded_split = split_lean_source(src, &[marked_test_key(reason)]);
+        assert!(
+            degraded_split.deps_degraded(),
+            "fixture: a marked dep hash degrades the split"
+        );
+        let rows_before_degraded = count_db_rows(&degraded_store);
+        push_ok_batch_reply();
+        let degraded_val = direct_check(&mut degraded_store, &degraded_split)?;
+        assert_eq!(queued(), 1, "a degraded split must send no remote request");
+        let local_modes = ["parallel_shards", "coalesced_shards"];
+        assert!(
+            local_modes.iter().any(|m| degraded_val["mode"] == *m),
+            "a degraded split verifies on a local shard arm: {degraded_val}"
+        );
+        assert_receipts_fields(&degraded_val, false, "skipped_degraded");
+        assert_eq!(degraded_val["degrade_reason"], reason);
+        // The store-side belt, end to end and independent of any key derivation or read
+        // filter: the store's own row counts do not move.
+        assert_eq!(
+            count_db_rows(&degraded_store),
+            rows_before_degraded,
+            "a degraded split must leave no row, raw or attested"
+        );
+        // 5c) What `persisted: false` promises: a repeat of the same degraded call finds
+        //     nothing to reuse, re-verifies every shard, and says so again.
+        let repeat_val = direct_check(&mut degraded_store, &degraded_split)?;
+        assert_eq!(queued(), 1, "the repeat sends no remote request either");
+        assert!(
+            local_modes.iter().any(|m| repeat_val["mode"] == *m),
+            "the repeat verifies on a local shard arm: {repeat_val}"
+        );
+        assert_eq!(repeat_val["shard_hits"], 0, "a degraded run leaves nothing to hit");
+        assert_eq!(
+            repeat_val["shard_misses"],
+            degraded_split.shards.len(),
+            "the repeat re-verifies every shard"
+        );
+        assert_receipts_fields(&repeat_val, false, "skipped_degraded");
+        assert_eq!(count_db_rows(&degraded_store), rows_before_degraded);
 
         Ok(())
     })();
@@ -4204,6 +5612,988 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
     let _ = server_handle.join();
     let _ = fs::remove_dir_all(&tmp_dir);
     test_res
+}
+
+/// The directory's remote cross-file arm end to end, driven through `check_directory`
+/// itself (`run_check_command_inner` on a directory) against a mock remote that records
+/// every request. The fixture is one strictly clean, shardable module of two theorems with
+/// distinct statements, built so the cross-file arm can import its `.olean`. Each run reads
+/// its summary, the items the mock saw, and how many times the directory confirmed
+/// declaration identities:
+/// 1. A first run sends both shards, each with its own confirmed kernel type, and reads
+///    (true, stored) with no `remote_unmirrored`; the remote branch confirmed the file once.
+/// 2. A repeat run serves both attested rows as hits, takes the zero-miss path and sends
+///    nothing; the lookup confirmed the file once and paired each hash with its own shard.
+/// 3. With the second theorem's attested row replaced by one recording another hash, the
+///    lookup serves the first theorem and sends only the second, with the hash the lookup's
+///    own confirmation gave it, and the run reads (true, stored) without confirming again.
+/// 4. With that stale row planted again and the confirmation made to fail, no attested row
+///    serves, both items go with no expected type, and the run reads (false, partial) with
+///    `remote_unmirrored` 2; the failed file is not confirmed a second time.
+/// 5. On a store with no attested rows and the confirmation failing, the remote branch's own
+///    confirmation fails, and the run reads the same partial outcome without failing.
+///
+/// The failure is the directory's test-only switch (`KernelTypeConfirmProbe`), because a
+/// module that builds also confirms: the identity probe stubs only theorem proofs and falls
+/// back to the full declaration. The mock attests each item under its plain decl name. The
+/// test needs a Lean toolchain to build the fixture and confirm identities, and skips without
+/// one, as the remote single-file test above does.
+#[test]
+fn directory_remote_arm_serves_attested_rows_and_sends_expected_kernel_types() -> Result<()> {
+    use super::directory::KernelTypeConfirmProbe;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_dir_remote_attested_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mathlib"))?;
+    fs::create_dir_all(proj.join("Mods"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"dir_att_pkg\"\ndefaultTargets = [\"Mathlib\", \"Mods\"]\n\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n\n[[lean_lib]]\nname = \"Mods\"\nglobs = [\"Mods.+\"]\n",
+    )?;
+    fs::write(proj.join("Mathlib/Dummy.lean"), "def dummyMath : Nat := 1\n")?;
+    let src = "import Mathlib.Dummy\nnamespace DirAtt\ntheorem thm1 : 2 + 2 = 4 := rfl\ntheorem thm2 : 3 + 3 = 6 := rfl\nend DirAtt\n";
+    let mod_file = proj.join("Mods/A.lean");
+    fs::write(&mod_file, src)?;
+    let mods_dir = proj.join("Mods");
+
+    let store_root = tmp_dir.join("store");
+    let fresh_root = tmp_dir.join("fresh_store");
+    let mut store = TurboStore::open(Some(&store_root))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    crate::module_builder::reset_lake_inputs_tag_memo();
+    crate::lake_build::run_build_command(
+        &mut store,
+        false,
+        Vec::new(),
+        proj.clone(),
+        "trusted".to_string(),
+        0,
+        false,
+    )?;
+    assert!(
+        proj.join(".lake/build/lib/lean/Mods/A.olean").is_file(),
+        "fixture: the build left the module's .olean"
+    );
+
+    // The kernel types the remote attests, from the same confirmation call the directory
+    // makes, and the names the arm puts on the wire (rooted) and in its read-back.
+    let canon_proj = proj.canonicalize().unwrap_or_else(|_| proj.clone());
+    let canon_file = mod_file.canonicalize().unwrap_or_else(|_| mod_file.clone());
+    let local_lean_path = resolve_remote_lean_path(&canon_proj, None);
+    let dep_hashes = compute_imported_olean_interface_hashes(
+        src,
+        &canon_proj,
+        (!local_lean_path.is_empty()).then_some(local_lean_path.as_str()),
+    );
+    let split = split_lean_source(src, &dep_hashes);
+    assert_eq!(split.shards.len(), 2, "fixture: two theorem shards");
+    assert!(
+        split.eligible_for_sharding && split.hygiene.is_clean_for_certification(),
+        "fixture: a strictly clean module that is eligible for sharding"
+    );
+    let shard_refs: Vec<&splitter::TheoremShard> = split.shards.iter().collect();
+    let kths: Vec<String> = confirm_file_decl_identities_with_budget(
+        src,
+        &shard_refs,
+        &canon_proj,
+        &canon_file,
+        false,
+        None,
+    )?
+    .into_iter()
+    .map(|id| id.kernel_type_hash)
+    .collect();
+    assert_eq!(kths.len(), 2);
+    assert_ne!(
+        kths[0], kths[1],
+        "fixture: distinct statements, so a hash paired with the wrong shard is caught"
+    );
+    let rooted: Vec<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
+    let decls: Vec<String> = split.shards.iter().map(|s| s.decl_name().to_string()).collect();
+    // The cross-file arm's preconditions, so a route that never opens reads as a fixture
+    // failure here rather than as a wrong summary below.
+    assert!(
+        crate::lake_build::load_verified_project_manifest(&canon_proj).is_some(),
+        "fixture: the build left a verified source manifest"
+    );
+    assert!(
+        crate::lake_build::resolve_replayed_prebuilt_module_import(&store, &canon_proj, &canon_file)
+            .is_some(),
+        "fixture: the module's .olean is replayed in this store"
+    );
+    let names: HashSet<String> = rooted.iter().cloned().collect();
+    assert!(
+        splitter::can_use_fast_olean_import(src, &names),
+        "fixture: the module's theorems can be checked by importing its .olean"
+    );
+    drop(store);
+
+    let copy_dir_recursive = |from: &Path, to: &Path| -> Result<()> {
+        let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+        while let Some((src_d, dst_d)) = stack.pop() {
+            fs::create_dir_all(&dst_d)?;
+            for ent in fs::read_dir(&src_d)? {
+                let ent = ent?;
+                let p = ent.path();
+                let target = dst_d.join(ent.file_name());
+                if p.is_dir() {
+                    stack.push((p, target));
+                } else if p.is_file() {
+                    fs::copy(&p, &target)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    // A copy taken before any check: no attested rows, the build's replay records kept.
+    copy_dir_recursive(&store_root, &fresh_root)?;
+
+    // The mock remote: it records each request body and answers with the next queued body,
+    // or with a 500 when none is queued. The request is read in full before the reply.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let remote_url = format!("http://{}", listener.local_addr()?);
+    let replies: Arc<Mutex<std::collections::VecDeque<String>>> =
+        Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let replies_bg = Arc::clone(&replies);
+    let requests_bg = Arc::clone(&requests);
+    let stop_bg = Arc::clone(&stop);
+    let server_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let body_start = loop {
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let body_len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= end + 4 + body_len {
+                                break Some(end + 4);
+                            }
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => request.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    if let Some(start) = body_start {
+                        requests_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(String::from_utf8_lossy(&request[start..]).into_owned());
+                    }
+                    let queued = replies_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let (status, body) = match queued {
+                        Some(body) => ("200 OK", body),
+                        None => ("500 Internal Server Error", "unexpected request".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // An ok reply attesting the given shards, each under its plain decl name.
+    let ok_reply = |attested: &[usize]| -> String {
+        let types: serde_json::Map<String, serde_json::Value> = attested
+            .iter()
+            .map(|&i| (decls[i].clone(), serde_json::Value::String(kths[i].clone())))
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "verified_count": attested.len(),
+            "cache_hits": 0,
+            "elapsed_ms": 1.0,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "error": null,
+            "verified_decl_types": types
+        })
+        .to_string()
+    };
+    let queue_reply = |body: String| {
+        replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(body)
+    };
+    let request_count = || requests.lock().unwrap_or_else(|e| e.into_inner()).len();
+    // The (decl name, shard key, expected kernel type) of each item of the `n`th request.
+    let sent_items = |n: usize| -> Vec<(String, String, Option<String>)> {
+        let bodies = requests.lock().unwrap_or_else(|e| e.into_inner());
+        let req: serde_json::Value =
+            serde_json::from_str(&bodies[n]).expect("the mock saw a JSON request");
+        req["items"]
+            .as_array()
+            .expect("the request carries items")
+            .iter()
+            .map(|item| {
+                (
+                    item["decl_name"].as_str().unwrap_or_default().to_string(),
+                    item["shard_key"].as_str().unwrap_or_default().to_string(),
+                    item["expected_kernel_type_hash"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    };
+    let check = |store: &mut TurboStore| -> Result<serde_json::Value> {
+        run_check_command_inner(
+            store,
+            true,
+            true,
+            false,
+            false,
+            mods_dir.clone(),
+            None,
+            proj.clone(),
+            Some(2),
+            false,
+            Some(remote_url.clone()),
+            false,
+        )
+    };
+    // Replaces a shard's attested row with one recording another kernel type hash.
+    let stale_kth = "0".repeat(64);
+    let plant_stale = |store: &mut TurboStore, shard_key: &str, idx: usize| -> Result<()> {
+        let attested_key = pack::client_attested_receipt_key(shard_key);
+        let receipt = make_attested_shard_receipt_bytes(
+            &decls[idx],
+            "",
+            "",
+            "",
+            db::now_unix(),
+            Some(&stale_kth),
+        )?;
+        store.put_theorem_shard(toolchain, &attested_key, &decls[idx], &receipt, 1)?;
+        assert!(
+            super::directory::attested_row_serves(store, &attested_key, &decls[idx], &stale_kth),
+            "fixture: the planted row is in place"
+        );
+        assert!(
+            !super::directory::attested_row_serves(store, &attested_key, &decls[idx], &kths[idx]),
+            "fixture: the planted row replaced the one that served"
+        );
+        Ok(())
+    };
+
+    let test_res = (|| -> Result<()> {
+        let mut store = TurboStore::open(Some(&store_root))?;
+
+        // 1) The first run goes remote with both expected kernel types and stores.
+        let probe = KernelTypeConfirmProbe::new(false);
+        queue_reply(ok_reply(&[0, 1]));
+        let first = check(&mut store)?;
+        assert_eq!(first["mode"], "remote_cross_file_coalesced_shards", "{first}");
+        assert_eq!(first["shard_hits"], 0, "{first}");
+        assert_eq!(first["shard_misses"], 2, "{first}");
+        assert_receipts_fields(&first, true, "stored");
+        assert!(first.get("remote_unmirrored").is_none(), "{first}");
+        assert_eq!(probe.entries(), 1, "the remote branch confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 1);
+        let sent = sent_items(0);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let sent_types: HashSet<(String, Option<String>)> =
+            sent.iter().map(|(d, _, kth)| (d.clone(), kth.clone())).collect();
+        let want_types: HashSet<(String, Option<String>)> = rooted
+            .iter()
+            .cloned()
+            .zip(kths.iter().cloned().map(Some))
+            .collect();
+        assert_eq!(sent_types, want_types, "each item carries its own shard's kernel type");
+        let thm2_key = sent
+            .iter()
+            .find(|(d, _, _)| *d == rooted[1])
+            .map(|(_, k, _)| k.clone())
+            .expect("the second theorem was sent");
+
+        // 2) A repeat run serves both attested rows and sends nothing.
+        let probe = KernelTypeConfirmProbe::new(false);
+        let second = check(&mut store)?;
+        assert_eq!(second["status"], "all_shards_cached", "{second}");
+        assert_eq!(second["shard_hits"], 2, "{second}");
+        assert_eq!(second["shard_misses"], 0, "{second}");
+        assert_receipts_fields(&second, true, "not_due");
+        assert_eq!(probe.entries(), 1, "the lookup confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 1, "a run whose shards all hit sends nothing");
+
+        // 3) A stale row for the second theorem: only it goes, with the lookup's hash.
+        plant_stale(&mut store, &thm2_key, 1)?;
+        let probe = KernelTypeConfirmProbe::new(false);
+        queue_reply(ok_reply(&[1]));
+        let third = check(&mut store)?;
+        assert_eq!(third["mode"], "remote_cross_file_coalesced_shards", "{third}");
+        assert_eq!(third["shard_hits"], 1, "{third}");
+        assert_eq!(third["shard_misses"], 1, "{third}");
+        assert_receipts_fields(&third, true, "stored");
+        assert!(third.get("remote_unmirrored").is_none(), "{third}");
+        assert_eq!(
+            probe.entries(),
+            1,
+            "the lookup's confirmation also gives the request its expected type"
+        );
+        drop(probe);
+        assert_eq!(request_count(), 2);
+        assert_eq!(
+            sent_items(1),
+            vec![(rooted[1].clone(), thm2_key.clone(), Some(kths[1].clone()))]
+        );
+
+        // 4) The lookup's confirmation fails: nothing attested serves, and the file is not
+        //    confirmed again before the request.
+        plant_stale(&mut store, &thm2_key, 1)?;
+        let probe = KernelTypeConfirmProbe::new(true);
+        queue_reply(ok_reply(&[0, 1]));
+        let fourth = check(&mut store)?;
+        assert_eq!(fourth["mode"], "remote_cross_file_coalesced_shards", "{fourth}");
+        assert_eq!(fourth["shard_hits"], 0, "{fourth}");
+        assert_eq!(fourth["shard_misses"], 2, "{fourth}");
+        assert_receipts_fields(&fourth, false, "partial");
+        assert_eq!(fourth["remote_unmirrored"], 2, "{fourth}");
+        assert_eq!(
+            probe.entries(),
+            1,
+            "a file whose confirmation failed in the lookup is not confirmed again"
+        );
+        drop(probe);
+        assert_eq!(request_count(), 3);
+        let sent = sent_items(2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|(_, _, kth)| kth.is_none()), "{sent:?}");
+        drop(store);
+
+        // 5) No attested rows and a failing confirmation: the remote branch's own
+        //    confirmation fails, and the run still verifies.
+        let mut fresh = TurboStore::open(Some(&fresh_root))?;
+        assert!(
+            crate::lake_build::resolve_replayed_prebuilt_module_import(
+                &fresh,
+                &canon_proj,
+                &canon_file
+            )
+            .is_some(),
+            "fixture: the copy keeps the build's replay records"
+        );
+        let probe = KernelTypeConfirmProbe::new(true);
+        queue_reply(ok_reply(&[0, 1]));
+        let fifth = check(&mut fresh)?;
+        assert_eq!(fifth["mode"], "remote_cross_file_coalesced_shards", "{fifth}");
+        assert_eq!(fifth["shard_misses"], 2, "{fifth}");
+        assert_receipts_fields(&fifth, false, "partial");
+        assert_eq!(fifth["remote_unmirrored"], 2, "{fifth}");
+        assert_eq!(probe.entries(), 1, "the remote branch confirms the file once");
+        drop(probe);
+        assert_eq!(request_count(), 4);
+        let sent = sent_items(3);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|(_, _, kth)| kth.is_none()), "{sent:?}");
+        Ok(())
+    })();
+
+    stop.store(true, Ordering::Release);
+    let _ = server_handle.join();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    test_res
+}
+
+/// A one-reply HTTP server on loopback: it answers the first request with `body` and
+/// reports how many requests it served. The accept loop is nonblocking with a deadline
+/// (the scripted mock's shape above), so a caller that never sends a request makes the
+/// join return 0 and the test go red, never hang; the request is read in full (headers,
+/// then `Content-Length` body bytes) before the reply, so no unread request bytes can turn
+/// the close into a reset the client sees before the reply.
+fn spawn_one_reply_server(
+    body: String,
+) -> std::io::Result<(String, std::thread::JoinHandle<usize>)> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return 0;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return 0,
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+            if let Some(end) = head_end {
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + body_len {
+                    break;
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        1
+    });
+    Ok((url, handle))
+}
+
+/// The offload helper under a marked wire key, end to end through its own local publish:
+/// an ok reply that type-attests every item mints a client-attested row for the healthy
+/// item and NONE for the marked one (the batch entrance refuses the marker riding inside
+/// the attested key). The healthy item is the positive control that the publish path is
+/// live. It also pins that the helper mints no row under a PLAIN key, so every lookup,
+/// the directory's included, serves its rows only through the attested form and its
+/// kernel type test. No Lean toolchain is involved.
+///
+/// The read-back half calls `items_lookup_would_not_serve` directly, with names drawn from
+/// real namespaced shards the way the keyed arms draw them (the item carries the rooted
+/// name, the pair carries `decl_name()`). It is a pin of the read-back's and the helper's
+/// behavior on those names, not a red-first proof of how the arms build their pairs: it
+/// never runs the arms, and the arms' pairing is one-to-one by construction, so no input
+/// seen from outside tells it from a pairing that zipped two lists built from the same
+/// shards in the same order.
+#[test]
+fn offload_batch_marked_keys_store_no_local_rows() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_offload_marked_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let healthy_kth = "1".repeat(64);
+    let marked_kth = "2".repeat(64);
+    let item = |key: &str, decl: &str, kth: &str| pack::CheckShardBatchItem {
+        shard_key: key.to_string(),
+        decl_name: decl.to_string(),
+        prefix_env_hash: String::new(),
+        stmt_hash: String::new(),
+        proof_hash: String::new(),
+        expected_kernel_type_hash: Some(kth.to_string()),
+    };
+    // Real shards, so each item carries the rooted name production sends and the read-back
+    // below pairs it with the name production passes, the shard's own `decl_name()`.
+    let off = split_lean_source(
+        "namespace Off\ntheorem healthy : True := True.intro\ntheorem marked : True := True.intro\ntheorem stale : True := True.intro\nend Off\n",
+        &[],
+    );
+    let find = |n: &str| {
+        off.shards
+            .iter()
+            .position(|s| s.decl_name() == n)
+            .expect("fixture: the split names its shards by namespace")
+    };
+    let healthy = &off.shards[find("Off.healthy")];
+    let marked = &off.shards[find("Off.marked")];
+    let stale = &off.shards[find("Off.stale")];
+    let healthy_key = "healthy-shard-key";
+    let marked_key = marked_test_key(crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str());
+    let items = vec![
+        item(healthy_key, &healthy.rooted_name(), &healthy_kth),
+        item(&marked_key, &marked.rooted_name(), &marked_kth),
+    ];
+    let body = serde_json::json!({
+        "ok": true,
+        "verified_count": 2,
+        "cache_hits": 0,
+        "elapsed_ms": 1.0,
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": "",
+        "error": null,
+        "verified_decl_types": {
+            "Off.healthy": healthy_kth,
+            "Off.marked": marked_kth
+        }
+    })
+    .to_string();
+    let (url, server) = spawn_one_reply_server(body)?;
+    let resp = pack::offload_check_shards_batch_http(
+        &mut store,
+        &url,
+        &items,
+        "theorem offloaded : True := trivial",
+        "trusted",
+        "leanprover/lean4:v4.36.0",
+        "",
+        &[],
+    )?;
+    assert_eq!(server.join().expect("server thread"), 1);
+    assert!(resp.ok);
+    assert!(
+        store.has_theorem_shard(&pack::client_attested_receipt_key(healthy_key)),
+        "positive control: the healthy item's attested row landed"
+    );
+    assert!(
+        !store.has_theorem_shard(&pack::client_attested_receipt_key(&marked_key)),
+        "the marked item's attested row must be refused at the entrance"
+    );
+    assert!(!store.has_theorem_shard(&marked_key));
+    assert!(
+        !store.has_theorem_shard(healthy_key),
+        "the helper mints no plain-key row, so a plain-key lookup finds none"
+    );
+    // The raw tables, past every read filter: no row of either table names the marked
+    // item's attested key, while the healthy item's attested key has a row in each (the
+    // control that the count reads the tables the publish writes).
+    let raw_rows = |key: &str| -> Result<(i64, i64)> {
+        let actions = store.conn.query_row(
+            "SELECT COUNT(*) FROM actions WHERE action_key = ?1",
+            [key],
+            |r| r.get(0),
+        )?;
+        let outputs = store.conn.query_row(
+            "SELECT COUNT(*) FROM action_outputs WHERE action_key = ?1",
+            [key],
+            |r| r.get(0),
+        )?;
+        Ok((actions, outputs))
+    };
+    assert_eq!(raw_rows(&pack::client_attested_receipt_key(&marked_key))?, (0, 0));
+    let (healthy_actions, healthy_outputs) =
+        raw_rows(&pack::client_attested_receipt_key(healthy_key))?;
+    assert!(
+        healthy_actions > 0 && healthy_outputs > 0,
+        "control: the healthy attested row is in both raw tables"
+    );
+    // The read-back a keyed remote summary rests on, over the same reply. Each item rides
+    // with its shard's own `decl_name()`, as the arms pair them.
+    let lookup = |store: &TurboStore,
+                  its: &[(&pack::CheckShardBatchItem, &crate::splitter::TheoremShard)],
+                  attested: bool| {
+        let pairs: Vec<(&pack::CheckShardBatchItem, &str)> =
+            its.iter().map(|(i, s)| (*i, s.decl_name())).collect();
+        items_lookup_would_not_serve(store, &pairs, attested, &dir)
+    };
+    let both = [(&items[0], healthy), (&items[1], marked)];
+    // It applies the single-file lookup's own test to either key form, so the healthy item
+    // counts as stored through its attested row and only the marked one is missing: that
+    // arm notes partial, never stored.
+    assert_eq!(lookup(&store, &both, true), 1);
+    // Where the lookup reads no attested form (a file checked with `--allow-sorry`), the
+    // healthy item's attested row serves nothing, so it is missing too.
+    assert_eq!(
+        lookup(&store, &both, false),
+        2,
+        "an attested row the lookup does not read is not a stored receipt"
+    );
+    // A row is not a receipt: a planted plain-key row whose receipt records another kernel
+    // type hash is one the lookup would invalidate and re-verify, so the read-back counts
+    // its item as missing, though the row is there. Controls: the same row read with the
+    // hash it records serves, under either attested setting since it is the plain form, and
+    // an item with no expected hash never does.
+    let stale_kth = "3".repeat(64);
+    let stale_key = "stale-shard-key";
+    let stale_receipt = make_attested_shard_receipt_bytes(
+        stale.decl_name(),
+        "",
+        "",
+        "",
+        db::now_unix(),
+        Some(&stale_kth),
+    )?;
+    store.put_theorem_shard(
+        "leanprover/lean4:v4.36.0",
+        stale_key,
+        stale.decl_name(),
+        &stale_receipt,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(stale_key), "fixture: the planted row is there");
+    let wanted_kth = "4".repeat(64);
+    let wanted = item(stale_key, &stale.rooted_name(), &wanted_kth);
+    assert_eq!(
+        lookup(&store, &[(&wanted, stale)], true),
+        1,
+        "a row whose receipt records another kernel type hash is not stored"
+    );
+    let recorded = item(stale_key, &stale.rooted_name(), &stale_kth);
+    for attested in [true, false] {
+        assert_eq!(
+            lookup(&store, &[(&recorded, stale)], attested),
+            0,
+            "control: the same plain row read with the hash it records serves"
+        );
+    }
+    let mut no_hash = item(stale_key, &stale.rooted_name(), &stale_kth);
+    no_hash.expected_kernel_type_hash = None;
+    assert_eq!(lookup(&store, &[(&no_hash, stale)], true), 1);
+    // A read-back that fails (the table it reads is gone) counts every item as missing,
+    // so a verified healthy batch notes partial instead of failing the check.
+    let healthy_only = &items[..1];
+    assert_eq!(
+        lookup(&store, &both[..1], true),
+        0,
+        "control: the healthy row reads back before the table is dropped"
+    );
+    store.conn.execute_batch("DROP TABLE action_outputs")?;
+    let unstored = lookup(&store, &both[..1], true);
+    assert_eq!(unstored, healthy_only.len());
+    let mut out = serde_json::json!({});
+    assert!(!note_wire_receipts_persisted(
+        &mut out,
+        healthy_only,
+        unstored,
+        &dir
+    ));
+    assert_receipts_fields(&out, false, "partial");
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The directory lookup's test on a shard's client-attested row
+/// (`directory::attested_row_serves`), over rows planted the way the offload helper leaves
+/// them: a row whose receipt names the shard's decl and the kernel type hash the run
+/// confirmed serves; the same row read with another hash, or for another decl, does not; a
+/// key with no row never does, and a plain row under the same shard key does not stand in
+/// for the attested one. No Lean toolchain is involved.
+#[test]
+fn directory_attested_row_serves_only_its_decl_and_kernel_type() -> Result<()> {
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_dir_attested_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace DirAtt\ntheorem one : True := True.intro\ntheorem two : True := True.intro\nend DirAtt\n",
+        &[],
+    );
+    let shard = |n: &str| {
+        split
+            .shards
+            .iter()
+            .find(|s| s.decl_name() == n)
+            .expect("fixture: the split names its shards by namespace")
+    };
+    let one = shard("DirAtt.one");
+    let two = shard("DirAtt.two");
+    let kth = "5".repeat(64);
+    let receipt = |decl: &str| {
+        make_attested_shard_receipt_bytes(decl, "", "", "", db::now_unix(), Some(&kth))
+    };
+    let attested_key = pack::client_attested_receipt_key("dir-attested-shard-key");
+    store.put_theorem_shard(
+        toolchain,
+        &attested_key,
+        one.decl_name(),
+        &receipt(one.decl_name())?,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(&attested_key), "fixture: the planted row is there");
+    assert!(
+        super::directory::attested_row_serves(&store, &attested_key, one.decl_name(), &kth),
+        "a row naming the shard's decl and its confirmed kernel type hash serves"
+    );
+    assert!(
+        !super::directory::attested_row_serves(
+            &store,
+            &attested_key,
+            one.decl_name(),
+            &"6".repeat(64)
+        ),
+        "a row recording another kernel type hash does not serve"
+    );
+    assert!(
+        !super::directory::attested_row_serves(&store, &attested_key, two.decl_name(), &kth),
+        "a row naming another decl does not serve"
+    );
+    let absent = pack::client_attested_receipt_key("dir-absent-shard-key");
+    assert!(!super::directory::attested_row_serves(&store, &absent, one.decl_name(), &kth));
+    // A plain row with the right receipt, and no attested row beside it: the attested
+    // key's test reads the attested row only.
+    let plain_key = "dir-plain-only-shard-key";
+    store.put_theorem_shard(
+        toolchain,
+        plain_key,
+        one.decl_name(),
+        &receipt(one.decl_name())?,
+        1,
+    )?;
+    assert!(store.has_theorem_shard(plain_key), "fixture: the planted plain row is there");
+    assert!(!super::directory::attested_row_serves(
+        &store,
+        &pack::client_attested_receipt_key(plain_key),
+        one.decl_name(),
+        &kth
+    ));
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The healthy remote directory case through the read-back and the note, as the
+/// directory's remote arm calls them (the arm itself needs a remote and a toolchain): once a
+/// remote verify has left an attested row for every item under the kernel type hash the
+/// item carried, the read-back with the attested form served (a run without
+/// `--allow-sorry`) finds every item served, so the note reads (true, stored) with no
+/// `remote_unmirrored` and the miss line says "cached". The same rows under the
+/// `--allow-sorry` read-back serve nothing, so every item is unmirrored and the note reads
+/// partial; and an item sent with no expected type (its file's identity confirmation
+/// failed) is unmirrored even beside its row.
+#[test]
+fn directory_remote_read_back_serves_attested_rows_as_stored() -> Result<()> {
+    use super::directory::{note_directory_receipts, ShardBatchFacts, WholeRunsPersistence};
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_dir_remote_read_back_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let split = split_lean_source(
+        "namespace DirRemote\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend DirRemote\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // The items as the arm builds them (the rooted name on the wire, the confirmed kernel
+    // type hash as the expected type), and the rows the offload helper leaves for them.
+    let items: Vec<pack::CheckShardBatchItem> = split
+        .shards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| pack::CheckShardBatchItem {
+            shard_key: format!("dir-remote-shard-{i}"),
+            decl_name: s.rooted_name(),
+            prefix_env_hash: String::new(),
+            stmt_hash: String::new(),
+            proof_hash: String::new(),
+            expected_kernel_type_hash: Some(format!("{}", i + 7).repeat(64)),
+        })
+        .collect();
+    for (item, s) in items.iter().zip(&split.shards) {
+        let receipt = make_attested_shard_receipt_bytes(
+            s.decl_name(),
+            "",
+            "",
+            "",
+            db::now_unix(),
+            item.expected_kernel_type_hash.as_deref(),
+        )?;
+        store.put_theorem_shard(
+            "leanprover/lean4:v4.36.0",
+            &pack::client_attested_receipt_key(&item.shard_key),
+            s.decl_name(),
+            &receipt,
+            1,
+        )?;
+    }
+    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> = items
+        .iter()
+        .zip(split.shards.iter().map(|s| s.decl_name()))
+        .collect();
+    let note = |unmirrored: usize, served: usize| {
+        let mut out = serde_json::json!({});
+        let receipts = note_directory_receipts(
+            &mut out,
+            &WholeRunsPersistence::default(),
+            0,
+            ShardBatchFacts {
+                unmirrored,
+                stored: served > 0,
+                ..ShardBatchFacts::default()
+            },
+            &dir,
+        );
+        (out, receipts)
+    };
+
+    let unmirrored = items_lookup_would_not_serve(&store, &lookups, true, &dir);
+    assert_eq!(unmirrored, 0, "every attested row serves its item");
+    let (out, receipts) = note(unmirrored, lookups.len() - unmirrored);
+    assert_receipts_fields(&out, true, "stored");
+    assert!(out.get("remote_unmirrored").is_none());
+    assert_eq!(receipts.misses_word(), "cached");
+
+    let unmirrored = items_lookup_would_not_serve(&store, &lookups, false, &dir);
+    assert_eq!(unmirrored, lookups.len(), "an --allow-sorry lookup serves no attested row");
+    let (out, receipts) = note(unmirrored, lookups.len() - unmirrored);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], lookups.len());
+    assert_eq!(receipts.misses_word(), "NOT all persisted");
+
+    let mut unconfirmed = items[0].clone();
+    unconfirmed.expected_kernel_type_hash = None;
+    let mixed = [(&unconfirmed, lookups[0].1), lookups[1]];
+    let unmirrored = items_lookup_would_not_serve(&store, &mixed, true, &dir);
+    assert_eq!(unmirrored, 1, "an item with no expected type is not served beside its row");
+    let (out, _) = note(unmirrored, mixed.len() - unmirrored);
+    assert_receipts_fields(&out, false, "partial");
+    assert_eq!(out["remote_unmirrored"], 1);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The remote request's search path from its one derivation (`remote_request_lean_path`):
+/// with no project lib dir a warm store's checked row serves it and counts as a hit, a cold
+/// open reads no row, and with the lib dir on disk the disk serves it without reading the
+/// row, a path dependency outside `.lake/packages` included. A project dir the resolver
+/// rejects (a `:` in it, on either branch) answers `None`, the sentinel, never a path for
+/// a request. No toolchain is involved.
+#[test]
+fn remote_request_lean_path_serves_the_row_the_disk_or_none() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+    let _dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+    let root = fixture_root.join(format!(
+        "turbo_remote_lp_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("proj");
+    fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
+    let store = TurboStore::open(Some(&root.join("store")))?;
+    let row_lp = dir.join("row-only/lib").to_str().expect("UTF-8 fixture").to_string();
+    let row_src = dir.join("row-only/src").to_str().expect("UTF-8 fixture").to_string();
+    store.put_lake_env(
+        &TurboStore::compute_lake_env_key(&dir),
+        &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(
+            std::collections::HashMap::from([
+                ("LEAN_PATH".to_string(), row_lp.clone()),
+                ("LEAN_SRC_PATH".to_string(), row_src),
+                ("LD_LIBRARY_PATH".to_string(), String::new()),
+            ]),
+        ),
+    )?;
+    let entries = |p: &str| p.split(':').map(PathBuf::from).collect::<Vec<_>>();
+
+    let (hit, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(hit, "a warm open with no lib dir serves the checked row: {path}");
+    assert!(entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+    let (hit, path) = remote_request_lean_path(&store, &dir, false)?.expect("a real path");
+    assert!(!hit && !entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+
+    let lib = dir.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib)?;
+    let (hit, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(!hit, "the disk branch reads no row, so it is never a hit: {path}");
+    assert!(entries(&path).contains(&lib), "{path}");
+    assert!(!entries(&path).contains(&PathBuf::from(&row_lp)), "{path}");
+    // A path dependency outside `.lake/packages` is on the disk branch's path too: the
+    // collector reads the manifest's packages wherever they live. (Written after the
+    // row assertions: the manifest is a config file, so it moves the env key.)
+    let dep_lib = root.join("dep/.lake/build/lib/lean");
+    fs::create_dir_all(&dep_lib)?;
+    fs::write(
+        dir.join("lake-manifest.json"),
+        r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"name":"dep","type":"path","dir":"../dep","inherited":false}]}"#,
+    )?;
+    let (_, path) = remote_request_lean_path(&store, &dir, true)?.expect("a real path");
+    assert!(entries(&path).contains(&dep_lib.canonicalize()?), "{path}");
+
+    // The colon case's twin on the store branch: an empty dir with no colon, no lib dir and
+    // no row answers a path on a warm open, so the colon dir's `None` below comes from the
+    // colon, not from the missing row.
+    let plain = root.join("no-colon");
+    fs::create_dir_all(&plain)?;
+    assert!(
+        remote_request_lean_path(&store, &plain, true)?.is_some(),
+        "control: the store branch answers a path for a dir the resolver accepts"
+    );
+    let colon = root.join("has:colon");
+    fs::create_dir_all(&colon)?;
+    assert!(remote_request_lean_path(&store, &colon, true)?.is_none());
+    fs::create_dir_all(colon.join(".lake/build/lib/lean"))?;
+    assert!(remote_request_lean_path(&store, &colon, true)?.is_none());
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
 }
 
 #[test]
@@ -4240,10 +6630,12 @@ fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
     let mut store = TurboStore::open(Some(&cache_dir))?;
     let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
     else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     };
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(());
     }
@@ -4527,4 +6919,2147 @@ fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The sharded modulo-sorry arm's lines count every miss and name each class that verified
+/// beside the clean one, and each cell's outcome rule reads what its words say: a degrade
+/// that skipped a clean verify reads skipped_degraded, an uncertified verify reads partial,
+/// a policy verify alone reads (false, not_due), and clean verifies alone read stored. Each
+/// cell gives the facts the arm has (the class counts and its degrade binding, with every
+/// clean receipt one the next run's lookup serves) and reads both the clean word and the
+/// outcome from them, the way the arm derives both, so a drift between the word and the
+/// outcome shows in a cell. The degraded cell with no clean verify pins that the word says
+/// "NOT persisted" only when the degrade skipped a clean mint. A clean receipt the lookup
+/// cannot serve has its own cell
+/// (`sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash`).
+#[test]
+fn sharded_lines_count_every_class_beside_clean_ones() {
+    use super::single_file::{sharded_clean_word, sharded_miss_words, sharded_receipts_outcome};
+    use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
+    const UNCERT: &str = "verified, not certified (the strict check reached no verdict)";
+    let cells: [(usize, usize, usize, bool, &str, String, (bool, ReceiptsPersistence)); 8] = [
+        (2, 0, 0, false, "cached", "2 misses cached".to_string(), (true, Stored)),
+        (
+            2,
+            0,
+            1,
+            false,
+            "cached",
+            "3 misses (2 cached, 1 verified, not stored (policy))".to_string(),
+            (false, NotDue),
+        ),
+        (
+            0,
+            0,
+            1,
+            false,
+            "cached",
+            "1 misses (0 cached, 1 verified, not stored (policy))".to_string(),
+            (false, NotDue),
+        ),
+        (
+            1,
+            0,
+            2,
+            true,
+            "NOT persisted",
+            "3 misses (1 NOT persisted, 2 verified, not stored (policy))".to_string(),
+            (false, SkippedDegraded),
+        ),
+        (
+            0,
+            1,
+            0,
+            false,
+            "cached",
+            format!("1 misses (0 cached, 1 {UNCERT})"),
+            (false, Partial),
+        ),
+        (
+            1,
+            1,
+            1,
+            false,
+            "cached",
+            format!("3 misses (1 cached, 1 {UNCERT}, 1 verified, not stored (policy))"),
+            (false, Partial),
+        ),
+        (
+            1,
+            1,
+            0,
+            true,
+            "NOT persisted",
+            format!("2 misses (1 NOT persisted, 1 {UNCERT})"),
+            (false, SkippedDegraded),
+        ),
+        (
+            0,
+            1,
+            0,
+            true,
+            "cached",
+            format!("1 misses (0 cached, 1 {UNCERT})"),
+            (false, Partial),
+        ),
+    ];
+    for (clean, uncertified, policy, degraded, want_word, want_line, want_outcome) in cells {
+        let word = sharded_clean_word(degraded, clean);
+        assert_eq!(
+            word, want_word,
+            "clean={clean} uncertified={uncertified} policy={policy} degraded={degraded}"
+        );
+        assert_eq!(
+            sharded_miss_words(clean, uncertified, policy, word),
+            want_line,
+            "clean={clean} uncertified={uncertified} policy={policy} word={word}"
+        );
+        assert_eq!(
+            sharded_receipts_outcome(clean, uncertified, policy, degraded, false),
+            want_outcome,
+            "clean={clean} uncertified={uncertified} policy={policy} degraded={degraded}"
+        );
+    }
+}
+
+/// The pure rules behind the crashed-strict class, without a toolchain. The reply predicate
+/// reads a strict check that crashed, timed out or failed its import as no verdict, and a
+/// finished rejection as a verdict (so its modulo pass stays a policy verify: a clean-text
+/// shard that depends on a sorry upstream). The three-class rule reads one uncertified
+/// verify as `partial`, where the two-class core reads it as the policy pairing, and the
+/// directory fold absorbs that summary as a shortfall, never as a policy-gated file. It
+/// does not run `check_single_file`, so it does not pin the sharded arm's wiring: setting
+/// the flag from the strict reply, counting a verify as uncertified only when it used no
+/// sorry, and deriving the policy count. No fixture here makes a strict check crash.
+#[test]
+fn a_crashed_strict_check_reads_not_certified_not_policy() {
+    use super::directory::WholeRunsPersistence;
+    use super::single_file::strict_reply_unfinished;
+    use crate::zygote::ZygoteEvalReply;
+    let finished_ok = ZygoteEvalReply {
+        ok: true,
+        import_ok: true,
+        ..Default::default()
+    };
+    let finished_rejected = ZygoteEvalReply {
+        ok: false,
+        import_ok: true,
+        ..Default::default()
+    };
+    let crashed = ZygoteEvalReply {
+        import_ok: true,
+        crashed: true,
+        ..Default::default()
+    };
+    let timed_out = ZygoteEvalReply {
+        import_ok: true,
+        timed_out: true,
+        ..Default::default()
+    };
+    let import_failed = ZygoteEvalReply {
+        import_ok: false,
+        ..Default::default()
+    };
+    assert!(!strict_reply_unfinished(&finished_ok));
+    assert!(
+        !strict_reply_unfinished(&finished_rejected),
+        "a finished rejection is a verdict"
+    );
+    for reply in [&crashed, &timed_out, &import_failed] {
+        assert!(strict_reply_unfinished(reply), "{reply:?}");
+    }
+    // The crashed-strict run: nothing clean, one uncertified verify. The rule it used to
+    // fall under, the two-class one, read it as the policy pairing.
+    assert_eq!(
+        receipts_outcome_by_class(false, true, false),
+        (false, ReceiptsPersistence::NotDue),
+        "control: as a policy verify it read the policy signature"
+    );
+    let outcome = receipts_outcome_by_classes(false, true, false, false);
+    assert_eq!(outcome, (false, ReceiptsPersistence::Partial));
+    let mut out = serde_json::json!({});
+    note_receipts_state(&mut out, outcome, None, Path::new("Crash.lean"));
+    assert_receipts_fields(&out, false, "partial");
+    let mut fold = WholeRunsPersistence::default();
+    fold.absorb(&out);
+    assert!(
+        fold.any_partial && fold.policy_unpersisted == 0,
+        "directory mode folds it as a shortfall, never as a policy-gated file"
+    );
+}
+
+/// The alien `--emit-olean` arm publishes the deferred shards only on an accepted verdict:
+/// a verdict that is an error (the alien verifier did not accept the module) fails the arm
+/// and leaves no row under the alien engine key or the standard key, and an accepted one
+/// publishes under the engine key alone, the control that the publish path is live. No
+/// Lean toolchain or exporter is involved.
+#[test]
+fn alien_emit_publishes_deferred_shards_only_on_an_accepted_verdict() -> Result<()> {
+    // The session root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_alien_emit_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let deferral = |engine_key: &str,
+                    standard_key: &str|
+     -> Result<single_file::DeferredShardPublish> {
+        Ok(single_file::DeferredShardPublish {
+            engine_key: engine_key.to_string(),
+            standard_key: standard_key.to_string(),
+            decl_name: "Alien.thm".to_string(),
+            receipt: make_attested_shard_receipt_bytes(
+                "Alien.thm",
+                "prefix",
+                "stmt",
+                "proof",
+                db::now_unix(),
+                None,
+            )?,
+            dur_ms: 1,
+        })
+    };
+
+    let mut rejected = vec![deferral("alien-key-rejected", "standard-key-rejected")?];
+    let err = publish_deferred_after_alien_verdict(
+        &mut store,
+        toolchain,
+        &mut rejected,
+        Err(anyhow::anyhow!("planted: the alien verifier did not accept the module")),
+    )
+    .expect_err("a verdict that is an error fails the arm");
+    assert!(format!("{err:#}").contains("planted"), "{err:#}");
+    assert!(!store.has_theorem_shard("alien-key-rejected"));
+    assert!(!store.has_theorem_shard("standard-key-rejected"));
+
+    let mut accepted = vec![deferral("alien-key-accepted", "standard-key-accepted")?];
+    publish_deferred_after_alien_verdict(
+        &mut store,
+        toolchain,
+        &mut accepted,
+        Ok(AlienEmitOutcome::Accepted),
+    )?;
+    assert!(
+        store.has_theorem_shard("alien-key-accepted"),
+        "control: an accepted verdict publishes under the engine key"
+    );
+    assert!(!store.has_theorem_shard("standard-key-accepted"));
+    assert!(accepted.is_empty(), "the publish takes the deferral");
+
+    // The shared publish every engine arm calls: the ConLeche arm's fallback publishes the
+    // whole deferral under the Standard keys and none under the declined engine keys, and
+    // its accepted arm the reverse; either way the deferral is taken whole, and an empty
+    // one publishes nothing.
+    let mut fallback = vec![
+        deferral("engine-key-fallback-1", "standard-key-fallback-1")?,
+        deferral("engine-key-fallback-2", "standard-key-fallback-2")?,
+    ];
+    publish_deferred(&mut store, toolchain, &mut fallback, DeferredKey::Standard)?;
+    assert!(fallback.is_empty(), "the publish takes the whole deferral");
+    for i in 1..=2 {
+        assert!(store.has_theorem_shard(&format!("standard-key-fallback-{i}")));
+        assert!(!store.has_theorem_shard(&format!("engine-key-fallback-{i}")));
+    }
+    let mut con_leche = vec![deferral("engine-key-con-leche", "standard-key-con-leche")?];
+    publish_deferred(&mut store, toolchain, &mut con_leche, DeferredKey::Engine)?;
+    assert!(con_leche.is_empty());
+    assert!(store.has_theorem_shard("engine-key-con-leche"));
+    assert!(!store.has_theorem_shard("standard-key-con-leche"));
+    let mut none: Vec<single_file::DeferredShardPublish> = Vec::new();
+    publish_deferred(&mut store, toolchain, &mut none, DeferredKey::Engine)?;
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The directory's cross-file batch goes remote only with a resolved search path and no
+/// marked key: the resolver's sentinel keeps it local (the server would refuse it after a
+/// round trip), a degrade decides first, and a healthy run sends to the configured remote.
+#[test]
+fn directory_remote_declines_the_search_path_sentinel() {
+    use super::directory::{directory_remote, DirectoryRemote};
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    let resolved = "/proj/.lake/build/lib/lean";
+    let url = "http://127.0.0.1:1";
+    assert_eq!(
+        directory_remote(Some(url), false, sentinel),
+        DirectoryRemote::DeclinedForSearchPath
+    );
+    assert_eq!(
+        directory_remote(Some(url), true, sentinel),
+        DirectoryRemote::DeclinedForDegrade,
+        "a degrade decides first"
+    );
+    assert_eq!(
+        directory_remote(Some(url), true, resolved),
+        DirectoryRemote::DeclinedForDegrade
+    );
+    assert_eq!(
+        directory_remote(Some(url), false, resolved),
+        DirectoryRemote::Send(url),
+        "control: a healthy run with a resolved path sends"
+    );
+    assert_eq!(
+        directory_remote(None, false, sentinel),
+        DirectoryRemote::NotConfigured
+    );
+}
+
+/// The one invalid-search-path test every remote decline reads, covered with no toolchain:
+/// the resolver's sentinel and any value carrying it read invalid, and a real search path
+/// (empty included, a project with no lib dir) does not.
+#[test]
+fn is_invalid_lean_path_reads_the_sentinel_and_any_value_carrying_it() {
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    assert!(crate::module_builder::is_invalid_lean_path(sentinel));
+    assert!(crate::module_builder::is_invalid_lean_path(&format!("/a/lib/lean:{sentinel}")));
+    assert!(!crate::module_builder::is_invalid_lean_path("/a/lib/lean:/b/lib/lean"));
+    assert!(!crate::module_builder::is_invalid_lean_path(""));
+}
+
+/// A search path that carries the sentinel inside a longer value (concatenated with real
+/// entries) still declines: the decision reads the one invalid-path test, not equality with
+/// the bare sentinel. Control: a resolved path with no NUL still sends.
+#[test]
+fn directory_remote_declines_a_search_path_carrying_the_sentinel() {
+    use super::directory::{directory_remote, DirectoryRemote};
+    let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+    let url = "http://127.0.0.1:1";
+    let carried = format!("/proj/.lake/build/lib/lean:{sentinel}");
+    assert_eq!(
+        directory_remote(Some(url), false, &carried),
+        DirectoryRemote::DeclinedForSearchPath,
+        "a value that carries the sentinel must decline like the bare sentinel"
+    );
+    assert_eq!(
+        directory_remote(Some(url), false, "/proj/.lake/build/lib/lean"),
+        DirectoryRemote::Send(url),
+        "control: a resolved path sends"
+    );
+}
+
+/// A kernel provenance for the remote-entrance tests. `digests` sets or clears every rev
+/// and binary digest field, so a cell can stand for a non-standard engine that carries no
+/// digest material at all.
+fn test_kernel_prov(
+    engine: crate::kernel::ResolvedKernelEngine,
+    digests: bool,
+) -> crate::kernel::KernelProvenance {
+    let field = |v: &str| digests.then(|| v.to_string());
+    crate::kernel::KernelProvenance {
+        requested_engine: crate::kernel::KernelEngineSelection::Auto,
+        kernel_engine: engine,
+        lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+        con_leche_rev: field("rev"),
+        con_leche_bin_digest: field(&"a".repeat(64)),
+        alien_rev: field("rev"),
+        alien_bin_digest: field(&"b".repeat(64)),
+        fallback_reason: None,
+        con_leche_bin_path: None,
+        alien_bin_path: None,
+        export: None,
+    }
+}
+
+/// The one kernel rule every remote arm reads: only the standard kernel is served, by an
+/// exhaustive engine match rather than by digest presence, so a non-standard engine with no
+/// digest material declines too.
+#[test]
+fn remote_serves_only_the_standard_kernel() {
+    use crate::kernel::ResolvedKernelEngine as E;
+    assert!(remote_serves_kernel(&test_kernel_prov(E::Standard, true)), "control: standard");
+    assert!(remote_serves_kernel(&test_kernel_prov(E::Standard, false)), "control: standard");
+    for engine in [E::ConLeche, E::Both, E::Alien, E::BothAlien] {
+        for digests in [true, false] {
+            assert!(
+                !remote_serves_kernel(&test_kernel_prov(engine, digests)),
+                "{engine:?} (digest fields set: {digests}) must decline"
+            );
+        }
+    }
+}
+
+/// The run's one kernel decision about its remote, on the `--emit-olean` + ConLeche +
+/// configured-remote shape. Such a run keys its shards with the con-leche digest, so a
+/// remote verify would publish attested rows under con-leche keys before the engine's
+/// verdict, rows no fallback can take back. The decision drops the remote, so every arm
+/// downstream sees none: the file and `--decl` entrances read `NotConfigured`, and so does
+/// the directory decision, which is what keeps the directory's build shortcut, fast paths
+/// and warm (their gates read `remote_http.is_none()`) and gives its sub-runs no remote to
+/// decline again. A standard-kernel run keeps its remote (the control).
+#[test]
+fn remote_for_kernel_drops_the_remote_before_any_arm() {
+    use super::directory::{directory_remote, DirectoryRemote};
+    use crate::kernel::ResolvedKernelEngine as E;
+    let url = "http://127.0.0.1:1";
+    let resolved = "/proj/.lake/build/lib/lean";
+    let subject = Path::new("A.lean");
+    let con_leche = test_kernel_prov(E::ConLeche, true);
+    let standard = test_kernel_prov(E::Standard, true);
+    // The premise: the ConLeche run's keys are not the standard ones.
+    let split = split_lean_source("theorem entrance_thm : True := trivial\n", &[]);
+    let tc = "leanprover/lean4:v4.36.0";
+    let key = |p: &crate::kernel::KernelProvenance| {
+        crate::lake_build::compute_shard_key_with_args(
+            tc,
+            &split.shards[0],
+            &[],
+            p.shard_cache_digest().as_deref(),
+        )
+    };
+    assert_ne!(key(&con_leche), key(&standard), "fixture: engine keys differ");
+    let declined = remote_for_kernel(Some(url.to_string()), &con_leche, subject);
+    assert_eq!(declined, None, "the ConLeche run has no remote after the decision");
+    assert_eq!(
+        remote_entrance(declined.as_deref(), false),
+        RemoteEntrance::NotConfigured,
+        "the file and --decl entrances see no remote"
+    );
+    assert_eq!(
+        directory_remote(declined.as_deref(), false, resolved),
+        DirectoryRemote::NotConfigured,
+        "the directory sees no remote, so its no-remote gates hold"
+    );
+    for engine in [E::Both, E::Alien, E::BothAlien] {
+        assert_eq!(
+            remote_for_kernel(Some(url.to_string()), &test_kernel_prov(engine, true), subject),
+            None,
+            "{engine:?}"
+        );
+    }
+    assert_eq!(remote_for_kernel(None, &con_leche, subject), None);
+    let kept = remote_for_kernel(Some(url.to_string()), &standard, subject);
+    assert_eq!(kept.as_deref(), Some(url), "control: the standard kernel keeps its remote");
+    assert_eq!(remote_entrance(kept.as_deref(), false), RemoteEntrance::Send(url));
+    assert_eq!(
+        remote_entrance(kept.as_deref(), true),
+        RemoteEntrance::DeclinedForDegrade,
+        "the entrance keeps its degrade duty"
+    );
+    assert_eq!(
+        remote_entrance(kept.as_deref(), false).announce(subject, None),
+        Some(url)
+    );
+}
+
+/// A strict reply that passes while reporting a sorry never certifies a decl: `ok` alone is
+/// not proof of no sorry, so it reads as a refusal for sorry, the modulo run follows, and
+/// the answer is `verified_modulo_sorry` with the sorry found, never stored. Controls: a
+/// clean pass is a pass; the other outcomes read as before.
+#[test]
+fn allow_sorry_strict_outcome_reads_a_reported_sorry() {
+    use super::single_decl::{allow_sorry_decl_answer, strict_outcome_of_reply, ModuloOutcome as M, StrictOutcome as S};
+    use crate::zygote::ZygoteEvalReply;
+    let reply = |ok: bool| ZygoteEvalReply { ok, import_ok: true, ..Default::default() };
+    assert_eq!(strict_outcome_of_reply(&reply(true), true), S::Passed, "control: a clean pass");
+    let names = ZygoteEvalReply { used_sorry: true, ..reply(true) };
+    assert_eq!(strict_outcome_of_reply(&names, true), S::RefusedForSorry, "a pass that says it used a sorry");
+    let lists = ZygoteEvalReply { sorry_decls: vec!["lemma_s".to_string()], ..reply(true) };
+    assert_eq!(strict_outcome_of_reply(&lists, true), S::RefusedForSorry, "a pass that lists a sorry decl");
+    let answer = allow_sorry_decl_answer(S::RefusedForSorry, M::Passed { sorry: false }, true);
+    assert!(answer.used_sorry && !answer.stored, "the reported sorry is found and nothing is stored: {answer:?}");
+    assert_eq!(answer.status, "verified_modulo_sorry");
+    assert_eq!(
+        strict_outcome_of_reply(&ZygoteEvalReply { timed_out: true, ..reply(false) }, false),
+        S::TimedOut
+    );
+    assert_eq!(
+        strict_outcome_of_reply(&ZygoteEvalReply { import_ok: false, ..reply(false) }, false),
+        S::Unfinished
+    );
+    assert_eq!(strict_outcome_of_reply(&reply(false), false), S::RefusedOther, "a refusal with no sorry lines");
+}
+
+/// The two entrances name a strict check's sorry holders alike: for the same names from the
+/// strict check and the run of record, every holder the decl arm names the file arm names,
+/// and the file arm also names the shard. Before, the file arm dropped the strict check's
+/// names and blamed the shard alone.
+#[test]
+fn allow_sorry_entrances_name_the_strict_checks_holders_alike() {
+    use super::single_decl::allow_sorry_sorry_holders;
+    use super::single_file::fold_shard_sorry_holders;
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // (strict named, run of record named)
+    let rows: &[(&[&str], &[&str])] = &[
+        (&["Mod.lemS"], &[]),
+        (&["Mod.lemS"], &["Mod.lemT"]),
+        (&[], &["Mod.lemT"]),
+        (&[], &[]),
+    ];
+    for (strict, run) in rows {
+        let decl = allow_sorry_sorry_holders("Mod.uses", true, &names(strict), names(run));
+        let mut file = Vec::new();
+        fold_shard_sorry_holders(&mut file, "Mod.uses", true, &names(strict), names(run));
+        for holder in &decl {
+            assert!(file.contains(holder), "`{holder}` is named by the decl arm, not the file arm: {file:?}");
+        }
+        assert!(file.iter().any(|n| n == "Mod.uses"), "the file arm names the shard: {file:?}");
+    }
+    let mut file = Vec::new();
+    fold_shard_sorry_holders(&mut file, "Mod.uses", false, &names(&["Mod.lemS"]), Vec::new());
+    assert!(file.is_empty(), "no sorry known: nothing named, the shard included: {file:?}");
+    let mut file = names(&["Mod.lemS", "Mod.uses"]);
+    fold_shard_sorry_holders(&mut file, "Mod.uses", true, &names(&["Mod.lemS"]), names(&["Mod.lemS"]));
+    assert_eq!(file, names(&["Mod.lemS", "Mod.uses"]), "a fold adds no repeats");
+}
+
+/// A strict pass that names a sorry holder reads as a refusal for sorry, and the answer keeps
+/// that name whatever the modulo route names: a modulo run that names none leaves the holder
+/// named, never the target. The target is named only when no run named a holder. A strict
+/// check that reached no verdict, or refused for another reason, attributes nothing.
+#[test]
+fn allow_sorry_decl_arm_keeps_the_strict_checks_attribution() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_sorry_holders, strict_outcome_of_reply, strict_sorry_holders,
+        ModuloOutcome as M, StrictOutcome as S,
+    };
+    use crate::zygote::ZygoteEvalReply;
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let strict_reply =
+        ZygoteEvalReply { ok: true, import_ok: true, sorry_decls: names(&["Mod.lemS"]), ..Default::default() };
+    let strict = strict_outcome_of_reply(&strict_reply, true);
+    assert_eq!(strict, S::RefusedForSorry, "control: a pass that names a holder refuses for sorry");
+    let answer = allow_sorry_decl_answer(strict, M::Passed { sorry: false }, true);
+    assert!(answer.used_sorry, "control: the sorry is known: {answer:?}");
+    let held = strict_sorry_holders(strict, Some(&strict_reply));
+    assert_eq!(held, names(&["Mod.lemS"]), "the strict check's names are kept");
+    assert_eq!(
+        allow_sorry_sorry_holders("Mod.usesLemS", answer.used_sorry, &[], Vec::new()),
+        names(&["Mod.usesLemS"]),
+        "control: with the strict names dropped, the target is blamed"
+    );
+    // (used_sorry, strict named, reply named) -> holders named
+    let rows: &[(bool, &[&str], &[&str], &[&str], &str)] = &[
+        (true, &["Mod.lemS"], &[], &["Mod.lemS"], "the modulo run names none: the strict holder, not the target"),
+        (true, &["Mod.lemS"], &["Mod.lemT"], &["Mod.lemS", "Mod.lemT"], "both runs' holders"),
+        (true, &["Mod.lemS"], &["Mod.lemS"], &["Mod.lemS"], "a holder both runs name, once"),
+        (true, &[], &[], &["Mod.usesLemS"], "no run named a holder: the target"),
+        (true, &[], &["Mod.lemT"], &["Mod.lemT"], "the modulo run's holder"),
+        (false, &[], &[], &[], "no sorry is known: none named"),
+    ];
+    for (used_sorry, strict_named, reply_named, want, why) in rows {
+        assert_eq!(
+            allow_sorry_sorry_holders("Mod.usesLemS", *used_sorry, &names(strict_named), names(reply_named)),
+            names(want),
+            "{why}"
+        );
+    }
+    for strict in [S::Passed, S::Unfinished, S::RefusedOther, S::TimedOut, S::NotRunOwnSorry] {
+        assert!(strict_sorry_holders(strict, Some(&strict_reply)).is_empty(), "{strict:?} attributes nothing");
+    }
+    assert!(strict_sorry_holders(S::RefusedForSorry, None).is_empty(), "no reply names nothing");
+}
+
+/// An explicit request timeout `T` bounds the file's first-run time, excluding follow-up
+/// time. A shard's first run counts from the file's start moved later by what follow-ups
+/// spent, so: after a sibling's strict refusal at `0.6T` and its modulo follow-up of `0.6T`,
+/// a later shard still gets `0.4T` (counted from the file's start alone it would read `0`, a
+/// deadline already past, and fail a file that checks); and after first runs of `1.1T` with
+/// no follow-ups, a shard gets `0` (counted from its own start it would get the whole `T`
+/// again, and nothing would bound the file).
+#[test]
+fn allow_sorry_file_arm_bounds_the_files_first_runs_excluding_followups() {
+    use super::single_file::shard_first_run_clock;
+    use std::time::{Duration, Instant};
+    let t_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(t_ms));
+    let ms = |m: u64| Duration::from_millis(m);
+    let back = |m: u64| Instant::now().checked_sub(ms(m)).expect("an instant in the past");
+    let budget = |file_start: Instant, followup_spent: Duration| {
+        crate::zygote::remaining_timeout_ms(None, shard_first_run_clock(file_start, followup_spent))
+    };
+
+    // A sibling refused at 0.6T and its follow-up took 0.6T: the later shard keeps 0.4T.
+    let file_start = back(12 * t_ms / 10);
+    assert_eq!(
+        crate::zygote::remaining_timeout_ms(None, file_start),
+        0,
+        "control: a budget counted from the file's start alone is spent"
+    );
+    let after_followup = budget(file_start, ms(6 * t_ms / 10));
+    assert!(
+        after_followup > 4 * t_ms / 10 - 5_000 && after_followup <= 4 * t_ms / 10,
+        "no shard pays for a sibling's follow-up: {after_followup}"
+    );
+
+    // First runs of 1.1T and no follow-ups: the file's limit is spent.
+    assert_eq!(budget(back(11 * t_ms / 10), Duration::ZERO), 0, "T bounds the file's first runs");
+
+    // Partway: first runs of 0.25T leave 0.75T, follow-ups or not.
+    let partway = budget(back(t_ms), ms(3 * t_ms / 4));
+    assert!(
+        partway > 3 * t_ms / 4 - 5_000 && partway <= 3 * t_ms / 4,
+        "the first runs' own time is charged: {partway}"
+    );
+
+    // A clock never reads later than now.
+    assert!(shard_first_run_clock(back(1_000), ms(30_000)) <= Instant::now());
+}
+
+/// A strict timeout's cause comes from the budget the check was given and the full request
+/// budget, both read before the run. A shard given less ran on what the file's time limit
+/// left it, so its timeout is the limit's even when the worker answered just before the
+/// deadline; only a shard given the full budget timed out on its own.
+#[test]
+fn allow_sorry_file_arm_names_a_strict_timeouts_cause_from_its_given_budget() {
+    use super::single_file::shard_strict_timeout_cause;
+    assert_eq!(shard_strict_timeout_cause(3, 0, 60_000), "file time limit exhausted after 3 shards");
+    assert_eq!(
+        shard_strict_timeout_cause(3, 2_000, 60_000),
+        "the file time limit left the strict check 2000 ms of a 60000 ms request after 3 shards",
+        "a shard given little ran on the file's limit"
+    );
+    assert_eq!(
+        shard_strict_timeout_cause(3, 60_000, 60_000),
+        "the strict check timed out on its own budget"
+    );
+}
+
+/// A shard's modulo run counts from the file's first-run clock when it is the shard's first
+/// run (no strict run came first: the shard's own text holds a sorry), and from its own start,
+/// on a full budget of its own, when it follows a strict run.
+#[test]
+fn allow_sorry_file_arm_modulo_run_counts_from_the_first_run_clock_or_its_own() {
+    use super::single_file::{shard_first_run_clock, shard_modulo_clock_and_budget, ShardStrict as S};
+    use std::time::{Duration, Instant};
+    let t_ms = 60_000u64;
+    let _timeout = crate::zygote::McpTimeoutGuard::new(Some(t_ms));
+    let file_start = Instant::now()
+        .checked_sub(Duration::from_millis(12 * t_ms / 10))
+        .expect("an instant in the past");
+    let first_run_clock = shard_first_run_clock(file_start, Duration::from_millis(6 * t_ms / 10));
+    let (clock, budget) = shard_modulo_clock_and_budget(S::NotRun, first_run_clock);
+    assert_eq!(clock, first_run_clock, "no strict run: the modulo run is the shard's first");
+    assert!(
+        budget > 4 * t_ms / 10 - 5_000 && budget <= 4 * t_ms / 10,
+        "no strict run: what the file's first runs left, {budget}"
+    );
+    for strict in [S::Passed, S::RefusedForSorry, S::NoVerdict] {
+        let before = Instant::now();
+        let (clock, budget) = shard_modulo_clock_and_budget(strict, first_run_clock);
+        assert!(clock >= before, "{strict:?}: a follow-up starts its own clock");
+        assert!(
+            budget > t_ms - 5_000 && budget <= t_ms,
+            "{strict:?}: a follow-up gets a full budget of its own, {budget}"
+        );
+    }
+}
+
+/// The `--allow-sorry` file arm's decision table: what the strict check settled, which
+/// budget the shard's modulo run gets, and where a modulo pass is counted. The strict
+/// outcome comes from the decl arm's reading of the reply (its own table is
+/// `allow_sorry_strict_outcome_reads_a_reported_sorry`), so the two entrances read a reply
+/// the same way; the file arm adds only the text the check ran on. A pass on the cone
+/// certifies the judged text (a certifiable shard's pass is stored; the integration cell
+/// below covers that). A sorry-caused refusal is sorry in the closure on either text, so
+/// the sorry keeps its attribution; any other refusal of the cone check is no verdict on
+/// the shard, so the shard's own modulo run decides, on a budget of its own, and the verify
+/// is never stored and never a new failure.
+#[test]
+fn allow_sorry_file_arm_decision_table() {
+    use super::single_decl::StrictOutcome as O;
+    use super::single_file::{
+        shard_modulo_on_own_budget, shard_modulo_pass_class, shard_strict_fails_the_check, shard_strict_outcome,
+        ShardModuloClass as C, ShardStrict as S,
+    };
+    // (the decl arm's outcome, on_cone) -> the shard's outcome
+    let outcomes: &[((Option<O>, bool), S, &str)] = &[
+        ((None, false), S::NotRun, "the shard's own sorry: no strict run"),
+        ((None, true), S::NotRun, "the shard's own sorry, cone-predicated"),
+        ((Some(O::Passed), false), S::Passed, "a pass on the shard's own text"),
+        ((Some(O::Passed), true), S::Passed, "a pass on the cone certifies the judged text"),
+        ((Some(O::RefusedForSorry), false), S::RefusedForSorry, "a sorry-caused refusal, or a pass that reports a sorry"),
+        ((Some(O::RefusedForSorry), true), S::RefusedForSorry, "on the cone too: the cone is part of the closure"),
+        ((Some(O::RefusedOther), false), S::RefusedForSorry, "a refusal on the shard's own text is sorry in the closure"),
+        ((Some(O::RefusedOther), true), S::NoVerdict, "any other refusal of the cone check is no verdict on the shard"),
+        ((Some(O::Unfinished), false), S::NoVerdict, "an unfinished check"),
+        ((Some(O::Unfinished), true), S::NoVerdict, "an unfinished cone check"),
+        ((Some(O::TimedOut), false), S::TimedOut, "a timed-out check"),
+        ((Some(O::TimedOut), true), S::TimedOut, "a timed-out cone check"),
+    ];
+    for ((strict, on_cone), want, why) in outcomes {
+        assert_eq!(shard_strict_outcome(*strict, *on_cone), *want, "{why}");
+    }
+    // A timeout fails the check, as the decl arm's does: a modulo run after it would start on
+    // a fresh budget, so the file would lose its time limit. Nothing else ends it here.
+    for strict in [S::NotRun, S::Passed, S::RefusedForSorry, S::NoVerdict, S::TimedOut] {
+        assert_eq!(
+            shard_strict_fails_the_check(strict),
+            strict == S::TimedOut,
+            "{strict:?}"
+        );
+    }
+    assert!(
+        !shard_modulo_on_own_budget(S::NotRun),
+        "no strict run came first: the file's first-run clock"
+    );
+    for strict in [S::RefusedForSorry, S::NoVerdict] {
+        assert!(shard_modulo_on_own_budget(strict), "{strict:?}: a post-strict modulo run has its own budget");
+    }
+    // (strict, certifiable, modulo named a sorry) -> class
+    let classes: &[(S, bool, bool, C, &str)] = &[
+        (S::NotRun, true, false, C::PolicySorry, "the shard's own sorry, unnamed by the reply"),
+        (S::NotRun, false, true, C::PolicySorry, "the shard's own sorry"),
+        (S::RefusedForSorry, true, false, C::PolicySorry, "a reached refusal is the sorry the reply did not name"),
+        (S::RefusedForSorry, false, false, C::PolicySorry, "outside the predicate too"),
+        (S::NoVerdict, true, false, C::Uncertified, "a cone refusal or an unfinished check certifies nothing"),
+        (S::NoVerdict, true, true, C::PolicySorry, "a reported sorry"),
+        (S::NoVerdict, false, false, C::Policy, "outside the predicate it is policy, not uncertified"),
+    ];
+    for (strict, certifiable, named, want, why) in classes {
+        assert_eq!(
+            shard_modulo_pass_class(*strict, *certifiable, *named),
+            *want,
+            "{why}: {strict:?} x certifiable={certifiable} x named={named}"
+        );
+    }
+}
+
+/// The file arm's audit route, the compiled-module audit that stands in when the modulo run
+/// cannot import: which shards take its certifying pass, and where each verify is counted.
+/// A strict refusal reached before the failed import stays sorry in the closure whatever
+/// the audit reports (the reached-verdict rule the decl arm's table pins), so a refused
+/// shard is never counted uncertified or clean.
+#[test]
+fn allow_sorry_file_arm_audit_route_keeps_a_reached_refusal() {
+    use super::single_file::{shard_audit_certifies, shard_audit_class, ShardAuditClass as A, ShardStrict as S};
+    use crate::zygote::AuditCertification as Cert;
+    assert!(shard_audit_certifies(S::NoVerdict, true, false), "control: a clean file's shard with no verdict certifies");
+    assert!(!shard_audit_certifies(S::NoVerdict, true, true), "a shard certifiable only on its cone never does");
+    assert!(!shard_audit_certifies(S::NoVerdict, false, false), "outside the predicate it never does");
+    assert!(!shard_audit_certifies(S::NotRun, true, false), "the shard's own sorry");
+    assert!(!shard_audit_certifies(S::RefusedForSorry, true, false), "a reached refusal has its answer");
+    // (strict, certifiable, certification, audit sorry, audit certifies) -> class
+    let rows: &[(S, bool, Cert, bool, bool, A, &str)] = &[
+        (S::NoVerdict, true, Cert::Certified, false, true, A::Clean, "control: a certifying pass is stored"),
+        (S::NoVerdict, true, Cert::Unfinished, false, false, A::Uncertified, "no certifying verdict"),
+        (S::NoVerdict, true, Cert::NotAttempted, false, false, A::Uncertified, "the cone shard's diagnostic audit"),
+        (S::NoVerdict, false, Cert::NotAttempted, false, false, A::Policy, "outside the predicate"),
+        (S::RefusedForSorry, true, Cert::Unfinished, false, false, A::PolicySorry, "a strict refusal survives an unfinished audit"),
+        (S::RefusedForSorry, true, Cert::NotAttempted, false, false, A::PolicySorry, "and a diagnostic-only audit"),
+        (S::NotRun, false, Cert::NotAttempted, false, false, A::PolicySorry, "the shard's own sorry"),
+        (S::NoVerdict, true, Cert::Refused, false, false, A::PolicySorry, "a certifying refusal is sorry"),
+        (S::NoVerdict, true, Cert::Certified, true, false, A::PolicySorry, "a reported sorry"),
+    ];
+    for (strict, certifiable, cert, sorry, certifies, want, why) in rows {
+        assert_eq!(shard_audit_class(*strict, *certifiable, *cert, *sorry, *certifies), *want, "{why}");
+    }
+}
+
+/// The file arm certifies only the text its strict check ran on. A shard of a file that is
+/// not clean for certification is certifiable on its cone; the shard's own text stubs every
+/// earlier theorem as `:= sorry`, and the worker exempts those stubs, so a strict pass there
+/// proves nothing about an in-file `:= sorry` lemma the cone builder missed. The override
+/// stands for such a miss: `gap_user`'s cone without the `gap_bad` it uses. Nothing may be
+/// stored or served for `gap_user`. The green sibling, `gap_ok`, whose real cone is
+/// complete, still verifies, is stored, and is served on the next run at both entrances.
+#[test]
+fn allow_sorry_file_arm_certifies_only_the_text_it_checked() -> Result<()> {
+    use super::single_decl::{build_cone_scoped_decl_audit_source, decl_certifiable};
+    use super::single_file::{CONE_OVERRIDE_FOR_TESTS, CONE_OVERRIDE_READS};
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_cone_gap_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"cone_gap_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let gap_src = "theorem gap_bad : 1 = 1 := sorry\ntheorem gap_user : 1 = 1 := gap_bad\ntheorem gap_ok : 2 + 2 = 4 := rfl\n";
+    let missed_cone = "theorem gap_user : 1 = 1 := gap_bad\n";
+    let gap_file = proj.join("Mod/ConeGap.lean");
+    fs::write(&gap_file, gap_src)?;
+
+    // Controls, with no Lean: the real cone holds the lemma `gap_user` uses, so it is not
+    // certifiable; the missed cone reads certifiable, so the override is a real miss; and
+    // the sibling's real cone is complete and certifiable.
+    let split = crate::splitter::split_lean_source(gap_src, &[]);
+    let shard_of = |decl: &str| -> Result<&crate::splitter::TheoremShard> {
+        let idx = crate::splitter::find_decl_shard_index(&split.shards, decl)?.context("decl shard")?;
+        Ok(&split.shards[idx])
+    };
+    let real_user_cone = build_cone_scoped_decl_audit_source(gap_src, shard_of("gap_user")?);
+    assert!(real_user_cone.contains("gap_bad : 1 = 1 := sorry"), "control: {real_user_cone}");
+    assert!(!decl_certifiable(&split.hygiene, &real_user_cone), "control: the real cone is not certifiable");
+    assert!(decl_certifiable(&split.hygiene, missed_cone), "control: the missed cone reads certifiable");
+    let ok_cone = build_cone_scoped_decl_audit_source(gap_src, shard_of("gap_ok")?);
+    assert!(decl_certifiable(&split.hygiene, &ok_cone), "control: the sibling is certifiable: {ok_cone}");
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        CONE_OVERRIDE_FOR_TESTS.with(|o| {
+            *o.borrow_mut() = Some(("gap_user".to_string(), missed_cone.to_string()));
+        });
+        CONE_OVERRIDE_READS.with(|n| n.set(0));
+        let mut check_file = |file: &Path| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        let first = check_file(&gap_file)?;
+        // The override is what the cell tests: without it gap_user is judged on its real cone,
+        // which is not certifiable, and every count below reads the same. So the cell first
+        // proves the arm read it, on this thread.
+        assert!(
+            CONE_OVERRIDE_READS.with(|n| n.get()) >= 1,
+            "the file arm judged gap_user on the override's cone: {first}"
+        );
+        assert_eq!(first["status"], "verified_modulo_sorry", "{first}");
+        assert_eq!(
+            first["clean_shards_cached"], 1,
+            "only the sibling whose cone is complete is stored: {first}"
+        );
+        let unstored = first["uncertified_verified"].as_u64().unwrap_or(0)
+            + first["policy_verified"].as_u64().unwrap_or(0);
+        assert_eq!(
+            unstored, 2,
+            "gap_bad and gap_user verify, unstored (uncertified {}, policy {}): {first}",
+            first["uncertified_verified"], first["policy_verified"]
+        );
+        let second = check_file(&gap_file)?;
+        assert_eq!(second["shard_hits"], 1, "only the sibling's receipt serves: {second}");
+        drop(check_file);
+        CONE_OVERRIDE_FOR_TESTS.with(|o| *o.borrow_mut() = None);
+
+        let mut check = |file: &Path, decl: &str| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        let ok_hit = check(&gap_file, "gap_ok")?;
+        assert_eq!(
+            ok_hit["status"], "theorem_cache_hit",
+            "the decl entrance serves the sibling's stored receipt: {ok_hit}"
+        );
+        let user = check(&gap_file, "gap_user")?;
+        assert_ne!(user["status"], "theorem_cache_hit", "no receipt serves gap_user: {user}");
+        assert_eq!(user["receipts_persisted"], false, "{user}");
+        let user_key = user["shard_key"].as_str().context("gap_user shard_key")?.to_string();
+        drop(check);
+        assert!(
+            store.get_cached_action_no_hit_bump(&user_key, "trusted")?.is_none(),
+            "no trusted row for the shard whose cone missed its sorry lemma"
+        );
+        Ok(())
+    }));
+    CONE_OVERRIDE_FOR_TESTS.with(|o| *o.borrow_mut() = None);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// A decl whose own text is clean but that uses an in-file sorry the worker does not exempt
+/// (`:= by sorry`, `admit`, a `decreasing_by sorry` termination proof) takes the
+/// sorry-caused route under `--allow-sorry`: the strict check refuses with the pinned sorry
+/// lines only, so the modulo run gives `verified_modulo_sorry` with the sorry found and
+/// nothing is stored. Reading that refusal as any other strict failure would fail a file
+/// that passed before strict-first; the file entrance reads the same files the same way.
+#[test]
+fn allow_sorry_decl_arm_routes_an_in_file_non_exempt_sorry_as_sorry_caused() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_non_exempt_sorry_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"non_exempt_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    // The fourth field is the theorem whose own text holds the sorry, which the file entrance
+    // attributes by name; for the termination proof, whether the def is a shard of its own is
+    // the splitter's call, so the file entrance is held only to attributing some decl.
+    let cases: [(&str, &str, &str, Option<&str>); 3] = [
+        (
+            "Mod/BySorry.lean",
+            "theorem dep_bs : 1 = 1 := by sorry\ntheorem uses_bs : 1 = 1 := dep_bs\n",
+            "uses_bs",
+            Some("dep_bs"),
+        ),
+        (
+            "Mod/Admit.lean",
+            "theorem dep_ad : 1 = 1 := by admit\ntheorem uses_ad : 1 = 1 := dep_ad\n",
+            "uses_ad",
+            Some("dep_ad"),
+        ),
+        (
+            "Mod/WfSorry.lean",
+            "def wfF : Nat → Nat\n  | 0 => 0\n  | n + 1 => wfF n\ntermination_by n => n\ndecreasing_by sorry\ntheorem uses_wf : wfF 0 = wfF 0 := rfl\n",
+            "uses_wf",
+            None,
+        ),
+    ];
+    for (rel, src, _, _) in &cases {
+        fs::write(proj.join(rel), src)?;
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        for (rel, _, decl, holder) in &cases {
+            let file = proj.join(rel);
+            let out = run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.clone(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )?;
+            assert_eq!(out["status"], "verified_modulo_sorry", "{decl}: {out}");
+            assert_eq!(out["used_sorry"], true, "{decl}: the strict refusal is the sorry found: {out}");
+            assert_eq!(out["sorry_unaudited"], false, "{decl}: {out}");
+            assert_eq!(out["receipts_persisted"], false, "{decl}: nothing is stored: {out}");
+            let whole = run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file,
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )?;
+            assert_eq!(whole["status"], "verified_modulo_sorry", "{decl}, file entrance: {whole}");
+            // `used_sorry` starts from the file's own hygiene here, so it reads true whatever
+            // the arm decided; the sorry's attribution is what the arm decided.
+            let named: Vec<&str> = whole["sorry_decls"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            assert!(!named.is_empty(), "{decl}, file entrance: a decl holds the sorry: {whole}");
+            assert_eq!(whole["sorry_count"], named.len(), "{decl}, file entrance: {whole}");
+            if let Some(holder) = holder {
+                assert!(
+                    named.iter().any(|d| d == holder || d.ends_with(&format!(".{holder}"))),
+                    "{decl}, file entrance: the sorry is attributed to `{holder}`: {whole}"
+                );
+            }
+            // Entrance parity: every holder the decl entrance names, the file entrance names,
+            // whichever entrance spells the name qualified. Held only where the holder is a
+            // theorem of its own; the termination proof's shard is the splitter's call.
+            let same = |a: &str, b: &str| a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"));
+            let decl_named = if holder.is_some() { out["sorry_decls"].as_array() } else { None };
+            for held in decl_named.into_iter().flatten().filter_map(|v| v.as_str()) {
+                assert!(
+                    named.iter().any(|d| same(d, held)),
+                    "{decl}: `{held}` is named under --decl but not under the file: {out} / {whole}"
+                );
+            }
+        }
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// The `--allow-sorry` decl arm's decision table, end to end: what runs after the strict
+/// check, and the answer every combination of outcomes gives. The integration cell below
+/// exercises the wiring only where Lean is installed; this pins the table itself.
+/// Columns: the strict outcome (the sorry-caused gate is its `RefusedForSorry` row), the
+/// modulo route's outcome, and the one certifiability predicate. A strict pass is the
+/// answer only for a certifiable decl; every modulo run after a strict run gets a budget
+/// of its own; a strict refusal, once reached, is sorry in the closure whatever a later run
+/// does; a strict failure that is not sorry-caused, or a strict timeout, fails the check in
+/// one run.
+#[test]
+fn allow_sorry_decl_decision_table() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_modulo_run, DeclAnswer, ModuloOutcome, ModuloRun,
+        StrictOutcome,
+    };
+    use crate::zygote::AuditCertification as Cert;
+    use ModuloOutcome as M;
+    use StrictOutcome as S;
+
+    let answer = |status, used_sorry, sorry_unaudited, stored, uncertified| DeclAnswer {
+        status,
+        used_sorry,
+        sorry_unaudited,
+        stored,
+        uncertified,
+    };
+    let verified = answer("theorem_verified", false, false, true, false);
+    let found = answer("verified_modulo_sorry", true, false, false, false);
+    let unaudited = answer("verified_modulo_sorry", false, true, false, false);
+    let uncertified = answer("verified_modulo_sorry", false, true, false, true);
+
+    assert_eq!(allow_sorry_modulo_run(S::Passed), ModuloRun::None);
+    assert_eq!(allow_sorry_modulo_run(S::NotRunOwnSorry), ModuloRun::OnRunBudget);
+    for strict in [S::RefusedForSorry, S::Unfinished] {
+        assert_eq!(allow_sorry_modulo_run(strict), ModuloRun::OnOwnBudget, "{strict:?}: a post-strict run has its own budget");
+    }
+    for strict in [S::RefusedOther, S::TimedOut] {
+        assert_eq!(allow_sorry_modulo_run(strict), ModuloRun::FailWithStrictReply, "{strict:?}: one run");
+    }
+
+    let audited = |certification| M::Audited { certification, sorry: false };
+    let rows: &[(StrictOutcome, ModuloOutcome, bool, DeclAnswer, &str)] = &[
+        (S::Passed, M::NotRun, true, verified, "a certifiable strict pass verifies and is stored, one run"),
+        (S::Passed, M::NotRun, false, unaudited, "a strict pass outside the predicate certifies nothing"),
+        (S::RefusedForSorry, M::Passed { sorry: true }, true, found, "the closure's sorry, two runs"),
+        (S::RefusedForSorry, M::Passed { sorry: false }, true, found, "the refusal is the sorry the modulo reply did not name"),
+        (S::RefusedForSorry, audited(Cert::NotAttempted), true, found, "a reached refusal survives the modulo route's import failure"),
+        (S::Unfinished, M::Passed { sorry: false }, true, uncertified, "an unfinished strict check certifies nothing"),
+        (S::Unfinished, M::Passed { sorry: false }, false, unaudited, "outside the predicate it is policy, not uncertified"),
+        (S::Unfinished, M::Passed { sorry: true }, true, found, "a reported sorry"),
+        (S::Unfinished, audited(Cert::Certified), true, verified, "a certifying audit stands in"),
+        (S::Unfinished, audited(Cert::Certified), false, unaudited, "only for a certifiable decl"),
+        (S::Unfinished, audited(Cert::Refused), true, found, "a certifying refusal is sorry"),
+        (S::Unfinished, audited(Cert::Unfinished), true, uncertified, "no verdict anywhere"),
+        (S::NotRunOwnSorry, M::Passed { sorry: true }, false, found, "the decl's own sorry"),
+        (S::NotRunOwnSorry, M::Passed { sorry: false }, false, found, "the decl's own sorry, unnamed by the reply"),
+        (S::NotRunOwnSorry, audited(Cert::NotAttempted), false, found, "the decl's own sorry through the audit"),
+    ];
+    for (strict, modulo, certifiable, want, why) in rows {
+        assert_eq!(
+            allow_sorry_decl_answer(*strict, *modulo, *certifiable),
+            *want,
+            "{why}: {strict:?} x {modulo:?} x certifiable={certifiable}"
+        );
+    }
+}
+
+/// An unaudited `--allow-sorry` decl answer states its true cause, never a sorry that does
+/// not exist: a file that is not certifiable for a reason other than sorry (the
+/// `implemented_by` shape) names that; a decl whose cone holds a sorry names the cone; a
+/// certifiable decl with no verdict says no check reached one. Answers that are not
+/// unaudited carry no cause.
+#[test]
+fn allow_sorry_unaudited_reason_names_the_true_cause() {
+    use super::single_decl::{
+        allow_sorry_decl_answer, allow_sorry_unaudited_reason, ModuloOutcome as M, StrictOutcome as S,
+        UnauditedReason as R,
+    };
+    // (strict, modulo, certifiable, file clean modulo sorry, cone text holds a sorry) -> cause
+    let rows: &[(S, M, bool, bool, bool, Option<R>, &str)] = &[
+        (S::Passed, M::NotRun, false, false, false, Some(R::FileNotCertifiable), "a strict pass in a file blocked by a non-sorry item"),
+        (S::Passed, M::NotRun, false, true, true, Some(R::ConeHoldsSorry), "a strict pass whose cone holds a sorry"),
+        (S::Passed, M::NotRun, false, false, true, Some(R::ConeHoldsSorry), "a cone sorry beside a non-sorry blocker is named first"),
+        (S::Unfinished, M::Passed { sorry: false }, true, true, false, Some(R::NoVerdict), "a certifiable decl with no verdict"),
+        (S::Unfinished, M::Passed { sorry: false }, false, false, false, Some(R::FileNotCertifiable), "no verdict, in a blocked file"),
+        (S::Unfinished, M::Passed { sorry: false }, false, false, true, Some(R::ConeHoldsSorry), "no verdict, with a cone sorry in a blocked file"),
+        (S::Passed, M::NotRun, true, true, false, None, "a stored verify is audited"),
+        (S::RefusedForSorry, M::Passed { sorry: true }, true, true, false, None, "a found sorry is not unaudited"),
+    ];
+    for (strict, modulo, certifiable, clean_modulo_sorry, cone_has_sorry, want, why) in rows {
+        let answer = allow_sorry_decl_answer(*strict, *modulo, *certifiable);
+        assert_eq!(
+            allow_sorry_unaudited_reason(&answer, *certifiable, *clean_modulo_sorry, *cone_has_sorry),
+            *want,
+            "{why}"
+        );
+    }
+    assert_eq!(R::FileNotCertifiable.as_str(), "file_not_certifiable");
+    assert_eq!(R::ConeHoldsSorry.as_str(), "cone_holds_sorry");
+    assert_eq!(R::NoVerdict.as_str(), "no_verdict");
+}
+
+/// A non-sorry blocker is named whatever cause an `--allow-sorry` answer states: a cone sorry
+/// named first beside an `implemented_by` does not hide the item. The certifiability
+/// predicate and the cone-sorry cause read one cone text, the cone without its comments, so
+/// a sorry in a comment counts for neither and a cone that reads certifiable never holds a
+/// sorry.
+#[test]
+fn allow_sorry_names_a_non_sorry_blocker_whatever_the_cause() {
+    use super::single_decl::{
+        allow_sorry_unaudited_reason, allow_sorry_decl_answer, cone_hygiene, decl_certifiable,
+        file_not_certifiable_items, not_certifiable_items_text, ModuloOutcome as M, StrictOutcome as S,
+        UnauditedReason as R,
+    };
+    let blocked_src = concat!(
+        "def implG (n : Nat) : Nat := n\n",
+        "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
+        "theorem lemS : 1 = 1 := sorry\n",
+        "theorem usesLemS : 1 = 1 := lemS\n",
+    );
+    let blocked = crate::splitter::split_lean_source(blocked_src, &[]).hygiene;
+    let cone = "theorem lemS : 1 = 1 := sorry\ntheorem usesLemS : 1 = 1 := lemS\n";
+    let cone_has_sorry = cone_hygiene(cone).has_sorry;
+    assert!(cone_has_sorry, "control: the cone holds the lemma's sorry");
+    let answer = allow_sorry_decl_answer(S::Passed, M::NotRun, false);
+    assert_eq!(
+        allow_sorry_unaudited_reason(&answer, false, blocked.is_clean_modulo_sorry(), cone_has_sorry),
+        Some(R::ConeHoldsSorry),
+        "control: the cone's sorry is the cause named"
+    );
+    let items = file_not_certifiable_items(&blocked).expect("the blocked file names its items");
+    assert!(
+        items.iter().any(|i| i.contains("implemented_by")),
+        "the blocker is named beside the cone's sorry: {items:?}"
+    );
+    let sorry_only = crate::splitter::split_lean_source("theorem lemS : 1 = 1 := sorry\n", &[]).hygiene;
+    assert!(sorry_only.is_clean_modulo_sorry(), "control: a sorry alone blocks nothing else");
+    assert_eq!(file_not_certifiable_items(&sorry_only), None, "a file clean modulo sorry names no items");
+    // The text both arms print: the items, or the hygiene gate's own words for an empty list,
+    // never an empty field.
+    assert_eq!(not_certifiable_items_text(&items), items.join(", "));
+    assert_eq!(
+        not_certifiable_items_text(&[]),
+        "file contains forbidden axioms or checking-weakening options"
+    );
+
+    // One reading of the cone for both sites.
+    let commented = "-- a sorry in a comment\ntheorem t : True := trivial\n";
+    for cone in [cone, commented, "theorem t : True := trivial\n"] {
+        let rep = cone_hygiene(cone);
+        let certifiable = decl_certifiable(&sorry_only, cone);
+        assert_eq!(certifiable, rep.is_clean_for_certification(), "{cone:?}");
+        assert!(!(certifiable && rep.has_sorry), "a certifiable cone holds no sorry: {cone:?}");
+    }
+    assert!(!cone_hygiene(commented).has_sorry, "a comment's sorry is no sorry of the cone");
+    assert!(decl_certifiable(&sorry_only, commented), "nor does it block the cone");
+}
+
+/// A sorry-free decl in a file that is not certifiable for a reason other than sorry (an
+/// `implemented_by`) is answered unaudited under `--allow-sorry` with that reason: no sorry
+/// is attributed, the summary is not labelled modulo sorry, and the items are named. A decl
+/// whose cone holds an in-file sorry lemma beside the same blocker names the cone's sorry as
+/// the cause and still names the blocking items.
+///
+/// Where the design reaches that answer: only where the blocker is outside the text the decl's
+/// runs elaborate. That text is the decl's cone (`build_cone_scoped_decl_audit_source`), which
+/// keeps every implicit dependency at or before the decl, an `implemented_by` or `csimp` decl
+/// among them (`has_synthesis_attribute`), and after the decl keeps only an attachment that
+/// names a decl the cone needs (`test_cone_post_target_runtime_attachments`). The worker's
+/// kernel gate audits every declaration a run adds (`auditNewKernelDecls`, which
+/// `--allow-sorry` relaxes for `sorryAx` alone), so a blocker before the decl refuses the
+/// strict run itself, and the check fails loud through the gate; the decl arm screens only
+/// the decl's own lines before running (`target_hygiene_violations`). So the naming cases
+/// put an unrelated blocker after the decl, and a third case keeps it before the decl and
+/// asserts the gate's refusal, which is load-bearing: a run never verifies a text that adds
+/// an `implemented_by`.
+#[test]
+fn allow_sorry_decl_arm_names_a_non_sorry_blocker_as_the_cause() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_non_sorry_blocker_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"non_sorry_blocker_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    // The same blocker, after the decl, beside an in-file sorry lemma the decl uses: the worker
+    // exempts the lemma as a host stub, so the strict check passes, and only the cone text
+    // knows the decl's proof goes through a sorry. The cause named is the cone's sorry.
+    let sorry_file = proj.join("Mod/ImplBySorry.lean");
+    fs::write(
+        &sorry_file,
+        concat!(
+            "theorem lemS : 1 = 1 := sorry\n",
+            "theorem usesLemS : 1 = 1 := lemS\n",
+            "def implG (n : Nat) : Nat := n\n",
+            "@[implemented_by implG] def g (n : Nat) : Nat := n\n",
+        ),
+    )?;
+    // An unrelated blocker after the decl: outside its cone, so the strict run passes and only
+    // the file's hygiene names the blocker.
+    let file = proj.join("Mod/ImplBy.lean");
+    fs::write(
+        &file,
+        "theorem two : 2 + 2 = 4 := rfl\ndef implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\n",
+    )?;
+    // The blocker before the decl: kept in its cone as an implicit dependency, so the kernel
+    // gate refuses the run.
+    let gated_file = proj.join("Mod/ImplByFirst.lean");
+    fs::write(
+        &gated_file,
+        "def implH (n : Nat) : Nat := n\n@[implemented_by implH] def h (n : Nat) : Nat := n\ntheorem three : 3 = 3 := rfl\n",
+    )?;
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let gated = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            gated_file.clone(),
+            Some("three".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )
+        .expect_err("a shard that adds an implemented_by never verifies");
+        let gated = format!("{gated:#}");
+        assert!(
+            gated.contains("[TurboLean.KernelGate] extern/implemented_by bypass on `h`"),
+            "the kernel gate refuses the run and names the blocker: {gated}"
+        );
+
+        let out = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            file.clone(),
+            Some("two".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )?;
+        assert_eq!(out["used_sorry"], false, "no sorry is attributed: {out}");
+        assert_eq!(out["sorry_count"], 0, "{out}");
+        assert_eq!(out["sorry_unaudited"], true, "{out}");
+        assert_eq!(out["unaudited_reason"], "file_not_certifiable", "the true cause: {out}");
+        assert!(
+            out["not_certifiable_items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.as_str().is_some_and(|s| s.contains("implemented_by")))),
+            "the blocking item is named: {out}"
+        );
+        let summary = out["compact_summary"].as_str().context("compact_summary")?;
+        assert!(summary.starts_with("UNAUDITED "), "the label names no sorry: {summary}");
+        assert!(!summary.contains("SORRY"), "{summary}");
+        assert_eq!(out["receipts_persisted"], false, "{out}");
+
+        let uses = run_check_command_inner(
+            &mut store,
+            true,
+            true,
+            false,
+            false,
+            sorry_file.clone(),
+            Some("usesLemS".to_string()),
+            proj.clone(),
+            None,
+            false,
+            None,
+            true,
+        )?;
+        assert_eq!(uses["sorry_unaudited"], true, "control: the answer is unaudited: {uses}");
+        assert_eq!(
+            uses["unaudited_reason"], "cone_holds_sorry",
+            "a cone sorry beside a non-sorry blocker is the cause named: {uses}"
+        );
+        assert!(
+            uses["not_certifiable_items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.as_str().is_some_and(|s| s.contains("implemented_by")))),
+            "the cone's sorry named first does not hide the blocking item: {uses}"
+        );
+        assert_eq!(uses["receipts_persisted"], false, "{uses}");
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// The certifiability predicate is computed by the host from the source text of the file
+/// and of the decl's cone, never from a zygote reply: the worker exempts an in-file
+/// `:= sorry` lemma as a host stub in both the strict and the modulo run, so no reply names
+/// that lemma's sorry, and only the cone text can. A decl that uses such a lemma is
+/// therefore not certifiable; a clean decl beside a sorry sibling it does not use is; a
+/// decl beside a non-sorry blocking item is not (the plain path decides that file in the
+/// compiled-module audit). A clean file is the control.
+#[test]
+fn allow_sorry_decl_certifiability_reads_the_cone_source() -> Result<()> {
+    use super::single_decl::{build_cone_scoped_decl_audit_source, decl_certifiable};
+    let cell = |src: &str, decl: &str| -> Result<(bool, String)> {
+        let split = crate::splitter::split_lean_source(src, &[]);
+        let idx = crate::splitter::find_decl_shard_index(&split.shards, decl)?.context("decl shard")?;
+        let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+        Ok((decl_certifiable(&split.hygiene, &cone), cone))
+    };
+    let (clean, _) = cell("theorem clean_thm : 2 + 2 = 4 := rfl\n", "clean_thm")?;
+    assert!(clean, "control: a clean file is certifiable");
+    let (uses, cone) = cell("theorem sib_bad : 1 = 1 := sorry\ntheorem uses_sib : 1 = 1 := sib_bad\n", "uses_sib")?;
+    assert!(cone.contains("sib_bad : 1 = 1 := sorry"), "control: the used lemma is in the cone: {cone}");
+    assert!(!uses, "a decl whose cone holds an in-file `:= sorry` lemma is not certifiable");
+    let (beside, cone) = cell("theorem sibling_bad : 1 = 2 := sorry\ntheorem sibling_ok : 2 + 2 = 4 := rfl\n", "sibling_ok")?;
+    assert!(!cone.contains("sorry"), "control: an unused sorry sibling is outside the cone: {cone}");
+    assert!(beside, "a clean decl beside a sorry sibling it does not use is certifiable");
+    let (impl_by, _) = cell(
+        "def implF (n : Nat) : Nat := n\n@[implemented_by implF] def f (n : Nat) : Nat := n\ntheorem two : 2 + 2 = 4 := rfl\n",
+        "two",
+    )?;
+    assert!(!impl_by, "a file that is not clean modulo sorry certifies no decl here");
+    Ok(())
+}
+
+/// `check --decl --allow-sorry` stores a receipt only on a STRICT verdict, and reports the
+/// sorry a strict refusal proves. The divergence case: a `partial def` in the target's prefix
+/// whose body reaches an imported sorry. The modulo-sorry check passes it with no sorry
+/// reported (the prefix run's own sorry list is dropped, and the final run's prefix scan
+/// skips the auxiliary `loopF._unsafe_rec`, while the opaque `loopF` is clean), but the
+/// strict check refuses it. Nothing may be stored, and the status may not read
+/// `theorem_verified`: the two checks differ only in `--allow-sorry`, so the refusal is sorry
+/// in the closure, attributed to the target because no reply names it. Only the strict check
+/// can see that hidden sorry. Every decl with no sorry in its own text runs the strict check
+/// first; a sorry-caused refusal is followed by the modulo run, which gives the status, so a
+/// decl that reaches the imported sorry'd lemma directly reads `verified_modulo_sorry` with
+/// the sorry found. A clean decl beside a sorry sibling it does not use is certifiable: one
+/// strict run verifies and stores it, and the next check serves the receipt. A clean decl
+/// that USES an in-file `:= sorry` lemma passes the strict check (the worker exempts that
+/// lemma as a host stub) but is not certifiable: it reads `verified_modulo_sorry` with its
+/// sorry unaudited, nothing is stored, and the file entrance stores and serves nothing for
+/// it either. A clean decl in another file is the control that this test can see a store
+/// and a clean status at all.
+#[test]
+fn allow_sorry_decl_arm_stores_only_on_a_strict_verdict() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_strict_first_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Dep"))?;
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"strict_first_pkg\"\ndefaultTargets = [\"Dep\"]\n\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    fs::write(
+        proj.join("Dep/Helper.lean"),
+        "def helperBad (n : Nat) : Bool := sorry\n",
+    )?;
+    let loop_file = proj.join("Mod/Loop.lean");
+    fs::write(
+        &loop_file,
+        "import Dep.Helper\npartial def loopF (n : Nat) : Nat := if helperBad n then loopF (n + 1) else n\ntheorem loopF_refl : loopF 0 = loopF 0 := rfl\n",
+    )?;
+    let clean_file = proj.join("Mod/Clean.lean");
+    fs::write(&clean_file, "theorem clean_thm : 2 + 2 = 4 := rfl\n")?;
+    // A decl whose own text is clean but whose closure reaches the imported sorry'd lemma.
+    let uses_bad_file = proj.join("Mod/UsesBad.lean");
+    fs::write(
+        &uses_bad_file,
+        "import Dep.Helper\ntheorem uses_bad : helperBad 0 = helperBad 0 := rfl\n",
+    )?;
+    // A clean decl beside a sorry sibling it does not use: certifiable, so stored.
+    let sibling_file = proj.join("Mod/Sibling.lean");
+    fs::write(
+        &sibling_file,
+        "theorem sibling_bad : 1 = 2 := sorry\ntheorem sibling_ok : 2 + 2 = 4 := rfl\n",
+    )?;
+    // A clean decl that uses an in-file `:= sorry` lemma: its strict pass certifies nothing.
+    let uses_sib_file = proj.join("Mod/UsesSib.lean");
+    fs::write(
+        &uses_sib_file,
+        "theorem sib_bad : 1 = 1 := sorry\ntheorem uses_sib : 1 = 1 := sib_bad\n",
+    )?;
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping the toolchain cell at {}:{}: no Lean toolchain", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping the toolchain cell at {}:{}: no working Lean binary", file!(), line!());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        // `Dep` holds a sorry, which a trusted build refuses by design, so stock Lake builds
+        // it; the check only imports its `.olean`.
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        let lake_bin = cfg.lean_bin.parent().context("lean bin parent")?.join("lake");
+        let built = Command::new(&lake_bin)
+            .args(["build", "Dep.Helper"])
+            .env("SANDBOXED_ALLOW_RAW_LAKE", "1")
+            .current_dir(&proj)
+            .output()?;
+        anyhow::ensure!(
+            built.status.success(),
+            "stock lake build of Dep.Helper failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let mut check = |file: &Path, decl: &str| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                Some(decl.to_string()),
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+
+        // Control: a clean decl passes the strict check and is stored, so the store is
+        // observable here.
+        let clean = check(&clean_file, "clean_thm")?;
+        assert_eq!(clean["status"], "theorem_verified", "control: {clean}");
+        assert_eq!(clean["receipts_persisted"], true, "control: a strict pass stores: {clean}");
+        let clean_key = clean["shard_key"].as_str().context("control shard_key")?.to_string();
+        // The stored receipt serves the next check, and the hit's JSON carries the
+        // allow-sorry fields every other arm carries, `sorry_unaudited` included.
+        let hit = check(&clean_file, "clean_thm")?;
+        assert_eq!(hit["status"], "theorem_cache_hit", "control: the stored receipt serves: {hit}");
+        assert_eq!(hit["sorry_unaudited"], false, "a hit serves a certified receipt: {hit}");
+
+        assert_eq!(clean["used_sorry"], false, "control: {clean}");
+        let looped = check(&loop_file, "loopF_refl")?;
+        assert_eq!(
+            looped["status"], "verified_modulo_sorry",
+            "a strict refusal is sorry in the closure, whatever the modulo reply names: {looped}"
+        );
+        assert_eq!(looped["used_sorry"], true, "{looped}");
+        assert!(
+            looped["sorry_decls"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|n| n == "loopF_refl")),
+            "the unnamed sorry is attributed to the target: {looped}"
+        );
+        assert_eq!(
+            looped["receipts_persisted"], false,
+            "a shard the strict check refuses is never stored: {looped}"
+        );
+        assert_eq!(
+            looped["receipts_persistence"], "not_due",
+            "the strict check reached its verdict, so the miss is policy, not uncertified: {looped}"
+        );
+        let looped_key = looped["shard_key"].as_str().context("shard_key")?.to_string();
+        let uses_bad = check(&uses_bad_file, "uses_bad")?;
+        assert_eq!(uses_bad["status"], "verified_modulo_sorry", "{uses_bad}");
+        assert_eq!(uses_bad["used_sorry"], true, "the closure's sorry is reported: {uses_bad}");
+        assert_eq!(uses_bad["sorry_unaudited"], false, "a found sorry is not unaudited: {uses_bad}");
+        assert_eq!(uses_bad["receipts_persisted"], false, "a decl whose closure holds sorry is never stored: {uses_bad}");
+        assert_eq!(uses_bad["receipts_persistence"], "not_due", "{uses_bad}");
+        let sibling = check(&sibling_file, "sibling_ok")?;
+        assert_eq!(
+            sibling["status"], "theorem_verified",
+            "a certifiable decl beside an unused sorry sibling verifies on its strict pass: {sibling}"
+        );
+        assert_eq!(sibling["sorry_unaudited"], false, "the strict pass audited its sorry: {sibling}");
+        assert_eq!(clean["sorry_unaudited"], false, "control: a strict pass audited the sorry: {clean}");
+        assert_eq!(sibling["used_sorry"], false, "no sorry is known, so none is claimed: {sibling}");
+        assert_eq!(sibling["sorry_count"], 0, "and none is attributed: {sibling}");
+        assert_eq!(sibling["receipts_persisted"], true, "a certifiable strict pass is stored: {sibling}");
+        let sibling_hit = check(&sibling_file, "sibling_ok")?;
+        assert_eq!(sibling_hit["status"], "theorem_cache_hit", "the stored receipt serves with no run: {sibling_hit}");
+        let uses_sib = check(&uses_sib_file, "uses_sib")?;
+        assert_eq!(
+            uses_sib["status"], "verified_modulo_sorry",
+            "a strict pass over an exempted `:= sorry` lemma is no certification: {uses_sib}"
+        );
+        assert_eq!(uses_sib["sorry_unaudited"], true, "no check audited its cone's sorry: {uses_sib}");
+        assert_eq!(uses_sib["used_sorry"], false, "no reply names a sorry, so none is claimed: {uses_sib}");
+        assert_eq!(uses_sib["receipts_persisted"], false, "nothing is stored for it: {uses_sib}");
+        assert_eq!(uses_sib["receipts_persistence"], "not_due", "the miss is policy: {uses_sib}");
+        let uses_sib_key = uses_sib["shard_key"].as_str().context("uses_sib shard_key")?.to_string();
+        let uses_sib_again = check(&uses_sib_file, "uses_sib")?;
+        assert_eq!(uses_sib_again["status"], "verified_modulo_sorry", "and no receipt serves it later: {uses_sib_again}");
+        drop(check);
+        assert!(
+            store.get_cached_action_no_hit_bump(&uses_sib_key, "trusted")?.is_none(),
+            "no trusted row for a decl whose cone holds a sorry"
+        );
+        assert!(
+            store.get_cached_action_no_hit_bump(&clean_key, "trusted")?.is_some(),
+            "control: the clean decl's trusted row exists"
+        );
+        assert!(
+            store.get_cached_action_no_hit_bump(&looped_key, "trusted")?.is_none(),
+            "no trusted row for the strict-refused decl"
+        );
+
+        // The file entrance reads the same refusal the same way.
+        let mut check_file = |file: &Path| {
+            run_check_command_inner(
+                &mut store,
+                true,
+                true,
+                false,
+                false,
+                file.to_path_buf(),
+                None,
+                proj.clone(),
+                None,
+                false,
+                None,
+                true,
+            )
+        };
+        // Control: a clean file reads clean at this entrance (verified, or a hit on the receipt
+        // the decl check stored).
+        let clean_whole = check_file(&clean_file)?;
+        assert!(
+            clean_whole["status"] == "file_verified" || clean_whole["status"] == "all_shards_cached",
+            "control: {clean_whole}"
+        );
+        let looped_whole = check_file(&loop_file)?;
+        assert_eq!(
+            looped_whole["status"], "verified_modulo_sorry",
+            "the file entrance reports the sorry the strict refusal proves: {looped_whole}"
+        );
+        assert_eq!(looped_whole["used_sorry"], true, "{looped_whole}");
+        assert!(
+            looped_whole["sorry_decls"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|n| n == "loopF_refl")),
+            "{looped_whole}"
+        );
+        // The file entrance applies the same predicate: the decl that uses the in-file
+        // `:= sorry` lemma passes its strict check, is stored nowhere, and serves no hit on
+        // the next run.
+        let uses_sib_whole = check_file(&uses_sib_file)?;
+        assert_eq!(uses_sib_whole["status"], "verified_modulo_sorry", "{uses_sib_whole}");
+        assert_eq!(uses_sib_whole["clean_shards_cached"], 0, "no shard of that file is stored: {uses_sib_whole}");
+        let uses_sib_again = check_file(&uses_sib_file)?;
+        assert_eq!(uses_sib_again["shard_hits"], 0, "and serves no hit for it: {uses_sib_again}");
+        drop(check_file);
+        assert!(
+            store.get_cached_action_no_hit_bump(&uses_sib_key, "trusted")?.is_none(),
+            "the file entrance stores no trusted row for it either"
+        );
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// A file with `#eval` is clean for certification but not eligible for sharding, so it is
+/// checked whole, and the single-file lookup has no expected kernel type hash for its
+/// shards: it reads only `attested_kths`, which an ineligible file outside ambiguous scope
+/// leaves empty, so no run of this arm can serve a row for them. The arm verifies such a
+/// shard and publishes nothing for it, and reads (false, not_due), the policy pairing a
+/// directory counts apart from a shortfall, on every warm run, where it once read
+/// `partial` forever after a lease, a write and a read-back per theorem. The decl arm
+/// serves the same theorem under the hash it computes itself and stores its own receipt
+/// under the same key; a warm whole-file run leaves that row alone, so the next `--decl`
+/// check is a cache hit. The trusted row count is the control on each step.
+#[test]
+fn whole_file_arm_reads_policy_for_a_shard_its_lookup_can_never_serve() -> Result<()> {
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
+    let tmp_dir = fixture_root.join(format!(
+        "turbo_check_whole_lookup_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Mod"))?;
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"whole_lookup_pkg\"\ndefaultTargets = [\"Mod\"]\n\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
+    )?;
+    let evals_file = proj.join("Mod/Evals.lean");
+    fs::write(&evals_file, "#eval (1 : Nat)\ntheorem evals_ok : 2 + 2 = 4 := rfl\n")?;
+
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let Ok((_ev, lean_bin)) = crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "")
+    else {
+        eprintln!("skipping whole-file policy class: no Lean toolchain");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
+        eprintln!("skipping whole-file policy class: no working Lean binary");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let split = crate::splitter::split_lean_source(&fs::read_to_string(&evals_file)?, &[]);
+        assert!(
+            !split.eligible_for_sharding
+                && !split.has_ambiguous_scope
+                && split.hygiene.is_clean_for_certification()
+                && split.shards.len() == 1,
+            "fixture: one theorem in a certifiable file that is not eligible for sharding and not ambiguous"
+        );
+        let trusted_shard_rows = |store: &TurboStore| -> Result<i64> {
+            Ok(store.conn.query_row(
+                "SELECT COUNT(*) FROM actions WHERE kind = 'theorem_shard' AND status = 'completed' AND trust_domain = 'trusted'",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let check = |store: &mut TurboStore, warm: bool, decl: Option<&str>| {
+            run_check_command_inner(
+                store,
+                warm,
+                true,
+                false,
+                false,
+                evals_file.clone(),
+                decl.map(str::to_string),
+                proj.clone(),
+                None,
+                false,
+                None,
+                false,
+            )
+        };
+        let before = trusted_shard_rows(&store)?;
+        let first = check(&mut store, true, None)?;
+        assert_eq!(first["status"], "file_verified", "{first}");
+        assert_eq!(first["shard_misses"], 1, "control: the shard was verified: {first}");
+        assert_receipts_fields(&first, false, "not_due");
+        assert_eq!(
+            trusted_shard_rows(&store)?,
+            before,
+            "the arm publishes nothing for a shard its lookup can never serve: {first}"
+        );
+        // A cold run (`db_warm_on_open` false) reads no rows and reaches the same class.
+        let cold = check(&mut store, false, None)?;
+        assert_eq!(cold["status"], "file_verified", "{cold}");
+        assert_receipts_fields(&cold, false, "not_due");
+        assert_eq!(trusted_shard_rows(&store)?, before, "{cold}");
+
+        // The decl arm stores its own receipt for the theorem.
+        let decl_first = check(&mut store, true, Some("evals_ok"))?;
+        assert_eq!(decl_first["status"], "theorem_verified", "{decl_first}");
+        assert_receipts_fields(&decl_first, true, "stored");
+        let with_decl_row = trusted_shard_rows(&store)?;
+        assert_eq!(
+            with_decl_row,
+            before + 1,
+            "control: the decl arm wrote its row: {decl_first}"
+        );
+        // A warm whole-file run still cannot serve it, still reads the policy class, and
+        // leaves the row in place.
+        let warm = check(&mut store, true, None)?;
+        assert_eq!(warm["status"], "file_verified", "{warm}");
+        assert_eq!(warm["shard_hits"], 0, "{warm}");
+        assert_receipts_fields(&warm, false, "not_due");
+        assert_eq!(
+            trusted_shard_rows(&store)?,
+            with_decl_row,
+            "a warm whole-file run does not evict a row it can neither serve nor replace: {warm}"
+        );
+        let decl_again = check(&mut store, true, Some("evals_ok"))?;
+        assert_eq!(
+            decl_again["status"], "theorem_cache_hit",
+            "the decl arm serves its own receipt after a whole-file run: {decl_again}"
+        );
+        Ok(())
+    }));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// The parallel arm's `publishable`, as it builds it from its verifies: each key with its
+/// shard, in order.
+fn parallel_publishable_of<'s>(
+    keys: &[String],
+    shards: &'s [crate::splitter::TheoremShard],
+) -> Vec<(String, &'s crate::splitter::TheoremShard, i64)> {
+    keys.iter().cloned().zip(shards).map(|(k, s)| (k, s, 1)).collect()
+}
+
+/// The kernel type hash a minted receipt carries, if any.
+fn minted_kernel_type_hash(receipt: &[u8]) -> Result<Option<String>> {
+    let receipt: serde_json::Value = serde_json::from_slice(receipt)?;
+    Ok(receipt["kernel_type_hash"].as_str().map(str::to_string))
+}
+
+/// The parallel arm's deferral (an `--emit-olean` run under a digest-bearing kernel), through
+/// the publish helper the arm calls, with no toolchain. The caller publishes the deferral after
+/// its kernel verdict, so the stored answer reads the mint. A receipt minted with no kernel
+/// type hash is one the single-file lookup never serves (it reads the hash from
+/// `attested_kths` alone), so the arm reads (false, partial), and the receipt is still
+/// deferred; the control, with a hash for every key, reads (true, stored). A degraded split
+/// hands the helper nothing, and the skip decides as before.
+#[test]
+fn parallel_deferral_reads_partial_for_a_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::publish_parallel_verified;
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_parallel_deferral_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ParDefer\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ParDefer\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    let keys = ["par-defer-shard-a".to_string(), "par-defer-shard-b".to_string()];
+    let every: HashMap<String, String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+        .collect();
+    let mut one_missing = every.clone();
+    one_missing.remove(&keys[1]);
+    let defer = |store: &mut TurboStore, kths: &HashMap<String, String>| -> Result<_> {
+        let mut deferred = Vec::new();
+        let receipts = publish_parallel_verified(
+            store,
+            toolchain,
+            &[],
+            kths,
+            parallel_publishable_of(&keys, &split.shards),
+            Some(&mut deferred),
+            false,
+        )?;
+        Ok((receipts, deferred))
+    };
+
+    let (receipts, deferred) = defer(&mut store, &every)?;
+    assert_eq!(
+        receipts,
+        (true, ReceiptsPersistence::Stored),
+        "control: every deferred receipt carries the hash its lookup reads"
+    );
+    assert_eq!(deferred.len(), 2);
+
+    let (receipts, deferred) = defer(&mut store, &one_missing)?;
+    assert_eq!(
+        receipts,
+        (false, ReceiptsPersistence::Partial),
+        "a deferred receipt with no kernel type hash is never served, so it is not stored"
+    );
+    assert_eq!(deferred.len(), 2, "the receipt with no hash is still deferred");
+    assert_eq!(deferred[0].engine_key, keys[0]);
+    assert_eq!(deferred[1].engine_key, keys[1]);
+    assert_eq!(minted_kernel_type_hash(&deferred[0].receipt)?, every.get(&keys[0]).cloned());
+    assert_eq!(
+        minted_kernel_type_hash(&deferred[1].receipt)?,
+        None,
+        "fixture: the receipt for the key with no hash carries none"
+    );
+    for key in &keys {
+        assert!(!store.has_theorem_shard(key), "a deferral writes no row; its caller does");
+    }
+
+    let mut deferred = Vec::new();
+    assert_eq!(
+        publish_parallel_verified(
+            &mut store,
+            toolchain,
+            &[],
+            &every,
+            Vec::new(),
+            Some(&mut deferred),
+            true
+        )?,
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade defers nothing and reads the skip"
+    );
+    assert!(deferred.is_empty());
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The parallel arm's batch publish, through the publish helper the arm calls, with no
+/// toolchain. Every row lands either way. A receipt minted with no kernel type hash is one the
+/// single-file lookup never serves, so the arm reads (false, partial), and the lookup's own test
+/// (`rows_lookup_would_not_serve`) agrees: it serves every row of the control, which reads
+/// (true, stored), and all but that one row here. A degraded split hands the helper nothing,
+/// and the skip decides as before.
+#[test]
+fn parallel_batch_reads_partial_for_a_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::publish_parallel_verified;
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_parallel_batch_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ParBatch\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ParBatch\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // Each case writes its own keys, so no case reads a row another one wrote.
+    let keys_of = |case: &str| -> Vec<String> {
+        ["a", "b"].iter().map(|s| format!("par-batch-{case}-{s}")).collect()
+    };
+    let hashes_of = |keys: &[String]| -> HashMap<String, String> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+            .collect()
+    };
+    let not_served = |store: &TurboStore, keys: &[String], kths: &HashMap<String, String>| {
+        let rows: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .zip(&split.shards)
+            .map(|(k, s)| (k.as_str(), s.decl_name(), kths.get(k).map(String::as_str)))
+            .collect();
+        rows_lookup_would_not_serve(store, &rows, false, &dir)
+    };
+
+    let control = keys_of("control");
+    let every = hashes_of(&control);
+    let receipts = publish_parallel_verified(
+        &mut store,
+        toolchain,
+        &[],
+        &every,
+        parallel_publishable_of(&control, &split.shards),
+        None,
+        false,
+    )?;
+    assert_eq!(receipts, (true, ReceiptsPersistence::Stored), "control: every row carries its hash");
+    for key in &control {
+        assert!(store.has_theorem_shard(key), "control: the batch row landed");
+    }
+    assert_eq!(
+        not_served(&store, &control, &every),
+        0,
+        "control: the lookup's own test serves every row the stored answer claims"
+    );
+
+    let shortfall = keys_of("missing");
+    let mut one_missing = hashes_of(&shortfall);
+    one_missing.remove(&shortfall[1]);
+    let receipts = publish_parallel_verified(
+        &mut store,
+        toolchain,
+        &[],
+        &one_missing,
+        parallel_publishable_of(&shortfall, &split.shards),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        receipts,
+        (false, ReceiptsPersistence::Partial),
+        "a published receipt with no kernel type hash is never served, so it is not stored"
+    );
+    for key in &shortfall {
+        assert!(store.has_theorem_shard(key), "the row with no hash is still published");
+    }
+    assert_eq!(
+        not_served(&store, &shortfall, &one_missing),
+        1,
+        "the lookup's own test leaves exactly that row unserved"
+    );
+
+    assert_eq!(
+        publish_parallel_verified(&mut store, toolchain, &[], &every, Vec::new(), None, true)?,
+        (false, ReceiptsPersistence::SkippedDegraded),
+        "a degrade publishes nothing and reads the skip"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The sharded modulo-sorry arm's clean batch as it mints it: each receipt under the kernel
+/// type hash its key's lookup reads, when there is one.
+fn sharded_clean_batch_of(
+    keys: &[String],
+    shards: &[crate::splitter::TheoremShard],
+    kths: &HashMap<String, String>,
+) -> Result<Vec<(String, String, Vec<u8>, i64)>> {
+    keys.iter()
+        .zip(shards)
+        .map(|(k, s)| {
+            let receipt = make_attested_shard_receipt_bytes(
+                s.decl_name(),
+                &s.prefix_env_hash,
+                &s.stmt_hash,
+                &s.proof_hash,
+                db::now_unix(),
+                kths.get(k).map(String::as_str),
+            )?;
+            Ok((k.clone(), s.decl_name().to_string(), receipt, 1))
+        })
+        .collect()
+}
+
+/// The sharded modulo-sorry arm's publish and stored answer, through the helpers the arm
+/// calls, with no toolchain. Its clean receipts all land either way. A clean receipt minted
+/// with no kernel type hash is one the single-file lookup never serves, so the publish
+/// reports it, the arm's answer reads (false, partial) where its classes alone read
+/// (true, stored), and the clean word says "NOT persisted"; the lookup's own test
+/// (`rows_lookup_would_not_serve`) agrees. The control, with a hash for every key, reads
+/// (true, stored) and "cached". The flag moves no state that already claims no store: a
+/// policy verify beside it still reads (false, not_due), an uncertified one (false, partial),
+/// and a degrade, which mints nothing, still reads the skip.
+#[test]
+fn sharded_modulo_arm_reads_partial_for_a_clean_receipt_with_no_kernel_type_hash() -> Result<()> {
+    use super::single_file::{
+        publish_sharded_clean_receipts, sharded_clean_word, sharded_receipts_outcome,
+    };
+    use ReceiptsPersistence::{NotDue, Partial, SkippedDegraded, Stored};
+    // The fixture root binds before the env lock: its first use takes the lock.
+    let fixture_root = session_fixture_root();
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_root.join(format!(
+        "turbo_sharded_modulo_clean_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("store")))?;
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let split = split_lean_source(
+        "namespace ModClean\ntheorem a : True := True.intro\ntheorem b : True := True.intro\nend ModClean\n",
+        &[],
+    );
+    assert_eq!(split.shards.len(), 2, "fixture: two shards");
+    // Each case writes its own keys, so no case reads a row another one wrote.
+    let keys_of = |case: &str| -> Vec<String> {
+        ["a", "b"].iter().map(|s| format!("mod-clean-{case}-{s}")).collect()
+    };
+    let hashes_of = |keys: &[String]| -> HashMap<String, String> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("{}", i + 1).repeat(64)))
+            .collect()
+    };
+    let not_served = |store: &TurboStore, keys: &[String], kths: &HashMap<String, String>| {
+        let rows: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .zip(&split.shards)
+            .map(|(k, s)| (k.as_str(), s.decl_name(), kths.get(k).map(String::as_str)))
+            .collect();
+        rows_lookup_would_not_serve(store, &rows, false, &dir)
+    };
+    let degraded = false;
+
+    let control = keys_of("control");
+    let every = hashes_of(&control);
+    let batch = sharded_clean_batch_of(&control, &split.shards, &every)?;
+    let left = publish_sharded_clean_receipts(&mut store, toolchain, &batch, &every)?;
+    assert!(!left, "control: every clean receipt carries the hash its lookup reads");
+    assert_eq!(sharded_receipts_outcome(2, 0, 0, degraded, left), (true, Stored));
+    assert_eq!(sharded_clean_word(degraded || left, 2), "cached");
+    for key in &control {
+        assert!(store.has_theorem_shard(key), "control: the clean row landed");
+    }
+    assert_eq!(
+        not_served(&store, &control, &every),
+        0,
+        "control: the lookup's own test serves every row the stored answer claims"
+    );
+
+    let shortfall = keys_of("missing");
+    let mut one_missing = hashes_of(&shortfall);
+    one_missing.remove(&shortfall[1]);
+    let batch = sharded_clean_batch_of(&shortfall, &split.shards, &one_missing)?;
+    let left = publish_sharded_clean_receipts(&mut store, toolchain, &batch, &one_missing)?;
+    assert!(left, "a clean receipt with no kernel type hash is one the lookup never serves");
+    assert_eq!(
+        receipts_outcome_by_classes(true, false, false, degraded),
+        (true, Stored),
+        "fixture: the classes alone read stored"
+    );
+    assert_eq!(
+        sharded_receipts_outcome(2, 0, 0, degraded, left),
+        (false, Partial),
+        "so the arm's answer is not stored"
+    );
+    assert_eq!(sharded_clean_word(degraded || left, 2), "NOT persisted");
+    for key in &shortfall {
+        assert!(store.has_theorem_shard(key), "the row with no hash is still published");
+    }
+    assert_eq!(
+        not_served(&store, &shortfall, &one_missing),
+        1,
+        "the lookup's own test leaves exactly that row unserved"
+    );
+
+    assert_eq!(
+        sharded_receipts_outcome(2, 0, 1, false, true),
+        (false, NotDue),
+        "a policy verify beside it still reads the policy pairing"
+    );
+    assert_eq!(sharded_receipts_outcome(2, 1, 0, false, true), (false, Partial));
+    assert_eq!(sharded_receipts_outcome(2, 0, 0, true, false), (false, SkippedDegraded));
+    assert_eq!(sharded_receipts_outcome(0, 0, 0, false, false), (true, NotDue));
+    assert!(
+        !publish_sharded_clean_receipts(&mut store, toolchain, &[], &every)?,
+        "a degrade mints no clean batch, so its publish reports nothing"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The remote fall-back warning stays one line whatever its cause holds: it quotes only the
+/// first non-empty line, cut on a char boundary, an empty reply error gives way to the first
+/// line of stderr, and no cause is named when there is none.
+#[test]
+fn remote_fall_back_line_quotes_one_bounded_line() {
+    let subject = Path::new("Demo.lean");
+    let head = "[turbo-lean] warning: remote check for `Demo.lean` left no verdict to use";
+    let quoted = |line: &str| -> String {
+        line.strip_prefix(head)
+            .and_then(|rest| rest.strip_prefix(" ("))
+            .and_then(|rest| rest.strip_suffix("), so it verifies locally"))
+            .unwrap_or_else(|| panic!("not a fall-back line with a cause: {line}"))
+            .to_string()
+    };
+
+    let dump = "\n  Demo.lean:3:2: error: unsolved goals\n⊢ 1 = 2\nDemo.lean:9:0: error: more\n";
+    let line = remote_verify_fell_back_line(subject, dump);
+    assert_eq!(quoted(&line), "Demo.lean:3:2: error: unsolved goals", "{line}");
+
+    let long = format!("a{}", "é".repeat(FELL_BACK_CAUSE_MAX_BYTES));
+    let line = remote_verify_fell_back_line(subject, &long);
+    let cut = quoted(&line);
+    assert_eq!(
+        cut,
+        format!("a{}", "é".repeat((FELL_BACK_CAUSE_MAX_BYTES - 1) / 2)),
+        "the cause is cut to the cap on a char boundary"
+    );
+    assert!(cut.len() <= FELL_BACK_CAUSE_MAX_BYTES);
+
+    assert_eq!(
+        remote_verify_fell_back_line(subject, " \n\t\n"),
+        format!("{head}, so it verifies locally"),
+        "an empty cause names none"
+    );
+
+    assert_eq!(
+        not_ok_reply_cause(Some(""), "remote: out of memory\nmore output"),
+        "the reply was not ok: remote: out of memory",
+        "an empty reply error gives way to the first line of stderr"
+    );
+    assert_eq!(
+        not_ok_reply_cause(Some("shard timed out\nsecond line"), "ignored"),
+        "the reply was not ok: shard timed out"
+    );
+    assert_eq!(not_ok_reply_cause(Some("  \n"), ""), "the reply was not ok");
+    assert_eq!(not_ok_reply_cause(None, ""), "the reply was not ok");
 }

@@ -12986,3 +12986,248 @@ exec '{real}' "$@"
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
     }
+
+    /// The forwarded request's body crosses the client/server boundary through ONE shared
+    /// struct, which the client's wire type wraps with `policy_tags`; this builds the wire
+    /// body with the forwarder's own ungated helper (the forwarder itself is compiled out of
+    /// tests), serializes it the way the wire sees it, and deserializes it as
+    /// `crate::zygote::McpForwardBody`, the SERVER handler's exact type and call shape. The
+    /// nine wire names (the four carry fields flatten to the top level) are the pinned
+    /// contract.
+    #[test]
+    fn mcp_caller_carry_round_trips_its_wire_names() {
+        let carry = super::daemon::McpCallerCarry {
+            caller_cwd: PathBuf::from("/x"),
+            lean_path: Some("lp".to_string()),
+            ld_library_path: Some("ld".to_string()),
+            lean_stack_size_kb: Some("1".to_string()),
+        };
+        // The request carries its own timeout, so the helper's env-read fallback
+        // (`invocation_timeout_ms`) is never consulted and the body is deterministic.
+        let req = serde_json::json!({"method": "tools/list", "timeout_ms": 7});
+        let forward = super::daemon::mcp_forward_body(
+            &req,
+            Some(PathBuf::from("/p")),
+            PathBuf::from("/c"),
+            carry,
+        );
+        assert_eq!(
+            forward.body.timeout_ms,
+            Some(7),
+            "the body's timeout field is the request's own (it is also the forwarder's HTTP deadline)"
+        );
+        let wire = serde_json::to_vec(&forward).expect("the body serializes");
+        let v: serde_json::Value = serde_json::from_slice(&wire).expect("the wire is JSON");
+        let obj = v.as_object().expect("the body serializes to an object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cache_dir",
+                "caller_cwd",
+                "ld_library_path",
+                "lean_path",
+                "lean_stack_size_kb",
+                "policy_tags",
+                "project_dir",
+                "request",
+                "timeout_ms"
+            ],
+            "the wire names are the contract both sides share"
+        );
+        let back: crate::zygote::McpForwardBody =
+            serde_json::from_slice(&wire).expect("the server-side deserialize");
+        assert_eq!(back.carry.caller_cwd, PathBuf::from("/x"));
+        assert_eq!(back.carry.lean_path.as_deref(), Some("lp"));
+        assert_eq!(back.carry.ld_library_path.as_deref(), Some("ld"));
+        assert_eq!(back.carry.lean_stack_size_kb.as_deref(), Some("1"));
+        assert_eq!(back.request, req);
+        assert_eq!(back.project_dir.as_deref(), Some(Path::new("/p")));
+        assert_eq!(back.cache_dir, PathBuf::from("/c"));
+        assert_eq!(back.timeout_ms, Some(7));
+        // Serde default tolerance: a body holding only the required fields deserializes
+        // with every optional one None (the leniency the raw-request handler promises).
+        let min: crate::zygote::McpForwardBody =
+            serde_json::from_str(r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c"}"#)
+                .expect("the options default");
+        assert!(
+            min.carry.lean_path.is_none()
+                && min.carry.ld_library_path.is_none()
+                && min.carry.lean_stack_size_kb.is_none()
+                && min.project_dir.is_none()
+                && min.timeout_ms.is_none(),
+            "absent optional fields default to None (serde default tolerance)"
+        );
+        // The LENIENT half, past `default`'s reach: a wrong-typed `timeout_ms` is a
+        // PRESENT key the raw-body peek reads as its default, so the typed field must
+        // too (`default` alone covers only a MISSING key and would 400 it). A null or
+        // malformed `policy_tags` cannot 400 either: the handler never reads that key.
+        let nulled: crate::zygote::McpForwardBody = serde_json::from_str(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":null,"timeout_ms":"5000"}"#,
+        )
+        .expect("a null policy_tags and a string timeout_ms must deserialize leniently");
+        assert!(
+            nulled.timeout_ms.is_none(),
+            "a wrong-typed timeout_ms must read as None (the env-derived default applies)"
+        );
+        serde_json::from_str::<crate::zygote::McpForwardBody>(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted","depth":3}}"#,
+        )
+        .expect("a malformed policy_tags must not fail the typed read");
+        // ONE read of the policy on the serve side: the raw-body peek. The server's struct
+        // has no `policy_tags` field (only the client's serialize-only wire type does), so
+        // no typed read of it can compile, and a well-formed map on the wire is ignored.
+        serde_json::from_str::<crate::zygote::McpForwardBody>(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted"}}"#,
+        )
+        .expect("a well-formed policy_tags deserializes");
+    }
+
+    /// The three strict-refusal lines the sorry-caused gate admits are the worker's own,
+    /// pinned against its source: the line a new decl's `sorryAx` closure writes, the
+    /// partial/`_unsafe_rec` pairing audit's line (the one audit that admits `sorryAx` under
+    /// `--allow-sorry` beside the axiom gate), and the stubbed-prefix line the modulo run
+    /// replaces with a prefix sorry scan. A worker that rewords any of them fails here, at
+    /// build time, instead of reading a sorry-caused refusal as a proof failure at run time.
+    #[test]
+    fn strict_sorry_refusal_lines_are_the_workers_own() {
+        let worker = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
+        let audit = include_str!("../../../../lean/TurboLean/ZygoteWorker/KernelAudit.lean");
+        let [axiom, partial, prefix] = &STRICT_SORRY_REFUSAL_LINES;
+        assert!(axiom.names_a_decl && partial.names_a_decl && !prefix.names_a_decl);
+        assert_eq!(axiom.tail, "` transitively depends on disallowed axiom `sorryAx`");
+        assert!(
+            audit.contains(&format!("{}{{name}}` transitively depends on disallowed axiom `{{ax}}`", axiom.head)),
+            "the axiom gate's line"
+        );
+        assert!(audit.contains(r#"Name.mkSimple ("sor" ++ "ryAx")"#), "the axiom the gate names");
+        assert!(audit.contains(&format!("{}{{name}}{}", partial.head, partial.tail)), "the partial pairing audit's line");
+        assert!(worker.contains(&format!("\"{}\"", prefix.head)), "the stubbed-prefix line");
+        assert!(prefix.tail.is_empty());
+    }
+
+    /// A strict refusal is sorry-caused only when it reached its verdict and every error
+    /// line is one of the three sorry lines. A Lean diagnostic beside them (a broken proof
+    /// also leaves a synthetic sorry in its closure), another axiom, a line with extra text,
+    /// or a reply with no error lines is not; a pass, a timeout, a crash and an import
+    /// failure are no refusal at all.
+    #[test]
+    fn strict_refusal_is_sorry_caused_only_on_the_sorry_lines() {
+        let [axiom, partial, prefix] = &STRICT_SORRY_REFUSAL_LINES;
+        let line = |l: &StrictSorryRefusalLine, name: &str| format!("{}{}{}", l.head, name, l.tail);
+        let refused = |errors: Vec<String>| ZygoteEvalReply { ok: false, import_ok: true, errors, ..Default::default() };
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "uses_bad")])), "control: an imported sorry");
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(partial, "loopF"), line(axiom, "loopF._unsafe_rec")])));
+        assert!(strict_refusal_is_sorry_caused(&refused(vec![line(prefix, "")])));
+        let mismatch = "<zygote-decl>:3:2: error: type mismatch".to_string();
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "t"), mismatch.clone()])), "a broken proof");
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![mismatch])));
+        let other_axiom = "[TurboLean.KernelGate] declaration `t` transitively depends on disallowed axiom `Classical.foo`";
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![other_axiom.to_string()])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![format!("{} extra", line(axiom, "t"))])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![line(axiom, "")])), "the decl slot is never empty");
+        assert!(!strict_refusal_is_sorry_caused(&refused(vec![format!("{} x", prefix.head)])));
+        assert!(!strict_refusal_is_sorry_caused(&refused(Vec::new())));
+        let sorry_only = vec![line(axiom, "t")];
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { ok: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { timed_out: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { crashed: true, ..refused(sorry_only.clone()) }));
+        assert!(!strict_refusal_is_sorry_caused(&ZygoteEvalReply { import_ok: false, ..refused(sorry_only) }));
+    }
+
+    /// The three strict sorry lines as they reach `reply.errors` from a live worker, the
+    /// wire form the host matches whole-line, not only their source form. The worker appends
+    /// them as raw strings (no position prefix), and under the strict check's admitted stubs
+    /// it drops Lean's own sorry diagnostics, so a refusal caused by an in-file sorry the
+    /// worker does not exempt carries those lines alone: `:= by sorry` (no host stub, since
+    /// the host stubs only a proof that is exactly `sorry`), `admit`, and a
+    /// `decreasing_by sorry` termination proof. Controls: a host stub (`:= sorry`) is exempt,
+    /// so its user passes; a broken proof is not sorry-caused; a clean decl passes.
+    #[test]
+    fn strict_sorry_refusal_lines_match_the_live_reply() {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("strict_wire").expect("Lean v4.36.0 toolchain required");
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let strict = |src: &str, target: &str| {
+            eval_with_zygote_pool_for_targets(
+                &store,
+                toolchain,
+                "",
+                &env_vars,
+                &lean_bin,
+                src,
+                &[target.to_string()],
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+        let sorry_caused: &[(&str, &str, &str)] = &[
+            ("theorem dep_bs : 1 = 1 := by sorry\ntheorem tgt_bs : 1 = 1 := dep_bs\n", "tgt_bs", "`:= by sorry`"),
+            ("theorem dep_ad : 1 = 1 := by admit\ntheorem tgt_ad : 1 = 1 := dep_ad\n", "tgt_ad", "admit"),
+            (
+                "def wfF : Nat → Nat\n  | 0 => 0\n  | n + 1 => wfF n\ntermination_by n => n\ndecreasing_by sorry\ntheorem tgt_wf : wfF 0 = wfF 0 := rfl\n",
+                "tgt_wf",
+                "decreasing_by sorry",
+            ),
+        ];
+        for (src, target, why) in sorry_caused {
+            let rep = strict(src, target);
+            assert!(!rep.ok, "{why}: a non-exempt sorry is refused: {:?}", rep.errors);
+            assert!(
+                strict_refusal_is_sorry_caused(&rep),
+                "{why}: every wire line is a pinned sorry line: {:?}",
+                rep.errors
+            );
+        }
+        let stub = strict("theorem dep_st : 1 = 1 := sorry\ntheorem tgt_st : 1 = 1 := dep_st\n", "tgt_st");
+        assert!(stub.ok, "control: a host stub is exempt, so its user passes: {:?}", stub.errors);
+        let broken = strict("theorem tgt_broken : 1 = 2 := rfl\n", "tgt_broken");
+        assert!(!broken.ok, "control: {:?}", broken.errors);
+        assert!(!strict_refusal_is_sorry_caused(&broken), "a broken proof is not sorry-caused: {:?}", broken.errors);
+        let clean = strict("theorem tgt_ok : 1 = 1 := rfl\n", "tgt_ok");
+        assert!(clean.ok, "control: {:?}", clean.errors);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The compiled-module `csimp` observation store goes through the one `csimp_obs:` entrance,
+    /// so a publish the store would refuse (one that is not trusted, over a trusted row for the
+    /// key) stages nothing: no blob is left that no row points at. The observation still comes
+    /// back. The control, a key with no row, registers the same bytes' blob.
+    #[test]
+    fn compiled_csimp_observation_store_stages_nothing_a_refused_publish_would_orphan() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tl_compiled_csimp_obs_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let bytes = crate::kernel::serialize_compiled_csimp_observation_json(&[], &[])?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let staged = |store: &TurboStore| -> Result<i64> {
+            Ok(store.conn.query_row(
+                "SELECT count(*) FROM blobs WHERE blob_hash = ?1",
+                [&hash],
+                |r| r.get(0),
+            )?)
+        };
+        let trusted_key = csimp_observation_cache_action_key("digest_held");
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES (?1, 'tc', 'csimp_obs', 'completed', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [&trusted_key],
+        )?;
+        store_compiled_module_csimp_observation(&mut store, "tc", "digest_held", &[], &[], "untrusted:ci")?;
+        assert_eq!(staged(&store)?, 0, "a refusal seen before staging registers no blob");
+        store_compiled_module_csimp_observation(&mut store, "tc", "digest_free", &[], &[], "untrusted:ci")?;
+        assert_eq!(staged(&store)?, 1, "control: a key with no row stores the observation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }

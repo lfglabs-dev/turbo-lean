@@ -2001,7 +2001,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
         anyhow::bail!(
             "Worktree opt-out prevents refreshing stale imports: {}. Rebuild explicitly with Lake (`lake build {}`), then retry.",
             targets.join(", "),
-            targets.join(" ")
+            targets.iter().map(|t| crate::module_builder::shell_word(t)).collect::<Vec<_>>().join(" ")
         );
     }
     // #483.2 / #339 (P10): a frozen-cone leaf worker fails fast naming every stale/missing
@@ -2192,7 +2192,7 @@ pub(super) fn lake_build_modules_opts(
         anyhow::bail!(
             "Worktree opt-out prevents automatic Lake rebuild of modules: {}. Rebuild explicitly with Lake (`lake build {}`), then retry.",
             modules.join(", "),
-            modules.join(" ")
+            modules.iter().map(|m| crate::module_builder::shell_word(m)).collect::<Vec<_>>().join(" ")
         );
     }
     let tools = crate::module_builder::ToolchainExecutables::resolve(

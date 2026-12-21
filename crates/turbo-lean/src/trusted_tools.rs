@@ -848,9 +848,69 @@ fn sq_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''").replace('!', "'\\!'"))
 }
 
+/// The gitlink check could not run Git on the checkout: the trusted Git could not be set up
+/// for it, or a command could not be spawned. Git's own answers (a non-zero exit, a refused
+/// gitlink, an invalid revision) never carry it, so a caller that keeps verdicts can tell a
+/// failure that may pass on the next call from a refusal, with `downcast_ref::<GitNotRun>()`
+/// at the root. It displays as its cause and passes the cause's chain through `source`, so a
+/// rendered error reads exactly as it would without the marker.
+#[derive(Debug)]
+pub(crate) struct GitNotRun(anyhow::Error);
+
+impl std::fmt::Display for GitNotRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for GitNotRun {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn git_not_run(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(GitNotRun(err.into()))
+}
+
+/// Test-only: makes the gitlink checks on the current thread fail before running Git, either
+/// as a Git that could not be run (`GitNotRun`) or as Git's own refusal, so a caller's handling
+/// of each can be driven without breaking a checkout. Cleared when the guard drops.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlantedGitlinkFailure {
+    NotRun,
+    Refusal,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED_GITLINK_FAILURE: std::cell::Cell<Option<PlantedGitlinkFailure>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct PlantedGitlinkFailureGuard;
+
+#[cfg(test)]
+impl PlantedGitlinkFailureGuard {
+    pub(crate) fn new(failure: PlantedGitlinkFailure) -> Self {
+        PLANTED_GITLINK_FAILURE.with(|p| p.set(Some(failure)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlantedGitlinkFailureGuard {
+    fn drop(&mut self) {
+        PLANTED_GITLINK_FAILURE.with(|p| p.set(None));
+    }
+}
+
 /// Fail closed on submodule gitlinks in the index (and in `revs`) under `pathspec`. Their
 /// contents are never inspected, so a dirty-state or source answer would be incomplete.
-/// Neither `ls-files -s` nor `ls-tree` enters a submodule.
+/// Neither `ls-files -s` nor `ls-tree` enters a submodule. An error from setting up or
+/// spawning Git carries `GitNotRun`; every other error is Git's refusal.
 pub(crate) fn reject_gitlinks(repo: &Path, revs: &[&str], pathspec: &Path) -> Result<()> {
     reject_gitlinks_filtered(repo, revs, pathspec, |_| true)
 }
@@ -940,21 +1000,32 @@ where
     F: FnMut(&Path) -> bool,
 {
     use std::os::unix::ffi::OsStrExt;
-    let mut lists = vec![git(repo)?
+    #[cfg(test)]
+    if let Some(planted) = PLANTED_GITLINK_FAILURE.with(|p| p.get()) {
+        return Err(match planted {
+            PlantedGitlinkFailure::NotRun => git_not_run(anyhow::anyhow!("planted: Git could not be run")),
+            PlantedGitlinkFailure::Refusal => anyhow::anyhow!("planted: Git refused the gitlink listing"),
+        });
+    }
+    let mut lists = vec![git(repo)
+        .map_err(git_not_run)?
         .arg("-C")
         .arg(repo)
         .args(["ls-files", "-s", "-z", "--"])
         .arg(pathspec)
-        .output()?];
+        .output()
+        .map_err(git_not_run)?];
     for rev in revs {
         anyhow::ensure!(!rev.starts_with('-'), "Invalid git revision `{rev}`");
         lists.push(
-            git(repo)?
+            git(repo)
+                .map_err(git_not_run)?
                 .arg("-C")
                 .arg(repo)
                 .args(["ls-tree", "-r", "-z", rev, "--"])
                 .arg(pathspec)
-                .output()?,
+                .output()
+                .map_err(git_not_run)?,
         );
     }
     for out in lists {

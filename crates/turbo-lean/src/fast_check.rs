@@ -1392,7 +1392,7 @@ fn eval_refutation_snippet_via_lean_kernel(
             &[],
             &lean_args,
             Some(90_000),
-            false,
+            crate::zygote::AuditSorryMode::Certifying,
         )
         .is_ok_and(|(out, rep)| {
             out.status.success() && !rep.used_sorry && rep.sorry_decls.is_empty()
@@ -4483,23 +4483,26 @@ pub fn evaluate_agent_step_value(
                 );
                 let sp = crate::splitter::split_lean_source(&src_text, &dep_hashes);
                 if let Some(ref st_path) = st_path_opt {
-                    let entry = crate::lake_build::ShmCachedFileSplit {
-                        split_key: crate::db::TurboStore::compute_file_split_key_from_src_hash(
-                            &src_b3,
-                        ),
-                        src_blake3: src_b3,
-                        split: crate::lake_build::compact_split_for_shm_cache(&sp),
-                        prefix_src: if src_text.len() <= 64 * 1024 {
-                            src_text.clone()
-                        } else {
-                            String::new()
+                    // Through the shm-split persist gate's single-row entrance: a
+                    // degraded row would overwrite a healthy `st_` row with an entry the
+                    // validating re-read above can never match.
+                    crate::lake_build::write_shm_cached_split(
+                        st_path,
+                        crate::lake_build::ShmCachedSplitRow {
+                            split_key: crate::db::TurboStore::compute_file_split_key_from_src_hash(
+                                &src_b3,
+                            ),
+                            src_blake3: src_b3,
+                            split: &sp,
+                            prefix_src: if src_text.len() <= 64 * 1024 {
+                                src_text.clone()
+                            } else {
+                                String::new()
+                            },
+                            known_modified: false,
+                            dep_hashes,
                         },
-                        known_modified: false,
-                        dep_hashes,
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&entry) {
-                        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-                    }
+                    );
                 }
                 sp
             }

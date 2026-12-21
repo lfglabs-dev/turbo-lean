@@ -18,10 +18,18 @@ use super::identity::{
 use super::single_decl::target_hygiene_violations;
 use super::{cache_shm_stat_split, default_parallel_jobs, make_attested_shard_receipt_bytes};
 
+/// Whether a remote decl summary prints, and in which form. The fields are named so a
+/// caller cannot swap the two flags by position, as it could two adjacent `bool`
+/// parameters.
+#[derive(Clone, Copy)]
+pub(super) struct RemoteDeclStdout {
+    pub(super) json_output: bool,
+    pub(super) emit_stdout: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_remote_decl_result(
-    json_output: bool,
-    emit_stdout: bool,
+    stdout: RemoteDeclStdout,
     kernel_prov: &crate::kernel::KernelProvenance,
     resp_json: &serde_json::Value,
     remote_status: &str,
@@ -33,7 +41,14 @@ pub(super) fn emit_remote_decl_result(
     prefix_env_hash: &str,
     total_shards_in_file: usize,
     dur_ms: i64,
+    persistence: (bool, super::ReceiptsPersistence),
+    degrade_reason: Option<&str>,
+    subject: &Path,
 ) -> Result<(u64, serde_json::Value)> {
+    let RemoteDeclStdout {
+        json_output,
+        emit_stdout,
+    } = stdout;
     let server_arch = resp_json
         .get("server_arch")
         .and_then(|v| v.as_str())
@@ -63,22 +78,68 @@ pub(super) fn emit_remote_decl_result(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
+    // Every remote-decl caller routes through here, so the persistence field rides every
+    // such summary from one site. The caller passes the outcome its gate computed, typed, so
+    // a false that is not a degrade cannot read as one; the reason rides only the skipped
+    // state. A remote cache hit can still read stored: the caller's local mirror publish
+    // runs on both remote statuses, and the caller reads its row back
+    // ([`remote_decl_receipts_outcome`]).
+    let persisted = super::note_receipts_state(&mut out_json, persistence, degrade_reason, subject);
+    super::debug_assert_receipts_fields(&out_json);
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
         } else {
             println!(
-                "[turbo-lean] {} `{}` via {} (arch={}, server={} ms, total={} ms)",
+                "[turbo-lean] {} `{}` via {} (arch={}, server={} ms, total={} ms{})",
                 remote_status.to_uppercase(),
                 target_decl,
                 remote_url,
                 server_arch,
                 server_elapsed_ms,
-                dur_ms
+                dur_ms,
+                if persisted { "" } else { ", receipts NOT persisted" }
             );
         }
     }
     Ok((server_elapsed_ms, out_json))
+}
+
+/// A remote decl arm's persistence outcome, read back rather than predicted: the gate's
+/// rule ([`super::receipts_outcome`]) over the arm's ONE degrade binding, with the stored
+/// half decided by whether a repeat lookup would serve the row the arm published under
+/// `shard_key` ([`super::items_lookup_would_not_serve`], on the shard's own `decl_name()`,
+/// the name both arms write into the receipt, and the attested kernel type hash). Both
+/// remote decl arms publish the plain key only, so the read-back reads that form alone: a
+/// lookup that also reads the client-attested form can only find more, so the report may
+/// under-claim but never claims a row that is not there. Any outcome other than stored
+/// comes back as the gate computed it, with no store read.
+pub(super) fn remote_decl_receipts_outcome(
+    store: &TurboStore,
+    shard: &splitter::TheoremShard,
+    shard_key: &str,
+    kernel_type_hash: &str,
+    degraded: bool,
+    subject: &Path,
+) -> (bool, super::ReceiptsPersistence) {
+    let outcome = super::receipts_outcome(true, true, degraded);
+    if outcome != (true, super::ReceiptsPersistence::Stored) {
+        return outcome;
+    }
+    let published = pack::CheckShardBatchItem {
+        shard_key: shard_key.to_string(),
+        decl_name: shard.rooted_name(),
+        prefix_env_hash: shard.prefix_env_hash.clone(),
+        stmt_hash: shard.stmt_hash.clone(),
+        proof_hash: shard.proof_hash.clone(),
+        expected_kernel_type_hash: Some(kernel_type_hash.to_string()),
+    };
+    let lookups = [(&published, shard.decl_name())];
+    if super::items_lookup_would_not_serve(store, &lookups, false, subject) > 0 {
+        (false, super::ReceiptsPersistence::Partial)
+    } else {
+        outcome
+    }
 }
 
 type StatelessRemoteInit = (
@@ -159,11 +220,24 @@ fn prepare_stateless_remote_file(
         toolchain.clone()
     };
     let local_lean_path = resolve_remote_lean_path(&canon_dir, None);
+    // The sentinel is the resolver's in-band failure answer, never a search path (the
+    // store-backed sibling's hit test): declining keeps it out of the import hashes, the
+    // replay lookups and every request built here, and the file goes to the full check.
+    if crate::module_builder::is_invalid_lean_path(&local_lean_path) {
+        return Ok(None);
+    }
     let dep_hashes = compute_imported_olean_interface_hashes(
         &active_src,
         &canon_dir,
         (!local_lean_path.is_empty()).then_some(local_lean_path.as_str()),
     );
+    // A degraded dep list marks every derived shard key unpublishable by construction;
+    // the stateless fast path would spend a remote request on keys the server's own
+    // store gates refuse. Decline, and let the full check run and report the degrade (its
+    // own remote entrance prints the decline line, so this one stays silent).
+    if crate::lake_build::split_row_degraded(&dep_hashes, false) {
+        return Ok(None);
+    }
     let split = splitter::split_lean_source_fast_no_cone(&active_src, &dep_hashes);
     Ok(Some((
         canon_dir,
@@ -234,10 +308,11 @@ pub fn try_stateless_remote_check(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &detect_toolchain(&inferred_canon_dir),
     )?;
-    if matches!(
-        kernel_prov.kernel_engine,
-        crate::kernel::ResolvedKernelEngine::ConLeche | crate::kernel::ResolvedKernelEngine::Both
-    ) {
+    // The same kernel rule the full check decides once by (`remote_serves_kernel`). This arm
+    // also builds its keys with no digest at all, so under another kernel its rows would
+    // land under keys the full check under that kernel never reads; it declines silently
+    // and the full check runs, whose one kernel decision (`remote_for_kernel`) names it.
+    if !super::remote_serves_kernel(&kernel_prov) {
         return Ok(false);
     }
     if let Some(target_decl) = decl {
@@ -326,19 +401,25 @@ pub fn try_stateless_remote_check(
     let file_lean_args = crate::module_builder::validate_effective_lean_args(
         &crate::module_builder::try_resolve_lean_args_for_path(&canon_dir, Some(&canon_file))?,
     )?;
-    let req_items: Vec<pack::CheckShardBatchItem> = split
+    // Each request item and the shard's own decl name, the name the full check's lookup
+    // passes, come out of one map: the publish below writes that name into each receipt and
+    // the read-back checks the same name, item for item.
+    let (req_items, req_decls): (Vec<pack::CheckShardBatchItem>, Vec<&str>) = split
         .shards
         .iter()
         .zip(&attested)
-        .map(|(s, att)| pack::CheckShardBatchItem {
-            shard_key: compute_shard_key_with_args(&toolchain, s, &file_lean_args, None),
-            decl_name: s.rooted_name(),
-            prefix_env_hash: s.prefix_env_hash.clone(),
-            stmt_hash: s.stmt_hash.clone(),
-            proof_hash: s.proof_hash.clone(),
-            expected_kernel_type_hash: Some(att.kernel_type_hash.clone()),
+        .map(|(s, att)| {
+            let item = pack::CheckShardBatchItem {
+                shard_key: compute_shard_key_with_args(&toolchain, s, &file_lean_args, None),
+                decl_name: s.rooted_name(),
+                prefix_env_hash: s.prefix_env_hash.clone(),
+                stmt_hash: s.stmt_hash.clone(),
+                proof_hash: s.proof_hash.clone(),
+                expected_kernel_type_hash: Some(att.kernel_type_hash.clone()),
+            };
+            (item, s.decl_name())
         })
-        .collect();
+        .unzip();
     let endpoint = format!("{}/check-shards-batch", remote_url.trim_end_matches('/'));
     let req_body = serde_json::to_vec(&pack::CheckShardsBatchRequest {
         items: req_items.clone(),
@@ -370,11 +451,7 @@ pub fn try_stateless_remote_check(
     let now = db::now_unix();
     let per_shard_ms = ((resp.elapsed_ms as i64) / (req_items.len() as i64).max(1)).max(1);
     let mut publish_items = Vec::with_capacity(req_items.len());
-    for item in &req_items {
-        let clean_decl = item
-            .decl_name
-            .strip_prefix("_root_.")
-            .unwrap_or(&item.decl_name);
+    for (item, clean_decl) in req_items.iter().zip(req_decls.iter().copied()) {
         let r_bytes = make_attested_shard_receipt_bytes(
             clean_decl,
             &item.prefix_env_hash,
@@ -392,7 +469,11 @@ pub fn try_stateless_remote_check(
     }
 
     let mut store = TurboStore::open(Some(cache_root))?;
-    if !publish_items.is_empty() {
+    // The publish gate and the summary read the SAME wire keys the server and the local
+    // batch entrance gate on, so neither can drift from the enforcement (and a refusal
+    // shape the entrance might grow can never exit before the note).
+    let publish_ok = !super::wire_items_degraded(&req_items);
+    if publish_ok && !publish_items.is_empty() {
         store.batch_publish_theorem_shards(&toolchain, "trusted", &publish_items)?;
     }
 
@@ -418,15 +499,30 @@ pub fn try_stateless_remote_check(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
+    // The degrade half reads the wire keys, like the publish gate above, and the stored
+    // half reads the published rows back (this arm publishes plain keys; the read-back
+    // applies the full check's attested-receipt test, on each shard's `decl_name()`, to
+    // either form that lookup reads, and a failed read reports the receipts as not
+    // persisted); nothing ties it to the split flag any more. The file is clean for
+    // certification and the CLI admits no `--allow-sorry` here, so the lookup reads the
+    // attested form too.
+    // The two halves of one unzip: every item with its own shard's name, none dropped.
+    let lookups: Vec<(&pack::CheckShardBatchItem, &str)> =
+        req_items.iter().zip(req_decls.iter().copied()).collect();
+    let unstored = super::items_lookup_would_not_serve(&store, &lookups, true, file);
+    let persisted =
+        super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);
+    super::debug_assert_receipts_fields(&out_json);
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {
         println!(
-            "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} (0 local hits, {} remote hits, {} remote verified, {} ms)",
+            "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} (0 local hits, {} remote hits, {} remote verified{}, {} ms)",
             file.display(),
             remote_url,
             resp.cache_hits,
             resp.verified_count,
+            if persisted { "" } else { ", receipts NOT persisted" },
             dur_ms
         );
     }
@@ -587,23 +683,42 @@ fn try_stateless_remote_single_decl_check(
         Some(&attested.kernel_type_hash),
     )?;
     let mut store = TurboStore::open(Some(cache_root))?;
-    store.batch_publish_theorem_shards(
-        &toolchain,
-        "trusted",
-        &[(
-            shard_key.clone(),
-            target_decl.to_string(),
-            receipt,
-            (server_elapsed_ms as i64).max(dur_ms),
-        )],
-    )?;
+    // The belt behind the entrance (a degraded dep list never reaches here): the arm's ONE
+    // degrade binding, the split flag OR a marker on the key it publishes, which the publish
+    // and the summary both read, as every other keyed arm does.
+    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
+    let publish_ok = !degraded;
+    if publish_ok {
+        store.batch_publish_theorem_shards(
+            &toolchain,
+            "trusted",
+            &[(
+                shard_key.clone(),
+                target_decl.to_string(),
+                receipt,
+                (server_elapsed_ms as i64).max(dur_ms),
+            )],
+        )?;
+    }
+    // The summary reports what landed, as the file arm's does: a publish the store's
+    // entrance or its upsert did not admit reads partial, never stored.
+    let persistence = remote_decl_receipts_outcome(
+        &store,
+        shard,
+        &shard_key,
+        &attested.kernel_type_hash,
+        degraded,
+        file,
+    );
 
     cache_shm_stat_split(&store, &canon_file, &active_src, &split, dep_hashes);
     crate::lake_build::recheck_dependents_if_nonlocal(&store, &canon_dir, &canon_file)?;
 
     emit_remote_decl_result(
-        json_output,
-        true,
+        RemoteDeclStdout {
+            json_output,
+            emit_stdout: true,
+        },
         &kernel_prov,
         &resp_json,
         &remote_status,
@@ -615,6 +730,76 @@ fn try_stateless_remote_single_decl_check(
         &shard.prefix_env_hash,
         split.shards.len(),
         dur_ms,
+        persistence,
+        super::split_degrade_reason(&split),
+        file,
     )?;
     Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod sentinel_tests {
+    use super::*;
+
+    /// A remote search path that resolves to the NUL sentinel never reaches the stateless
+    /// remote init, so no request either stateless arm builds carries it. The plant is a
+    /// non-UTF-8 caller `LEAN_PATH` on a `prelude` fixture. Gate order in
+    /// `prepare_stateless_remote_file`: the lake-inputs tag and the import freshness gate
+    /// run before the search-path resolve, and the plant reaches the sentinel decline only
+    /// because both tolerate it (the fixture is import-free, so the freshness gate has
+    /// nothing to rebuild). Were either to start refusing the planted value, the `?` below
+    /// fails this test loudly rather than letting it pass without reaching the decline. The
+    /// decision itself is `is_invalid_lean_path`, which a toolchain-free test covers; this
+    /// one pins that the arm reads it. Control: the clean fixture reaches the init with a
+    /// search path that is not the sentinel. It may be empty, since the fixture builds no
+    /// lib dir.
+    #[test]
+    fn sentinel_remote_lean_path_never_reaches_the_stateless_init() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("remote-sentinel-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(dir.join("App.lean"), "prelude\ndef appValue : Nat := 1\n")?;
+        let dir = dir.canonicalize()?;
+        let file = dir.join("App.lean");
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let init = prepare_stateless_remote_file(&file, &dir, None)?
+            .expect("control: the clean fixture must reach the stateless remote init");
+        assert!(
+            !crate::module_builder::is_invalid_lean_path(&init.5),
+            "control: a clean env's remote search path must not be the sentinel: {:?}",
+            init.5
+        );
+        std::env::set_var(
+            "LEAN_PATH",
+            std::ffi::OsStr::from_bytes(b"/turbo-sentinel-\xff-entry"),
+        );
+        assert_eq!(
+            resolve_remote_lean_path(&dir, None),
+            sentinel,
+            "fixture: a non-UTF-8 caller LEAN_PATH must make the remote resolver answer the sentinel"
+        );
+        if let Some(planted) = prepare_stateless_remote_file(&file, &dir, None)? {
+            panic!(
+                "the sentinel must never reach the stateless remote init (its search path {:?})",
+                planted.5
+            );
+        }
+        Ok(())
+    }
 }

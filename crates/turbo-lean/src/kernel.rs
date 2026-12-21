@@ -1330,6 +1330,24 @@ pub fn evaluate_con_leche_outcome(
     }
 }
 
+/// The reason `con-leche --olean` (at [`PINNED_CON_LECHE_REV`]) gives, in an `invalid` rejection
+/// (exit 1) on stderr, when two modules of the closure it checks store different constants of
+/// one name. Its merge keeps each name once by Lean's `subsumesInfo` rule and refuses the
+/// closure otherwise; two definitions of one name never subsume each other, even identical ones
+/// (only theorems and axioms can). A run over several independent roots therefore rejects two
+/// roots that each declare a same-named definition, though neither root's own closure holds both.
+pub(crate) const CON_LECHE_DUPLICATE_CONSTANT_TEXT: &str =
+    "two modules store different constants named";
+
+/// Whether `err` is a `con-leche` rejection (exit 1, from [`evaluate_con_leche_outcome`]) whose
+/// reason is [`CON_LECHE_DUPLICATE_CONSTANT_TEXT`].
+pub(crate) fn is_con_leche_duplicate_constant_rejection(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("`con-leche --verified` rejected")
+        && msg.contains("(exit 1)")
+        && msg.contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT)
+}
+
 /// Execute `con-leche --olean` using the binary path & SHA-256 pinned in `prov` (never
 /// re-discovering the binary at exec time), verifying the digest immediately prior to spawn.
 pub fn verify_and_run_con_leche_olean(

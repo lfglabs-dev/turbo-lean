@@ -7,7 +7,7 @@ use crate::lake_build::{
     compute_shard_key_with_args, detect_toolchain,
     ensure_project_and_imported_oleans_replayed_in_store, load_and_split_files_cached,
     load_and_split_files_with_hashes_cached, load_project_stat_summary_cached, resolve_lake_env,
-    resolve_lean_bin, resolve_or_share_lake_env, resolve_remote_lean_path,
+    resolve_lean_bin, resolve_remote_lean_path,
     resolve_replayed_prebuilt_module_import, resolve_replayed_proof_only_module_import,
     seed_project_theorem_shards, seed_project_theorem_shards_from_splits,
     FileSplitsWithCacheHits, SourceFileSplit,
@@ -700,14 +700,35 @@ impl PrClassificationAccum {
     }
 }
 
-pub(crate) fn build_cached_head_file_entry(
+/// The ONLY builder of a HEAD-tree map entry, and the map's one persist-skip point, shared
+/// by both map writers (the warm rebuild in `warm_git_head_tree_cache`, and the pr-verify
+/// classify write): a row whose dep list or split carries the degrade marker
+/// (`split_row_degraded`) gets no entry, so each writer's len-equality gate skips the whole
+/// write and no map ever holds a degraded entry. There is no unchecked builder to bypass it.
+/// The warm rebuild also drops a row with a marked dep list before its split work, asking this
+/// same predicate with the split half off, so a row it drops early is one this skip would drop.
+///
+/// The skip matters for both halves. An entry whose dep list is marked could never serve
+/// (the list's belt entry is unique to one call, so the read path's dep check fails). But
+/// an entry built from a DEGRADED split beside a HEALTHY dep list (a precomputed split
+/// riding beside a fresh list) passes that dep check, and its prefix re-split matches, so
+/// the read path would serve it; only this skip keeps it out. And the stat refresh keeps
+/// entries rather than rebuilding them, so a map that held one would carry it indefinitely.
+/// It filters entries instead of writing files, so it reads the predicate itself; the
+/// predicate's other users are the shm-split write helpers beside
+/// `lake_build::shm_file_splits_dir`, and the store's split put carries a belt on the
+/// split's flag.
+fn head_tree_entry_unless_degraded(
     base_src: &str,
     sp: &splitter::SplitResult,
     toolchain: &str,
     head_stat: Option<(i64, i64, i64)>,
     dep_hashes: Vec<String>,
     file_lean_args: &[String],
-) -> CachedHeadFileEntry {
+) -> Option<CachedHeadFileEntry> {
+    if crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded()) {
+        return None;
+    }
     let (head_mtime_sec, head_mtime_nsec, head_size_bytes) = head_stat.unwrap_or((0, 0, 0));
     let src_len = base_src.len();
     let shards: Vec<CachedBaseShard> = sp
@@ -743,7 +764,7 @@ pub(crate) fn build_cached_head_file_entry(
                 let prefix_sp = split_lean_source_fast_no_cone(prefix_slice, &dep_hashes);
                 if prefix_sp.shards.len() == sp.shards.len() {
                     let suffix_blake3 = compute_suffix_fast_fingerprint(suffix_slice.as_bytes());
-                    return CachedHeadFileEntry {
+                    return Some(CachedHeadFileEntry {
                         src_len,
                         prefix_byte_len: p_len,
                         prefix_src: prefix_slice.to_string(),
@@ -756,13 +777,13 @@ pub(crate) fn build_cached_head_file_entry(
                         head_mtime_nsec,
                         head_size_bytes,
                         dep_hashes,
-                    };
+                    });
                 }
             }
         }
     }
 
-    CachedHeadFileEntry {
+    Some(CachedHeadFileEntry {
         src_len,
         prefix_byte_len: src_len,
         prefix_src: base_src.to_string(),
@@ -775,7 +796,7 @@ pub(crate) fn build_cached_head_file_entry(
         head_mtime_nsec,
         head_size_bytes,
         dep_hashes,
-    }
+    })
 }
 
 pub(crate) fn is_unchanged_against_head_entry(
@@ -1002,6 +1023,11 @@ pub(crate) fn warm_git_head_tree_cache(
                 }
             }
         }
+        // The stat refresh never keeps a degraded entry, because none can reach it: the
+        // cache file's name hashes the build epoch (every source file of this crate), so a
+        // map written by a build of other source is never opened here, and both of this
+        // source's writers (the rebuild below and the pr-verify classify write) build their
+        // entries through `head_tree_entry_unless_degraded` and write only a full map.
         if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
@@ -1084,6 +1110,18 @@ pub(crate) fn warm_git_head_tree_cache(
                                 crate::lake_build::compute_imported_olean_interface_hashes(
                                     bs, canon_dir, None,
                                 );
+                            // A marked dep list makes the row degraded whatever its split
+                            // says, so the builder below would leave it out. This asks the
+                            // builder's own predicate (`split_row_degraded`) with the split
+                            // half off, before this row's split work, which is all it saves:
+                            // the blob fetch and the package config above always run, with
+                            // no precomputed splits every file was split before any dep list
+                            // was read, and one degraded row still discards the other rows'
+                            // entries at the write's all-or-nothing gate. The builder stays
+                            // the one place an entry is made.
+                            if crate::lake_build::split_row_degraded(&dep_hashes, false) {
+                                return None;
+                            }
                             let (sp, matches_worktree): (
                                 std::borrow::Cow<'_, splitter::SplitResult>,
                                 bool,
@@ -1118,17 +1156,18 @@ pub(crate) fn warm_git_head_tree_cache(
                                     crate::module_builder::resolve_file_lean_args_in_package(pkg, p)
                                 })
                                 .unwrap_or_default();
-                            Some((
-                                rel,
-                                build_cached_head_file_entry(
-                                    bs,
-                                    &sp,
-                                    toolchain,
-                                    head_stat,
-                                    dep_hashes,
-                                    &file_lean_args,
-                                ),
-                            ))
+                            // The one persist-skip point, where both signals are in
+                            // scope: a degraded row is left out, so the len-equality
+                            // gate at the write site skips both writes.
+                            head_tree_entry_unless_degraded(
+                                bs,
+                                &sp,
+                                toolchain,
+                                head_stat,
+                                dep_hashes,
+                                &file_lean_args,
+                            )
+                            .map(|entry| (rel, entry))
                         })
                     })
                     .collect();
@@ -1139,6 +1178,10 @@ pub(crate) fn warm_git_head_tree_cache(
             });
             let rel_blob_map: std::collections::HashMap<String, CachedHeadFileEntry> =
                 entries.into_iter().collect();
+            // The HEAD-tree degrade skip: the first write for a HEAD sha sticks (the
+            // `exists()` early return above), so a degraded map is never written. The
+            // entry build leaves degraded rows out, so this len-equality gate skips both
+            // writes.
             if rel_blob_map.len() == lean_paths.len() {
                 if let Ok(json_bytes) = serde_json::to_vec(&rel_blob_map) {
                     let _ = crate::shm_cache::atomic_write_shm(&cache_file, &json_bytes);
@@ -3207,13 +3250,13 @@ fn resolve_base_lake_inputs_tag_with_diag(
         .filter(|p| !p.inputs.is_empty())
     {
         for i in &p.inputs {
-            if let Some(ref why) = i.unsupported {
-                anyhow::bail!(
+            if let Some((class, why)) = &i.unsupported {
+                return Err(class.mint(format!(
                     "Unsupported base Lake input `{}/{}` at {base_ref}: {}: fail-closed static Lake config gate",
                     p.name,
                     i.name,
                     why
-                );
+                )));
             }
             digest.push_str(&format!("{}/{}:{}\n", p.name, i.name, i.blake3));
         }
@@ -4012,17 +4055,18 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         None
                     };
                     let file_lean_args = resolve_base_lean_args(&rel);
-                    rel_blob_map.insert(
-                        rel,
-                        build_cached_head_file_entry(
-                            bs,
-                            &sp,
-                            toolchain,
-                            head_stat,
-                            dep_hashes,
-                            &file_lean_args,
-                        ),
-                    );
+                    // The map's shared persist-skip point: a degraded row is left out, so
+                    // the len-equality gate below skips the write.
+                    if let Some(entry) = head_tree_entry_unless_degraded(
+                        bs,
+                        &sp,
+                        toolchain,
+                        head_stat,
+                        dep_hashes,
+                        &file_lean_args,
+                    ) {
+                        rel_blob_map.insert(rel, entry);
+                    }
                 }
             }
             if rel_blob_map.len() == lean_paths.len() {
@@ -4126,7 +4170,12 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
             }
         }
         let sp = split_lean_source(src, &dep_hashes);
-        let _ = store.batch_put_file_splits(&[(fk, &sp)]);
+        // The split persist gate, at a split put outside the cache helpers whose dep list
+        // can be degraded: such a row could never be read back (its key embeds a per-call
+        // nonce).
+        if !crate::lake_build::split_row_degraded(&dep_hashes, sp.deps_degraded()) {
+            let _ = store.batch_put_file_splits(&[(fk, &sp)]);
+        }
         Ok(sp)
     };
 
@@ -4628,7 +4677,7 @@ fn run_lean_temp_file(
             "4",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "262144",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "TURBO_LEAN_PROBE_NONCE",
             &nonce,
@@ -4808,6 +4857,16 @@ pub fn run_seed_shards_command(
         );
     }
     Ok(())
+}
+
+/// Whether a ci-verify build stages and publishes under `action_key`, the run's FINAL key
+/// (after any con-leche fallback): a degrade-marked key verifies but persists nothing.
+/// No current ci-verify key reaches the refusal. The action key is the bare hex digest
+/// of the run's hasher (`hasher.finalize().to_hex()`), and the con-leche fallback swaps
+/// in the bare hex standard digest, so neither can carry the marker. The gate is a belt
+/// for a later key derivation that keeps a marker inline.
+fn ci_verify_persists_under(action_key: &str) -> bool {
+    !crate::lake_build::key_carries_degrade(action_key)
 }
 
 /// Execute `turbo-lean ci-verify`.
@@ -5099,15 +5158,23 @@ pub fn run_ci_verify_command(
     let audit_untrusted_materialized = |store_ref: &TurboStore| -> Result<()> {
         if let Some(ref mod_names) = untrusted_ci_mods {
             if !mod_names.is_empty() {
-                let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, true);
-                if let Err(err) = crate::zygote::audit_compiled_modules_with_zygote(
-                    store_ref,
-                    &cfg,
-                    mod_names,
-                    &lp,
-                    &[],
-                    true,
-                ) {
+                // The search-path resolve shares the audit's cleanup branch: a failure
+                // stops the verification with the dir named, and the materialized,
+                // unaudited oleans never outlive it.
+                let audit = || -> Result<()> {
+                    let (lp, _ldp) =
+                        crate::module_builder::try_build_lean_search_path(&cfg, true)?;
+                    crate::zygote::audit_compiled_modules_with_zygote(
+                        store_ref,
+                        &cfg,
+                        mod_names,
+                        &lp,
+                        &[],
+                        true,
+                    )?;
+                    Ok(())
+                };
+                if let Err(err) = audit() {
                     if !crate::lake_build::worktree_auto_link_disabled(&canon_dir) {
                         let _ = fs::remove_dir_all(canon_dir.join(".lake/build"));
                     }
@@ -5141,7 +5208,9 @@ pub fn run_ci_verify_command(
             if root_mods.is_empty() {
                 return Ok(false);
             }
-            let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
+            // The kernel search paths share the same fallible rule: a sentinelled
+            // LEAN_PATH here would walk the kernel verify over no usable dirs.
+            let (lp, _ldp) = crate::module_builder::try_build_lean_search_path(&cfg, is_untrusted)?;
             let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
                 .collect();
             let ctx_label = format!("`.olean` module closure {:?}", root_mods);
@@ -5154,7 +5223,7 @@ pub fn run_ci_verify_command(
                 .map(|n| (n.module_name.clone(), n.src_path.clone()))
                 .collect();
             if let Some(downgraded) = verify_con_leche_roots(
-                &cfg, prov, &root_mods, &sources, &lp, None, "`.olean` module closure",
+                &cfg, prov, &root_mods, &sources, ConLecheClosure::Live(&lp), "`.olean` module closure",
             )? {
                 // A decline under Auto invalidates the ConLeche key for the whole action.
                 *prov = downgraded;
@@ -5170,7 +5239,7 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
+    let (build_status, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
         crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
         crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
         if let Some(plan) = &native_sources {
@@ -5186,17 +5255,13 @@ pub fn run_ci_verify_command(
             verify_con_leche_materialized(&mut kernel_prov, &mut action_key, &standard_action_key)?;
         store.record_attestation(
             &action_key,
+            &trust_domain,
             "turbo-lean-ci-gate",
             env!("CARGO_PKG_VERSION"),
             &ci_axioms,
             None,
         )?;
-        let resolved_env = if !is_untrusted && !crate::zygote::daemon_disabled() {
-            resolve_lake_env(store, &canon_dir).ok()
-        } else {
-            None
-        };
-        ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
+        ("cache_hit(coalesced=false)".to_string(), None)
     } else {
         let oleans_up_to_date = !is_untrusted
             // Receipt-file freshness cannot validate a changed native graph.
@@ -5236,6 +5301,7 @@ pub fn run_ci_verify_command(
                     )?;
                     store.record_attestation(
                         &action_key,
+                        &trust_domain,
                         "turbo-lean-ci-gate",
                         env!("CARGO_PKG_VERSION"),
                         &ci_axioms,
@@ -5245,12 +5311,18 @@ pub fn run_ci_verify_command(
                     None
                 }
                 SingleflightOutcome::Leader(lease) => Some(lease),
+                // Exhaustiveness only: the acquire answers `VerifyOnly` for a degrade-marked
+                // key, and `action_key` is a bare hex digest (`hasher.finalize().to_hex()`, or
+                // the standard digest after the con-leche fallback), which never carries the
+                // marker. Were it to, the build+verify branch below would run with no lease
+                // and persist nothing.
+                SingleflightOutcome::VerifyOnly => None,
             }
         };
 
         let mut ci_transitive_csimp_posture: Option<String> = None;
         if let Some(hit_status) = singleflight_hit_status {
-            (hit_status, None, None)
+            (hit_status, None)
         } else {
             // Detect an already busy store before module hits install files.
             // Release before taking any module lease. Publication locks again.
@@ -5288,31 +5360,43 @@ pub fn run_ci_verify_command(
                 // Never publish or complete a con-leche singleflight lease after falling back to
                 // standard; drop the con-leche lease so only the standard action key is written.
                 if let Some(lease) = lease_opt.take() {
-                    store.remove_singleflight_done(&lease.action_key);
+                    store.remove_singleflight_done(lease.action_key());
                 }
             }
 
-            let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-            let resolved_env = if is_untrusted {
-                None
-            } else if !crate::zygote::daemon_disabled() {
-                resolve_or_share_lake_env(store, &canon_dir, &env_key)?
-            } else {
-                store.get_lake_env(&env_key)?.map(|m| (m, false))
-            };
-            let lake_env_to_put = resolved_env
-                .as_ref()
-                .filter(|(_, is_new)| *is_new)
-                .map(|(m, _)| (env_key.as_str(), m));
-
+            // No resolve here: it runs once at the end of ci-verify, after publication
+            // (`resolve_and_warm_after_build`, which also writes the env row), where a
+            // failure is named and never aborts a verified action or counts in `dur_ms`.
             let dur_ms = t0.elapsed().as_millis() as i64;
-            if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
+            // A degrade-marked key VERIFIES but persists nothing, so it skips the staging
+            // and the publish alike (mirroring the build route's local-only fold):
+            // staging first would put CAS bytes on disk that the publisher then refuses.
+            // The test reads the FINAL key: the con-leche fallback above can rewrite it
+            // after the acquire, and the up-to-date entry never acquires at all. It is a
+            // belt no current ci-verify key reaches (`ci_verify_persists_under` says why), so
+            // a key that does reach it fails a debug assertion, and otherwise says on stderr
+            // that this run verified and persisted nothing.
+            let persists = ci_verify_persists_under(&action_key);
+            debug_assert!(persists, "a ci-verify action key carries the degrade marker");
+            if !persists {
+                eprintln!(
+                    "[turbo-lean] ci-verify: the action key carries the degrade marker; verified, nothing persisted"
+                );
+            }
+            if persists
+                && !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir)
+            {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let mut prepared = crate::db::PreparedNativeBatch::default();
                 let (outputs, mut reg_blobs) = crate::lake_build::stage_lake_build_outputs(
                     store, &canon_dir, Some(&cfg), None, None, trusted_manifest,
                     native_sources.as_ref().map(|_| &mut prepared),
                 )?;
+                // A publish guard, not a verification step: it reads the outputs just staged
+                // for the publish below and refuses a native setup the plan did not expect.
+                // It sits inside the persist gate, so if a ci-verify key could ever be marked,
+                // a healthy run would fail on a foreign setup while a degraded run of the same
+                // tree would report `built_and_verified`. No current key reaches that.
                 if let Some(plan) = &native_sources {
                     plan.check_setups(&outputs)?;
                 }
@@ -5323,7 +5407,11 @@ pub fn run_ci_verify_command(
                 if let Some(guard) = &ingest {
                     prepared.publish(store, guard, &mut reg_blobs)?;
                 }
-                store.publish_ingested_worktree_action(
+                // A refusal here is `TrustRefused` (an untrusted run over a trusted row; the
+                // key is unmarked, gated above): no action row and no CI-gate attestation
+                // land for it. The report reads its status from the build and verification,
+                // not from this answer.
+                let _persisted = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
                     &toolchain,
@@ -5335,7 +5423,6 @@ pub fn run_ci_verify_command(
                     dur_ms,
                     &trust_domain,
                     1,
-                    lake_env_to_put,
                     Some((
                         "turbo-lean-ci-gate",
                         env!("CARGO_PKG_VERSION"),
@@ -5346,7 +5433,7 @@ pub fn run_ci_verify_command(
                 drop(ingest);
                 drop(_pub_guard);
             }
-            ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
+            ("built_and_verified".to_string(), ci_transitive_csimp_posture)
         }
     };
 
@@ -5489,12 +5576,16 @@ pub fn run_ci_verify_command(
             mode, kernel_prov.kernel_engine, is_untrusted, build_status, total_files, total_shards, &ver_receipt.receipt_blake3[..12], elapsed_ms
         );
     }
-    if !is_untrusted && !crate::zygote::daemon_disabled() {
-        let ev = _resolved_env_opt
-            .map(|(m, _)| m)
-            .or_else(|| resolve_lake_env(store, &canon_dir).ok().map(|(m, _)| m))
-            .unwrap_or_default();
-        pack::warm_local_zygote_daemon_nonblocking(store, &ev);
+    if !is_untrusted {
+        // Resolved once, after publication, through the build's shared helper. The resolve
+        // is the cache's write path, so a daemon-disabled ci-verify still leaves the env row
+        // for the store-backed readers (pinned by
+        // `build_warm_resolve_writes_the_cache_with_the_daemon_disabled`); only the warm is
+        // gated on the daemon flag, and a failure is a warning that never aborts a verified
+        // action. A store nobody reads again still pays one post-pass spawn, and it lands
+        // after `elapsed_ms` is printed, so a wall-clock timer of a cold run counts it
+        // while `elapsed_ms` does not.
+        crate::lake_build::resolve_and_warm_after_build(store, &canon_dir);
     }
     Ok(())
 }
@@ -5929,11 +6020,24 @@ impl StatementSnapshot {
         Self::at_scoped(repo, rev, Path::new(""), None)
     }
 
+    #[cfg(test)]
     fn at_scoped(
         repo: &Path,
         rev: &str,
         pkg_prefix: &Path,
         pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+    ) -> Result<Self> {
+        Self::at_scoped_refusing_lake_output(repo, rev, pkg_prefix, pkg_cfg, &[])
+    }
+
+    /// [`Self::at_scoped`], refusing a tree that tracks Lake output of a package in `lake_roots`
+    /// ([`statement_lake_output_roots`]) before any file is written.
+    fn at_scoped_refusing_lake_output(
+        repo: &Path,
+        rev: &str,
+        pkg_prefix: &Path,
+        pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+        lake_roots: &[crate::module_builder::LakeOutputRoot],
     ) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let mut snapshot = loop {
@@ -5953,8 +6057,15 @@ impl StatementSnapshot {
                 Err(e) => return Err(e.into()),
             }
         };
-        snapshot.gitlinks =
-            materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
+        snapshot.gitlinks = materialize_statement_tree_refusing_lake_output(
+            repo,
+            rev,
+            &snapshot.path,
+            None,
+            pkg_prefix,
+            pkg_cfg,
+            lake_roots,
+        )?;
         Ok(snapshot)
     }
 }
@@ -5974,11 +6085,61 @@ struct StatementDependencySpec<'a> {
     config_file: Option<&'a str>,
 }
 
+/// Whether a dependency builds native code (an `extern_lib`), whose recipe may read any file
+/// of its checkout, not only its package directory.
+fn dependency_has_native_inputs(dep: &crate::module_builder::PackageConfig) -> bool {
+    !dep.extern_libs.is_empty()
+}
+
+/// Whether a symlink at `rel`, relative to the dependency's package directory, can reach its
+/// build.
 fn dependency_symlink_touches_build(
     rel: &Path,
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
-    !dep.extern_libs.is_empty() || package_gitlink_touches_lean(rel, dep)
+    dependency_has_native_inputs(dep) || package_gitlink_touches_lean(rel, dep)
+}
+
+/// Whether a symlink the snapshot cannot keep (absolute, escaping or dangling) at `rel`,
+/// relative to the checkout root, fails the materialization. With no resolved package config
+/// every such link fails. Under the package directory (`pkg_prefix`, empty for a package at
+/// the checkout root) one fails when it can reach the build, read relative to the package.
+/// Outside it, in the rest of a `subDir` package's repository, one fails only when the package
+/// has native inputs: the static Lake config gate keeps every directory field of a dependency
+/// inside its package (`lake_rel_path`), so a pure-Lean package builds from its own directory
+/// and the link is left out of the snapshot.
+fn statement_symlink_blocks(
+    rel: &Path,
+    pkg_prefix: &Path,
+    dep: Option<&crate::module_builder::PackageConfig>,
+) -> bool {
+    let Some(dep) = dep else {
+        return true;
+    };
+    match rel.strip_prefix(pkg_prefix) {
+        Ok(pkg_rel) => dependency_symlink_touches_build(pkg_rel, dep),
+        Err(_) => dependency_has_native_inputs(dep),
+    }
+}
+
+/// Whether a submodule gitlink at `rel`, relative to the checkout root, fails the
+/// materialization, by the rule [`statement_symlink_blocks`] applies to a symlink there. With
+/// no resolved package config every gitlink fails. Under the package directory one fails when
+/// it can reach a Lean or Lake input, read relative to the package. Outside it, one fails only
+/// when the package has native inputs: a pure-Lean package builds from its own directory, so a
+/// submodule elsewhere in its repository is left out of the snapshot.
+fn statement_gitlink_blocks(
+    rel: &Path,
+    pkg_prefix: &Path,
+    dep: Option<&crate::module_builder::PackageConfig>,
+) -> bool {
+    let Some(dep) = dep else {
+        return true;
+    };
+    match rel.strip_prefix(pkg_prefix) {
+        Ok(pkg_rel) => package_gitlink_touches_lean(pkg_rel, dep),
+        Err(_) => dependency_has_native_inputs(dep),
+    }
 }
 
 fn materialize_statement_tree(
@@ -5988,6 +6149,22 @@ fn materialize_statement_tree(
     dep_spec: Option<StatementDependencySpec<'_>>,
     pkg_prefix: &Path,
     pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    materialize_statement_tree_refusing_lake_output(repo, rev, root, dep_spec, pkg_prefix, pkg_for_gitlinks, &[])
+}
+
+/// [`materialize_statement_tree`], refusing the tree at `rev` when an entry, of any mode, is Lake
+/// output of a package in `lake_roots` ([`tracked_lake_output_refusal`]). Each entry is read
+/// before the submodule and link rules that skip or keep it, so nothing of the tree is written
+/// first.
+fn materialize_statement_tree_refusing_lake_output(
+    repo: &Path,
+    rev: &str,
+    root: &Path,
+    dep_spec: Option<StatementDependencySpec<'_>>,
+    pkg_prefix: &Path,
+    pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
+    lake_roots: &[crate::module_builder::LakeOutputRoot],
 ) -> Result<BTreeMap<PathBuf, String>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::{
@@ -6009,8 +6186,9 @@ fn materialize_statement_tree(
     );
     let effective_gitlink_pkg = dep_spec.and_then(|s| s.dep).or(pkg_for_gitlinks);
     let mut gitlinks = BTreeMap::new();
-    let mut deferred_gitlinks: Vec<PathBuf> = Vec::new();
+    let mut deferred_gitlinks: Vec<(PathBuf, String)> = Vec::new();
     let mut entries = Vec::new();
+    let snapshot_folds = std::cell::OnceCell::new();
     for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let (header, path) = entry.split_at(
             entry
@@ -6029,6 +6207,22 @@ fn materialize_statement_tree(
             "Invalid Git object ID: {}",
             rel.display()
         );
+        // A statement snapshot's own tree never supplies Lake output Lake would take as its own:
+        // entries of every mode are read here, a submodule included, before the rules below skip
+        // or keep them. An entry that spells a package directory in another ASCII case lands in
+        // that package's directory when the snapshot folds case, and is read as the package's
+        // then; the snapshot is still empty here, so its folding is read from its own name.
+        if let Some((owner, output)) = lake_roots
+            .iter()
+            .find_map(|r| {
+                r.classify(rel, fields[0], &|_: &Path| {
+                    *snapshot_folds.get_or_init(|| crate::module_builder::directory_folds_ascii_case(root))
+                })
+                .map(|o| (r, o))
+            })
+        {
+            return Err(tracked_lake_output_refusal(rev, owner, rel, output));
+        }
         if fields[0] == "160000" && fields[1] == "commit" {
             match (effective_gitlink_pkg, rel.strip_prefix(pkg_prefix)) {
                 (Some(pkg), Ok(pkg_rel)) => {
@@ -6039,8 +6233,13 @@ fn materialize_statement_tree(
                     );
                     gitlinks.insert(rel.to_path_buf(), fields[2].to_owned());
                 }
+                // A dependency's gitlink outside its package directory, like a symlink there,
+                // is judged once the package config is known (below).
+                (_, Err(_)) if dep_spec.is_some() => {
+                    deferred_gitlinks.push((rel.to_path_buf(), fields[2].to_owned()));
+                }
                 (None, Ok(_)) if dep_spec.is_some_and(|s| s.dep.is_none()) => {
-                    deferred_gitlinks.push(rel.to_path_buf());
+                    deferred_gitlinks.push((rel.to_path_buf(), fields[2].to_owned()));
                 }
                 _ => anyhow::bail!(
                     "Statement snapshots do not support submodule gitlinks: {}",
@@ -6144,23 +6343,22 @@ fn materialize_statement_tree(
             );
         }
         let dep = dep_spec.and_then(|spec| spec.dep).or(dep_config.as_ref());
-        for rel in &deferred_gitlinks {
-            let touches = match (dep, rel.strip_prefix(pkg_prefix)) {
-                (Some(pkg), Ok(pkg_rel)) => package_gitlink_touches_lean(pkg_rel, pkg),
-                _ => true,
-            };
+        // A gitlink that passes is left out of the snapshot and put, with its pinned commit, in
+        // the map this function returns. The dependency seeds that defer gitlinks drop that map.
+        for (rel, oid) in &deferred_gitlinks {
             anyhow::ensure!(
-                !touches,
+                !statement_gitlink_blocks(rel, pkg_prefix, dep),
                 "Statement snapshots do not support submodule gitlinks: {}",
                 rel.display()
             );
+            gitlinks.insert(rel.clone(), oid.clone());
         }
         // Create links only after every regular file has been written, so even
         // malformed trees cannot redirect writes. Validate actual resolution,
         // including link chains and `..` traversing another symlink.
         for (rel, target, link) in &links {
             if link.is_absolute() {
-                if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                if statement_symlink_blocks(rel, pkg_prefix, dep) {
                     anyhow::bail!(
                         "Absolute symlink in statement snapshot: {}",
                         target.display()
@@ -6183,7 +6381,7 @@ fn materialize_statement_tree(
                     res => {
                         let _ = fs::remove_file(target);
                         removed = true;
-                        if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                        if statement_symlink_blocks(rel, pkg_prefix, dep) {
                             match res {
                                 Ok(_) => anyhow::bail!(
                                     "Symlink escapes statement snapshot: {}",
@@ -6249,30 +6447,67 @@ pub(crate) fn statement_lean_command_with_binds(
         cfg.toolchain_lib_lean = toolchain_lib_lean;
         cfg.toolchain_lib = toolchain_lib;
     }
-    let (lean_path, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+    // The FALLIBLE builder: this function already returns `Result`, so a search-path
+    // failure propagates with its cause instead of riding the NUL sentinel into
+    // `bwrap --setenv`, which dies with a generic "nul byte found" naming nothing.
+    let (lean_path, _) = crate::module_builder::try_build_lean_search_path(&cfg, true)?;
     statement_toolchain_command(project, is_untrusted, "lean", Some(&lean_path), writable)
 }
 
 /// The project configuration, `LEAN_PATH` and `LD_LIBRARY_PATH` the declaration-identity probe
-/// compiles `project` under: the `lean-toolchain` it pins, its statically resolved (or bare)
-/// configuration and the search path built from that alone when `is_untrusted` (no caller
-/// `LEAN_PATH`). Callers that must elaborate in the same environment as the probe resolve it here.
+/// compiles `project` under: its two halves below, composed. Callers that must elaborate in the
+/// same environment as the probe resolve it here.
 pub(crate) fn probe_lean_project_env(
     project: &Path,
     is_untrusted: bool,
 ) -> Result<(crate::module_builder::ProjectConfig, String, String)> {
-    let toolchain = detect_toolchain(project);
-    let cfg = resolve_static_or_bare_project_config(project, &toolchain)?;
-    let (lean_path, ld_library_path) =
-        crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
+    let cfg = probe_lean_project_config(project)?;
+    let (lean_path, ld_library_path) = probe_lean_search_paths(&cfg, is_untrusted)?;
     Ok((cfg, lean_path, ld_library_path))
+}
+
+/// The probe's configuration half: the `lean-toolchain` `project` pins and its statically
+/// resolved (or bare) configuration.
+fn probe_lean_project_config(project: &Path) -> Result<crate::module_builder::ProjectConfig> {
+    resolve_static_or_bare_project_config(project, &detect_toolchain(project))
+}
+
+/// The probe's search-path half, built from `cfg` alone when `is_untrusted` (no caller
+/// `LEAN_PATH`). The FALLIBLE builder: a failed search path must propagate rather than feed
+/// the NUL sentinel into an env map, where the probe would verify against nothing.
+fn probe_lean_search_paths(
+    cfg: &crate::module_builder::ProjectConfig,
+    is_untrusted: bool,
+) -> Result<(String, String)> {
+    crate::module_builder::try_build_lean_search_path(cfg, is_untrusted)
+}
+
+/// Once per (project, cause): the trusted probe dropping from the bwrap sandbox to DAC
+/// isolation is a posture change, so it is said out loud. The cause arrives finished from
+/// the call site, so no arm inherits another arm's wording.
+fn warn_probe_sandbox_downgrade_once(project: &Path, cause: &str) {
+    static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
+    if WARNED.first_time(
+        format!("{:?}\u{0}{cause}", project.as_os_str()),
+        "probe-sandbox-downgrade",
+    ) {
+        eprintln!(
+            "[turbo-lean] warning: the declaration-identity probe for `{}` runs WITHOUT the bwrap sandbox (DAC isolation only): {cause}",
+            project.display()
+        );
+    }
 }
 
 /// Build a bubblewrap-isolated `lean` command where the project root, dependency packages,
 /// toolchain, and `ro_binds` are mounted strictly read-only (`--ro-bind`), and ONLY `rw_binds`
 /// are mounted writable (`--bind`). When `require_sandbox` is true, fails closed if `bwrap` or
-/// static project config resolution is unavailable; when false, returns `Ok(None)` if `bwrap`
-/// is unavailable on the host so trusted callers can fall back to DAC `0o400`/`0o500` isolation.
+/// static project config resolution is unavailable; when false, returns `Ok(None)` (the
+/// trusted caller falls back to DAC `0o400`/`0o500` isolation) when `bwrap` is unavailable
+/// on the host or the project config did not resolve, each downgrade said once (the host
+/// fact per process on Linux, the one host bwrap runs on; the config failure per (project,
+/// cause)). A search-path failure (a
+/// `:`-carrying or non-UTF-8 lib dir) propagates either way: DAC isolation would run
+/// against the same broken path.
 pub(crate) fn probe_lean_ro_bwrap_command(
     project: &Path,
     require_sandbox: bool,
@@ -6287,14 +6522,39 @@ pub(crate) fn probe_lean_ro_bwrap_command(
                 "Declaration-identity probe requires a working bubblewrap (`bwrap`) sandbox: fail-closed sandbox gate"
             );
         }
+        // A host-level cause, said once per process rather than once per project, and on
+        // Linux only: bubblewrap exists on no other host, so there DAC isolation is the
+        // probe's posture, not a downgrade.
+        if cfg!(target_os = "linux") {
+            static BWRAP_ABSENT_WARNED: std::sync::Once = std::sync::Once::new();
+            BWRAP_ABSENT_WARNED.call_once(|| {
+                eprintln!(
+                    "[turbo-lean] warning: declaration-identity probes run WITHOUT the bwrap sandbox (DAC isolation only): bubblewrap (`bwrap`) is unavailable on this host"
+                );
+            });
+        }
         return Ok(None);
     };
-    let (cfg, base_lean_path_env, ld_library_path_env) =
-        match probe_lean_project_env(project, require_sandbox) {
-            Ok(env) => env,
-            Err(e) if require_sandbox => return Err(e),
-            Err(_) => return Ok(None),
-        };
+    // The probe env's two halves split by cause: a config-resolve failure may downgrade to
+    // DAC (permission bits isolate without a static model), while a search-path failure
+    // propagates in both modes, since the broken dir breaks DAC and bwrap alike.
+    let cfg = match probe_lean_project_config(project) {
+        Ok(cfg) => cfg,
+        Err(e) if require_sandbox => return Err(e),
+        Err(e) => {
+            // A sandbox posture change is never silent; the wording lives here, where
+            // the failure is known.
+            warn_probe_sandbox_downgrade_once(
+                project,
+                &format!("its static project env did not resolve: {e:#}"),
+            );
+            return Ok(None);
+        }
+    };
+    // Never a silent DAC downgrade either: a probe over a path nothing can serve
+    // verifies nothing in any posture.
+    let (base_lean_path_env, ld_library_path_env) =
+        probe_lean_search_paths(&cfg, require_sandbox)?;
     let tc_prefix = cfg
         .toolchain_lib
         .parent()
@@ -6307,17 +6567,25 @@ pub(crate) fn probe_lean_ro_bwrap_command(
         })?;
     // `ro_binds[0]` is the probe's source scratch directory (`src_scratch`); any subsequent
     // `ro_binds` entries are extra read-only `.olean` overlay directories (such as standalone
-    // project modules) needed by the probe compiler.
-    let mut lp_parts: Vec<String> = ro_binds
-        .iter()
-        .skip(1)
-        .map(|d| d.to_string_lossy().to_string())
-        .collect();
+    // project modules) needed by the probe compiler. Each one goes through the hard
+    // LEAN_PATH entry arm before it is joined, as in `prepend_standalone_dirs`: a `:` would
+    // fragment the probe's LEAN_PATH and a lossy conversion would name no directory. The
+    // bare helper on purpose: these are the flow's own produced dirs, so a rejected name
+    // fails with the dir named, never skipped.
+    let mut lp_parts: Vec<String> = Vec::with_capacity(ro_binds.len());
+    for d in ro_binds.iter().skip(1) {
+        if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
+            lp_parts.push(s);
+        }
+    }
     if !base_lean_path_env.is_empty() {
         lp_parts.push(base_lean_path_env.clone());
     }
     let lean_path_env = lp_parts.join(":");
     let mut command = Command::new(bwrap);
+    // The stack pins the shared default in both modes, as the untrusted compile does
+    // (`ModuleCompileEnv::from_paths`): the probe's verdict must not depend on a caller's
+    // stack override.
     command
         .args([
             "--unshare-all",
@@ -6332,7 +6600,7 @@ pub(crate) fn probe_lean_ro_bwrap_command(
             "4",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "262144",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "TURBO_LEAN_PROBE_NONCE",
             probe_nonce,
@@ -6423,6 +6691,34 @@ pub(crate) fn probe_lean_ro_bwrap_command(
     Ok(Some(command))
 }
 
+/// Once per (project, cause): the TRUSTED stock-`lake` statement build proceeding over a
+/// workspace config the static gate cannot model — the refused-dep integrity check needs
+/// the model, so it cannot run, and the next reader of a surprising statement verdict
+/// needs the cause on record. `config_unread`: the root config could not be read either, so
+/// the Git ceiling came from Lake's default packages directory and the manifest's.
+fn warn_stock_lake_unmodeled_config_once(project: &Path, e: &anyhow::Error, config_unread: bool) {
+    static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
+    if WARNED.first_time(
+        format!("{:?}\u{0}{e:#}", project.as_os_str()),
+        "stock-lake-unmodeled-config",
+    ) {
+        eprintln!("{}", stock_lake_unmodeled_config_warning(project, e, config_unread));
+    }
+}
+
+/// The text of [`warn_stock_lake_unmodeled_config_once`].
+fn stock_lake_unmodeled_config_warning(project: &Path, e: &anyhow::Error, config_unread: bool) -> String {
+    let ceiling = if config_unread {
+        "; the root config could not be read either, so Git's repository search is bounded at Lake's default packages directory and the manifest's, not at the directory the config names"
+    } else {
+        ""
+    };
+    format!(
+        "[turbo-lean] warning: kernel statement `lake` for `{}` runs without the static workspace model (the refused-dep check cannot run): {e:#}{ceiling}",
+        project.display()
+    )
+}
+
 fn statement_toolchain_command(
     project: &Path,
     is_untrusted: bool,
@@ -6445,9 +6741,63 @@ fn statement_toolchain_command(
         .context("Missing stock toolchain prefix")?
         .join("lib");
     if !is_untrusted {
-        // Lake loads every package: refuse a workspace that left a refused lakefile out.
-        if let (true, Ok(cfg)) = (tool == "lake", crate::module_builder::resolve_project_config(project)) {
-            crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
+        // Lake loads the workspace itself. A workspace whose config resolves must pass the
+        // trusted stock-lake guard (the refused-dep check, and no package Lake would load from a
+        // tree the resolve did not read), and Lake runs with Git's transports off, so a
+        // manifest entry it would have to clone fails at fetch with nothing cloned instead of
+        // loading a config the gate never classed (the guard's doc names what stays outside
+        // both). A guard failure is fatal. A config the static gate cannot model is the case
+        // this trusted stock-lake arm exists for (lake loads the workspace itself), so the
+        // check that needs the model is impossible rather than skipped, and is said once with
+        // the cause. `lean` and `leanc` run single files and stay outside the guard.
+        // Lake's packages directories, which bound the repository search of every Git process
+        // Lake starts (`apply_offline_lake_git_env`): the root config's and the manifest's, from
+        // the resolved root, else from the root config, else from Lake's default directory.
+        // Both arms take them from the same base, the project's canonical directory, which is
+        // the resolved root's.
+        let mut packages_dirs = Vec::new();
+        if tool == "lake" {
+            match crate::module_builder::resolve_project_config(project) {
+                Ok(cfg) => {
+                    crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&cfg)?;
+                    packages_dirs = crate::module_builder::offline_lake_packages_dirs(
+                        &cfg.root_pkg.pkg_root,
+                        &cfg.root_pkg.packages_dir,
+                    );
+                }
+                // The fallback is typed and opt-in: only the model's own can't-represent
+                // marker (minted at the can't-model sites the `UnmodeledLakeConfig` doc
+                // lists) warns and lets the trusted
+                // stock lake run. Every unclassified failure stays fatal: I/O, permission,
+                // a malformed manifest, every soundness refusal, the checks above. The test
+                // is `anyhow`'s own downcast, which finds the marker whether it is the error
+                // itself or sits under context a caller added. This arm runs none of the guard's
+                // checks. Its one production caller is `pr-verify`'s statement build (`ci-verify`
+                // builds no statement with stock Lake), and no `pr-verify` route reaches it with
+                // such a config: `pr-verify` resolves the head workspace in full first and fails
+                // on any resolve error, and the base snapshot's seed resolves it again and fails
+                // (`trusted_pr_verify_stops_a_marked_workspace_before_the_stock_lake_fallback`).
+                // When the root config cannot be read either, the ceiling names Lake's default
+                // packages directory and the manifest's, which need not be where the config would
+                // keep packages, and the warning says so.
+                Err(e)
+                    if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
+                        .is_some() =>
+                {
+                    let base = crate::module_builder::canonicalize_dir_cached(project)
+                        .unwrap_or_else(|| project.to_path_buf());
+                    let config_dir = crate::module_builder::resolve_package_config(&base, true)
+                        .map(|pkg| pkg.packages_dir);
+                    warn_stock_lake_unmodeled_config_once(project, &e, config_dir.is_err());
+                    let config_dir = config_dir.unwrap_or_else(|_| PathBuf::from(".lake/packages"));
+                    packages_dirs = crate::module_builder::offline_lake_packages_dirs(&base, &config_dir);
+                }
+                Err(e) => {
+                    return Err(e.context(
+                        "resolving the project config for the trusted stock-lake guard",
+                    ))
+                }
+            }
         }
         let mut command = Command::new(executable);
         command
@@ -6455,10 +6805,16 @@ fn statement_toolchain_command(
             .env("PATH", tools.path())
             .env_remove("LEAN_PATH")
             .env_remove("LEAN_SRC_PATH")
+            // The stack comes from the chokepoint: a caller override is validated and
+            // re-spelled canonically (garbage falls back to the default, warned once),
+            // instead of this arm forwarding whatever bytes sit in the process env.
             .env(
                 "LEAN_STACK_SIZE_KB",
-                std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".into()),
+                crate::module_builder::resolved_lean_stack_size_kb(),
             );
+        if tool == "lake" {
+            crate::module_builder::apply_offline_lake_git_env(&mut command, &packages_dirs);
+        }
         if let Some(path) = lean_path {
             command.env("LEAN_PATH", path);
         }
@@ -6468,6 +6824,9 @@ fn statement_toolchain_command(
         .context("Kernel statement builds require a working bubblewrap sandbox")?;
     let prefix = lib.parent().context("Missing stock toolchain prefix")?;
     let mut command = Command::new(bwrap);
+    // The stack pins the shared default, as the untrusted compile and the sandbox probe do, and
+    // as the trusted arm resolves to with no override: a statement that elaborates there must not
+    // overflow here alone, and no caller's override reaches the sandbox.
     command
         .args([
             "--unshare-all",
@@ -6482,7 +6841,7 @@ fn statement_toolchain_command(
             "2",
             "--setenv",
             "LEAN_STACK_SIZE_KB",
-            "65536",
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
             "--setenv",
             "PATH",
         ])
@@ -6709,6 +7068,114 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The packages whose Lake output a statement snapshot of the project at `proj_rel_in_repo`
+/// refuses when its tree tracks it ([`crate::module_builder::LakeOutputRoot`]), relative to the
+/// top of `repo`. A trusted build runs Lake over the tree as materialized, so the project counts
+/// (with `root_pkg`'s build directory when its config is known), and so does each package of
+/// `cfg` kept in the repository, with its own: a `path` dependency beside the project, and one
+/// the tree vendors under the project's `.lake`, whose build directory can lie outside its own
+/// `.lake` (a link there is read through its own root, not the project's). An untrusted build
+/// first clears the project's `.lake` and build directory
+/// ([`clear_untrusted_statement_build_products`]) and runs Lake on what is left, so it counts
+/// only the dependencies outside both; one under the project's `.lake` is cleared with it. Every
+/// other part of the tree is the project's sources: a `.lake` there (a test fixture's, say) is
+/// not one Lake reads for a package it builds.
+fn statement_lake_output_roots(
+    repo: &Path,
+    proj_rel_in_repo: &Path,
+    root_pkg: Option<&crate::module_builder::PackageConfig>,
+    cfg: Option<&crate::module_builder::ProjectConfig>,
+    untrusted: bool,
+) -> Vec<crate::module_builder::LakeOutputRoot> {
+    use crate::module_builder::LakeOutputRoot;
+    let mut roots = Vec::new();
+    if !untrusted {
+        roots.push(match root_pkg {
+            Some(pkg) => LakeOutputRoot::of_package(proj_rel_in_repo.to_path_buf(), pkg),
+            None => LakeOutputRoot::lake_only(proj_rel_in_repo.to_path_buf()),
+        });
+    }
+    let Some(cfg) = cfg else {
+        return roots;
+    };
+    let physical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let repo = physical(repo);
+    for dep in &cfg.dep_pkgs {
+        let Ok(rel) = physical(&dep.pkg_root).strip_prefix(&repo).map(Path::to_path_buf) else {
+            continue;
+        };
+        if let Ok(in_project) = rel.strip_prefix(proj_rel_in_repo) {
+            let under_lake = in_project.iter().next().is_some_and(|p| p.eq_ignore_ascii_case(".lake"));
+            let cleared_build = untrusted
+                && root_pkg.is_some_and(|pkg| {
+                    !pkg.build_dir.as_os_str().is_empty() && in_project.starts_with(&pkg.build_dir)
+                });
+            if in_project.as_os_str().is_empty() || (untrusted && under_lake) || cleared_build {
+                continue;
+            }
+        }
+        if !roots.iter().any(|r| r.dir == rel) {
+            roots.push(LakeOutputRoot::of_package(rel, dep));
+        }
+    }
+    roots
+}
+
+/// The refusal of a statement snapshot whose tree at `rev` tracks `rel` (relative to the top of
+/// the repository), Lake output of the package `owner`.
+///
+/// Lake imports a compiled config under the workspace's `.lake/config` whose trace matches the
+/// configuration text without elaborating the text again, and takes a module whose compiled
+/// files and trace are present as built. A snapshot is created empty and filled only from the
+/// tree, so such a file there is one the commit supplies, and Lake would load it in place of what
+/// it would make from the sources the snapshot holds; a tracked link where Lake keeps its files
+/// would point them at files the tree chose. `HEAD` is the PR's side; any other revision is the
+/// base. Each remedy names a command run at the repository's top, with the path quoted.
+fn tracked_lake_output_refusal(
+    rev: &str,
+    owner: &crate::module_builder::LakeOutputRoot,
+    rel: &Path,
+    output: crate::module_builder::TrackedLakeOutput,
+) -> anyhow::Error {
+    use crate::module_builder::{shell_word, TrackedLakeOutput};
+    let (label, branch) = if rev == "HEAD" {
+        ("HEAD".to_string(), "PR branch")
+    } else {
+        (format!("Base revision {rev}"), "base branch")
+    };
+    let quoted = |path: &Path| shell_word(&path.display().to_string()).into_owned();
+    let package = if owner.dir.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        owner.dir.display().to_string()
+    };
+    match output {
+        TrackedLakeOutput::CompiledConfig(dir) => {
+            // The package directory as the tree spells it, which can differ in case from the
+            // resolved one ([`crate::module_builder::LakeOutputRoot::classify`]).
+            let dir = owner.listed_dir(rel).join(dir);
+            anyhow::anyhow!(
+                "{label} tracks `{}`, Lake's compiled-config cache, so Lake would load the compiled config that commit supplies instead of the configuration the snapshot holds; remove `{}` from the {branch} (run `git rm -r --cached -- {}` at the repository's top) so Lake makes its own: fail-closed static Lake config gate",
+                dir.display(),
+                dir.display(),
+                quoted(&dir)
+            )
+        }
+        TrackedLakeOutput::CompiledOutput => anyhow::anyhow!(
+            "{label} tracks `{}`, a compiled Lean file or a file Lake keeps beside one, where Lake keeps the build output of the package at `{}`, so Lake would take it as built instead of building it from the sources the snapshot holds; remove it from the {branch} (run `git rm --cached -- {}` at the repository's top) so Lake builds its own: fail-closed static Lake config gate",
+            rel.display(),
+            package,
+            quoted(rel)
+        ),
+        TrackedLakeOutput::Link => anyhow::anyhow!(
+            "{label} tracks `{}` as a link or a submodule where Lake keeps the files of the package at `{}`, which would point Lake's own files at ones the tree chose; remove it from the {branch} (run `git rm --cached -- {}` at the repository's top): fail-closed static Lake config gate",
+            rel.display(),
+            package,
+            quoted(rel)
+        ),
+    }
+}
+
 fn pin_and_index_materialized_git_tree(project: &Path, target: &Path, rev: &str) -> Result<()> {
     let head = crate::trusted_tools::git_with(project, &[target])?
         .arg("-C")
@@ -6897,7 +7364,13 @@ fn seed_base_statement_dependencies(
         let checkout = base_project.join(&packages_dir).join(
             crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
         );
-        let prefix = target.strip_prefix(&checkout)?;
+        let prefix = target.strip_prefix(&checkout).with_context(|| {
+            format!(
+                "Unsupported base Git dependency directory for {}: it lies outside its checkout {}",
+                mp.name,
+                checkout.display()
+            )
+        })?;
         anyhow::ensure!(!prefix.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
             "Invalid package directory for {}", mp.name);
         ensure_statement_snapshot_path(base_project, &checkout)?;
@@ -6924,6 +7397,13 @@ fn seed_base_statement_dependencies(
         let local_cand = head_project.join(rel);
         // A manifest subDir names a Lake package, not the root of its Git tree.
         // Clone the entire pin, including sibling inputs used by native recipes.
+        // A submodule gitlink, or an absolute, escaping or dangling symlink, fails
+        // the seed only where the build can reach it (`statement_gitlink_blocks`,
+        // `statement_symlink_blocks`): under the package when it touches a Lean or
+        // Lake input (a symlink also when it touches the build), and anywhere in the
+        // repository when the package has native inputs. Any other is left out of
+        // the snapshot, and the gitlinks map the materialization returns is dropped
+        // here.
         let clone_pin = |source: &Path| -> Result<()> {
             let out = crate::trusted_tools::git_with(base_project, &[source])?
                 .env("GIT_ALLOW_PROTOCOL", "file")
@@ -8360,7 +8840,7 @@ fn register_private_lake_packages(
     if pins.is_empty() {
         return Ok(());
     }
-    let file = ".lake/package-overrides.json";
+    let file = crate::module_builder::LAKE_PACKAGE_OVERRIDES_FILE;
     anyhow::ensure!(project.canonicalize()? != source.canonicalize()?,
         "Lake package overrides require a private snapshot");
     anyhow::ensure!(!source.join(file).try_exists()? && !source.join(file).is_symlink(),
@@ -8538,6 +9018,10 @@ fn seed_trusted_statement_from_cone(
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(&source, &target)?;
+                    // The stock-lake guard refuses a Git entry whose repository lies outside
+                    // its own directory; this link's is the worktree package's, which the
+                    // guard's revision check still reads.
+                    crate::module_builder::mark_trusted_snapshot_seeded_link(&target);
                 }
             }
         }
@@ -8877,15 +9361,30 @@ fn stock_statement_build_with_trust(
             std::time::Duration::from_secs(1800),
             is_untrusted,
         )?;
-        anyhow::ensure!(
-            out.status.success(),
-            "Stock lake build of statement modules failed in {}:\n{}\n{}",
-            project.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            let (stdout, stderr) =
+                (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let hint = (!is_untrusted)
+                .then(|| stock_lake_fetch_hint(&stdout).or_else(|| stock_lake_fetch_hint(&stderr)))
+                .flatten()
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Stock lake build of statement modules failed in {}:\n{stdout}\n{stderr}{hint}",
+                project.display()
+            );
+        }
     }
     compile_standalone_statement_modules(project, &pkg, &lib_dir, standalone, is_untrusted, None)
+}
+
+/// The line a failed trusted stock-lake build adds when Lake stopped at a dependency it had to
+/// fetch: that build runs with Git's transports off, so the dependency has to be fetched first.
+fn stock_lake_fetch_hint(output: &str) -> Option<String> {
+    crate::module_builder::offline_lake_fetch_hint(
+        output,
+        "the trusted stock-lake build",
+        crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY,
+    )
 }
 
 fn standalone_source_has_host_effects_for_module(mod_name: &str, src_text: &str) -> bool {
@@ -9243,6 +9742,10 @@ fn compile_standalone_statement_modules(
                         crate::db::SingleflightOutcome::Leader(lease) => {
                             pending_lease = Some(lease);
                         }
+                        // The standalone key is a bare hex digest, so it never carries the
+                        // degrade marker; were it to, compiling with no lease (nothing
+                        // persisted) is the designed answer.
+                        crate::db::SingleflightOutcome::VerifyOnly => {}
                     }
                 }
             }
@@ -9391,16 +9894,16 @@ fn compile_standalone_statement_modules(
                                 Ok(())
                             })();
                             if pub_res.is_err() {
-                                st.remove_singleflight_done(&lease.action_key);
+                                st.remove_singleflight_done(lease.action_key());
                             }
                         } else {
-                            st.remove_singleflight_done(&lease.action_key);
+                            st.remove_singleflight_done(lease.action_key());
                         }
                     }
                 }
                 Some(Err(e)) => {
                     if let (Some(lease), Some(st)) = (pending_lease.take(), store.as_deref_mut()) {
-                        st.remove_singleflight_done(&lease.action_key);
+                        st.remove_singleflight_done(lease.action_key());
                         drop(lease);
                     }
                     if first_err.is_none() {
@@ -9409,7 +9912,7 @@ fn compile_standalone_statement_modules(
                 }
                 None => {
                     if let (Some(lease), Some(st)) = (pending_lease.take(), store.as_deref_mut()) {
-                        st.remove_singleflight_done(&lease.action_key);
+                        st.remove_singleflight_done(lease.action_key());
                         drop(lease);
                     }
                 }
@@ -9538,6 +10041,25 @@ fn source_declares_top_level_main(src: &str) -> bool {
     false
 }
 
+/// Group `modules` so that no batch loads two different top-level `main`
+/// declarations. Distinct executables may each define `main`, and loading two
+/// of them into one environment is a duplicate-declaration conflict. Modules
+/// that reach the same single `main`-declaring module (an executable root and
+/// the test modules that import it) share that one declaration, so they run
+/// together, and modules that reach no `main` join the first such group. Only
+/// modules reaching different `main`s are split apart, so the batch count is
+/// the number of distinct executables, not the number of their importers. A
+/// module whose own closure reaches two `main`s runs alone. Imports are read
+/// from the local sources in `source_paths` only.
+///
+/// The grouping assumes the modules of one batch store no two different
+/// constants of one name, and it does not check that: `main` is the only name it
+/// keeps apart. Two importers of one executable, like two modules that reach no
+/// `main` (which always shared a batch), may each declare a same-named
+/// definition, and an environment loading both is refused, by Lean's import and
+/// by con-leche's merge alike. Each caller handles that refusal: the statement
+/// dump splits on it, and the con-leche path checks such a batch again one root
+/// at a time, over a cover of its roots (`verify_con_leche_batch_or_each_root`).
 fn partition_statement_dump_batches<V>(
     modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
@@ -9559,59 +10081,57 @@ fn partition_statement_dump_batches<V>(
             );
         }
     }
-    fn has_trans_main(
+    // The `main`-declaring modules in the local closure of `m`, itself included.
+    // A `main` module's own imports are followed too: one that imports another
+    // executable reaches two declarations.
+    fn reached_mains(
         m: &str,
         direct_main: &std::collections::HashSet<String>,
         local_imports: &BTreeMap<String, Vec<String>>,
-        memo: &mut BTreeMap<String, bool>,
+        memo: &mut BTreeMap<String, BTreeSet<String>>,
         visiting: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        if let Some(&v) = memo.get(m) {
-            return v;
-        }
-        if direct_main.contains(m) {
-            memo.insert(m.to_string(), true);
-            return true;
+    ) -> BTreeSet<String> {
+        if let Some(found) = memo.get(m) {
+            return found.clone();
         }
         if !visiting.insert(m.to_string()) {
-            return false;
+            return BTreeSet::new();
         }
-        let found = local_imports.get(m).is_some_and(|imps| {
-            imps.iter()
-                .any(|imp| has_trans_main(imp, direct_main, local_imports, memo, visiting))
-        });
+        let mut found = BTreeSet::new();
+        if direct_main.contains(m) {
+            found.insert(m.to_string());
+        }
+        for imp in local_imports.get(m).into_iter().flatten() {
+            found.extend(reached_mains(imp, direct_main, local_imports, memo, visiting));
+        }
         visiting.remove(m);
-        memo.insert(m.to_string(), found);
+        memo.insert(m.to_string(), found.clone());
         found
     }
     let mut memo = BTreeMap::new();
     let mut visiting = std::collections::HashSet::new();
     let mut clean_batch = Vec::new();
-    let mut main_modules = Vec::new();
+    let mut by_main = BTreeMap::<String, Vec<String>>::new();
+    let mut isolated = Vec::new();
     for m in modules.keys() {
-        if has_trans_main(m, &direct_main, &local_imports, &mut memo, &mut visiting) {
-            main_modules.push(m.clone());
-        } else {
-            clean_batch.push(m.clone());
+        let mut mains =
+            reached_mains(m, &direct_main, &local_imports, &mut memo, &mut visiting).into_iter();
+        match (mains.next(), mains.next()) {
+            (None, _) => clean_batch.push(m.clone()),
+            (Some(main), None) => by_main.entry(main).or_default().push(m.clone()),
+            (Some(_), Some(_)) => isolated.push(vec![m.clone()]),
         }
     }
-    if main_modules.len() == 1 {
-        clean_batch.push(main_modules.pop().unwrap());
-    } else if let Some(first_direct_idx) = main_modules.iter().position(|m| {
-        direct_main.contains(m)
-            && local_imports
-                .get(m)
-                .is_none_or(|imps| imps.iter().all(|imp| !memo.get(imp).copied().unwrap_or(false)))
-    }) {
-        clean_batch.push(main_modules.remove(first_direct_idx));
+    let mut main_groups = by_main.into_values();
+    if let Some(first_group) = main_groups.next() {
+        clean_batch.extend(first_group);
     }
     let mut batches = Vec::new();
     if !clean_batch.is_empty() {
         batches.push(clean_batch);
     }
-    for m in main_modules {
-        batches.push(vec![m]);
-    }
+    batches.extend(main_groups);
+    batches.extend(isolated);
     batches
 }
 
@@ -9647,39 +10167,208 @@ fn verify_root_partition<T>(
     Ok(downgrade)
 }
 
+/// Where a ConLeche verification reads its `.olean` closure from.
+#[derive(Clone, Copy)]
+enum ConLecheClosure<'a> {
+    /// The live search path. Several batches first seal one snapshot of the
+    /// whole root set and run every batch against that snapshot.
+    Live(&'a str),
+    /// A snapshot the caller already sealed; its own search path is used.
+    Bound(&'a crate::zygote::ClosureSnapshot),
+}
+
+/// Run `batch` through `run`. When the run is refused because two modules of the
+/// closure it loaded store different constants of one name
+/// ([`crate::kernel::is_con_leche_duplicate_constant_rejection`]), run alone each
+/// root of the batch that is in `cover` instead (a cover of the whole root set,
+/// [`con_leche_retry_cover`], computed only on that refusal). Such a refusal may
+/// be a fact about the grouping alone, two roots' separate closures meeting in
+/// one run, so the roots are checked again apart; a clash inside one root's
+/// closure fails again there. If the retry cannot be set up, the error carries
+/// the refusal it was answering. A con-leche run with no `--constant` checks
+/// every constant of its roots' closures, so a root left out lies inside the
+/// closure of a cover root and is checked by that root's run, here or in its own
+/// batch: every root is checked alone or inside a covering run. Any other
+/// rejection still fails, and a cover root refused on its own fails the roots it
+/// covers with it. Every run must be accepted; the first downgrade a
+/// run reports is returned, as [`verify_root_partition`] does. A one-root batch,
+/// or any other error, passes through unchanged.
+fn verify_con_leche_batch_or_each_root<T>(
+    batch: &[String],
+    cover: impl FnOnce() -> Result<BTreeSet<String>>,
+    mut run: impl FnMut(&[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    match run(batch) {
+        Err(err) if batch.len() > 1 && crate::kernel::is_con_leche_duplicate_constant_rejection(&err) => {
+            let cover = cover().map_err(|setup| {
+                setup.context(format!(
+                    "could not set up the per-root retry of a batch con-leche refused: {err:#}"
+                ))
+            })?;
+            let alone: Vec<&String> = batch.iter().filter(|root| cover.contains(*root)).collect();
+            eprintln!(
+                "[turbo-lean] con-leche refused a batch of {} roots for a name two modules of its closure both declare, which may be two roots' separate closures meeting; checking on its own each of the {} whose closures cover the rest (a clash inside one closure fails again there): {alone:?}",
+                batch.len(),
+                alone.len()
+            );
+            let mut downgrade = None;
+            for root in alone {
+                let outcome = run(std::slice::from_ref(root))?;
+                if downgrade.is_none() {
+                    downgrade = outcome;
+                }
+            }
+            Ok(downgrade)
+        }
+        other => other,
+    }
+}
+
+/// The roots whose closure no other root's closure contains, with the closures
+/// read through `imports_of` (a module's direct imports). Each other root is
+/// reached from one of them, so their closures together hold every root's
+/// closure, and none of them lies in another's. Lean imports are acyclic; if the
+/// graph read here is not, so that some root is reached from no root of the
+/// cover, every root is returned.
+fn con_leche_retry_cover(
+    roots: &[String],
+    mut imports_of: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<BTreeSet<String>> {
+    fn reach(
+        start: Vec<String>,
+        edges: &mut BTreeMap<String, Vec<String>>,
+        imports_of: &mut dyn FnMut(&str) -> Result<Vec<String>>,
+    ) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut stack = start;
+        while let Some(module) = stack.pop() {
+            if !seen.insert(module.clone()) {
+                continue;
+            }
+            if !edges.contains_key(&module) {
+                let imports = imports_of(&module)?;
+                edges.insert(module.clone(), imports);
+            }
+            stack.extend(edges[&module].iter().cloned());
+        }
+        Ok(seen)
+    }
+    let mut edges = BTreeMap::new();
+    let mut first_hops = Vec::new();
+    for root in roots {
+        if !edges.contains_key(root) {
+            let imports = imports_of(root)?;
+            edges.insert(root.clone(), imports);
+        }
+        first_hops.extend(edges[root].iter().cloned());
+    }
+    // Every module some root reaches through at least one import.
+    let below = reach(first_hops, &mut edges, &mut imports_of)?;
+    let cover: BTreeSet<String> = roots.iter().filter(|r| !below.contains(*r)).cloned().collect();
+    let spanned = reach(cover.iter().cloned().collect(), &mut edges, &mut imports_of)?;
+    if roots.iter().all(|r| spanned.contains(r)) {
+        Ok(cover)
+    } else {
+        Ok(roots.iter().cloned().collect())
+    }
+}
+
+/// The modules `module`'s `.olean` imports, read along `dirs`, the search path a
+/// con-leche run reads. A toolchain module imports only toolchain modules, and a
+/// module not on the path fails the runs themselves, so neither adds an edge here.
+fn closure_module_imports(
+    cfg: &crate::module_builder::ProjectConfig,
+    dirs: &[PathBuf],
+    module: &str,
+) -> Result<Vec<String>> {
+    let Some(path) = crate::module_builder::resolve_olean_along_search_dirs(dirs, module) else {
+        return Ok(Vec::new());
+    };
+    if crate::module_builder::is_verified_toolchain_olean_file(
+        &cfg.toolchain_lib_lean,
+        Some(&cfg.lean_githash),
+        &path,
+    ) {
+        return Ok(Vec::new());
+    }
+    let (imports, _) = crate::module_builder::read_olean_binary_imports_cached(&path)?;
+    Ok(imports.into_iter().map(|i| i.module).collect())
+}
+
 /// Separate independent executables, never the imports within a root. Source
 /// analysis only chooses the grouping. Each run checks complete .olean closures
 /// against identical search paths, binary digest and original kernel policy.
-/// Never retry a rejected batch by splitting it.
+/// A rejection is a verdict about the closures it checked, so a rejected batch is
+/// not run again, with one exception: a name two roots of a batch both declare,
+/// which only the grouping put together. That batch is checked again one root at
+/// a time over a cover of the root set, the roots whose closure no other root's
+/// closure contains (`con_leche_retry_cover`), read from the `.olean` imports on
+/// the search path those runs read. The cover's closures together are all the
+/// roots' closures, so any such cover is sound, as an exact partition of the
+/// roots is (`verify_root_partition`); one root per run is the finest split. A
+/// root inside another root's closure is never run again alone: the roots of
+/// one head statement build are its sources plus every dependency module of
+/// their closure, and the cover there is the heads, not the dependencies.
 fn verify_con_leche_roots(
     cfg: &crate::module_builder::ProjectConfig,
     prov: &crate::kernel::KernelProvenance,
     roots: &[String],
     sources: &BTreeMap<String, PathBuf>,
-    live_path: &str,
-    bound: Option<&crate::zygote::ClosureSnapshot>,
+    closure: ConLecheClosure<'_>,
     context: &str,
 ) -> Result<Option<crate::kernel::KernelProvenance>> {
     let modules = roots.iter().cloned().map(|m| (m, ())).collect();
     let batches = partition_statement_dump_batches(&modules, sources);
     // Keep an existing head snapshot. CI's live search path needs one sealed
     // snapshot of the entire root set before the first of several invocations.
-    let owned = if bound.is_none() && batches.len() > 1 {
-        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?)
-    } else {
-        None
-    };
-    let snapshot = bound.or(owned.as_ref());
-    let path = if let Some(snap) = snapshot {
-        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_partition")?.0
-    } else {
-        live_path.to_owned()
-    };
-    let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let result = verify_root_partition(roots, &batches, |batch| {
-        if let Some(snap) = snapshot {
-            crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?;
+    let owned;
+    let closure = match closure {
+        ConLecheClosure::Live(live_path) if batches.len() > 1 => {
+            owned = crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?;
+            ConLecheClosure::Bound(&owned)
         }
+        other => other,
+    };
+    // A single batch over the live path that has to be checked again runs several
+    // invocations too, so the retry seals the root set first; the refused live run
+    // it replaces counts for nothing.
+    let retry_seal = std::cell::RefCell::new(None::<crate::zygote::ClosureSnapshot>);
+    let retry_path = |phase: &'static str| -> Result<String> {
+        match closure {
+            ConLecheClosure::Bound(snap) => Ok(crate::zygote::ensure_bound_audit_closure(snap, phase)?.0),
+            ConLecheClosure::Live(live_path) => {
+                let mut seal = retry_seal.borrow_mut();
+                if seal.is_none() {
+                    *seal = Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?);
+                }
+                let snap = seal.as_ref().expect("sealed above");
+                Ok(crate::zygote::ensure_bound_audit_closure(snap, phase)?.0)
+            }
+        }
+    };
+    // The cover is read once, on the first refusal, from the search path the retries read.
+    let cover = std::cell::RefCell::new(None::<BTreeSet<String>>);
+    let retry_cover = || -> Result<BTreeSet<String>> {
+        if cover.borrow().is_none() {
+            let path = retry_path("con_leche_retry_cover")?;
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            let found = con_leche_retry_cover(roots, |m| closure_module_imports(cfg, &dirs, m))?;
+            *cover.borrow_mut() = Some(found);
+        }
+        Ok(cover.borrow().clone().expect("read above"))
+    };
+    let runs = std::cell::Cell::new(0usize);
+    let run_batch = |batch: &[String]| -> Result<Option<crate::kernel::KernelProvenance>> {
+        runs.set(runs.get() + 1);
+        // Each run reads the search path its own seal check just returned.
+        let path = match closure {
+            ConLecheClosure::Bound(snap) => {
+                crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?.0
+            }
+            ConLecheClosure::Live(live_path) if runs.get() == 1 => live_path.to_owned(),
+            ConLecheClosure::Live(_) => retry_path("con_leche_before_root")?,
+        };
+        let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let label = format!("{context} {batch:?}");
         match crate::kernel::verify_and_run_con_leche_olean(
             prov, &paths, batch, &[], None, None, &label,
@@ -9689,9 +10378,15 @@ fn verify_con_leche_roots(
                 Ok(Some(downgraded))
             }
         }
+    };
+    let result = verify_root_partition(roots, &batches, |batch| {
+        verify_con_leche_batch_or_each_root(batch, &retry_cover, &run_batch)
     })?;
-    if let Some(snap) = snapshot {
+    if let ConLecheClosure::Bound(snap) = closure {
         crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
+    }
+    if let Some(snap) = retry_seal.borrow().as_ref() {
+        crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_roots")?;
     }
     Ok(result)
 }
@@ -9808,9 +10503,9 @@ fn built_kernel_statement_report_bound(
         None
     };
     let _guard = HelperGuard(helper_opt.clone());
-    // Distinct executables may define the same constant (`main`). Pre-partition
-    // `main`-declaring modules into isolated batches and execute batches across
-    // bounded worker threads, falling back to binary splitting on any conflict.
+    // Distinct executables may define the same constant (`main`). Group modules by
+    // the `main` they reach so no batch loads two of them, and execute batches
+    // across bounded worker threads, falling back to binary splitting on any conflict.
     let initial_batches = partition_statement_dump_batches(&modules, &source_paths);
     let helper_ref = helper_opt.as_deref();
     let zygote_ref = zygote_cfg.as_ref();
@@ -10300,25 +10995,29 @@ fn certify_head_statement_modules_and_replay(
             {
                 return Ok(());
             }
-            let search_path_str = if let Some(ref snap) = snap_opt {
-                let (snap_lp, _) =
-                    crate::zygote::ensure_bound_audit_closure(snap, "con_leche_head_stmt")?;
-                snap_lp.to_string()
-            } else {
-                replay_lp.clone()
-            };
-            let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
-                .collect();
-            let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
             if matches!(kernel_prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
+                let search_path_str = if let Some(ref snap) = snap_opt {
+                    let (snap_lp, _) =
+                        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_head_stmt")?;
+                    snap_lp
+                } else {
+                    replay_lp.clone()
+                };
+                let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
+                    .collect();
+                let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
             let sources = statement_modules.iter()
                 .map(|(name, (source, _))| (name.clone(), source.clone()))
                 .collect();
+            let closure = match snap_opt {
+                Some(snap) => ConLecheClosure::Bound(snap),
+                None => ConLecheClosure::Live(&replay_lp),
+            };
             if let Some(downgraded) = verify_con_leche_roots(
-                cfg, kernel_prov, &all_mods, &sources, &search_path_str, snap_opt.as_ref(),
+                cfg, kernel_prov, &all_mods, &sources, closure,
                 "head statement `.olean` closure",
             )? {
                 // Preserve the standard-only receipt and cache domain on Auto decline.
@@ -11355,15 +12054,19 @@ fn write_cached_json_blob<T: serde::Serialize>(
     let Ok(mut st) = TurboStore::open(Some(store_root)) else {
         return;
     };
-    if let Ok(crate::db::SingleflightOutcome::Leader(lease)) =
-        st.acquire_singleflight(action_key, toolchain, action_kind, "trusted")
+    // A best-effort cache write: only a lease publishes. The statement-report keys are bare
+    // hex digests, so `VerifyOnly` (a marked key, which persists nothing) cannot occur.
+    let lease = match st.acquire_singleflight(action_key, toolchain, action_kind, "trusted") {
+        Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
+        Ok(crate::db::SingleflightOutcome::CacheHit { .. })
+        | Ok(crate::db::SingleflightOutcome::VerifyOnly)
+        | Err(_) => return,
+    };
+    if st
+        .publish_action_with_blob(&lease, &bytes, "stmt_report", rel_path, dur_ms, "trusted")
+        .is_err()
     {
-        if st
-            .publish_action_with_blob(&lease, &bytes, "stmt_report", rel_path, dur_ms, "trusted")
-            .is_err()
-        {
-            st.remove_singleflight_done(&lease.action_key);
-        }
+        st.remove_singleflight_done(lease.action_key());
     }
 }
 
@@ -13054,15 +13757,26 @@ fn kernel_statement_changes_and_csimp_with_trust(
         );
         let mut snapshot_incremental_ok = false;
         if let Some((proj_cfg, dag, dirty_mods)) = incremental_plan {
-            if dirty_mods.is_empty()
-                || crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
+            if dirty_mods.is_empty() {
+                snapshot_incremental_ok = true;
+            } else {
+                match crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
                     &proj_cfg,
                     &dag,
                     &dirty_mods,
-                )
-                .is_ok()
-            {
-                snapshot_incremental_ok = true;
+                ) {
+                    Ok(()) => snapshot_incremental_ok = true,
+                    Err(e) => {
+                        // The incremental arm is an optimization, so a failure falls back
+                        // to the full rebuild below — but the error it carries is NAMED
+                        // (the compile env's rejected entry, a module missing from the
+                        // DAG), so it prints before the fallback instead of vanishing
+                        // into a bare `is_ok()`.
+                        eprintln!(
+                            "[turbo-lean] {phase_prefix}: incremental snapshot compile failed; rebuilding in full: {e:#}"
+                        );
+                    }
+                }
             }
         }
         let already_fresh = snapshot_incremental_ok
@@ -13236,8 +13950,20 @@ fn kernel_statement_changes_and_csimp_with_trust(
     } else {
         let base_t0 = std::time::Instant::now();
         let base_pkg_cfg = base_revision_package_config(store, &repo, project, base)?;
-        let baseline =
-            StatementSnapshot::at_scoped(&repo, base, &proj_rel_in_repo, base_pkg_cfg.as_ref())?;
+        let base_lake_roots = statement_lake_output_roots(
+            &repo,
+            &proj_rel_in_repo,
+            base_pkg_cfg.as_ref().or(trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg)),
+            untrusted_cfg.or(trusted_cfg.as_ref()),
+            is_untrusted,
+        );
+        let baseline = StatementSnapshot::at_scoped_refusing_lake_output(
+            &repo,
+            base,
+            &proj_rel_in_repo,
+            base_pkg_cfg.as_ref(),
+            &base_lake_roots,
+        )?;
         let base_project = baseline.path.join(&proj_rel_in_repo);
         let _base_exclude_root_guard = ExcludeRootEnvGuard::enter(&base_project);
         ensure_statement_lake_project(&base_project)?;
@@ -13301,8 +14027,20 @@ fn kernel_statement_changes_and_csimp_with_trust(
         let head_pkg_for_gitlinks = untrusted_cfg
             .map(|cfg| &cfg.root_pkg)
             .or_else(|| trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg));
-        let snapshot =
-            StatementSnapshot::at_scoped(&repo, "HEAD", &proj_rel_in_repo, head_pkg_for_gitlinks)?;
+        let head_lake_roots = statement_lake_output_roots(
+            &repo,
+            &proj_rel_in_repo,
+            head_pkg_for_gitlinks,
+            untrusted_cfg.or(trusted_cfg.as_ref()),
+            is_untrusted,
+        );
+        let snapshot = StatementSnapshot::at_scoped_refusing_lake_output(
+            &repo,
+            "HEAD",
+            &proj_rel_in_repo,
+            head_pkg_for_gitlinks,
+            &head_lake_roots,
+        )?;
         overlay_statement_sources(&repo, &snapshot.path, &snapshot.gitlinks)?;
         let snapshot_project = snapshot.path.join(&proj_rel_in_repo);
         let _snap_exclude_root_guard = ExcludeRootEnvGuard::enter(&snapshot_project);
@@ -13681,15 +14419,19 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                     continue;
                                 };
                                 let output = item.output;
-                                let Ok(crate::db::SingleflightOutcome::Leader(lease)) = pub_store
-                                    .acquire_singleflight(
-                                        &key,
-                                        &cfg.toolchain,
-                                        "standalone_stmt_olean",
-                                        "trusted",
-                                    )
-                                else {
-                                    continue;
+                                // Publish only, after the compile above: a lease publishes; a hit
+                                // is already cached; a `VerifyOnly` (a marked key, impossible for
+                                // this bare hex key) persists nothing; an error skips the cache.
+                                let lease = match pub_store.acquire_singleflight(
+                                    &key,
+                                    &cfg.toolchain,
+                                    "standalone_stmt_olean",
+                                    "trusted",
+                                ) {
+                                    Ok(crate::db::SingleflightOutcome::Leader(lease)) => lease,
+                                    Ok(crate::db::SingleflightOutcome::CacheHit { .. })
+                                    | Ok(crate::db::SingleflightOutcome::VerifyOnly)
+                                    | Err(_) => continue,
                                 };
                                 let mut blob_items = Vec::new();
                                 let mut read_ok = true;
@@ -13736,10 +14478,10 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                         Ok(())
                                     })();
                                     if pub_res.is_err() {
-                                        pub_store.remove_singleflight_done(&lease.action_key);
+                                        pub_store.remove_singleflight_done(lease.action_key());
                                     }
                                 } else {
-                                    pub_store.remove_singleflight_done(&lease.action_key);
+                                    pub_store.remove_singleflight_done(lease.action_key());
                                 }
                             }
                         }
@@ -14647,20 +15389,29 @@ pub fn run_pr_verify_command(
                 }
             })
         };
-        let prepend_standalone_dirs = |lp: String, dirs: &[PathBuf]| -> String {
+        let prepend_standalone_dirs = |lp: String, dirs: &[PathBuf]| -> Result<String> {
             if dirs.is_empty() {
-                return lp;
+                return Ok(lp);
             }
-            let prefix = dirs
-                .iter()
-                .map(|d| d.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(":");
-            if lp.is_empty() {
+            // The dirs are this run's standalone overlay olean dirs, so each goes through the
+            // hard entry arm before it is joined: a `:` would fragment LEAN_PATH into bogus
+            // entries, and a lossy conversion would name no directory. The bare helper,
+            // not the absent-skip wrapper: a name the rule rejects fails with the dir named
+            // even when the dir is absent, and an absent dir with a valid name is joined.
+            let mut prefix_parts = Vec::with_capacity(dirs.len());
+            for d in dirs {
+                if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
+                    prefix_parts.push(s);
+                }
+            }
+            let prefix = prefix_parts.join(":");
+            Ok(if lp.is_empty() {
                 prefix
+            } else if prefix.is_empty() {
+                lp
             } else {
                 format!("{}:{}", prefix, lp)
-            }
+            })
         };
         let fast_lib_dir = canon_dir.join(".lake/build/lib/lean");
         let fast_local_zygote_url = if !is_untrusted && remote_http.is_none() {
@@ -14669,16 +15420,19 @@ pub fn run_pr_verify_command(
                 let lp = prepend_standalone_dirs(
                     resolve_remote_lean_path(&canon_dir, None),
                     &verification_trust.extra_ro_olean_dirs,
-                );
+                )?;
                 fast_ev.insert("LEAN_PATH".to_string(), lp);
             }
             pack::ensure_local_zygote_daemon(store, &fast_ev)
         } else {
             None
         };
-        let (mut env_vars, lean_bin, lean_path_str) = if let Some(ref cfg) = untrusted_pr_cfg {
-            let (base_lp, ldp) = crate::module_builder::build_lean_search_path(cfg, true);
-            let lp = prepend_standalone_dirs(base_lp, &verification_trust.extra_ro_olean_dirs);
+        let (env_vars, lean_bin, lean_path_str) = if let Some(ref cfg) = untrusted_pr_cfg {
+            // Fail closed: this arm verifies UNTRUSTED code, so a search path that did not
+            // resolve must stop the verification with the dir named — the infallible
+            // wrapper would sentinel the whole LEAN_PATH and verify against nothing.
+            let (base_lp, ldp) = crate::module_builder::try_build_lean_search_path(cfg, true)?;
+            let lp = prepend_standalone_dirs(base_lp, &verification_trust.extra_ro_olean_dirs)?;
             let mut ev = std::collections::HashMap::new();
             if !lp.is_empty() {
                 ev.insert("LEAN_PATH".to_string(), lp.clone());
@@ -14691,7 +15445,7 @@ pub fn run_pr_verify_command(
             let lp = prepend_standalone_dirs(
                 resolve_remote_lean_path(&canon_dir, None),
                 &verification_trust.extra_ro_olean_dirs,
-            );
+            )?;
             let mut fast_ev = std::collections::HashMap::new();
             fast_ev.insert("LEAN_PATH".to_string(), lp.clone());
             (fast_ev, resolve_lean_bin(&canon_dir)?, lp)
@@ -14701,12 +15455,22 @@ pub fn run_pr_verify_command(
             let lp = prepend_standalone_dirs(
                 resolve_remote_lean_path(&canon_dir, Some(&ev)),
                 &verification_trust.extra_ro_olean_dirs,
-            );
+            )?;
             if !verification_trust.extra_ro_olean_dirs.is_empty() {
                 ev.insert("LEAN_PATH".to_string(), lp.clone());
             }
             (ev, lb, lp)
         };
+        // The trusted arms fill `env_vars` by construction; checked once here, fail-closed,
+        // since the runners below read an empty map as "bare toolchain" and would fall back
+        // to the caller's LEAN_PATH.
+        if untrusted_pr_cfg.is_none() {
+            anyhow::ensure!(
+                !env_vars.is_empty(),
+                "resolved Lake environment for `{}` is empty: fail-closed verify gate",
+                canon_dir.display()
+            );
+        }
 
         let pid = std::process::id();
         let trusted_pkg_cfg = if is_untrusted {
@@ -14857,14 +15621,16 @@ pub fn run_pr_verify_command(
                                 }
                             }
                             let _ = store.prestage_theorem_shard_blobs(&batch_to_publish);
-                            if store
-                                .begin_inflight_publish_theorem_shards(
+                            // The flag reads the STAGED outcome, never bare `Ok`: a begin
+                            // whose filter dropped every item opens no transaction.
+                            if matches!(
+                                store.begin_inflight_publish_theorem_shards(
                                     &toolchain,
                                     &trust_domain,
                                     &batch_to_publish,
-                                )
-                                .is_ok()
-                            {
+                                ),
+                                Ok(crate::db::InflightBegin::Staged)
+                            ) {
                                 inflight_tx_open = true;
                             }
                         },
@@ -14889,11 +15655,9 @@ pub fn run_pr_verify_command(
                     }
                     batch_to_publish.clear();
                     if matches!(cross_res, Ok(None)) {
-                        if !is_untrusted && env_vars.is_empty() {
-                            if let Ok((ev, _)) = resolve_lake_env(store, &canon_dir) {
-                                env_vars = ev;
-                            }
-                        }
+                        // A trusted `env_vars` is non-empty by the one `ensure!` after the
+                        // arms, so no re-fill runs here: an empty map at this point is the
+                        // untrusted arm's own bare-toolchain shape.
                         let lb = if env_vars.is_empty() {
                             lean_bin.clone()
                         } else {
@@ -15040,18 +15804,8 @@ pub fn run_pr_verify_command(
                     fast_local_zygote_url
                         .or_else(|| pack::ensure_local_zygote_daemon(store, &env_vars))
                 };
-                if !is_untrusted && local_zygote_url.is_none() && env_vars.is_empty() {
-                    if let Ok((mut ev, _)) = resolve_lake_env(store, &canon_dir) {
-                        if !verification_trust.extra_ro_olean_dirs.is_empty() {
-                            let lp = prepend_standalone_dirs(
-                                resolve_remote_lean_path(&canon_dir, Some(&ev)),
-                                &verification_trust.extra_ro_olean_dirs,
-                            );
-                            ev.insert("LEAN_PATH".to_string(), lp);
-                        }
-                        env_vars = ev;
-                    }
-                }
+                // A trusted `env_vars` is non-empty by the one `ensure!` after the arms;
+                // no re-fill runs here.
                 let store_root = store.root.as_path();
                 type PrFileVerifyResult = Result<(
                     usize,
@@ -15150,14 +15904,17 @@ pub fn run_pr_verify_command(
                                                 &local_publish,
                                             );
                                             if let Some(st) = inflight_store {
-                                                if st
-                                                    .begin_inflight_publish_theorem_shards(
+                                                // The flag reads the STAGED outcome: a
+                                                // begin whose filter dropped every item
+                                                // opens no transaction.
+                                                if matches!(
+                                                    st.begin_inflight_publish_theorem_shards(
                                                         &toolchain,
                                                         &trust_domain,
                                                         &local_publish,
-                                                    )
-                                                    .is_ok()
-                                                {
+                                                    ),
+                                                    Ok(crate::db::InflightBegin::Staged)
+                                                ) {
                                                     local_tx_open = true;
                                                 }
                                             }
@@ -15401,14 +16158,17 @@ pub fn run_pr_verify_command(
                                                             &local_publish,
                                                         );
                                                     if let Some(st) = inflight_store {
-                                                        if st
-                                                            .begin_inflight_publish_theorem_shards(
+                                                        // The flag reads the STAGED
+                                                        // outcome: a filtered-empty begin
+                                                        // opens no transaction.
+                                                        if matches!(
+                                                            st.begin_inflight_publish_theorem_shards(
                                                                 &toolchain,
                                                                 &trust_domain,
                                                                 &local_publish,
-                                                            )
-                                                            .is_ok()
-                                                        {
+                                                            ),
+                                                            Ok(crate::db::InflightBegin::Staged)
+                                                        ) {
                                                             local_tx_open = true;
                                                         }
                                                     }
@@ -15812,6 +16572,7 @@ pub fn run_pr_verify_command(
 #[cfg(test)]
 mod pr_verify_tests {
     use super::*;
+    use crate::module_builder::LAKE_FETCH_FAILED;
     use crate::lake_build::{
         compute_imported_olean_interface_hashes, compute_shard_key, is_file_verified_in_lake_build,
     };
@@ -17229,6 +17990,707 @@ root = "Spoof"
         Ok(())
     }
 
+    /// Trusted stock lake runs with Git's transports off, so a dependency a `require` reaches but
+    /// whose directory is missing fails at fetch: nothing is cloned and its config is never
+    /// loaded. The same command with the transports back on clones it, so the transports are what
+    /// stop it, not the fixture.
+    #[test]
+    fn trusted_stock_lake_fails_closed_at_fetch_for_an_unfetched_required_dependency(
+    ) -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unfetched_required_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let (root, source) = (dir.join("app"), dir.join("dep-source"));
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("lean-toolchain"), tc)?;
+        fs::write(source.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(source.join("Dep.lean"), "def d := 1\n")?;
+        git_init_and_commit(&source, "dep")?;
+        let rev = git_head_sha_for_test(&source)?;
+        let url = source.display().to_string();
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ),
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":url, "rev":rev, "inputRev":rev,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\ntheorem ok : True := trivial\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        assert!(cfg.dep_pkgs.is_empty(), "control: the resolve skips the unfetched entry");
+        // Both commands are built before either runs: the failed fetch leaves an empty
+        // repository behind, which the guard refuses on the next build.
+        let mut offline = statement_lake_command(&root, false)?;
+        let mut online = statement_lake_command(&root, false)?;
+        online.env_remove("GIT_ALLOW_PROTOCOL").env_remove("GIT_CONFIG_PARAMETERS");
+        let pkg = root.join(".lake/packages/dep");
+        let out = offline.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success() && text.contains(LAKE_FETCH_FAILED), "{text}");
+        assert!(stock_lake_fetch_hint(&text).is_some(), "Lake's own text gets the remedy: {text}");
+        assert!(
+            !pkg.join("lakefile.toml").exists() && !pkg.join("Dep.lean").exists(),
+            "nothing was cloned and no config was loaded"
+        );
+        let control = online.args(["build", "App"]).output()?;
+        assert!(
+            pkg.join("lakefile.toml").is_file(),
+            "control: with the transports on, Lake clones the dependency: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        Ok(())
+    }
+
+    /// Lake reads the manifest as a lockfile and materializes only the entries a `require`
+    /// reaches, so trusted stock lake builds past an entry nothing requires (a stale entry, or
+    /// one behind a `meta if` that is off) whose directory is missing, and never touches it. A
+    /// present directory with no Lake config is refused: Lake can check a pinned revision out of
+    /// that directory's own Git objects with no transport.
+    #[test]
+    fn trusted_stock_lake_builds_past_a_manifest_entry_no_require_reaches() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unreached_manifest_entry_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let rev = "1".repeat(40);
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"ghost", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":"https://example.invalid/ghost.git", "rev":rev,
+                "inputRev":null, "subDir":null, "configFile":"lakefile.lean"
+            }]
+        });
+        fs::write(dir.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(dir.join("App.lean"), "theorem ok : True := trivial\n")?;
+        let cfg = crate::module_builder::resolve_project_config(&dir)?;
+        assert!(cfg.dep_pkgs.is_empty(), "control: the resolve skips the entry");
+        let out = statement_lake_command(&dir, false)?.args(["build", "App"]).output()?;
+        assert!(
+            out.status.success(),
+            "an entry no require reaches must not stop the build: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!dir.join(".lake/packages/ghost").exists(), "Lake never materialized the entry");
+        fs::create_dir_all(dir.join(".lake/packages/ghost"))?;
+        let err = match statement_lake_command(&dir, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a package directory with no config"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`ghost`")
+                && err.contains("its package directory holds no Lake config")
+                && err.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    /// Lake's fetch failure gets the remedy line; any other stock-lake failure keeps Lake's text
+    /// alone.
+    #[test]
+    fn stock_lake_fetch_failure_names_the_remedy() {
+        let lake = "error: dep: failed to fetch the package revision\n  main\nfrom the Git repository at\n  ../dep\n";
+        let hint = stock_lake_fetch_hint(lake).expect("a fetch failure gets the remedy");
+        assert!(hint.contains(crate::module_builder::UNREAD_LAKE_PACKAGE_REMEDY), "{hint}");
+        assert!(
+            stock_lake_fetch_hint("error: App.lean:1:0: unknown identifier 'x'\n").is_none(),
+            "control: another failure gets no remedy line"
+        );
+    }
+
+    /// The trusted head snapshot seeds only the packages the resolve read, so a dependency the
+    /// gate refused and left out (nothing imports it) is absent there while the manifest still
+    /// lists it and the root still requires it. Lake stops at it instead of loading the refused
+    /// config: a `path` entry fails as a missing directory, and a Git entry fails at fetch, as
+    /// the transports are off. The source tree, where the refused config is present, is refused
+    /// by the refused-dependency check.
+    #[test]
+    fn trusted_stock_lake_snapshot_stops_at_a_refused_dependency_it_did_not_seed() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("unseeded_refused_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let (proj, snap) = (dir.join("app"), dir.join("snapshot"));
+        let manifest = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#;
+        for root in [&proj, &snap] {
+            fs::create_dir_all(root.join("App"))?;
+            fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+            fs::write(
+                root.join("lakefile.toml"),
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n",
+            )?;
+            fs::write(root.join("lake-manifest.json"), manifest)?;
+            fs::write(root.join("App.lean"), "import App.A\n")?;
+            fs::write(root.join("App/A.lean"), "def a := 1\n")?;
+        }
+        // A `macro` makes the gate refuse verso's lakefile, and nothing imports verso, so the
+        // trusted resolve of the source tree leaves it out.
+        let dep = proj.join(".lake/packages/verso");
+        fs::create_dir_all(dep.join("src/verso/Verso"))?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\nmacro \"m\" : command => `(def y := 1)\n",
+        )?;
+        fs::write(dep.join("src/verso/Verso/Doc.lean"), "")?;
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        assert!(cfg.dep_pkgs.is_empty(), "the unimported refused dependency is left out");
+        seed_trusted_statement_dependencies(&snap, &cfg)?;
+        assert!(
+            !snap.join(".lake/packages/verso").exists(),
+            "the snapshot seeds only packages the resolve read"
+        );
+        let err = match statement_lake_command(&proj, false) {
+            Ok(_) => panic!("trusted stock lake must refuse verso in the source tree"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`verso`") && err.contains("whose Lake config the gate refuses"),
+            "{err}"
+        );
+        let out = statement_lake_command(&snap, false)?.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success()
+                && text.contains("verso")
+                && text.contains("package directory not found"),
+            "{text}"
+        );
+        assert!(
+            !snap.join(".lake/packages/verso").exists(),
+            "Lake brought nothing of verso into the snapshot"
+        );
+        Ok(())
+    }
+
+    /// The guard-level pair, read through `statement_lake_command` itself, the fallback
+    /// direction: a root config the static model cannot represent (an unknown TOML key, which
+    /// carries the `UnmodeledLakeConfig` marker) takes the warn-and-run fallback, so the
+    /// trusted stock-lake command is built, since Lake loads that workspace itself. The pin is
+    /// the built command; the fallback's once-per-cause warning goes to stderr, which this test
+    /// does not read. An unfetched manifest entry is not this
+    /// case: the resolve skips it, and the command over it is pinned by
+    /// `trusted_stock_lake_fails_closed_at_fetch_for_an_unfetched_required_dependency`.
+    #[test]
+    fn trusted_stock_lake_guard_runs_over_a_config_the_model_cannot_represent() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Set, the strict toolchain switch fails the resolve at the toolchain, before the
+        // lakefile model runs, so the control below would read the wrong refusal.
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("guard_unmodeled_config_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\nzzz_unknown_key = 1\n")?;
+        let err = crate::module_builder::resolve_project_config(&dir)
+            .expect_err("control: the unknown key refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the can't-model marker: {err:#}"
+        );
+        // The command resolves the toolchain's executables before the guard runs.
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        if let Err(e) = statement_lake_command(&dir, false) {
+            panic!("a config the model cannot represent must take the warn-and-run fallback: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// The guard-level pair, the fatal direction: a lakefile.lean that fails at the read,
+    /// before the lexical guard sees a byte (invalid UTF-8 here), is an unclassified error, not
+    /// a can't-model case, so the trusted stock-lake command is refused with the resolve's own
+    /// cause under the guard's context instead of running Lake over a config nobody read.
+    #[test]
+    fn trusted_stock_lake_guard_stays_fatal_over_a_lakefile_it_cannot_read() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("guard_unreadable_lakefile_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        // Canonical up front, so the chain the compare below reads names one spelling of the
+        // dir however the fixture root is reached (a temp dir behind a symlink, say).
+        let dir = dir.canonicalize()?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            b"import Lake\nopen Lake DSL\npackage app\n-- \xff\n",
+        )?;
+        let err = crate::module_builder::resolve_project_config(&dir)
+            .expect_err("control: a lakefile that is not UTF-8 refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_none(),
+            "control: a read failure carries no can't-model marker: {err:#}"
+        );
+        let cause = format!("{err:#}");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let text = match statement_lake_command(&dir, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a lakefile the resolve could not read"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            text.contains("resolving the project config for the trusted stock-lake guard")
+                && text.contains(&cause),
+            "the refusal must carry the guard's context over the resolve's own cause: {text}"
+        );
+        Ok(())
+    }
+
+    /// A property pin, not a red-first proof of a fix: nothing is being fixed, the property
+    /// already holds, and this cell keeps it. When a change bumps a Git dependency (the base
+    /// manifest pins A, the head pins B), base seeding writes the dependency into the base
+    /// snapshot at A with its own Git objects and HEAD pinned there. So the trusted stock-lake
+    /// build of the base snapshot, which runs with Git's transports off, finds the package
+    /// already on its pinned revision, fetches nothing, and builds A's sources (the root proves
+    /// A's value by `rfl`). The planted must-fail control is the same seeded snapshot with the
+    /// dependency's `.git` removed, which models a seed that strips Git objects: Lake then has
+    /// to fetch A, and the offline build stops at the fetch.
+    #[test]
+    fn trusted_base_snapshot_lake_builds_a_bumped_git_dep_offline() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("bumped_base_git_dep_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let origin = dir.join("dep-origin");
+        fs::create_dir_all(&origin)?;
+        fs::write(origin.join("lean-toolchain"), tc)?;
+        fs::write(origin.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+        git_init_and_commit(&origin, "dep_a")?;
+        let rev_a = git_head_sha_for_test(&origin)?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 2\n")?;
+        git_commit_all(&origin, "dep_b")?;
+        let rev_b = git_head_sha_for_test(&origin)?;
+        let url = origin.display().to_string();
+        let write_root = |root: &Path, rev: &str, val: u32| -> Result<()> {
+            fs::create_dir_all(root.join(".lake/packages"))?;
+            fs::write(root.join("lean-toolchain"), tc)?;
+            fs::write(
+                root.join("lakefile.toml"),
+                format!(
+                    "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+                ),
+            )?;
+            let manifest = serde_json::json!({
+                "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                    "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                    "inherited":false, "url":url, "rev":rev, "inputRev":rev,
+                    "subDir":null, "configFile":"lakefile.toml"
+                }]
+            });
+            fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+            fs::write(
+                root.join("App.lean"),
+                format!("import Dep\ntheorem pinned : depVal = {val} := rfl\n"),
+            )?;
+            Ok(())
+        };
+        let head = dir.join("head");
+        write_root(&head, &rev_b, 2)?;
+        let head_dep = head.join(".lake/packages/dep");
+        let st = crate::trusted_tools::git(&head)?
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["clone", "--quiet", "--"])
+            .arg(&origin)
+            .arg(&head_dep)
+            .status()?;
+        anyhow::ensure!(st.success(), "git clone failed");
+        assert_eq!(git_head_sha_for_test(&head_dep)?, rev_b, "control: the head is at B");
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let head_cfg = crate::module_builder::resolve_project_config(&head)?;
+        let seeded = |name: &str| -> Result<PathBuf> {
+            let base = dir.join(name);
+            write_root(&base, &rev_a, 1)?;
+            seed_base_statement_dependencies(&base, &head, &head_cfg, false)?;
+            Ok(base)
+        };
+        let build = |base: &Path| -> Result<(bool, String)> {
+            let out = statement_lake_command(base, false)?.args(["build", "App"]).output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok((out.status.success(), text))
+        };
+        let base = seeded("base")?;
+        let dep = base.join(".lake/packages/dep");
+        assert!(
+            dep.join(".git").is_dir() && !dep.is_symlink(),
+            "the seed carries the dependency's own Git objects"
+        );
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_a, "the seed pins HEAD at the base revision");
+        let (ok, text) = build(&base)?;
+        assert!(ok && !text.contains(LAKE_FETCH_FAILED), "the base snapshot builds offline at A: {text}");
+        let stripped = seeded("base-stripped")?;
+        fs::remove_dir_all(stripped.join(".lake/packages/dep/.git"))?;
+        let (ok, text) = build(&stripped)?;
+        assert!(
+            !ok && text.contains(LAKE_FETCH_FAILED),
+            "planted control: without its Git objects the dependency needs a fetch, which the offline build refuses: {text}"
+        );
+        Ok(())
+    }
+
+    /// Lake compares a present Git checkout's HEAD with its manifest revision and, when the
+    /// checkout holds the pinned commit, checks it out, with Git's transports off as well. So a
+    /// checkout moved off its manifest revision would have Lake build a tree the resolve never
+    /// read, and trusted stock lake refuses it, naming both commits. The mechanism leg builds the
+    /// command while the checkout sits at its revision and moves the checkout afterwards: the
+    /// offline build then succeeds on the manifest revision's sources (the root proves A's value
+    /// by `rfl`) and leaves the checkout back at A.
+    #[test]
+    fn trusted_stock_lake_refuses_a_checkout_lake_would_move_back_to_its_manifest_revision(
+    ) -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("moved_git_checkout_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let origin = dir.join("dep-origin");
+        fs::create_dir_all(&origin)?;
+        fs::write(origin.join("lean-toolchain"), tc)?;
+        fs::write(origin.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+        git_init_and_commit(&origin, "dep_a")?;
+        let rev_a = git_head_sha_for_test(&origin)?;
+        fs::write(origin.join("Dep.lean"), "def depVal : Nat := 2\n")?;
+        git_commit_all(&origin, "dep_b")?;
+        let rev_b = git_head_sha_for_test(&origin)?;
+        let url = origin.display().to_string();
+        let root = dir.join("app");
+        fs::create_dir_all(root.join(".lake/packages"))?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"{rev_a}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ),
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":url, "rev":rev_a, "inputRev":rev_a,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\ntheorem pinned : depVal = 1 := rfl\n")?;
+        let dep = root.join(".lake/packages/dep");
+        let st = crate::trusted_tools::git(&root)?
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["clone", "--quiet", "--"])
+            .arg(&origin)
+            .arg(&dep)
+            .status()?;
+        anyhow::ensure!(st.success(), "git clone failed");
+        let checkout = |rev: &str| -> Result<()> {
+            let st = crate::trusted_tools::git(&dep)?
+                .arg("-C")
+                .arg(&dep)
+                .args(["checkout", "--quiet", "--detach", rev])
+                .status()?;
+            anyhow::ensure!(st.success(), "git checkout failed");
+            Ok(())
+        };
+        checkout(&rev_a)?;
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_a, "control: the checkout is at its manifest revision");
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let mut offline = statement_lake_command(&root, false)?;
+        checkout(&rev_b)?;
+        assert_eq!(git_head_sha_for_test(&dep)?, rev_b, "the checkout moved off its manifest revision");
+        let err = match statement_lake_command(&root, false) {
+            Ok(_) => panic!("trusted stock lake must refuse a checkout off its manifest revision"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("`dep`")
+                && err.contains(&format!("its manifest revision {rev_a}"))
+                && err.contains(&format!("the checkout is at {rev_b}"))
+                && err.contains(&format!("checkout --detach {rev_a}")),
+            "{err}"
+        );
+        let out = offline.args(["build", "App"]).output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && !text.contains(LAKE_FETCH_FAILED),
+            "mechanism: Lake checks the manifest revision out of the checkout's own objects, offline: {text}"
+        );
+        assert_eq!(
+            git_head_sha_for_test(&dep)?,
+            rev_a,
+            "mechanism: Lake moved the checkout back to its manifest revision"
+        );
+        Ok(())
+    }
+
+    /// A flank, not a fix: the trusted stock-lake arm's warn-and-run fallback for a config the
+    /// static model cannot represent (`UnmodeledLakeConfig`) runs none of the guard's checks, and
+    /// no production route reaches it with such a config. This cell pins the two stages that stop
+    /// one first, on a workspace whose imported dependency carries the marker: trusted
+    /// `pr-verify` resolves the head workspace in full and fails, and the base snapshot's seed
+    /// resolve (`snapshot_import_config`) fails on the same workspace with the same marker.
+    #[test]
+    fn trusted_pr_verify_stops_a_marked_workspace_before_the_stock_lake_fallback() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Set, the strict toolchain switch fails the resolve at the toolchain, before the
+        // lakefile model runs, so the stage would fail for another reason than the marker.
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("marked_workspace_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let root = dir.join("app");
+        let dep = root.join(".lake/packages/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(root.join("lean-toolchain"), tc)?;
+        fs::write(
+            root.join("lakefile.toml"),
+            "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"path", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "dir":".lake/packages/dep", "configFile":"lakefile.lean"
+            }]
+        });
+        fs::write(root.join("lake-manifest.json"), manifest.to_string())?;
+        fs::write(root.join("App.lean"), "import Dep\n")?;
+        fs::write(dep.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\nlean_lib Dep\nmacro \"mk\" : command => `(def y := 1)\n",
+        )?;
+        fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("the imported dependency's config must refuse");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the marker the fallback keys on: {err:#}"
+        );
+        let seed_err = crate::module_builder::snapshot_import_config(&root)
+            .expect_err("the base snapshot's seed resolve must refuse the same workspace");
+        assert!(
+            seed_err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "the seed resolve refuses it with the same marker: {seed_err:#}"
+        );
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let pr_err = run_pr_verify_command(
+            &mut store,
+            true,
+            root.clone(),
+            "HEAD".to_string(),
+            "trusted".to_string(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            1,
+            None,
+        )
+        .expect_err("trusted pr-verify must stop the marked workspace");
+        // The stage's context alone would match any failure of that resolve; the marker, read
+        // with the downcast the fallback arm uses, says it stopped for this config.
+        assert!(
+            format!("{pr_err:#}").contains("PR static Lean option validation failed")
+                && pr_err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "the full resolve stops it, on the marker, before any statement build: {pr_err:#}"
+        );
+        Ok(())
+    }
+
+    /// The untrusted stock-toolchain statement command pins the shared default stack in its
+    /// sandbox, as the untrusted compile and the sandbox probe do, whatever stack the caller's
+    /// environment asks for.
+    #[test]
+    fn untrusted_statement_command_pins_the_shared_default_stack() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("untrusted_stack_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        if !crate::pack::tests::skip_unless_toolchain(&dir)
+            || crate::module_builder::probe_bwrap_sandbox(&dir).is_none()
+        {
+            return Ok(());
+        }
+        let _stack = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "424242");
+        let command = statement_lake_command(&dir, true)?;
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let pinned = args
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "LEAN_STACK_SIZE_KB")
+            .map(|w| w[2].clone());
+        assert_eq!(pinned.as_deref(), Some(crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB), "{args:?}");
+        Ok(())
+    }
+
+    /// The trusted stock-lake command's fallback arm, for a config the static model cannot
+    /// represent whose root config cannot be read either, bounds Git's repository search at
+    /// Lake's default packages directory and the manifest's, built from the same base as the
+    /// resolved arm, the project's canonical directory, however the project path is spelled
+    /// (here through `..`). The resolved arm's pair is pinned by
+    /// `trusted_stock_lake_command_bounds_git_at_the_manifests_packages_directory`. The warning
+    /// names where that ceiling came from.
+    #[test]
+    fn trusted_stock_lake_fallback_bounds_git_from_the_resolved_root() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_STRICT_TOOLCHAIN");
+        let dir = fixture_root.join(format!("fallback_ceiling_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let root = dir.join("app");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(dir.join("side"))?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\nzzz_unknown_key = 1\n")?;
+        fs::write(
+            root.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": "vendor/pkgs", "packages": []}"#,
+        )?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("control: the unknown key refuses the resolve");
+        assert!(
+            err.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>().is_some(),
+            "control: the refusal carries the marker the fallback keys on: {err:#}"
+        );
+        assert!(
+            crate::module_builder::resolve_package_config(&root, true).is_err(),
+            "premise: the root config cannot be read either"
+        );
+        let warning = stock_lake_unmodeled_config_warning(&root, &err, true);
+        assert!(warning.contains("default packages directory and the manifest's"), "{warning}");
+        assert!(
+            !stock_lake_unmodeled_config_warning(&root, &err, false).contains("default packages directory"),
+            "control: a readable root config names no default"
+        );
+        if !crate::pack::tests::skip_unless_toolchain(&root) {
+            return Ok(());
+        }
+        let spelled = dir.join("side").join("..").join("app");
+        let command = statement_toolchain_command(&spelled, false, "lake", None, &[])?;
+        let ceiling = command
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let canon = root.canonicalize()?;
+        let wanted = [canon.join(".lake/packages"), canon.join("vendor/pkgs")].map(|p| p.display().to_string());
+        let entries: Vec<&str> = ceiling.split(':').collect();
+        assert!(
+            entries.len() >= 2 && entries[..2] == [wanted[0].as_str(), wanted[1].as_str()],
+            "the ceiling names both directories from the canonical root: {ceiling}"
+        );
+        Ok(())
+    }
+
+    /// The trusted stock-lake command bounds Git's repository search at both packages
+    /// directories when the manifest names one the root config does not: Lake materializes the
+    /// manifest's entries under the manifest's `packagesDir`, and the resolve accepts the pair.
+    /// With the config's directory alone, a package directory with no repository under the
+    /// manifest's would reach the workspace's repository above it.
+    #[test]
+    fn trusted_stock_lake_command_bounds_git_at_the_manifests_packages_directory() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = fixture_root.join(format!("divergent_packages_dir_{}", pack::next_tmp_id()));
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let root = dir.join("app");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(
+            root.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": "vendor/pkgs", "packages": []}"#,
+        )?;
+        fs::write(root.join("App.lean"), "def a := 1\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        assert_eq!(
+            cfg.root_pkg.packages_dir,
+            Path::new(".lake/packages"),
+            "premise: the root config keeps Lake's default packages directory"
+        );
+        let command = statement_toolchain_command(&root, false, "lake", None, &[])?;
+        let ceiling = command
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entries: Vec<&str> = ceiling.split(':').collect();
+        let pkg_root = cfg.root_pkg.pkg_root.clone();
+        for wanted in [pkg_root.join(".lake/packages"), pkg_root.join("vendor/pkgs")] {
+            let wanted = wanted.to_string_lossy().into_owned();
+            assert!(entries.contains(&wanted.as_str()), "the ceiling names {wanted}: {ceiling}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn kernel_policy_is_resolved_at_base_and_never_admits_forbidden_axioms() -> Result<()> {
         let _env_guard = crate::pack::tests::env_test_lock()
@@ -17765,6 +19227,91 @@ allow = [
         assert!(format!("{err:#}").contains("Failed to resolve Lean options"));
         let _ = fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    /// The ci-verify persist gate over the final key: a marked key persists nothing and a
+    /// clean one persists. This is coverage of the predicate alone. The end-to-end path
+    /// cannot be exercised without a seam, because every ci-verify key is a bare hex
+    /// digest and so is never marked (`ci_verify_persists_under`'s doc names the belt);
+    /// the cells are green by design and make no red-first claim.
+    #[test]
+    fn ci_verify_persist_gate_refuses_a_marked_key_and_admits_a_clean_one() {
+        let clean = blake3::hash(b"ci-verify-action").to_hex().to_string();
+        assert!(ci_verify_persists_under(&clean), "a bare hex action key persists");
+        let marked = format!("{}:test_reason:{clean}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        assert!(!ci_verify_persists_under(&marked), "a marked key persists nothing");
+        let mid_marked = format!("{clean}{}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        assert!(!ci_verify_persists_under(&mid_marked), "a marker anywhere in the key refuses");
+    }
+
+    /// Both HEAD-tree map writers build entries through one persist-skip point, and it
+    /// leaves out a row whose dep list carries the degrade marker AND a row whose split was
+    /// marked degraded, while a healthy row builds. The writers' len-equality gates then
+    /// skip any map that would hold one, so no degraded entry ever reaches the stat
+    /// refresh.
+    #[test]
+    fn head_tree_entry_skip_leaves_out_both_degraded_shapes() {
+        let src = "theorem kept : True := by trivial\n";
+        let tc = "leanprover/lean4:v4.36.0";
+        let healthy = split_lean_source(src, &[]);
+        assert!(!healthy.deps_degraded(), "fixture: no dep hash, no degrade");
+        assert!(
+            head_tree_entry_unless_degraded(src, &healthy, tc, None, Vec::new(), &[]).is_some(),
+            "control: a healthy row builds"
+        );
+        let marked = format!(
+            "{}:{}:fixture-nonce",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
+            crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str()
+        );
+        assert!(
+            head_tree_entry_unless_degraded(src, &healthy, tc, None, vec![marked.clone()], &[])
+                .is_none(),
+            "a marked dep list is left out even beside an unmarked split"
+        );
+        let degraded = split_lean_source(src, std::slice::from_ref(&marked));
+        assert!(degraded.deps_degraded(), "fixture: a marked dep hash degrades the split");
+        assert!(
+            head_tree_entry_unless_degraded(src, &degraded, tc, None, Vec::new(), &[]).is_none(),
+            "a degraded split is left out even beside an unmarked dep list"
+        );
+    }
+
+    /// A degraded split beside a HEALTHY dep list is the shape the read path cannot reject:
+    /// an entry for it would carry the healthy list (so the read path's dep check passes),
+    /// the module's own interface hash and shard count (neither carries the marker), and
+    /// the read path re-splits the prefix under the entry's healthy list, so it would serve.
+    /// The writer-level skip is the only thing that keeps it out: the builder gives it no
+    /// entry, the writer's len-equality gate then skips the map, and nothing is served.
+    #[test]
+    fn head_tree_skip_keeps_a_degraded_split_beside_a_healthy_list_unserved() {
+        let src = "theorem kept : True := by trivial\n";
+        let tc = "leanprover/lean4:v4.36.0";
+        let healthy_deps: Vec<String> = Vec::new();
+        let healthy = split_lean_source(src, &healthy_deps);
+        let marked = format!(
+            "{}:{}:fixture-nonce",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
+            crate::lake_build::DegradeReason::InvalidProjectLibDirs.as_str()
+        );
+        let degraded = split_lean_source(src, std::slice::from_ref(&marked));
+        assert!(degraded.deps_degraded() && !healthy.deps_degraded(), "fixture: the two splits");
+        assert_eq!(
+            (degraded.interface_hash.as_str(), degraded.shards.len()),
+            (healthy.interface_hash.as_str(), healthy.shards.len()),
+            "fixture: the read path's serve fields carry no marker"
+        );
+        let served = head_tree_entry_unless_degraded(src, &healthy, tc, None, healthy_deps.clone(), &[])
+            .expect("control: a healthy row builds");
+        assert_eq!(served.dep_hashes, healthy_deps, "the read path's dep check would pass");
+        assert!(
+            try_split_prefix_against_base(&served.prefix_src, &served).is_some(),
+            "the read path's prefix re-split would serve an entry with these fields"
+        );
+        assert!(
+            head_tree_entry_unless_degraded(src, &degraded, tc, None, healthy_deps, &[]).is_none(),
+            "a degraded split beside a healthy dep list must get no entry, or the read path serves it"
+        );
     }
 
     #[test]
@@ -19870,14 +21417,15 @@ lean_lib «Assurance» where
             "-- padding comment line for suffix fingerprint test\n".repeat(600)
         );
         let sp = split_lean_source(&base_src, &[]);
-        let base_entry = build_cached_head_file_entry(
+        let base_entry = head_tree_entry_unless_degraded(
             &base_src,
             &sp,
             "leanprover/lean4:v4.36.0",
             None,
             Vec::new(),
             &[],
-        );
+        )
+        .expect("fixture: a healthy split builds an entry");
         let suffix_len = base_entry.src_len - base_entry.prefix_byte_len;
         assert!(
             base_src.len() > 25_000
@@ -20593,6 +22141,8 @@ elab "check_package" : command => do
             let _ = fs::remove_dir_all(&fake_bwrap_dir);
             return Ok(());
         }
+        // The commit holds the sources only; Lake's own output stays out of the tree.
+        fs::write(dir.join(".gitignore"), ".lake/\n")?;
         git_init_and_commit(&dir, "base")?;
         let pr_verify_mode = |mode: &str| {
             let mut store = TurboStore::open(Some(&dir.join(format!(".cache-{}", mode))))?;
@@ -21909,6 +23459,8 @@ elab "check_package" : command => do
                 return Ok(());
             }
 
+            // Every commit holds the sources only; Lake's own output stays out of the tree.
+            fs::write(repo_dir.join(".gitignore"), ".lake/\n")?;
             git_init_and_commit(&repo_dir, "base")?;
             let canon_repo = fs::canonicalize(&repo_dir)?;
             let mut store = TurboStore::open(Some(&cache_dir))?;
@@ -22304,6 +23856,8 @@ lean_exe «sub-exe» where
                 "import Smoke.A\ndef sharedSol : String := include_str \"Data\" / \"a.sol\"\ndef main : IO Unit := IO.println s!\"lib={solA.length},shared={sharedSol.length}\"\n",
             )?;
 
+            // Every commit holds the sources only; Lake's own output stays out of the tree.
+            fs::write(repo_dir.join(".gitignore"), ".lake/\n")?;
             git_init_and_commit(&repo_dir, "base")?;
             let canon_repo = repo_dir.canonicalize()?;
             if crate::module_builder::resolve_project_config(&canon_repo).is_err() {
@@ -25412,7 +26966,8 @@ end ParityNs
         let private = project.join(rel);
         assert!(!private.is_symlink() && !private.join(".git").exists());
         assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
-        let path = project.join(".lake/package-overrides.json");
+        let overrides_file = crate::module_builder::LAKE_PACKAGE_OVERRIDES_FILE;
+        let path = project.join(overrides_file);
         let pins = [("dep".to_owned(), private.clone(), rev.clone())];
         let register = || register_private_lake_packages(&project, &root, &pins);
         let saved = fs::read(&path)?;
@@ -25422,7 +26977,7 @@ end ParityNs
         std::os::unix::fs::symlink(&dep, &path)?;
         assert!(register().is_err());
         fs::remove_file(&path)?;
-        let host = root.join(".lake/package-overrides.json");
+        let host = root.join(overrides_file);
         fs::write(&host, "{}")?;
         assert!(register().is_err());
         fs::remove_file(&host)?;
@@ -25446,14 +27001,170 @@ end ParityNs
         fs::rename(original, project.join(".lake"))?;
         register()?;
         assert_eq!(fs::read(&path)?, saved);
+        // The trusted stock-lake guard passes the overrides the writer produced, as written.
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let snapshot_cfg = crate::module_builder::resolve_project_config_with_trust(&project, false)?;
+        crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&snapshot_cfg)?;
         stock_statement_build_with_trust(&project, None, false, false)?;
         assert!(project.join(".lake/build/lib/lean/App.olean").is_file());
         assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
         assert_eq!(fs::read_to_string(project.join("lake-manifest.json"))?, manifest);
         assert!(!private.join(".git").exists());
-        assert!(!root.join(".lake/package-overrides.json").exists());
+        assert!(!root.join(overrides_file).exists());
         assert!(!dep.join(".lake/build").exists());
         Ok(())
+    }
+
+    /// A clean Git dependency is seeded into a trusted statement snapshot as a link to the
+    /// worktree's checkout of it, and the trusted stock-lake guard lets Lake load that snapshot.
+    /// A link the seeder did not make there, or a seeded link pointed somewhere else afterwards,
+    /// is refused as a repository outside its entry.
+    #[test]
+    fn trusted_stock_lake_accepts_a_clean_git_dependency_the_seeder_linked() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_seeded_link_guard_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&dir)? else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        // Restored on exit, a panic included, so the Git this cell picks does not reach later
+        // tests.
+        struct RestoreGit(bool);
+        impl Drop for RestoreGit {
+            fn drop(&mut self) {
+                if self.0 {
+                    std::env::remove_var("TURBO_LEAN_GIT");
+                }
+            }
+        }
+        let restore_git = RestoreGit(std::env::var_os("TURBO_LEAN_GIT").is_none());
+        if restore_git.0 {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
+        let run = || -> Result<()> {
+            let dir = dir.canonicalize()?;
+            let dep_origin = dir.join("dep_origin");
+            let app_proj = dir.join("app");
+            let dep_in_pkgs = app_proj.join(".lake/packages/dep");
+            fs::create_dir_all(&dep_origin)?;
+            fs::create_dir_all(&app_proj)?;
+            fs::write(dep_origin.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+            fs::write(
+                dep_origin.join("lakefile.toml"),
+                "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\nroots = [\"Dep\"]\n",
+            )?;
+            fs::write(dep_origin.join("Dep.lean"), "def depVal : Nat := 1\n")?;
+            git_init_and_commit(&dep_origin, "rev1")?;
+            let rev1 = String::from_utf8(
+                crate::trusted_tools::git(&dep_origin)?
+                    .arg("-C")
+                    .arg(&dep_origin)
+                    .args(["rev-parse", "HEAD"])
+                    .output()?
+                    .stdout,
+            )?
+            .trim()
+            .to_string();
+            fs::create_dir_all(dep_in_pkgs.parent().unwrap())?;
+            let clone_st = crate::trusted_tools::git(&app_proj)?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--quiet", "--"])
+                .arg(&dep_origin)
+                .arg(&dep_in_pkgs)
+                .status()?;
+            anyhow::ensure!(clone_st.success(), "clone dep_origin failed");
+            let lakefile = format!(
+                "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\ngit = \"{}\"\nrev = \"{rev1}\"\n[[lean_lib]]\nname = \"App\"\nroots = [\"App\"]\n",
+                dep_origin.to_string_lossy().replace('\\', "\\\\")
+            );
+            let manifest = serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "lakeDir": ".lake",
+                "packages": [{
+                    "type": "git",
+                    "scope": "",
+                    "name": "dep",
+                    "manifestFile": "lake-manifest.json",
+                    "inherited": false,
+                    "url": dep_origin.to_string_lossy(),
+                    "rev": rev1,
+                    "inputRev": rev1,
+                    "subDir": null,
+                    "configFile": "lakefile.toml"
+                }]
+            })
+            .to_string();
+            let write_project = |root: &Path| -> Result<()> {
+                fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+                fs::write(root.join("lakefile.toml"), &lakefile)?;
+                fs::write(root.join("lake-manifest.json"), &manifest)?;
+                fs::write(root.join("App.lean"), "import Dep\n")?;
+                Ok(())
+            };
+            write_project(&app_proj)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&app_proj, false)?;
+
+            let guard = |root: &Path| -> Result<()> {
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let snap_cfg = crate::module_builder::resolve_project_config_with_trust(root, false)?;
+                crate::module_builder::ensure_trusted_stock_lake_may_load_workspace(&snap_cfg)
+            };
+            let refused_as_outside = |result: Result<()>, what: &str| {
+                let err = result.expect_err(what);
+                assert!(
+                    format!("{err:#}").contains("whose `.git` names"),
+                    "{what}: expected the outside-repository refusal, got: {err:#}"
+                );
+            };
+
+            // The seeder links the clean dependency; the guard accepts that link.
+            let seeded = dir.join("snap_seeded");
+            fs::create_dir_all(&seeded)?;
+            write_project(&seeded)?;
+            seed_trusted_statement_dependencies(&seeded, &cfg)?;
+            let link = seeded.join(".lake/packages/dep");
+            assert!(
+                fs::symlink_metadata(&link)?.file_type().is_symlink(),
+                "a clean dependency is seeded as a link"
+            );
+            guard(&seeded).context("the guard must accept the dependency the seeder linked")?;
+
+            // The worktree's checkout keeps its repository elsewhere (a gitfile): the seeded link
+            // is refused, as the worktree's own entry is.
+            let moved = dir.join("dep_repo.git");
+            fs::rename(dep_in_pkgs.join(".git"), &moved)?;
+            fs::write(dep_in_pkgs.join(".git"), format!("gitdir: {}\n", moved.display()))?;
+            refused_as_outside(
+                guard(&seeded),
+                "a seeded link whose checkout keeps its repository elsewhere must be refused",
+            );
+
+            // A link with the same target that the seeder did not make is refused.
+            let foreign = dir.join("snap_foreign");
+            fs::create_dir_all(foreign.join(".lake/packages"))?;
+            write_project(&foreign)?;
+            std::os::unix::fs::symlink(dep_in_pkgs.canonicalize()?, foreign.join(".lake/packages/dep"))?;
+            refused_as_outside(guard(&foreign), "a link the seeder did not make must be refused");
+
+            // The seeded link, pointed at another checkout of the same commit, is refused as well.
+            fs::remove_file(&link)?;
+            std::os::unix::fs::symlink(&dep_origin, &link)?;
+            refused_as_outside(guard(&seeded), "a repointed seeded link must be refused");
+            crate::module_builder::unmark_trusted_snapshot_root(&seeded);
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]
@@ -26415,6 +28126,250 @@ end ParityNs
         Ok(())
     }
 
+    /// Two test modules that import one executable share a batch (the grouping by `main`), and
+    /// each declares a same-named definition. Con-leche's merge never lets two definitions share
+    /// a name, so checking that batch as one run refused a project whose roots each check on
+    /// their own. The batch is now checked again root by root: every root accepted accepts it; a
+    /// root rejected on its own still fails; and any other rejection of the batch, a decline
+    /// carrying the same text, or a one-root batch is never retried. The runner stands in for
+    /// con-leche and gives the error text `evaluate_con_leche_outcome` builds.
+    #[test]
+    fn con_leche_two_importers_of_one_main_are_checked_root_by_root() -> Result<()> {
+        use crate::kernel::{is_con_leche_duplicate_constant_rejection, CON_LECHE_DUPLICATE_CONSTANT_TEXT};
+        let dir = make_temp_test_dir("con_leche_two_importers");
+        let run = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, src) in [
+                ("Main", "def main : IO Unit := pure ()\n"),
+                ("TestA", "import Main\ndef helper : Nat := 1\n"),
+                ("TestB", "import Main\ndef helper : Nat := 2\n"),
+            ] {
+                let p = dir.join(format!("{m}.lean"));
+                fs::write(&p, src)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), p);
+            }
+            let roots: Vec<String> = modules.keys().cloned().collect();
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            assert_eq!(batches, vec![roots.clone()], "fixture: the importers of one main share a batch");
+            let rejected = |what: &str| {
+                anyhow::anyhow!(
+                    "`con-leche --verified` rejected ci-verify {roots:?} (exit 1): con-leche: invalid: olean:0: {what} (olean)"
+                )
+            };
+            let duplicate = format!("{CON_LECHE_DUPLICATE_CONSTANT_TEXT} helper");
+            let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+            // Con-leche's merge: a run whose roots both declare `helper` is refused.
+            let con_leche = |batch: &[String]| -> Result<Option<&'static str>> {
+                calls.borrow_mut().push(batch.to_vec());
+                if batch.iter().filter(|m| matches!(m.as_str(), "TestA" | "TestB")).count() > 1 {
+                    return Err(rejected(&duplicate));
+                }
+                Ok((batch == ["TestA"]).then_some("declined"))
+            };
+
+            // The exposure: one run per batch, with no retry, refuses the project.
+            let refused = verify_root_partition(&roots, &batches, con_leche).unwrap_err();
+            assert!(is_con_leche_duplicate_constant_rejection(&refused), "{refused:#}");
+            calls.borrow_mut().clear();
+            // A cover of every root runs each root on its own; the cover the verifier reads
+            // leaves out `Main`, which both test modules import (the next test).
+            let every_root = || -> Result<BTreeSet<String>> { Ok(roots.iter().cloned().collect()) };
+            let outcome = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, every_root, con_leche)
+            })?;
+            assert_eq!(outcome, Some("declined"), "every root accepted; a root's downgrade stands");
+            let singles: Vec<Vec<String>> = roots.iter().map(|r| vec![r.clone()]).collect();
+            let mut expected = vec![roots.clone()];
+            expected.extend(singles);
+            assert_eq!(*calls.borrow(), expected, "the batch once, then each root on its own");
+
+            // A root rejected on its own still fails the batch.
+            let strict = |batch: &[String]| -> Result<Option<&'static str>> {
+                if batch.len() > 1 {
+                    return Err(rejected(&duplicate));
+                }
+                if batch == ["TestB"] {
+                    return Err(rejected("TestB.helper does not type-check"));
+                }
+                Ok(None)
+            };
+            let err = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, every_root, strict)
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("does not type-check"), "{err:#}");
+
+            // Never retried: another rejection, a decline with the same text, a one-root batch.
+            for (batch, err_text) in [
+                (roots.clone(), "`con-leche --verified` rejected ci-verify (exit 1): Main.main does not type-check"),
+                (roots.clone(), "`con-leche --verified` declined ci-verify (exit 2): two modules store different constants named helper"),
+                (vec!["TestA".to_string()], "`con-leche --verified` rejected ci-verify (exit 1): two modules store different constants named helper"),
+            ] {
+                calls.borrow_mut().clear();
+                let no_cover = || -> Result<BTreeSet<String>> { panic!("no retry reads a cover") };
+                let err = verify_con_leche_batch_or_each_root(&batch, no_cover, |b| -> Result<Option<()>> {
+                    calls.borrow_mut().push(b.to_vec());
+                    Err(anyhow::anyhow!("{err_text}"))
+                })
+                .unwrap_err();
+                assert_eq!(calls.borrow().len(), 1, "not retried: {err:#}");
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A head statement build checks its head sources together with every dependency module of
+    /// their closure, in one batch when no head reaches a `main`. A name two of those modules
+    /// both declare refuses the batch, and running every root alone ran each dependency module
+    /// over its whole closure. The retry now runs only the cover, the roots no other root's
+    /// closure contains: here the two heads no head imports. The third head and every dependency
+    /// lie inside a cover root's closure, and so does a root of another batch, which its own
+    /// batch's retry then leaves out. A cover root refused on its own still fails loud, a retry
+    /// that cannot be set up keeps the refusal it answers, the cover falls back to every root
+    /// when the graph it reads has a cycle, and a ci-verify set
+    /// whose modules import one another is not its own cover. The runner stands in for
+    /// con-leche and counts its runs.
+    #[test]
+    fn con_leche_refused_batch_retries_only_the_roots_no_other_root_covers() -> Result<()> {
+        use crate::kernel::CON_LECHE_DUPLICATE_CONSTANT_TEXT;
+        let dir = make_temp_test_dir("con_leche_retry_cover");
+        let run = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+            // The `.olean` import graph. `Head.A` imports `Head.C`; `Init` is a toolchain module.
+            let graph: BTreeMap<&str, Vec<&str>> = BTreeMap::from([
+                ("Head.A", vec!["Head.C", "Dep.P1", "Init"]),
+                ("Head.B", vec!["Dep.Q1", "Dep.Shared"]),
+                ("Head.C", vec!["Dep.P2"]),
+                ("Dep.P1", vec!["Dep.P2", "Dep.Shared"]),
+                ("Dep.P2", vec!["Init"]),
+                ("Dep.Q1", vec!["Dep.Q2"]),
+                ("Dep.Q2", vec![]),
+                ("Dep.Shared", vec!["Init"]),
+            ]);
+            let imports_read = std::cell::RefCell::new(Vec::<String>::new());
+            let imports_of = |m: &str| -> Result<Vec<String>> {
+                imports_read.borrow_mut().push(m.to_string());
+                Ok(graph.get(m).map(|v| names(v)).unwrap_or_default())
+            };
+            // The caller's shape: the roots are the heads plus every dependency module of their
+            // closure, and only the heads have sources, so the dependencies ride the clean batch.
+            let mut roots = names(&["Dep.P1", "Dep.P2", "Dep.Q1", "Dep.Q2", "Dep.Shared"]);
+            roots.extend(names(&["Head.A", "Head.B", "Head.C"]));
+            roots.sort();
+            let modules: BTreeMap<String, ()> = roots.iter().map(|m| (m.clone(), ())).collect();
+            let mut sources = BTreeMap::new();
+            for (m, src) in [
+                ("Head.A", "import Head.C\ntheorem a : True := trivial\n"),
+                ("Head.B", "theorem b : True := trivial\n"),
+                ("Head.C", "theorem c : True := trivial\n"),
+            ] {
+                let p = dir.join(format!("{m}.lean"));
+                fs::write(&p, src)?;
+                sources.insert(m.to_string(), p);
+            }
+            let batches = partition_statement_dump_batches(&modules, &sources);
+            assert_eq!(batches, vec![roots.clone()], "fixture: heads and dependencies share one batch");
+
+            assert_eq!(con_leche_retry_cover(&roots, imports_of)?, set(&["Head.A", "Head.B"]));
+            let mut once = imports_read.borrow().clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), imports_read.borrow().len(), "each module's imports are read once");
+
+            let duplicate = format!(
+                "`con-leche --verified` rejected head statement `.olean` closure (exit 1): con-leche: invalid: olean:0: {CON_LECHE_DUPLICATE_CONSTANT_TEXT} helper (olean)"
+            );
+            let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+            // Con-leche's merge refuses any run of more than one root here.
+            let con_leche = |batch: &[String]| -> Result<Option<()>> {
+                calls.borrow_mut().push(batch.to_vec());
+                if batch.len() > 1 {
+                    return Err(anyhow::anyhow!("{duplicate}"));
+                }
+                Ok(None)
+            };
+            let retry_cover = || con_leche_retry_cover(&roots, imports_of);
+            verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, retry_cover, con_leche)
+            })?;
+            assert_eq!(
+                *calls.borrow(),
+                vec![roots.clone(), names(&["Head.A"]), names(&["Head.B"])],
+                "the batch once, then the two uncovered heads: 3 con-leche runs, where every root alone made 9"
+            );
+
+            // A cover root refused on its own, by the same name, fails the verify: it is never
+            // retried, and the roots it covers fail with it.
+            calls.borrow_mut().clear();
+            let err = verify_root_partition(&roots, &batches, |batch| {
+                verify_con_leche_batch_or_each_root(batch, retry_cover, |b: &[String]| -> Result<Option<()>> {
+                    calls.borrow_mut().push(b.to_vec());
+                    Err(anyhow::anyhow!("{duplicate}"))
+                })
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT), "{err:#}");
+            assert_eq!(*calls.borrow(), vec![roots.clone(), names(&["Head.A"])]);
+
+            // A retry that cannot be set up keeps the refusal it was answering.
+            let setup_fails = || -> Result<BTreeSet<String>> { anyhow::bail!("planted header read failure") };
+            let err = verify_con_leche_batch_or_each_root(&roots, setup_fails, con_leche).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("planted header read failure"), "{msg}");
+            assert!(msg.contains(CON_LECHE_DUPLICATE_CONSTANT_TEXT), "the refusal is kept: {msg}");
+
+            // A dependency batch refused for the name runs nothing more: its roots lie inside the
+            // heads' closures, and the heads' own batch checks them.
+            let split_roots = names(&["Dep.P1", "Dep.Q1", "Head.A", "Head.B"]);
+            let split = vec![names(&["Dep.P1", "Dep.Q1"]), names(&["Head.A", "Head.B"])];
+            calls.borrow_mut().clear();
+            verify_root_partition(&split_roots, &split, |batch| {
+                verify_con_leche_batch_or_each_root(
+                    batch,
+                    || con_leche_retry_cover(&split_roots, imports_of),
+                    |b: &[String]| -> Result<Option<()>> {
+                        calls.borrow_mut().push(b.to_vec());
+                        if b.iter().any(|m| m.starts_with("Dep.")) {
+                            return Err(anyhow::anyhow!("{duplicate}"));
+                        }
+                        Ok(None)
+                    },
+                )
+            })?;
+            assert_eq!(*calls.borrow(), split, "each batch ran once and no root ran alone");
+
+            // A cycle in the graph read: no root reaches every other, so every root is retried.
+            let cyclic = |m: &str| -> Result<Vec<String>> {
+                Ok(match m {
+                    "Cyc.A" => names(&["Cyc.B"]),
+                    "Cyc.B" => names(&["Cyc.A"]),
+                    _ => Vec::new(),
+                })
+            };
+            let cyc_roots = names(&["Cyc.A", "Cyc.B", "Lone"]);
+            assert_eq!(con_leche_retry_cover(&cyc_roots, cyclic)?, set(&["Cyc.A", "Cyc.B", "Lone"]));
+
+            // ci-verify passes every root-package module, and those import one another.
+            let ci_imports = |m: &str| -> Result<Vec<String>> {
+                Ok(if m.starts_with("Test") { names(&["Main"]) } else { Vec::new() })
+            };
+            let ci_roots = names(&["Main", "TestA", "TestB"]);
+            assert_eq!(con_leche_retry_cover(&ci_roots, ci_imports)?, set(&["TestA", "TestB"]));
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     #[test]
     fn test_partition_statement_dump_batches_isolates_multiple_main_modules() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
@@ -26449,26 +28404,96 @@ end ParityNs
         let batches = partition_statement_dump_batches(&modules, &paths);
         assert_eq!(
             batches.len(),
-            3,
-            "expected primary batch (LibA + NamespacedMain + 1 direct main) plus 2 isolated main batches, got {batches:?}"
+            2,
+            "expected the primary batch (LibA + NamespacedMain + CliOne and its importer) plus CliTwo alone, got {batches:?}"
         );
-        assert!(batches[0].contains(&"LibA".to_string()));
-        assert!(batches[0].contains(&"NamespacedMain".to_string()));
+        for m in ["LibA", "NamespacedMain", "CliOne", "UsesCliOne"] {
+            assert!(batches[0].contains(&m.to_string()), "{m} not in {batches:?}");
+        }
+        assert_eq!(batches[1], vec!["CliTwo".to_string()]);
         let all: std::collections::BTreeSet<String> =
             batches.iter().flatten().cloned().collect();
         assert_eq!(all.len(), 5);
         for batch in &batches {
             let main_cnt = batch
                 .iter()
-                .filter(|m| matches!(m.as_str(), "CliOne" | "CliTwo" | "UsesCliOne"))
+                .filter(|m| matches!(m.as_str(), "CliOne" | "CliTwo"))
                 .count();
             assert!(
                 main_cnt <= 1,
-                "no batch may combine multiple conflicting top-level `main` closures: {batch:?}"
+                "no batch may combine two different top-level `main` declarations: {batch:?}"
             );
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_partition_statement_dump_batches_keeps_importers_of_one_main_together() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_stmt_one_main_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let run = || -> Result<()> {
+            // One executable root and K test modules importing it reach a single
+            // `main`, so they share one run however large K is.
+            let mut files = vec![
+                ("Lib", "theorem t_lib : 1 = 1 := rfl\n".to_string()),
+                ("Main", "import Lib\ndef main : IO Unit := pure ()\n".to_string()),
+            ];
+            for i in 0..4 {
+                files.push((
+                    ["TestA", "TestB", "TestC", "TestD"][i],
+                    format!("import Main\ntheorem t_{i} : {i} = {i} := rfl\n"),
+                ));
+            }
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, text) in &files {
+                let path = dir.join(format!("{m}.lean"));
+                fs::write(&path, text)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), path);
+            }
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            assert_eq!(batches.len(), 1, "one `main` must not split its importers: {batches:?}");
+            assert_eq!(batches[0].len(), files.len());
+
+            // Control: two different executables still split, each importer stays
+            // with the `main` it reaches, and a module reaching both runs alone.
+            let mut modules = BTreeMap::new();
+            let mut paths = BTreeMap::new();
+            for (m, text) in [
+                ("CliOne", "def main : IO Unit := pure ()\n"),
+                ("CliTwo", "@[main] def run : IO Unit := pure ()\n"),
+                ("UsesOne", "import CliOne\ntheorem u_1 : 1 = 1 := rfl\n"),
+                ("UsesTwo", "import CliTwo\ntheorem u_2 : 2 = 2 := rfl\n"),
+                ("UsesBoth", "import UsesOne\nimport CliTwo\ntheorem u_3 : 3 = 3 := rfl\n"),
+                ("Plain", "theorem p : 4 = 4 := rfl\n"),
+            ] {
+                let path = dir.join(format!("{m}.lean"));
+                fs::write(&path, text)?;
+                modules.insert(m.to_string(), ());
+                paths.insert(m.to_string(), path);
+            }
+            let batches = partition_statement_dump_batches(&modules, &paths);
+            let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(
+                batches,
+                vec![
+                    names(&["Plain", "CliOne", "UsesOne"]),
+                    names(&["CliTwo", "UsesTwo"]),
+                    names(&["UsesBoth"]),
+                ],
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]
@@ -27251,6 +29276,470 @@ end ParityNs
             "expected error naming forbiddenInBoth, got: {err:#}"
         );
         Ok(())
+    }
+
+    /// A trusted base snapshot built from a commit whose tree carries Lake's compiled-config
+    /// cache is refused before Lake runs in it; a base without that cache goes through.
+    #[test]
+    fn trusted_base_snapshot_refuses_a_compiled_config_the_base_tree_tracks() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "base_tracks_compiled_config",
+            &[("P/Main.lean", "theorem t : True := trivial\n")],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let ordinary_base = git_rev_head(&tree.project)?;
+
+        let cache = tree.project.join(".lake").join("config").join("0");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("lakefile.olean"), b"not an olean\n")?;
+        fs::write(cache.join("lakefile.olean.trace"), b"{}\n")?;
+        // `.lake/` is ignored, so the cache goes into the tree only when forced.
+        assert!(Command::new("git")
+            .args(["add", "-f", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        git_commit_all(&tree.project, "commit the compiled config")?;
+        let cache_base = git_rev_head(&tree.project)?;
+
+        // HEAD drops the cache again and edits the lakefile, so neither workspace Git nor the
+        // fast path stands between the call and the base snapshot.
+        assert!(Command::new("git")
+            .args(["rm", "-r", "-q", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        let lakefile = fs::read_to_string(tree.project.join("lakefile.toml"))?;
+        fs::write(
+            tree.project.join("lakefile.toml"),
+            format!("{lakefile}# take the slow path\n"),
+        )?;
+        git_commit_all(&tree.project, "head")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache-ordinary")))?;
+        kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &ordinary_base,
+            None,
+            None,
+            &[],
+        )
+        .context("a base without a compiled-config cache goes through")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache-tracked")))?;
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &cache_base,
+            None,
+            None,
+            &[],
+        )
+        .expect_err("a base whose tree tracks .lake/config must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("tracks `.lake/config`")
+                && msg.contains("remove `.lake/config` from the base branch"),
+            "expected the base snapshot refusal, got: {msg}"
+        );
+        Ok(())
+    }
+
+    /// When the trusted head overlay fails (here: the scoped statement modules belong to no
+    /// library, `no_owned_targets`), pr-verify builds a head snapshot from HEAD's tree. A HEAD
+    /// that tracks Lake's compiled-config cache is refused there, before Lake runs in the
+    /// snapshot; an ordinary HEAD goes through the same fallback.
+    #[test]
+    fn trusted_head_fallback_snapshot_refuses_a_compiled_config_head_tracks() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "head_tracks_compiled_config",
+            &[
+                ("P/Main.lean", "theorem t : True := trivial\n"),
+                ("Extra/Q.lean", "theorem q : True := trivial\n"),
+            ],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base = git_rev_head(&tree.project)?;
+        let scope = Path::new("Extra");
+
+        // An ordinary HEAD: a statement edit outside every library takes the fallback.
+        fs::write(tree.project.join("Extra/Q.lean"), "theorem q : 1 = 1 := rfl\n")?;
+        git_commit_all(&tree.project, "head edits a standalone module")?;
+        let hits0 = HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let store = TurboStore::open(Some(&tree.root.join("cache-ordinary")))?;
+        kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &base,
+            Some(scope),
+            None,
+            &[],
+        )
+        .context("an ordinary HEAD goes through the head snapshot fallback")?;
+        assert_eq!(
+            HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            hits0,
+            "the control must take the head snapshot fallback, not the overlay"
+        );
+
+        // HEAD commits a compiled-config cache.
+        let cache = tree.project.join(".lake").join("config").join("0");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("lakefile.olean"), b"not an olean\n")?;
+        fs::write(cache.join("lakefile.olean.trace"), b"{}\n")?;
+        assert!(Command::new("git")
+            .args(["add", "-f", "--", ".lake/config"])
+            .current_dir(&tree.project)
+            .status()?
+            .success());
+        git_commit_all(&tree.project, "head commits the compiled config")?;
+        let store = TurboStore::open(Some(&tree.root.join("cache-tracked")))?;
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
+            &store,
+            &tree.project,
+            &base,
+            Some(scope),
+            None,
+            &[],
+        )
+        .expect_err("a HEAD whose tree tracks .lake/config must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("HEAD tracks `.lake/config`")
+                && msg.contains("remove `.lake/config` from the PR branch"),
+            "expected the head snapshot refusal, got: {msg}"
+        );
+        assert_eq!(
+            HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            hits0,
+            "the refused run must have taken the head snapshot fallback"
+        );
+        Ok(())
+    }
+
+    /// A statement snapshot's own tree with a submodule at `.lake` is refused as Lake output
+    /// before the submodule rules read the entry, so the refusal names it and its remedy. With no
+    /// package to read Lake output for, the same tree meets the submodule rule instead.
+    #[test]
+    fn statement_snapshot_refuses_a_submodule_at_lake_before_the_submodule_rules() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-gitlink-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let run = || -> Result<()> {
+            fs::write(dir.join("Main.lean"), "theorem t : True := trivial\n")?;
+            git_init_and_commit(&dir, "base")?;
+            let oid = git_rev_head(&dir)?;
+            let add = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["update-index", "--add", "--cacheinfo", &format!("160000,{oid},.lake")])
+                .output()?;
+            anyhow::ensure!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+            let tree = Command::new("git").arg("-C").arg(&dir).arg("write-tree").output()?;
+            anyhow::ensure!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+            let tree = String::from_utf8(tree.stdout)?.trim().to_string();
+            let roots = [crate::module_builder::LakeOutputRoot::lake_only(PathBuf::new())];
+            let err = StatementSnapshot::at_scoped_refusing_lake_output(&dir, &tree, Path::new(""), None, &roots)
+                .err()
+                .context("a submodule at `.lake` must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("tracks `.lake` as a link or a submodule") && msg.contains("git rm --cached -- .lake"),
+                "{msg}"
+            );
+            let err = StatementSnapshot::at(&dir, &tree)
+                .err()
+                .context("control: with no package read, the submodule rule refuses the tree")?;
+            assert!(format!("{err:#}").contains("submodule gitlinks: .lake"), "{err:#}");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Which Lake output a statement snapshot refuses follows the build mode, and is read for the
+    /// project and its `path` dependencies only. A trusted build refuses the project's tracked
+    /// compiled-config cache; an untrusted one clears the project's `.lake` before Lake runs, so
+    /// it takes that tree. Both refuse a tracked build product in a `path` dependency's `.lake`,
+    /// which nothing clears. A `.lake` elsewhere in the sources (a test fixture's) is read by
+    /// neither.
+    #[test]
+    fn statement_snapshot_lake_output_scope_follows_the_build_mode() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-output-scope-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        let dep = ws.join("deps/foo");
+        fs::create_dir_all(&dep)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(
+                ws.join("lake-manifest.json"),
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "foo", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "deps/foo", "configFile": "lakefile.toml"}]}"#,
+            )?;
+            fs::write(dep.join("lakefile.toml"), "name = \"foo\"\n[[lean_lib]]\nname = \"Foo\"\n")?;
+            fs::write(dep.join("Foo.lean"), "def foo : Nat := 1\n")?;
+            let dep_output = "deps/foo/.lake/build/lib/lean/Foo.olean";
+            let cache = ".lake/config/0/lakefile.olean";
+            let fixture = "tests/fixtures/x/.lake/build/lib/lean/A.olean";
+            for path in [dep_output, cache, fixture] {
+                let file = ws.join(path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(&file, b"compiled\n")?;
+            }
+            git_init_and_commit(&ws, "tracked Lake output")?;
+            let git_rm_commit = |path: &str| -> Result<()> {
+                assert!(Command::new("git").args(["rm", "-q", "-r", "--", path]).current_dir(&ws).status()?.success());
+                git_commit_all(&ws, "drop it")
+            };
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            let repo = ws.canonicalize()?;
+            let roots = |untrusted: bool| {
+                statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), untrusted)
+            };
+            let dirs = |untrusted: bool| roots(untrusted).into_iter().map(|r| r.dir).collect::<Vec<_>>();
+            assert_eq!(dirs(true), vec![PathBuf::from("deps/foo")], "untrusted: the path dependency only");
+            assert_eq!(dirs(false), vec![PathBuf::new(), PathBuf::from("deps/foo")], "trusted: the project and the path dependency");
+            let verdict = |untrusted: bool| {
+                StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &roots(untrusted))
+                    .err()
+                    .map(|e| format!("{e:#}"))
+            };
+
+            let untrusted = verdict(true).context("untrusted: the path dependency's tracked build product must be refused")?;
+            assert!(
+                untrusted.contains(&format!("HEAD tracks `{dep_output}`")) && untrusted.contains("package at `deps/foo`"),
+                "{untrusted}"
+            );
+            let trusted = verdict(false).context("trusted: the project's tracked compiled-config cache must be refused")?;
+            assert!(trusted.contains("HEAD tracks `.lake/config`"), "{trusted}");
+
+            git_rm_commit(dep_output)?;
+            assert_eq!(verdict(true), None, "untrusted: the project's `.lake` is cleared before Lake runs, so the tree is taken");
+            assert!(verdict(false).is_some_and(|e| e.contains("HEAD tracks `.lake/config`")), "trusted: still refused");
+
+            git_rm_commit(".lake/config")?;
+            assert_eq!(verdict(false), None, "trusted: a test fixture's `.lake` is not the project's");
+            assert_eq!(verdict(true), None, "untrusted: likewise");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A package the tree vendors under the project's `.lake` with its build directory outside its
+    /// own `.lake`: a trusted snapshot refuses a tracked link at that build directory, which would
+    /// point Lake at outputs the commit put elsewhere, through the package's own root. An
+    /// untrusted build clears the project's `.lake`, the package with it, and reads no root for it.
+    #[test]
+    fn statement_snapshot_reads_a_vendored_package_build_directory() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-vendored-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        let vend = ws.join(".lake/packages/vend");
+        fs::create_dir_all(&vend)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(
+                ws.join("lake-manifest.json"),
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "vend", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/vend", "configFile": "lakefile.toml"}]}"#,
+            )?;
+            fs::write(vend.join("lakefile.toml"), "name = \"vend\"\nbuildDir = \"build\"\n[[lean_lib]]\nname = \"Vend\"\n")?;
+            fs::write(vend.join("Vend.lean"), "def vend : Nat := 1\n")?;
+            fs::create_dir_all(ws.join("prebuilt/lib/lean"))?;
+            fs::write(ws.join("prebuilt/lib/lean/Vend.olean"), b"compiled\n")?;
+            std::os::unix::fs::symlink("../../../prebuilt", vend.join("build"))?;
+            git_init_and_commit(&ws, "vendored package with a linked build directory")?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            let repo = ws.canonicalize()?;
+            let roots = |untrusted: bool| {
+                statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), untrusted)
+            };
+            let vendored = PathBuf::from(".lake/packages/vend");
+            assert!(roots(false).iter().any(|r| r.dir == vendored), "trusted: the vendored package has its own root");
+            assert!(roots(true).is_empty(), "untrusted: it is cleared with the project's `.lake`, and nothing else counts");
+            let err = StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &roots(false))
+                .err()
+                .context("trusted: a tracked link at the vendored package's build directory must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("HEAD tracks `.lake/packages/vend/build` as a link or a submodule")
+                    && msg.contains("package at `.lake/packages/vend`"),
+                "{msg}"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A tree that spells the project's directory in another ASCII case (`MY PROJ/` for
+    /// `my proj/`) puts what it tracks under that spelling into the project's own directory when
+    /// the snapshot folds case, where Lake reads it: a compiled config tracked that way is
+    /// refused before any file is written, and the command names the directory as the tree
+    /// spells it, quoted. This `/tmp` keeps case, so a symlink from the snapshot root's
+    /// case-swapped name to the root stands in for a folding one. That is the simulation: the
+    /// probe reads one directory under both names. Without it the snapshot keeps the two
+    /// spellings apart and takes the tree, and the config lands beside the project, not in it.
+    #[test]
+    fn statement_snapshot_refuses_a_spelling_the_snapshot_folds_into_the_project() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-fold-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let repo = dir.join("repo");
+        let proj = repo.join("my proj");
+        fs::create_dir_all(&proj)?;
+        let run = || -> Result<()> {
+            fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(proj.join("lakefile.toml"), "name = \"ws\"\n[[lean_lib]]\nname = \"Root\"\n")?;
+            fs::write(proj.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            let cache = repo.join("MY PROJ/.lake/config/0/lakefile.olean");
+            fs::create_dir_all(cache.parent().unwrap())?;
+            fs::write(&cache, b"compiled\n")?;
+            git_init_and_commit(&repo, "two spellings of the project directory")?;
+            let roots = [crate::module_builder::LakeOutputRoot::lake_only(PathBuf::from("my proj"))];
+            let materialize = |root: &Path| {
+                materialize_statement_tree_refusing_lake_output(&repo, "HEAD", root, None, Path::new("my proj"), None, &roots)
+            };
+
+            let folded = dir.join("snap");
+            fs::create_dir(&folded)?;
+            // The simulation of a folding snapshot: its case-swapped name names it.
+            std::os::unix::fs::symlink("snap", dir.join("SNAP"))?;
+            let err = materialize(&folded)
+                .err()
+                .context("a spelling the snapshot folds into the project must be refused")?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("HEAD tracks `MY PROJ/.lake/config`")
+                    && msg.contains("git rm -r --cached -- 'MY PROJ/.lake/config'"),
+                "{msg}"
+            );
+            assert!(fs::read_dir(&folded)?.next().is_none(), "refused before any file is written");
+
+            let plain = dir.join("plain");
+            fs::create_dir(&plain)?;
+            materialize(&plain).context("a snapshot that keeps case takes the tree")?;
+            assert!(plain.join("my proj/Root.lean").is_file(), "control: the project was written");
+            assert!(plain.join("MY PROJ/.lake/config/0/lakefile.olean").is_file(), "control: so was the other spelling");
+            assert!(!plain.join("my proj/.lake").exists(), "the config lands beside the project, not in it");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// An untrusted build takes the project's tracked Lake output because it clears the project's
+    /// `.lake` and build directory before Lake runs, at its own reading of the build directory:
+    /// after that clear, the snapshot holds none of the entries a trusted build would refuse for
+    /// the project, in `.lake` or in a build directory outside it. The materializer wrote each of
+    /// them first, the control that the clear has something to remove.
+    #[test]
+    fn untrusted_clear_removes_every_project_output_the_materializer_takes() -> Result<()> {
+        let dir = Path::new("/tmp").join(format!(
+            "turbo-lake-untrusted-clear-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws)?;
+        let run = || -> Result<()> {
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                ws.join("lakefile.toml"),
+                "name = \"ws\"\nbuildDir = \"out\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            fs::write(ws.join("Root.lean"), "theorem ok : True := trivial\n")?;
+            let outputs = [
+                ".lake/config/0/lakefile.olean",
+                ".lake/lakefile.olean.trace",
+                ".lake/build/lib/lean/Root.olean",
+                "out/lib/lean/Root.olean",
+                "out/ir/Root.c.trace",
+            ];
+            for path in outputs {
+                let file = ws.join(path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(&file, b"compiled\n")?;
+            }
+            git_init_and_commit(&ws, "tracked Lake output")?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&ws)?;
+            assert_eq!(cfg.root_pkg.build_dir, Path::new("out"), "control: the build directory lies outside `.lake`");
+            let repo = ws.canonicalize()?;
+            let untrusted = statement_lake_output_roots(&repo, Path::new(""), Some(&cfg.root_pkg), Some(&cfg), true);
+            let snap = StatementSnapshot::at_scoped_refusing_lake_output(&repo, "HEAD", Path::new(""), Some(&cfg.root_pkg), &untrusted)
+                .context("untrusted: the project's tracked output is taken, to be cleared")?;
+
+            let tree = Command::new("git").arg("-C").arg(&ws).args(["ls-tree", "-r", "-z", "HEAD"]).output()?;
+            anyhow::ensure!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+            let project_root = crate::module_builder::LakeOutputRoot::of_package(PathBuf::new(), &cfg.root_pkg);
+            let mut classed = Vec::new();
+            for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let text = String::from_utf8_lossy(entry);
+                let (header, path) = text.split_once('\t').context("ls-tree entry")?;
+                let mode = header.split(' ').next().unwrap_or("");
+                if project_root.classify(Path::new(path), mode, &|_: &Path| false).is_some() {
+                    classed.push(path.to_string());
+                }
+            }
+            classed.sort();
+            let mut expected: Vec<String> = outputs.iter().map(|s| s.to_string()).collect();
+            expected.sort();
+            assert_eq!(classed, expected, "control: a trusted build would refuse each of these");
+            for path in &classed {
+                assert!(snap.path.join(path).is_file(), "control: the materializer wrote {path}");
+            }
+            clear_untrusted_statement_build_products(&snap.path)?;
+            for path in &classed {
+                assert!(
+                    fs::symlink_metadata(snap.path.join(path)).is_err(),
+                    "{path} survived the untrusted clear, so Lake would take it as built"
+                );
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     /// T3: edits to `lakefile.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`, or
@@ -29157,13 +31646,28 @@ end ParityNs
                 cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap().rev = Some(plain_rev1.clone());
                 assert!(!crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
             }
-            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub"), ("subDir", "alias"), ("subDir", ".git")] {
+            // Each case must fail for its own reason, not an earlier unrelated gate.
+            // `alias` is a tracked symlink to `lean`: links are created only after
+            // the package config is read, so the package directory is missing then.
+            for (key, value, expected) in [
+                ("rev", "HEAD", "Base dependency plainlib requires a pinned Git commit"),
+                ("rev", "", "Base dependency plainlib requires a pinned Git commit"),
+                ("subDir", "sub", "Missing Git package"),
+                ("subDir", "alias", "Missing Git package"),
+                ("subDir", ".git", "Invalid package directory for plainlib"),
+            ] {
                 let bad = snapshot()?;
                 let file = bad.path.join("lake-manifest.json");
                 let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
                 data["packages"][1][key] = value.into();
                 fs::write(file, serde_json::to_vec(&data)?)?;
-                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false).is_err());
+                let err = seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false)
+                    .unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains(expected), "{key}={value:?}: expected `{expected}`, got: {msg}");
+                if key == "subDir" && value != ".git" {
+                    assert!(msg.contains(&format!("plainlib/{value}")), "{key}={value:?}: {msg}");
+                }
             }
             let drifted_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
                 &crate::module_builder::workspace_lake_inputs_digest(&drifted_cfg)?,
@@ -31636,5 +34140,176 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             .file_type()
             .is_symlink());
         Ok(())
+    }
+
+    /// A `subDir` dependency's snapshot fails on a symlink it cannot keep (absolute, escaping
+    /// or dangling) only where the build can reach it. A pure-Lean package builds from its own
+    /// directory, so such a link elsewhere in its repository, or under the package away from
+    /// its sources, is left out and the seed goes on. Under the package, a link inside a
+    /// library's module tree (read relative to the package, not the checkout) still fails it,
+    /// and a package with native inputs, whose recipe may read any file of its checkout, still
+    /// fails on one anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_snapshot_leaves_out_an_unrelated_symlink_of_a_pure_lean_package() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_test_dir("subdir_snapshot_symlink");
+        let run = || -> Result<()> {
+            let materialize = |repo: &Path, root: &Path| -> Result<()> {
+                fs::create_dir_all(root)?;
+                let rev = git_head_sha_for_test(repo)?;
+                let spec = StatementDependencySpec { dep: None, config_file: None };
+                materialize_statement_tree(repo, &rev, root, Some(spec), Path::new("lean"), None)
+                    .map(|_| ())
+            };
+            // Outside the package, every repository gets an absolute link and a dangling one that
+            // escapes the checkout. `docs_link` adds an absolute link under the package, away
+            // from its sources.
+            let seed_repo = |name: &str, lakefile: &str, body: &str, docs_link: bool| -> Result<PathBuf> {
+                let repo = dir.join(name);
+                fs::create_dir_all(repo.join("lean/docs"))?;
+                fs::create_dir_all(repo.join("tools"))?;
+                fs::write(repo.join("lean").join(lakefile), body)?;
+                fs::write(repo.join("lean/PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+                fs::write(repo.join("lean/docs/notes.md"), "notes\n")?;
+                fs::write(repo.join("README.md"), "monorepo\n")?;
+                symlink(dir.join("elsewhere"), repo.join("tools/abs"))?;
+                symlink("../../outside", repo.join("tools/up"))?;
+                if docs_link {
+                    symlink(dir.join("elsewhere"), repo.join("lean/docs/abs"))?;
+                }
+                git_init_and_commit(&repo, "base")?;
+                Ok(repo)
+            };
+            // The snapshot refused the absolute link at `rel`, not some other link first.
+            let absolute = |err: anyhow::Error, rel: &str| {
+                let msg = format!("{err:#}");
+                assert!(msg.contains("Absolute symlink in statement snapshot"), "{msg}");
+                assert!(msg.contains(rel), "the refusal names `{rel}`: {msg}");
+            };
+
+            let toml = "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n";
+            let pure = seed_repo("pure", "lakefile.toml", toml, true)?;
+            let snap = dir.join("snap-pure");
+            materialize(&pure, &snap)?;
+            assert!(snap.join("lean/PlainLib.lean").is_file(), "the package is materialized");
+            assert!(snap.join("README.md").is_file(), "so is the rest of its checkout");
+            for link in ["tools/abs", "tools/up", "lean/docs/abs"] {
+                assert!(
+                    fs::symlink_metadata(snap.join(link)).is_err(),
+                    "`{link}` is left out of the snapshot"
+                );
+            }
+
+            // `PlainLib/data` is inside the library's module tree only when read relative to
+            // the package: from the checkout root it is `lean/PlainLib/data`.
+            fs::create_dir_all(pure.join("lean/PlainLib"))?;
+            symlink(dir.join("elsewhere"), pure.join("lean/PlainLib/data"))?;
+            git_commit_all(&pure, "module tree link")?;
+            absolute(materialize(&pure, &dir.join("snap-module")).unwrap_err(), "lean/PlainLib/data");
+
+            let native_lakefile = "import Lake\nopen Lake DSL System\n\npackage «plainlib» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «PlainLib»\n";
+            // Only the links outside the package, so the refusal can come from the outside rule
+            // alone: with it gone, `tools/abs` is left out, `tools/up` is removed, and the seed
+            // succeeds.
+            let native = seed_repo("native", "lakefile.lean", native_lakefile, false)?;
+            absolute(materialize(&native, &dir.join("snap-native")).unwrap_err(), "tools/abs");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A `subDir` dependency's snapshot judges a submodule gitlink outside its package as it
+    /// judges a symlink there. A pure-Lean package builds from its own directory, so a monorepo's
+    /// submodule elsewhere in the repository is left out, returned with its pinned commit in the
+    /// gitlinks map the materialization gives back (the seed itself drops that map), and
+    /// the seed goes on. A gitlink inside the package's module tree is still refused, and a
+    /// package with native inputs, whose recipe may read any file of its checkout, still refuses
+    /// one anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn subdir_snapshot_records_an_unrelated_gitlink_of_a_pure_lean_package() -> Result<()> {
+        let dir = make_temp_test_dir("subdir_snapshot_gitlink");
+        let run = || -> Result<()> {
+            let materialize = |repo: &Path, root: &Path| -> Result<BTreeMap<PathBuf, String>> {
+                fs::create_dir_all(root)?;
+                let rev = git_head_sha_for_test(repo)?;
+                let spec = StatementDependencySpec { dep: None, config_file: None };
+                materialize_statement_tree(repo, &rev, root, Some(spec), Path::new("lean"), None)
+            };
+            let oid = "1".repeat(40);
+            // Commit a submodule gitlink at `rel`, with no checkout of it.
+            let add_gitlink = |repo: &Path, rel: &str| -> Result<()> {
+                for args in [
+                    vec![
+                        "update-index".to_string(),
+                        "--add".into(),
+                        "--cacheinfo".into(),
+                        format!("160000,{oid},{rel}"),
+                    ],
+                    vec![
+                        "commit".to_string(),
+                        "-q".into(),
+                        "--no-gpg-sign".into(),
+                        "-m".into(),
+                        format!("gitlink {rel}"),
+                    ],
+                ] {
+                    anyhow::ensure!(
+                        Command::new("git").arg("-C").arg(repo).args(&args).status()?.success(),
+                        "git {args:?} failed"
+                    );
+                }
+                Ok(())
+            };
+            // Outside the package, every repository gets the submodule `vendor/sub`.
+            let seed_repo = |name: &str, lakefile: &str, body: &str| -> Result<PathBuf> {
+                let repo = dir.join(name);
+                fs::create_dir_all(repo.join("lean"))?;
+                fs::write(repo.join("lean").join(lakefile), body)?;
+                fs::write(repo.join("lean/PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+                fs::write(repo.join("README.md"), "monorepo\n")?;
+                git_init_and_commit(&repo, "base")?;
+                add_gitlink(&repo, "vendor/sub")?;
+                Ok(repo)
+            };
+            // The snapshot refused the gitlink at `rel`, not another one first.
+            let refused = |err: anyhow::Error, rel: &str| {
+                let msg = format!("{err:#}");
+                assert!(msg.contains("Statement snapshots do not support submodule gitlinks"), "{msg}");
+                assert!(msg.contains(rel), "the refusal names `{rel}`: {msg}");
+            };
+
+            let toml = "name = \"plainlib\"\n[[lean_lib]]\nname = \"PlainLib\"\n";
+            let pure = seed_repo("pure", "lakefile.toml", toml)?;
+            let snap = dir.join("snap-pure");
+            let gitlinks = materialize(&pure, &snap)?;
+            assert!(snap.join("lean/PlainLib.lean").is_file(), "the package is materialized");
+            assert!(snap.join("README.md").is_file(), "so is the rest of its checkout");
+            assert!(
+                fs::symlink_metadata(snap.join("vendor/sub")).is_err(),
+                "the submodule is left out of the snapshot"
+            );
+            assert_eq!(
+                gitlinks,
+                BTreeMap::from([(PathBuf::from("vendor/sub"), oid.clone())]),
+                "the left-out gitlink is in the returned map with its pinned commit"
+            );
+
+            // `PlainLib/sub` is inside the library's module tree, read relative to the package.
+            add_gitlink(&pure, "lean/PlainLib/sub")?;
+            refused(materialize(&pure, &dir.join("snap-module")).unwrap_err(), "lean/PlainLib/sub");
+
+            let native_lakefile = "import Lake\nopen Lake DSL System\n\npackage «plainlib» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «PlainLib»\n";
+            // Only the submodule outside the package, so the refusal comes from the outside rule.
+            let native = seed_repo("native", "lakefile.lean", native_lakefile)?;
+            refused(materialize(&native, &dir.join("snap-native")).unwrap_err(), "vendor/sub");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }

@@ -163,11 +163,16 @@ pub(crate) fn single_olean_stat_bundle(
     ]
 }
 
+/// The `.olean` bundle's interface digest, its import list and its sample key. The import list
+/// is `None` when the binary header does not decode (a format version or layout the reader does
+/// not know, or a malformed header): that is "imports unknown", never "no imports", so a caller
+/// walking imports must not read it as a leaf. Only results whose imports decoded are memoized
+/// or stored in shm, so every cache hit carries a decoded list.
 pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     olean_path: &Path,
     comp_paths: &[PathBuf; 5],
     cur_stats: [Option<crate::zygote::OleanFileStatSig>; 6],
-) -> Option<(String, Vec<String>, [u8; 32])> {
+) -> Option<(String, Option<Vec<String>>, [u8; 32])> {
     let window = crate::module_builder::current_memo_window();
     cur_stats[0]?;
     let sample_key = compute_olean_bundle_sample_key(olean_path, comp_paths, &cur_stats)?;
@@ -177,7 +182,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
         if let Ok(g) = memo.lock() {
             if let Some((w, cached_stats, cached_sample, dig, deps)) = g.get(olean_path) {
                 if *w == window && *cached_stats == cur_stats && *cached_sample == sample_key {
-                    return Some((dig.clone(), deps.clone(), sample_key));
+                    return Some((dig.clone(), Some(deps.clone()), sample_key));
                 }
             }
         }
@@ -202,7 +207,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
             }
             h.finalize().to_hex().to_string()
         };
-    let try_compose_from_per_file_cache = |use_shm_lookup: bool| -> Option<(String, Vec<String>, [u8; 32])> {
+    let try_compose_from_per_file_cache = |use_shm_lookup: bool| -> Option<(String, Option<Vec<String>>, [u8; 32])> {
         if !can_reuse {
             return None;
         }
@@ -227,43 +232,45 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
         }
         let olean_deps = e0
             .olean_imports
-            .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>())
-            .unwrap_or_default();
+            .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>());
         let dig = compose_olean_iface_v3_digest(&e0.blake3, &comp_hashes);
-        if allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536) {
-            let now_ns = crate::zygote::wall_clock_ns();
-            if crate::module_builder::olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
-                let shm_file_name = shm_single_olean_cache_file_name(olean_path);
-                let shm_path = crate::shm_cache::staging_shm_dir()
-                    .join("olean_iface_v2")
-                    .join(&shm_file_name);
-                if fs::symlink_metadata(&shm_path).is_err() {
-                    let shm_entry = ShmSingleOleanDigestEntry {
-                        stats: cur_stats,
-                        sample_key,
-                        digest: dig.clone(),
-                        deps: olean_deps.clone(),
-                        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-                    };
-                    if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
-                        let _ = crate::shm_cache::write_verified_private_shm_file(
-                            "olean_iface_v2",
-                            &shm_file_name,
-                            &shm_bytes,
-                        );
+        // An undecoded import header is never stored, so every cache hit carries decoded imports.
+        if let Some(deps) = &olean_deps {
+            if allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536) {
+                let now_ns = crate::zygote::wall_clock_ns();
+                if crate::module_builder::olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
+                    let shm_file_name = shm_single_olean_cache_file_name(olean_path);
+                    let shm_path = crate::shm_cache::staging_shm_dir()
+                        .join("olean_iface_v2")
+                        .join(&shm_file_name);
+                    if fs::symlink_metadata(&shm_path).is_err() {
+                        let shm_entry = ShmSingleOleanDigestEntry {
+                            stats: cur_stats,
+                            sample_key,
+                            digest: dig.clone(),
+                            deps: deps.clone(),
+                            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                        };
+                        if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
+                            let _ = crate::shm_cache::write_verified_private_shm_file(
+                                "olean_iface_v2",
+                                &shm_file_name,
+                                &shm_bytes,
+                            );
+                        }
                     }
                 }
             }
-        }
-        if let Ok(mut g) = memo.lock() {
-            if crate::module_builder::current_memo_window() == window {
-                if g.len() >= 65536 {
-                    g.clear();
+            if let Ok(mut g) = memo.lock() {
+                if crate::module_builder::current_memo_window() == window {
+                    if g.len() >= 65536 {
+                        g.clear();
+                    }
+                    g.insert(
+                        olean_path.to_path_buf(),
+                        (window, cur_stats, sample_key, dig.clone(), deps.clone()),
+                    );
                 }
-                g.insert(
-                    olean_path.to_path_buf(),
-                    (window, cur_stats, sample_key, dig.clone(), olean_deps.clone()),
-                );
             }
         }
         Some((dig, olean_deps, sample_key))
@@ -303,7 +310,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                                 );
                             }
                         }
-                        return Some((entry.digest, entry.deps, sample_key));
+                        return Some((entry.digest, Some(entry.deps), sample_key));
                     }
                 }
             }
@@ -324,8 +331,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     let parsed_imps0 = crate::module_builder::parse_olean_binary_imports(&bytes);
     let olean_deps = parsed_imps0
         .as_ref()
-        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>())
-        .unwrap_or_default();
+        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>());
     let h0 = *blake3::hash(&bytes).as_bytes();
     let lh0 = crate::module_builder::lake_hash_bytes(&bytes);
     let magic0 = bytes.len() >= 32 && bytes.starts_with(b"olean");
@@ -400,7 +406,8 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     let dig = h.finalize().to_hex().to_string();
     let post_stats = single_olean_stat_bundle(olean_path, comp_paths);
     let post_sample_opt = compute_olean_bundle_sample_key(olean_path, comp_paths, &post_stats);
-    if let Some(post_sample) = post_sample_opt {
+    // An undecoded import header is never stored, so every cache hit carries decoded imports.
+    if let (Some(post_sample), Some(deps)) = (post_sample_opt, &olean_deps) {
         if fd_stable
             && fd_stats == cur_stats
             && post_stats == cur_stats
@@ -422,7 +429,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                             post_stats,
                             post_sample,
                             dig.clone(),
-                            olean_deps.clone(),
+                            deps.clone(),
                         ),
                     );
                 }
@@ -432,7 +439,7 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                     stats: post_stats,
                     sample_key: post_sample,
                     digest: dig.clone(),
-                    deps: olean_deps.clone(),
+                    deps: deps.clone(),
                     epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
                 };
                 if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
@@ -692,6 +699,226 @@ pub fn compute_imported_olean_interface_hashes(
     compute_imported_olean_interface_hashes_with_tag(src, project_dir, lean_path, lake_inputs_tag)
 }
 
+/// The degrade prefix of a search key whose project env could not be resolved. The hash
+/// consumer checks it (`compute_imported_olean_interface_hashes_with_precomputed_env`'s
+/// fail-closed belt) and tests pin its shape.
+pub(crate) const INVALID_SEARCH_DIRS_PREFIX: &str = "__invalid_project_search_dirs__";
+
+/// The fail-closed search key for a resolve with no usable search dirs. Constant per
+/// reason on purpose: per-call uniqueness lives in the consumer's belt entry
+/// (`degraded_call_nonce`), so the memos can share one degraded key, while a fresh key
+/// per resolve would flood the 32768-entry closure memo, which clears whole on overflow.
+fn invalid_search_dirs_key(reason: DegradeReason) -> String {
+    format!("{INVALID_SEARCH_DIRS_PREFIX}:{}", reason.as_str())
+}
+
+/// True when a store key carries the degrade marker anywhere: the one pre-skip predicate
+/// over keys, [`degrade_reason_in`]'s `is_some()`. THE KEY IS THE CARRIER: concatenating
+/// derivations keep the marker inline and hashed ones re-prepend it
+/// (`untrusted_cut_store_key`, the theorem-shard key), so the test finds the marker
+/// anywhere (a prefix read would miss a mid-key marker), and the store refuses every marked
+/// key at its lease gate (`acquire_singleflight`) and its batch publish entrance. A new
+/// hashed key derivation must re-prepend the marker; split-persist writers, which hold no
+/// key yet, read [`split_row_degraded`].
+/// The file-split content key (`compute_file_split_key_with_deps`) is the one deliberate
+/// exception, with its reason written there.
+pub(crate) fn key_carries_degrade(key: &str) -> bool {
+    degrade_reason_in(key).is_some()
+}
+
+/// The reasons a degrade marker can carry, as a closed type: those `invalid_search_dirs_key`
+/// mints, and the interface walk's own undecoded-imports entry
+/// (`undecoded_olean_imports_entry`). A new degrade arm cannot mint a reason without adding a
+/// variant, and `as_str` cannot compile without the variant's spelling (the match is
+/// exhaustive). `ALL` is a hand list the compiler does not check against the variants: the
+/// reason parse reads only its members, so a variant left out of it parses as unknown,
+/// which still reads as degraded, never as healthy. What the compiler cannot know is the
+/// store's bytes: every spelling is wire and store format (persisted keys and stderr lines
+/// already carry it) and stderr surface, so treat each as frozen. The drift test pins
+/// `ALL`'s spellings against a hand-written literal list, which makes changing one, or
+/// adding one to `ALL`, a deliberate act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradeReason {
+    /// Every failure of the caller's own `LEAN_PATH` read (`caller_lean_path_utf8`), which
+    /// is more than UTF-8: a NUL byte (the read refuses one in a process value and in a
+    /// served request's carried value alike, so a NUL the caller carries, the remote
+    /// sentinel included, lands here), a separator the resolution introduced, and a
+    /// relative entry with no caller cwd to anchor it.
+    InvalidCallerLeanPath,
+    InvalidProjectLibDirs,
+    InvalidCallerLeanPathEntry,
+    /// The explicit search path carries the remote resolver's sentinel, its in-band answer for
+    /// a remote search path that did not resolve. The cause is whatever the resolver's own
+    /// warning named (the caller's value, the project's dirs, a store read), so this names
+    /// the sentinel and points there, never at the caller's `LEAN_PATH`.
+    RemoteSearchPathSentinel,
+    /// Not a search-key reason: the interface walk's own marker for a module whose `.olean`
+    /// import header did not decode and whose imports no source header supplied, so the walk
+    /// could not see past it. Its entry is `<marker>:<this tag>:<module>`, and the walk's belt
+    /// adds a per-call one.
+    UndecodedOleanImports,
+    /// The explicit search path carries a NUL byte but not the remote resolver's sentinel (a
+    /// request's or an argument's value that never passed through the resolver, say). No real
+    /// `LEAN_PATH` can hold a NUL, so it degrades; the reason names what was seen and blames
+    /// no source.
+    ExplicitSearchPathNulByte,
+}
+
+impl DegradeReason {
+    pub(crate) const ALL: [DegradeReason; 6] = [
+        DegradeReason::InvalidCallerLeanPath,
+        DegradeReason::InvalidProjectLibDirs,
+        DegradeReason::InvalidCallerLeanPathEntry,
+        DegradeReason::RemoteSearchPathSentinel,
+        DegradeReason::UndecodedOleanImports,
+        DegradeReason::ExplicitSearchPathNulByte,
+    ];
+
+    /// The persisted spelling. Wire and store format: never edit a returned string.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            DegradeReason::InvalidCallerLeanPath => "invalid_caller_lean_path",
+            DegradeReason::InvalidProjectLibDirs => "invalid_project_lib_dirs",
+            DegradeReason::InvalidCallerLeanPathEntry => "invalid_caller_lean_path_entry",
+            DegradeReason::RemoteSearchPathSentinel => "remote_search_path_sentinel",
+            DegradeReason::UndecodedOleanImports => "undecoded_olean_imports",
+            DegradeReason::ExplicitSearchPathNulByte => "explicit_search_path_nul_byte",
+        }
+    }
+
+    /// Parses one reason SEGMENT, never a whole key (keys go through the marker reader).
+    /// Known tags only. Anything else is `None`, which the reader names
+    /// `UNKNOWN_DEGRADE_REASON`: the unknown stays nameable but is deliberately not a
+    /// variant, so no mint site can mint it.
+    pub(crate) fn from_tag(s: &str) -> Option<DegradeReason> {
+        DegradeReason::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+}
+
+impl std::fmt::Display for DegradeReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The spellings of [`DegradeReason::ALL`], in order: the text view the tests read. Each
+/// entry is a variant's `as_str`, so no spelling can drift from what the mint sites mint,
+/// but the list itself is written by hand, a third list beside `ALL` and `as_str`'s match;
+/// `degrade_reason_spellings_are_wire_format` holds it and `ALL` to the wire literals. The reason
+/// parse names only these, so a marked string whose second segment is a digest (a
+/// derivation's re-prepended marker) reads as unknown, never as a cause.
+#[cfg(test)]
+pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 6] = [
+    DegradeReason::InvalidCallerLeanPath.as_str(),
+    DegradeReason::InvalidProjectLibDirs.as_str(),
+    DegradeReason::InvalidCallerLeanPathEntry.as_str(),
+    DegradeReason::RemoteSearchPathSentinel.as_str(),
+    DegradeReason::UndecodedOleanImports.as_str(),
+    DegradeReason::ExplicitSearchPathNulByte.as_str(),
+];
+
+/// The interface walk's entry for `module`, an `.olean` whose import header did not decode and
+/// whose imports no source header supplied: the hash list it lands in is import-blind past it.
+fn undecoded_olean_imports_entry(module: &str) -> String {
+    format!("{INVALID_SEARCH_DIRS_PREFIX}:{}:{module}", DegradeReason::UndecodedOleanImports)
+}
+
+/// How an explicit search path degrades, if it does, and the warning's cause text. Any NUL
+/// byte degrades (`is_invalid_lean_path`: no real `LEAN_PATH` holds one). The reason names
+/// what the value carries. It is the remote resolver's sentinel only when the sentinel itself
+/// is in the value (alone or spliced between entries), since then the resolver's own warning
+/// already named the cause. Any other NUL takes the neutral reason, because such a value (a
+/// request's or an argument's) may never have passed through the resolver, whose warning would
+/// then not exist.
+fn explicit_lean_path_degrade(s: &str) -> Option<(DegradeReason, &'static str)> {
+    if !crate::module_builder::is_invalid_lean_path(s) {
+        return None;
+    }
+    Some(if s.contains(crate::module_builder::INVALID_LEAN_PATH_SENTINEL) {
+        (
+            DegradeReason::RemoteSearchPathSentinel,
+            "the explicit search path is the remote resolver's sentinel; the resolver's own warning names why the remote search path did not resolve",
+        )
+    } else {
+        (
+            DegradeReason::ExplicitSearchPathNulByte,
+            "the explicit search path carries a NUL byte but not the remote resolver's sentinel; no real LEAN_PATH can hold one",
+        )
+    })
+}
+
+/// The reason named for a marked string whose reason segment is none of the known tags
+/// (a digest segment, or a tag no current writer mints). Detection is the marker alone,
+/// so an unknown reason still reads as degraded, never as healthy.
+pub(crate) const UNKNOWN_DEGRADE_REASON: &str = "unknown_degrade_reason";
+
+/// THE one marker read: the degrade reason of `s` when it carries the marker ANYWHERE
+/// (a minted key, which is front-marked; a belt entry; or a composed or derived form that
+/// embeds a degraded component mid-string), else None. Detection is structural: the
+/// marker alone makes `Some`, whatever reason text follows, so a detector routed through
+/// this cannot fail open on a reason it does not know. The allowlist (the enum) chooses
+/// only WHICH reason is named: a known tag reads as itself, anything else as
+/// `UNKNOWN_DEGRADE_REASON`. `is_some()` is the one predicate, so keys
+/// ([`key_carries_degrade`]), dep lists and split rows ([`split_row_degraded`]) share one
+/// matching rule and the gate rule and the store rule cannot diverge.
+///
+/// Degraded recomputations differ on purpose (the per-call belt entry), so a comparison
+/// site uses this to name the degrade instead of a source divergence, and a derivation
+/// re-prepends the `'static` reason onto its hashed output.
+pub(crate) fn degrade_reason_in(s: &str) -> Option<&'static str> {
+    let i = s.find(INVALID_SEARCH_DIRS_PREFIX)?;
+    let rest = &s[i + INVALID_SEARCH_DIRS_PREFIX.len()..];
+    let candidate = rest
+        .strip_prefix(':')
+        // A bare degraded KEY is all reason; a belt entry carries `:nonce` after it.
+        .map(|r| r.split_once(':').map_or(r, |(reason, _)| reason));
+    Some(
+        candidate
+            .and_then(DegradeReason::from_tag)
+            .map(DegradeReason::as_str)
+            .unwrap_or(UNKNOWN_DEGRADE_REASON),
+    )
+}
+
+/// The degrade reason a hash list carries: the first entry the one marker reader
+/// ([`degrade_reason_in`]) finds marked, `None` for a healthy list. This is THE list fold,
+/// so every side reads a list the same way: the splitter records it at split time, the
+/// fresh-read agreement gate re-derives it over a recomputed list, a hashed key derivation
+/// (`untrusted_cut_store_key`) re-prepends it, and the split-persist predicate
+/// ([`split_row_degraded`]) tests it.
+pub(crate) fn list_degrade_reason<S: AsRef<str>>(hashes: &[S]) -> Option<&'static str> {
+    hashes.iter().find_map(|h| degrade_reason_in(h.as_ref()))
+}
+
+/// The one persist-skip predicate for a split row: a degraded member in its dep list
+/// ([`list_degrade_reason`]) or the split's own `deps_degraded` flag. A marked entry is
+/// unique to its call, so a row keyed or stamped with the list could never match a later
+/// computation. The split's recorded reason and a freshly derived dep list travel together
+/// but are produced at different stages, so every shm-split writer and the pr-verify
+/// HEAD-tree gate read both through this.
+pub(crate) fn split_row_degraded<S: AsRef<str>>(dep_hashes: &[S], deps_degraded: bool) -> bool {
+    deps_degraded || list_degrade_reason(dep_hashes).is_some()
+}
+
+/// The belt's per-call nonce: start-time nanos and the live pid, so no two runs or forked
+/// children repeat it, plus a per-call counter, since the memos share one degraded key
+/// within a run. The pid is read per call because a forked child inherits cached values.
+fn degraded_call_nonce() -> String {
+    static START_NANOS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    static CALL_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = START_NANOS.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    });
+    format!(
+        "{:x}-{nanos:x}:call{}",
+        std::process::id(),
+        CALL_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 pub(super) fn resolve_olean_search_dirs_and_tc(
     project_dir: &Path,
     lean_path: Option<&str>,
@@ -706,14 +933,18 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     };
     let resolved_tc_lib: Option<PathBuf> = resolved_tc.as_ref().map(|(tc_lib, _)| tc_lib.clone());
 
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let push_search_dir = |search_dirs: &mut Vec<PathBuf>, pb: PathBuf| {
-        if !pb.is_dir() || crate::zygote::is_toolchain_dir_match(&pb, resolved_tc_lib.as_deref()) {
-            return;
+    // Each dir rides with its checked LEAN_PATH string, so building the key never re-walks.
+    let mut search_dirs: Vec<(PathBuf, String)> = Vec::new();
+    // One accept test for both pushers (not a dir, the toolchain's own lib, a duplicate).
+    // A caller entry is converted only after `accepts` admits it; project dirs arrive
+    // converted by `collect_project_lean_lib_dirs`, whose failures precede `accepts`.
+    let accepts = |search_dirs: &[(PathBuf, String)], pb: &Path| -> bool {
+        if !pb.is_dir() || crate::zygote::is_toolchain_dir_match(pb, resolved_tc_lib.as_deref()) {
+            return false;
         }
-        let canon_pb = crate::module_builder::canonicalize_dir_cached(&pb);
-        let already = search_dirs.iter().any(|existing| {
-            existing == &pb
+        let canon_pb = crate::module_builder::canonicalize_dir_cached(pb);
+        !search_dirs.iter().any(|(existing, _)| {
+            existing == pb
                 || match (
                     &canon_pb,
                     crate::module_builder::canonicalize_dir_cached(existing),
@@ -721,41 +952,149 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
                     (Some(a), Some(b)) => a == &b,
                     _ => false,
                 }
-        });
-        if !already {
-            search_dirs.push(pb);
+        })
+    };
+    let push_search_dir = |search_dirs: &mut Vec<(PathBuf, String)>, pb: PathBuf, s: String| {
+        if accepts(search_dirs, &pb) {
+            search_dirs.push((pb, s));
         }
     };
-    let push_lean_path = |search_dirs: &mut Vec<PathBuf>, lp: &str| -> Result<()> {
+    let push_lean_path = |search_dirs: &mut Vec<(PathBuf, String)>, lp: &str| -> Result<()> {
         for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
-            push_search_dir(search_dirs, crate::module_builder::anchor_lean_path_entry(p)?);
+            // Accept first: the entry is joined to its anchor base unvalidated, `accepts`
+            // filters the joined path, and only an accepted entry pays the conversion, so a
+            // dropped entry cannot degrade the key. A relative entry reaches this loop only
+            // from an explicit `lean_path`: the caller's own value arrives anchored
+            // (`caller_lean_path_utf8` anchors each entry or fails, and that failure
+            // degrades below, as `DegradeReason::InvalidCallerLeanPath`, before the closure
+            // is called). Such an entry with no anchor base (no caller cwd in scope, a bad
+            // scoped cwd, an unreadable cwd) fails closed at the anchor read below, before
+            // `accepts` runs.
+            let joined = if p.is_absolute() {
+                p
+            } else {
+                // The one anchor base (`caller_env` rule), read only for a relative entry:
+                // the scoped caller's cwd under a daemon serve, the process cwd otherwise,
+                // none in an unscoped daemon. `current_dir()` here would key
+                // `<daemon cwd>/rel` while Lean searches `<caller cwd>/rel`. Both no-base
+                // shapes (Ok(None), Err) carry the context.
+                crate::module_builder::default_lean_path_anchor_cwd()
+                    .and_then(|b| b.context("no caller cwd is in scope (an unscoped daemon, or a request that carried none)"))
+                    .context("caller LEAN_PATH has a relative entry and no caller cwd can anchor it")?
+                    .join(p)
+            };
+            // The serving anchor's normalization and base, so the recorded dir is the one
+            // Lean searches. `dead` matters only for the serving side's trailing-slash `.`
+            // append on a non-dir, which `accepts` makes moot here.
+            let (pb, _dead) = crate::module_builder::normalize_lean_path_components(&joined);
+            if !accepts(search_dirs, &pb) {
+                continue;
+            }
+            let s = crate::module_builder::path_to_utf8_lean_path_entry(&pb)
+                .with_context(|| format!("caller LEAN_PATH entry `{}`", pb.display()))?;
+            // Fail closed on a resolved form the lake-entry rule rejects, as
+            // `anchor_lean_path_str` does: the key joins on `:`, so a `:` would alias two
+            // dir lists onto one key.
+            let lean_path = crate::module_builder::SearchPathVar::LeanPath;
+            if let Some(err) = crate::module_builder::lake_env_entry_error(&s, lean_path) {
+                anyhow::bail!(
+                    "caller LEAN_PATH entry `{}`: {}",
+                    pb.display(),
+                    err.describe(&s, lean_path)
+                );
+            }
+            search_dirs.push((pb, s));
         }
         Ok(())
     };
+    // A degraded key costs every split, shard and closure cache hit for the project, so the
+    // cause prints once per (project dir, cause) for the life of the process: in a daemon
+    // that is once across every request it serves, on the daemon's own stderr. The line
+    // says so: a later request's silence does not mean the cause is gone.
+    let warn_degrade = |reason: DegradeReason, e: &anyhow::Error| {
+        static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
+        if WARNED.first_time(
+            format!("{:?}\u{0}{e:#}", project_dir.as_os_str()),
+            "degraded-search-dir-resolve",
+        ) {
+            // The cause can carry caller-supplied entry text, so it is cut like any
+            // caller value a warning echoes.
+            let cause = format!("{e:#}");
+            eprintln!(
+                "[turbo-lean] warning: olean search dirs for `{}` did not resolve ({reason}); split and shard results are not cached while this cause holds (named once per process): {}{}",
+                project_dir.display(),
+                crate::module_builder::warn_echo(&cause),
+                crate::module_builder::warn_echo_note(&cause)
+            );
+        }
+    };
     let caller_lp = match lean_path.filter(|s| !s.is_empty()) {
-        Some(s) => Ok(Some(s.to_string())),
-        None => crate::module_builder::caller_lean_path_utf8(),
+        // An explicit value carrying a NUL byte is never a search path, so it degrades rather
+        // than dropping under a healthy key, under the reason `explicit_lean_path_degrade`
+        // names for what it carries.
+        Some(s) => match explicit_lean_path_degrade(s) {
+            Some((reason, why)) => Err((reason, anyhow::anyhow!("{why}"))),
+            None => Ok(Some(s.to_string())),
+        },
+        // The caller's own value takes no guard here, because its read already refuses a
+        // NUL in every arm that reads a value: the process env (which no OS lets hold a NUL
+        // anyway) and a served request's carried value (through the anchor the server also
+        // runs before it scopes the request). So a NUL the caller carries, the sentinel
+        // included, arrives as this `Err` and degrades as the caller's `LEAN_PATH`. It never
+        // reaches the dir push below, where a non-dir entry would drop under a healthy key.
+        None => crate::module_builder::caller_lean_path_utf8()
+            .map_err(|e| (DegradeReason::InvalidCallerLeanPath, e)),
     };
-    let Ok(lp_owned) = caller_lp else {
-        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+    let lp_owned = match caller_lp {
+        Ok(v) => v,
+        Err((reason, e)) => {
+            warn_degrade(reason, &e);
+            return (Vec::new(), invalid_search_dirs_key(reason), None);
+        }
     };
-    for dir in collect_project_lean_lib_dirs(project_dir) {
-        push_search_dir(&mut search_dirs, dir);
+    // An empty dir is the no-project state: it never mints a `ProjectDir`, so split and
+    // shard hashing stays healthy over caller-only entries, while every resolver and
+    // remote builder refuses it up front. A project the derivation rule refuses, or whose
+    // declared dirs fail the lake-entry rule, degrades the same way an invalid caller value
+    // does: fail-closed, never a silently shorter dir list.
+    let project_dirs = if project_dir.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        match absolute_project_dir(project_dir).and_then(|d| collect_project_lean_lib_dirs(&d)) {
+            Ok(v) => v,
+            Err(e) => {
+                warn_degrade(DegradeReason::InvalidProjectLibDirs, &e);
+                return (
+                    Vec::new(),
+                    invalid_search_dirs_key(DegradeReason::InvalidProjectLibDirs),
+                    None,
+                );
+            }
+        }
+    };
+    for (dir, s) in project_dirs {
+        push_search_dir(&mut search_dirs, dir, s);
     }
     if let Some(ref lp) = lp_owned.filter(|s| !s.is_empty()) {
-        if push_lean_path(&mut search_dirs, lp).is_err() {
-            return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+        if let Err(e) = push_lean_path(&mut search_dirs, lp) {
+            warn_degrade(DegradeReason::InvalidCallerLeanPathEntry, &e);
+            return (
+                Vec::new(),
+                invalid_search_dirs_key(DegradeReason::InvalidCallerLeanPathEntry),
+                None,
+            );
         }
     }
-    let Ok(utf8_dirs) = search_dirs
+    let search_key = search_dirs
         .iter()
-        .map(|d| crate::module_builder::path_to_utf8_lean_path_entry(d))
-        .collect::<Result<Vec<_>>>()
-    else {
-        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
-    };
-    let search_key = utf8_dirs.join(":");
-    (search_dirs, search_key, resolved_tc)
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join(":");
+    (
+        search_dirs.into_iter().map(|(d, _)| d).collect(),
+        search_key,
+        resolved_tc,
+    )
 }
 
 #[derive(Default)]
@@ -996,6 +1335,11 @@ fn compute_module_imported_olean_interface_hashes(
         vis_state.insert(cur_mod.clone(), (eff_all, eff_meta));
 
         let mut self_entries = Vec::new();
+        // Whose header supplies this module's imports: the `.olean`'s when it decodes, the
+        // source's when it parses. An `.olean` neither covers leaves the walk import-blind.
+        let mut olean_imports_known = olean_bin_info.is_some();
+        let source_supplies_imports =
+            src_info.as_ref().is_some_and(|(_, _, hdr)| hdr.header_error.is_none());
         if !eff_all {
             let export_od = cand_opt.as_deref().and_then(|c| {
                 crate::module_builder::compute_dep_export_olean_digest_with_policy(c, true).ok()
@@ -1080,7 +1424,8 @@ fn compute_module_imported_olean_interface_hashes(
                     if hdr.header_error.is_some() {
                         self_entries.push(format!("{}:invalid_header", cur_mod));
                     }
-                    for sub_mod in olean_sub_mods {
+                    olean_imports_known |= olean_sub_mods.is_some();
+                    for sub_mod in olean_sub_mods.into_iter().flatten() {
                         if is_closure_mod_some_cached(&sub_mod) {
                             stack.push((sub_mod, false, eff_meta));
                         }
@@ -1088,7 +1433,8 @@ fn compute_module_imported_olean_interface_hashes(
                 }
                 (Some((od, olean_sub_mods, _)), None) => {
                     self_entries.push(format!("{}:{}", cur_mod, od));
-                    for sub_mod in olean_sub_mods {
+                    olean_imports_known |= olean_sub_mods.is_some();
+                    for sub_mod in olean_sub_mods.into_iter().flatten() {
                         if is_closure_mod_some_cached(&sub_mod) {
                             stack.push((sub_mod, false, eff_meta));
                         }
@@ -1128,6 +1474,9 @@ fn compute_module_imported_olean_interface_hashes(
                 }
             }
         }
+        if cand_opt.is_some() && !olean_imports_known && !source_supplies_imports {
+            self_entries.push(undecoded_olean_imports_entry(&cur_mod));
+        }
         entries_by_mod.insert(cur_mod, self_entries);
     }
 
@@ -1151,24 +1500,53 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     stat_memo: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>,
     valid_closures: &mut HashSet<(PathBuf, String, String)>,
 ) -> Vec<String> {
+    // The fail-closed belt: under a degraded search key, every list that consults the
+    // search dirs gets a per-call entry (`degraded_call_nonce`), so it can neither hit a
+    // stored list nor collide with another import-blind computation. Import-free sources
+    // are the one exception below: they consult no search dir.
+    let degraded_entry = key_carries_degrade(search_key)
+        .then(|| format!("{search_key}:{}", degraded_call_nonce()));
+    // A walk that met a module it could not see past (`undecoded_olean_imports_entry`, memoized
+    // with that module's entries) is import-blind under a healthy key too, and takes the same
+    // per-call belt entry, so the list is unique to this call as well as marked.
+    let finish = |mut entries: Vec<String>| -> Vec<String> {
+        let belt = degraded_entry.clone().or_else(|| {
+            split_row_degraded(&entries, false).then(|| {
+                format!(
+                    "{INVALID_SEARCH_DIRS_PREFIX}:{}:{}",
+                    DegradeReason::UndecodedOleanImports,
+                    degraded_call_nonce()
+                )
+            })
+        });
+        if let Some(e) = belt {
+            entries.push(e);
+            entries.sort();
+        }
+        entries
+    };
     let root_hdr = crate::module_builder::parse_header_info(src);
+    if root_hdr.imports.is_empty() && root_hdr.import_specs.is_empty() {
+        // Import-free: no search dir is consulted, so no belt entry. In practice this is the
+        // prelude; an ordinary source carries the implicit `Init` import. Both header
+        // fields must be empty, since the module arm keys on `import_specs`; the check
+        // precedes the module arm because an import-free module consults no search dir.
+        return lake_inputs_tag.into_iter().collect();
+    }
     if root_hdr.is_module && root_hdr.header_error.is_none() {
-        return compute_module_imported_olean_interface_hashes(
+        return finish(compute_module_imported_olean_interface_hashes(
             &root_hdr,
             project_dir,
             search_dirs,
             resolved_tc,
             lake_inputs_tag,
             stat_memo,
-        );
+        ));
     }
     let mut worklist = root_hdr.imports;
-    if worklist.is_empty() {
-        return lake_inputs_tag.into_iter().collect();
-    }
 
     if search_dirs.is_empty() && project_dir.as_os_str().is_empty() {
-        return lake_inputs_tag.into_iter().collect();
+        return finish(lake_inputs_tag.into_iter().collect());
     }
 
     let window = crate::module_builder::current_memo_window();
@@ -1497,7 +1875,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let computed: Vec<Option<(String, Vec<String>, [u8; 32])>> = if batch.len() >= 2
+        let computed: Vec<Option<(String, Option<Vec<String>>, [u8; 32])>> = if batch.len() >= 2
             && workers > 1
         {
             par_map_indexed(batch.len(), 1, workers, |idx| {
@@ -1530,24 +1908,28 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
             let mut self_entries = Vec::new();
             let mut children = Vec::new();
             let mut sample_check = None;
+            // An `.olean` whose import header did not decode has unknown imports, not none.
+            let mut imports_undecoded = false;
             match (res_opt, src_digest_opt) {
                 (Some((od, olean_sub_mods, sample_key)), Some(sd)) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}:src={}", cur_mod, od, sd));
-                    children.extend(
-                        olean_sub_mods
-                            .into_iter()
-                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
-                    );
+                    match olean_sub_mods {
+                        Some(mods) => children.extend(
+                            mods.into_iter().filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                        ),
+                        None => imports_undecoded = true,
+                    }
                 }
                 (Some((od, olean_sub_mods, sample_key)), None) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}", cur_mod, od));
-                    children.extend(
-                        olean_sub_mods
-                            .into_iter()
-                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
-                    );
+                    match olean_sub_mods {
+                        Some(mods) => children.extend(
+                            mods.into_iter().filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                        ),
+                        None => imports_undecoded = true,
+                    }
                 }
                 (None, Some(sd)) if !search_dirs.is_empty() => {
                     self_entries.push(format!("{}:unbuilt:src={}", cur_mod, sd));
@@ -1560,12 +1942,19 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                 }
                 _ => {}
             }
+            let mut source_supplied_imports = false;
             if let Some(ref sub_lean) = sub_lean_opt {
                 if let Some(sub_mods) = read_header_imports_from_file(sub_lean) {
                     children.extend(sub_mods);
+                    source_supplied_imports = true;
                 } else {
                     self_entries.push(format!("{}:invalid_header", cur_mod));
                 }
+            }
+            // Neither header supplied this module's imports, so the walk cannot see past it: the
+            // list is import-blind, and the marked entry (memoized with the module) degrades it.
+            if imports_undecoded && !source_supplied_imports {
+                self_entries.push(undecoded_olean_imports_entry(&cur_mod));
             }
             children.sort();
             children.dedup();
@@ -1612,7 +2001,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     }
     out.sort();
     out.dedup();
-    out
+    finish(out)
 }
 
 pub(crate) fn compute_imported_olean_interface_hashes_with_tag(
@@ -1655,6 +2044,109 @@ pub(crate) fn shm_file_splits_dir(store: &TurboStore) -> PathBuf {
     dir
 }
 
+// The shm-split persist gate. Every shm-split write goes through one of the four entrances
+// below: `write_shm_cached_split` (one `st_` row), `write_shm_split_slice` (a v11 stat
+// slice), `write_shm_split_fk` (one `fk_` file) and `write_shm_project_split_slice` (a
+// v12 project slice). Each tests `split_row_degraded` before it serializes anything. A
+// degraded dep list's belt entry is unique to its call, so a row stamped with it can never
+// match a later read; it only crowds the cache (a looped degraded project would grow
+// `/dev/shm` without bound) and shadows the healthy write a later run would make at the
+// same name. The check that produced the split still ran fail-closed; only its persist is
+// skipped. The bool the three slice and `fk_` entrances answer is that gate's verdict ("this
+// row set may persist"), not whether the best-effort write succeeded: callers key the
+// store put on it, and a serialization failure must not change what the store holds.
+
+/// The fields of one `st_` row, named at every call site, so a swap is visible in review:
+/// the two hex strings and the flag are positional nowhere. The compiler does not catch a
+/// swap of the two `String` fields, and a swapped `src_blake3` would silently miss every
+/// read that filters on it.
+pub(crate) struct ShmCachedSplitRow<'a> {
+    pub split_key: String,
+    pub src_blake3: String,
+    pub split: &'a splitter::SplitResult,
+    pub prefix_src: String,
+    pub known_modified: bool,
+    pub dep_hashes: Vec<String>,
+}
+
+/// One `st_` row, through the shm-split persist gate (see the block comment above).
+pub(crate) fn write_shm_cached_split(st_path: &Path, row: ShmCachedSplitRow<'_>) {
+    let ShmCachedSplitRow {
+        split_key,
+        src_blake3,
+        split,
+        prefix_src,
+        known_modified,
+        dep_hashes,
+    } = row;
+    if split_row_degraded(&dep_hashes, split.deps_degraded()) {
+        return;
+    }
+    let entry = ShmCachedFileSplit {
+        split_key,
+        src_blake3,
+        split: compact_split_for_shm_cache(split),
+        prefix_src,
+        known_modified,
+        dep_hashes,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
+    }
+}
+
+/// A v11 stat slice, one `(src_blake3, split, dep_hashes)` row per file in the caller's
+/// order, through the shm-split persist gate. One degraded member makes the whole slice
+/// unmatchable on re-read, so the slice persists only when none is. Compaction runs after
+/// the gate, so a degraded split is never serialized.
+pub(crate) fn write_shm_split_slice(path: &Path, rows: &[(&str, &splitter::SplitResult, &[String])]) -> bool {
+    if rows.iter().any(|(_, sp, deps)| split_row_degraded(deps, sp.deps_degraded())) {
+        return false;
+    }
+    let compacts: Vec<ShmCachedFileSplit> = rows
+        .iter()
+        .map(|(src_blake3, sp, deps)| ShmCachedFileSplit {
+            src_blake3: src_blake3.to_string(),
+            split_key: String::new(),
+            split: compact_split_for_shm_cache(sp),
+            prefix_src: String::new(),
+            known_modified: false,
+            dep_hashes: deps.to_vec(),
+        })
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec(&compacts) {
+        let _ = crate::shm_cache::atomic_write_shm(path, &bytes);
+    }
+    true
+}
+
+/// One `fk_` file for the content key `fk`, through the shm-split persist gate. This is the
+/// one place the write side spells the `fk_` name.
+pub(crate) fn write_shm_split_fk(splits_dir: &Path, fk: &str, split: &splitter::SplitResult, dep_hashes: &[String]) -> bool {
+    if split_row_degraded(dep_hashes, split.deps_degraded()) {
+        return false;
+    }
+    let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
+    if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(split)) {
+        let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
+    }
+    true
+}
+
+/// A v12 project slice, one `(split, dep_hashes)` row per file in the caller's order,
+/// through the shm-split persist gate. Its key embeds every member's content key, so a
+/// degraded member means a fresh unreadable name per run, never a hit.
+pub(crate) fn write_shm_project_split_slice(path: &Path, rows: &[(&splitter::SplitResult, &[String])]) -> bool {
+    if rows.iter().any(|(sp, deps)| split_row_degraded(deps, sp.deps_degraded())) {
+        return false;
+    }
+    let compacts: Vec<splitter::SplitResult> = rows.iter().map(|(sp, _)| compact_split_for_shm_cache(sp)).collect();
+    if let Ok(bytes) = serde_json::to_vec(&compacts) {
+        let _ = crate::shm_cache::atomic_write_shm(path, &bytes);
+    }
+    true
+}
+
 pub(crate) fn compute_single_stat_hash(pk: &str, ms: i64, mn: i64, sz: i64) -> String {
     let mut h = blake3::Hasher::new();
     // v9 invalidates declaration scopes computed before lossless dotted-component canonicalization.
@@ -1672,7 +2164,14 @@ pub(crate) fn compute_single_stat_hash(pk: &str, ms: i64, mn: i64, sz: i64) -> S
     h.finalize().to_hex().to_string()
 }
 
+/// The shm form of a split. Every shm-split serialization goes through here, after the
+/// persist gate, so a degraded split reaching it is a writer that skipped the gate: debug
+/// and test builds fail on the spot (the flag half of the gate; the dep list is not in view).
 pub(crate) fn compact_split_for_shm_cache(split: &splitter::SplitResult) -> splitter::SplitResult {
+    debug_assert!(
+        !split.deps_degraded(),
+        "a degraded split reached the shm serializer: its writer skipped the shm-split persist gate"
+    );
     let mut compact = split.clone();
     let keep_proof_text = compact.hygiene.has_sorry;
     compact.skeleton_source.clear();
@@ -2184,17 +2683,19 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
             if let Some((ref pk, ms, mn, sz)) = file_stats[orig_idx] {
                 let st_hash = compute_single_stat_hash(pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-                let entry = ShmCachedFileSplit {
-                    src_blake3: src_blake3.clone(),
-                    split_key: String::new(),
-                    split: compact_split_for_shm_cache(&split),
-                    prefix_src: String::new(),
-                    known_modified: false,
-                    dep_hashes: dep_hashes.clone(),
-                };
-                if let Ok(bytes) = serde_json::to_vec(&entry) {
-                    let _ = crate::shm_cache::atomic_write_shm(&st_path, &bytes);
-                }
+                // Through the shm-split persist gate: a degraded dep list's row can never
+                // validate on re-read and would overwrite a healthy `st_` row.
+                write_shm_cached_split(
+                    &st_path,
+                    ShmCachedSplitRow {
+                        split_key: String::new(),
+                        src_blake3: src_blake3.clone(),
+                        split: &split,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
+                );
             }
             results[orig_idx] = Some((p, src_blake3, src, split, dep_hashes));
         }
@@ -2205,20 +2706,13 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         .map(|r| r.expect("all file splits resolved"))
         .collect();
     if let Some(p) = shm_stat_path {
-        let compacts: Vec<ShmCachedFileSplit> = resolved_all
+        // Through the shm-split persist gate, slice form: one degraded member skips the
+        // whole slice.
+        let rows: Vec<(&str, &splitter::SplitResult, &[String])> = resolved_all
             .iter()
-            .map(|(_, sb, _, sp, dep_hashes)| ShmCachedFileSplit {
-                src_blake3: sb.clone(),
-                split_key: String::new(),
-                split: compact_split_for_shm_cache(sp),
-                prefix_src: String::new(),
-                known_modified: false,
-                dep_hashes: dep_hashes.clone(),
-            })
+            .map(|(_, sb, _, sp, dep_hashes)| (sb.as_str(), sp, dep_hashes.as_slice()))
             .collect();
-        if let Ok(bytes) = serde_json::to_vec(&compacts) {
-            let _ = crate::shm_cache::atomic_write_shm(&p, &bytes);
-        }
+        write_shm_split_slice(&p, &rows);
     }
     let final_results: Vec<(PathBuf, String, String, splitter::SplitResult)> = resolved_all
         .into_iter()
@@ -2246,6 +2740,14 @@ pub(crate) fn load_and_split_files_cached(
     Ok((out, hits))
 }
 
+/// The content key of a file split: blake3 of the source hash and its dep hashes, wrapped
+/// by `compute_file_split_key_from_src_hash`. This derivation hashes a degraded dep list's
+/// marker away ON PURPOSE, the one exception to the re-prepend convention for hashed
+/// derivations (see `key_carries_degrade`). Do not re-prepend the marker here: every `fk_`
+/// name takes the key's first 24 bytes, which a 31-byte marker prefix would make one name
+/// shared by every degraded file, and the v12 slice key hashes these keys again. The
+/// persist gate for this key's consumers lives in the shm-split write helpers and the
+/// store's split put (`TurboStore::batch_put_file_splits`), not in the key.
 pub(crate) fn compute_file_split_key_with_deps(src_blake3: &str, dep_hashes: &[String]) -> String {
     if dep_hashes.is_empty() {
         return TurboStore::compute_file_split_key_from_src_hash(src_blake3);
@@ -2258,6 +2760,10 @@ pub(crate) fn compute_file_split_key_with_deps(src_blake3: &str, dep_hashes: &[S
     }
     TurboStore::compute_file_split_key_from_src_hash(&h.finalize().to_hex())
 }
+
+/// The file-name prefix of a project's shm split slice (`<prefix><content key>.json`):
+/// the one place its version lives, so tests that count slices read the same name.
+pub(crate) const PROJECT_SPLIT_SLICE_PREFIX: &str = "project_splits_v12_";
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn split_and_audit_with_hashes_cached(
@@ -2296,7 +2802,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             ch.update(b"\n");
         }
         let p = store.fast_staging_dir().join(format!(
-            "project_splits_v12_{}.json",
+            "{PROJECT_SPLIT_SLICE_PREFIX}{}.json",
             &ch.finalize().to_hex()[..24]
         ));
         if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
@@ -2338,6 +2844,14 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         db_miss_hashes.push(fk.clone());
     }
 
+    // Every shm write below goes through the shm-split persist gate (the helpers beside
+    // `shm_file_splits_dir`); the split rows reach the store only when that gate passed,
+    // and the stat-row skip further down reads the same predicate. A degraded split's fk
+    // key embeds the per-call belt entry, so its file or row is never read back, and a
+    // looped degraded project would grow /dev/shm and SQLite without bound.
+    let degraded_at = |idx: usize, sp: &splitter::SplitResult| {
+        split_row_degraded(&file_deps[idx], sp.deps_degraded())
+    };
     let mut miss_indices = Vec::new();
     if !db_miss_indices.is_empty() {
         let cached_map = store.batch_get_file_splits(&db_miss_hashes)?;
@@ -2345,10 +2859,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             let fk = &file_keys[idx].1;
             if let Some(split) = cached_map.get(fk).cloned() {
                 hits += 1;
-                let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-                if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(&split)) {
-                    let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
-                }
+                write_shm_split_fk(&splits_dir, fk, &split, &file_deps[idx]);
                 results[idx] = Some(split);
             } else {
                 miss_indices.push(idx);
@@ -2370,11 +2881,10 @@ pub(crate) fn split_and_audit_with_hashes_cached(
 
         for (file_idx, split) in computed_misses {
             let fk = &file_keys[file_idx].1;
-            let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-            if let Ok(bytes) = serde_json::to_vec(&compact_split_for_shm_cache(&split)) {
-                let _ = crate::shm_cache::atomic_write_shm(&fk_path, &bytes);
+            // The store put follows the gate's verdict, not the shm write's success.
+            if write_shm_split_fk(&splits_dir, fk, &split, &file_deps[file_idx]) {
+                new_splits.push((fk.clone(), split.clone()));
             }
-            new_splits.push((fk.clone(), split.clone()));
             results[file_idx] = Some(split);
         }
     }
@@ -2396,22 +2906,34 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             if let Some(ref sp) = results[idx] {
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
+                // The existence probe only spares a redundant write when nothing was
+                // recomputed. It cannot keep an unusable name: this function never reads
+                // `st_` rows, and their readers (the stat loaders) rewrite a row they could
+                // not use on their own miss.
                 if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
-                    let entry = ShmCachedFileSplit {
-                        src_blake3: file_keys[idx].0.clone(),
-                        split_key: String::new(),
-                        split: compact_split_for_shm_cache(sp),
-                        prefix_src: String::new(),
-                        known_modified: false,
-                        dep_hashes: file_deps[idx].clone(),
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&entry) {
-                        let _ = crate::shm_cache::atomic_write_shm(&st_path, &bytes);
-                    }
+                    // Through the shm-split persist gate, which carries the degrade skip,
+                    // like every other writer.
+                    write_shm_cached_split(
+                        &st_path,
+                        ShmCachedSplitRow {
+                            split_key: String::new(),
+                            src_blake3: file_keys[idx].0.clone(),
+                            split: sp,
+                            prefix_src: String::new(),
+                            known_modified: false,
+                            dep_hashes: file_deps[idx].clone(),
+                        },
+                    );
                 }
             }
             valid_stats.push((pk.clone(), ms, mn, sz));
-            if !new_splits.is_empty() {
+            // No stat row for a degraded file: the row would point a HEALTHY stat at a
+            // dead fk (the split row the gates above never wrote), shadowing the healthy
+            // write a later clean run makes for the same path.
+            let idx_degraded = results[idx]
+                .as_ref()
+                .is_some_and(|sp| degraded_at(idx, sp));
+            if !new_splits.is_empty() && !idx_degraded {
                 stat_rows.push((pk, ms, mn, sz, file_keys[idx].1.clone()));
             }
         }
@@ -2424,25 +2946,18 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         let stat_p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
+        // As for the `st_` rows above: the probe spares a redundant write, and the slice's
+        // one reader, the batch stat loader, rewrites a slice it could not use.
         if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
-            let compacts: Vec<ShmCachedFileSplit> = results
+            let rows: Vec<(&str, &splitter::SplitResult, &[String])> = results
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, r)| {
-                    r.as_ref().map(|sp| ShmCachedFileSplit {
-                        src_blake3: file_keys[idx].0.clone(),
-                        split_key: String::new(),
-                        split: compact_split_for_shm_cache(sp),
-                        prefix_src: String::new(),
-                        known_modified: false,
-                        dep_hashes: file_deps[idx].clone(),
-                    })
-                })
+                .filter_map(|(idx, r)| r.as_ref().map(|sp| (file_keys[idx].0.as_str(), sp, file_deps[idx].as_slice())))
                 .collect();
-            if compacts.len() == files.len() {
-                if let Ok(bytes) = serde_json::to_vec(&compacts) {
-                    let _ = crate::shm_cache::atomic_write_shm(&stat_p, &bytes);
-                }
+            // Through the shm-split persist gate, slice form, as at the batch loader's slice
+            // write above.
+            if rows.len() == files.len() {
+                write_shm_split_slice(&stat_p, &rows);
             }
         }
     }
@@ -2461,15 +2976,16 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         .collect();
 
     if let Some(p) = shm_proj_path {
-        if !p.exists() {
-            let compacts: Vec<splitter::SplitResult> = final_results
-                .iter()
-                .map(|(_, _, _, sp)| compact_split_for_shm_cache(sp))
-                .collect();
-            if let Ok(bytes) = serde_json::to_vec(&compacts) {
-                let _ = crate::shm_cache::atomic_write_shm(&p, &bytes);
-            }
-        }
+        // Only a slice the read above could not use gets here (absent, not a regular file,
+        // unparsable, the wrong length: a usable one returned early), so the write replaces
+        // whatever holds the name, without an existence probe that would keep a bad one forever.
+        // Through the shm-split persist gate, v12 form.
+        let rows: Vec<(&splitter::SplitResult, &[String])> = final_results
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, _, sp))| (sp, file_deps[idx].as_slice()))
+            .collect();
+        write_shm_project_split_slice(&p, &rows);
     }
 
     Ok((final_results, hits))
@@ -2669,6 +3185,41 @@ mod slice1a_tests {
         resolve_project_config_with_trust, verify_imported_package_module_source_hygiene,
         DepImportMemo, ImportSite, LakeClosureCache,
     };
+
+    /// An explicit search path's degrade reason names what the value carries: the remote
+    /// resolver's sentinel only when the sentinel itself is in it, any other NUL byte the
+    /// neutral reason, and no NUL no degrade. Every input is derived by expression from the
+    /// sentinel constant or a plain path, so the cells follow the constant if it changes.
+    #[test]
+    fn explicit_lean_path_degrade_blames_the_sentinel_only_when_it_is_carried() {
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let reason = |s: &str| explicit_lean_path_degrade(s).map(|(r, _)| r);
+        // `sentinel` alone, and `format!("/a:{sentinel}:/b")`: the sentinel spliced between
+        // real entries still carries it.
+        for carried in [sentinel.to_string(), format!("/a:{sentinel}:/b")] {
+            assert_eq!(
+                reason(&carried),
+                Some(DegradeReason::RemoteSearchPathSentinel),
+                "a value carrying the sentinel names the sentinel: {carried:?}"
+            );
+        }
+        // `sentinel[1..]`: the sentinel's NUL-led head dropped (one byte, a char boundary), so
+        // its trailing NUL remains while the sentinel does not; `"/a\0/b"`: a stray NUL in a path.
+        for stray in [sentinel[1..].to_string(), "/a\0/b".to_string()] {
+            assert!(crate::module_builder::is_invalid_lean_path(&stray), "control: {stray:?} carries a NUL");
+            assert!(!stray.contains(sentinel), "control: {stray:?} does not carry the sentinel");
+            assert_eq!(
+                reason(&stray),
+                Some(DegradeReason::ExplicitSearchPathNulByte),
+                "a NUL without the sentinel takes the neutral reason, never the sentinel's: {stray:?}"
+            );
+            let why = explicit_lean_path_degrade(&stray).map(|(_, why)| why).unwrap_or_default();
+            assert!(why.contains("NUL byte") && !why.contains("resolver's own warning"), "the cause text names what was seen: {why}");
+        }
+        // `sentinel.replace('\0', "")`: the sentinel's text with no NUL is an ordinary value.
+        assert_eq!(reason(&sentinel.replace('\0', "")), None, "no NUL, no degrade");
+        assert_eq!(reason("/a:/b"), None, "control: a plain search path does not degrade");
+    }
 
     #[test]
     fn pkg_authority_and_exe_roots_fail_closed_cold_and_warm() -> Result<()> {

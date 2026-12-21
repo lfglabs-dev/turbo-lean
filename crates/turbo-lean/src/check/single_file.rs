@@ -22,12 +22,489 @@ use super::single_decl::{
 };
 use super::{default_parallel_jobs, make_attested_shard_receipt_bytes};
 
+/// A shard receipt held back until an `--emit-olean` run's engine verdict is in. Its two
+/// keys: `engine_key`, computed under whichever digest-bearing engine keyed the run
+/// (ConLeche or an alien engine), and `standard_key`, the same shard under the standard
+/// kernel, which the publish uses instead when the engine run downgrades to it.
 pub(super) struct DeferredShardPublish {
-    pub con_leche_key: String,
+    pub engine_key: String,
     pub standard_key: String,
     pub decl_name: String,
     pub receipt: Vec<u8>,
     pub dur_ms: i64,
+}
+
+/// The miss part of the sharded modulo-sorry arm's two verified lines. Every miss verified,
+/// in one of three classes: clean (with `clean_word`, their own stored or skipped outcome),
+/// uncertified (passed only modulo sorry, with no sorry used, after a strict check that
+/// never reached a verdict; never stored), and policy (any other modulo-sorry verify; never
+/// stored by design). When only the clean class verified, the words stay short; otherwise
+/// they count every miss and name each class that verified, so the total matches
+/// `shard_misses`.
+pub(super) fn sharded_miss_words(
+    clean_verified: usize,
+    uncertified_verified: usize,
+    policy_verified: usize,
+    clean_word: &str,
+) -> String {
+    if uncertified_verified == 0 && policy_verified == 0 {
+        return format!("{clean_verified} misses {clean_word}");
+    }
+    let mut classes = vec![format!("{clean_verified} {clean_word}")];
+    if uncertified_verified > 0 {
+        classes.push(format!(
+            "{uncertified_verified} verified, not certified (the strict check reached no verdict)"
+        ));
+    }
+    if policy_verified > 0 {
+        classes.push(format!("{policy_verified} verified, not stored (policy)"));
+    }
+    format!(
+        "{} misses ({})",
+        clean_verified + uncertified_verified + policy_verified,
+        classes.join(", ")
+    )
+}
+
+/// The word the sharded modulo-sorry arm's lines give its CLEAN verifies: the clean class's
+/// own outcome, stored unless it was `withheld`, which the arm reads as its degrade binding
+/// skipping the mint or its publish leaving a clean receipt the next run's lookup cannot
+/// serve ([`publish_sharded_clean_receipts`]). With no clean verify there was nothing to
+/// withhold, so the word stays "cached" under a degrade too.
+pub(super) fn sharded_clean_word(withheld: bool, clean_verified: usize) -> &'static str {
+    if withheld && clean_verified > 0 {
+        "NOT persisted"
+    } else {
+        "cached"
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A cone text a test puts in place of the cone builder's for one decl `(decl, cone)`,
+    /// standing for a cone the builder's heuristic got wrong.
+    pub(super) static CONE_OVERRIDE_FOR_TESTS: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many times the override above stood in for the cone builder on this thread, so a
+    /// test proves its override was read (an arm run on another thread never reads it).
+    pub(super) static CONE_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The cone a shard of a file that is not clean for certification is judged on
+/// (`single_decl::build_cone_scoped_decl_audit_source`).
+fn shard_cone_source(src: &str, shard: &splitter::TheoremShard) -> String {
+    #[cfg(test)]
+    {
+        let over = CONE_OVERRIDE_FOR_TESTS.with(|o| {
+            o.borrow()
+                .as_ref()
+                .filter(|(decl, _)| decl == shard.decl_name())
+                .map(|(_, cone)| cone.clone())
+        });
+        if let Some(cone) = over {
+            CONE_OVERRIDE_READS.with(|n| n.set(n.get() + 1));
+            return cone;
+        }
+    }
+    super::single_decl::build_cone_scoped_decl_audit_source(src, shard)
+}
+
+/// Whether a strict check ran without reaching a verdict: it crashed, timed out or failed
+/// its import. A shard that then passes only modulo sorry, with no sorry used, was not
+/// certified for an infrastructure reason, which is neither a policy nor a degrade.
+pub(super) fn strict_reply_unfinished(reply: &crate::zygote::ZygoteEvalReply) -> bool {
+    reply.crashed || reply.timed_out || !reply.import_ok
+}
+
+/// What the `--allow-sorry` file arm's strict check settled for one shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardStrict {
+    /// It did not run: the shard's own text holds a sorry.
+    NotRun,
+    /// It passed: a certifiable shard is stored, since the check ran on the judged text.
+    Passed,
+    /// It refused for a sorry in the shard's closure: a sorry-caused refusal on either text
+    /// (every reason a pinned sorry line, the cone being part of the closure), any refusal
+    /// at its verdict on the shard's own text (the modulo run differs only in
+    /// `--allow-sorry`), or a pass that reports a sorry (`ok` alone is not proof of no sorry).
+    RefusedForSorry,
+    /// No verdict on the shard's own text: the check crashed or failed its import, or it ran
+    /// on the shard's cone and refused there for a reason that is not a sorry. The cone is a
+    /// heuristic subset of the shard's text, and a dependency it missed fails to elaborate in
+    /// it, which says nothing about the shard: the modulo run of the shard's own text
+    /// decides, and the verify is never stored.
+    NoVerdict,
+    /// It timed out on the budget its first run was given (`shard_first_run_clock`): the check
+    /// fails with the strict reply's errors, as the decl arm's does. A modulo run after it
+    /// would start on a fresh budget, so the file would lose its time limit one shard at a
+    /// time; no status run starts on a spent budget.
+    TimedOut,
+}
+
+/// Whether the strict outcome ends the file's check: only a timeout does
+/// (`ShardStrict::TimedOut`).
+pub(super) fn shard_strict_fails_the_check(strict: ShardStrict) -> bool {
+    strict == ShardStrict::TimedOut
+}
+
+/// The clock a shard's first run counts from (its strict check, or the modulo run of a shard
+/// whose own text holds a sorry): the file's start, moved later by the time the follow-up
+/// runs of earlier shards spent (`followup_spent`). Its budget is
+/// `remaining_timeout_ms(None, clock)`.
+///
+/// The bound this keeps: under an explicit request timeout `T`, the first runs of all the
+/// file's shards together take at most `T`, and in a directory check, which passes the
+/// directory's start, the first runs of all its files' shards do (there an earlier file's
+/// follow-ups still count against a later file's first runs, as they always did). A follow-up run (the
+/// modulo run after a strict run, and the compiled-module audit after it) gets a budget of its
+/// own (`single_decl::followup_run_budget_ms`), so the whole check can take up to `T` plus
+/// `T` per shard that needed one; outer deadlines (an MCP request, a CI step) budget for that,
+/// as for the decl arm's twice the timeout. A follow-up's time is never charged to a later
+/// shard's first run: counted from the file's start alone, siblings' follow-ups would drain
+/// the clock, and a later shard would start on `0`, a deadline already past. Counted from
+/// the shard's own start, nothing would bound the file. Under the default budget each
+/// request gets its own 90 s, capped by the Lean-phase total from its mark.
+pub(super) fn shard_first_run_clock(file_start: Instant, followup_spent: std::time::Duration) -> Instant {
+    file_start.checked_add(followup_spent).map_or_else(Instant::now, |clock| clock.min(Instant::now()))
+}
+
+/// The cause a strict timeout names, from how many shards the file checked before it, the
+/// budget the strict check was given and the budget a request started at the same moment
+/// would get (both read before the run, never after it). A shard given less than that full
+/// budget ran on what the file's time limit left it, so a timeout there is the limit's,
+/// however close to the deadline the worker answered; only a shard given the full budget
+/// timed out on its own.
+pub(super) fn shard_strict_timeout_cause(shards_done: usize, given_ms: u64, full_ms: u64) -> String {
+    if given_ms == 0 {
+        format!("file time limit exhausted after {shards_done} shards")
+    } else if given_ms < full_ms {
+        format!(
+            "the file time limit left the strict check {given_ms} ms of a {full_ms} ms request after {shards_done} shards"
+        )
+    } else {
+        "the strict check timed out on its own budget".to_string()
+    }
+}
+
+/// The file arm's strict outcome, from the decl arm's one reading of a strict reply
+/// (`single_decl::strict_outcome_of_reply`; `None` when the check did not run) and whether
+/// the check ran on the shard's cone, so the two entrances read a reply the same way. A
+/// refusal on the cone for a reason that is not a sorry is no verdict on the shard; on the
+/// shard's own text it is sorry in the closure; a timeout on either fails the check. Pinned by
+/// `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_strict_outcome(
+    strict: Option<super::single_decl::StrictOutcome>,
+    on_cone: bool,
+) -> ShardStrict {
+    use super::single_decl::StrictOutcome as O;
+    match strict {
+        None | Some(O::NotRunOwnSorry) => ShardStrict::NotRun,
+        Some(O::Passed) => ShardStrict::Passed,
+        Some(O::RefusedForSorry) => ShardStrict::RefusedForSorry,
+        Some(O::TimedOut) => ShardStrict::TimedOut,
+        Some(O::Unfinished) => ShardStrict::NoVerdict,
+        Some(O::RefusedOther) if on_cone => ShardStrict::NoVerdict,
+        Some(O::RefusedOther) => ShardStrict::RefusedForSorry,
+    }
+}
+
+/// Whether the shard's modulo run gets a budget of its own: it does after any strict run.
+pub(super) fn shard_modulo_on_own_budget(strict: ShardStrict) -> bool {
+    strict != ShardStrict::NotRun
+}
+
+/// The clock and budget of the shard's modulo run. After a strict run it is a follow-up, on a
+/// budget of its own started now (`single_decl::followup_run_budget_ms`). With no strict run
+/// (the shard's own text holds a sorry) it is the shard's first run, on the file's first-run
+/// clock (`shard_first_run_clock`), never on what siblings' follow-ups drained. The
+/// compiled-module audit that stands in for a failed modulo run spends what is left of the
+/// returned clock.
+pub(super) fn shard_modulo_clock_and_budget(strict: ShardStrict, first_run_clock: Instant) -> (Instant, u64) {
+    if shard_modulo_on_own_budget(strict) {
+        (Instant::now(), super::single_decl::followup_run_budget_ms())
+    } else {
+        (first_run_clock, crate::zygote::remaining_timeout_ms(None, first_run_clock))
+    }
+}
+
+/// Fold one shard's sorry holders into the file's list, without repeats: what the run of
+/// record (the modulo run or the audit) named, and, when the shard's sorry is known, what a
+/// strict refusal for sorry named (`single_decl::strict_sorry_holders`) and the shard itself,
+/// which uses the sorry. The decl arm names the same holders
+/// (`single_decl::allow_sorry_sorry_holders`), so a holder named under `check --decl` is named
+/// under a check of the file too.
+pub(super) fn fold_shard_sorry_holders(
+    file_list: &mut Vec<String>,
+    shard_name: &str,
+    sorry_known: bool,
+    strict_named: &[String],
+    run_named: Vec<String>,
+) {
+    let mut add = |name: String| {
+        if !file_list.contains(&name) {
+            file_list.push(name);
+        }
+    };
+    for name in run_named {
+        add(name);
+    }
+    if sorry_known {
+        for name in strict_named {
+            add(name.clone());
+        }
+        add(shard_name.to_string());
+    }
+}
+
+/// Where the file arm counts a shard whose modulo-sorry run passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardModuloClass {
+    /// A sorry is known (the shard's text holds one, the strict check refused for a sorry in
+    /// its closure, or the modulo reply names one): policy, with the sorry attributed.
+    PolicySorry,
+    /// No sorry is known and no check reached a verdict on the shard: never stored.
+    Uncertified,
+    /// No sorry is known, outside the predicate: a verdict would certify nothing anyway.
+    Policy,
+}
+
+/// Whether the compiled-module audit that stands in for a failed modulo import runs its
+/// certifying pass first. Only a certifiable shard of a clean file with no verdict yet does:
+/// a shard whose own text holds a sorry, or whose strict check refused for a sorry in its
+/// closure, has its answer, and a shard certifiable only on its cone would be certified on a text the
+/// predicate never judged (the audit compiles the shard's own text and exempts its prefix
+/// stubs). Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_audit_certifies(strict: ShardStrict, certifiable: bool, strict_on_cone: bool) -> bool {
+    certifiable && !strict_on_cone && !matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry)
+}
+
+/// Where the file arm counts a shard the compiled-module audit verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardAuditClass {
+    /// A certifying audit certified a certifiable shard with no sorry known: stored.
+    Clean,
+    /// No sorry is known, and no certifying verdict: never stored.
+    Uncertified,
+    /// No sorry is known, outside the predicate: never stored.
+    Policy,
+    /// A sorry is known (the shard's text, a strict refusal for a sorry in its closure, a
+    /// certifying refusal, or the audit's report): policy, with the sorry attributed.
+    PolicySorry,
+}
+
+/// The audit route's class, from the strict outcome, the predicate and the audit's report.
+/// A strict refusal reached before the failed import stays sorry in the closure whatever
+/// the audit reports. Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_audit_class(
+    strict: ShardStrict,
+    certifiable: bool,
+    certification: crate::zygote::AuditCertification,
+    audit_sorry: bool,
+    audit_certifies: bool,
+) -> ShardAuditClass {
+    if audit_sorry
+        || certification == crate::zygote::AuditCertification::Refused
+        || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry)
+    {
+        ShardAuditClass::PolicySorry
+    } else if !certifiable {
+        ShardAuditClass::Policy
+    } else if audit_certifies {
+        ShardAuditClass::Clean
+    } else {
+        ShardAuditClass::Uncertified
+    }
+}
+
+/// The class of a shard whose modulo run passed, from the strict outcome, the predicate and
+/// whether the modulo reply named a sorry. Pinned by `allow_sorry_file_arm_decision_table`.
+pub(super) fn shard_modulo_pass_class(
+    strict: ShardStrict,
+    certifiable: bool,
+    modulo_named_sorry: bool,
+) -> ShardModuloClass {
+    debug_assert!(strict != ShardStrict::Passed, "a strict pass is the answer; no modulo run follows it");
+    if modulo_named_sorry || matches!(strict, ShardStrict::NotRun | ShardStrict::RefusedForSorry) {
+        ShardModuloClass::PolicySorry
+    } else if certifiable {
+        ShardModuloClass::Uncertified
+    } else {
+        ShardModuloClass::Policy
+    }
+}
+
+/// The parallel arm's mint of everything it verified, and the stored answer its summary
+/// gives. The arm runs only with misses, so it owes the store a receipt for each verify.
+/// `publishable` (empty under a degrade) goes into the caller's deferral when it holds one,
+/// which publishes it after the kernel verdict, else out as one batch publish. Each receipt
+/// carries the kernel type hash the single-file lookup expects for its key, and that lookup
+/// serves a row only under the hash it reads from `attested_kths`. A receipt minted with no
+/// such hash is verified and handed on but never served on the next run, so it turns the
+/// gate's `stored` into `partial` ([`super::receipts_outcome_after_publish`]). It is still
+/// published, or deferred, as before: only the stored answer changes.
+pub(super) fn publish_parallel_verified(
+    store: &mut TurboStore,
+    toolchain: &str,
+    file_lean_args: &[String],
+    attested_kths: &HashMap<String, String>,
+    publishable: Vec<(String, &splitter::TheoremShard, i64)>,
+    deferral: Option<&mut Vec<DeferredShardPublish>>,
+    degraded: bool,
+) -> Result<(bool, super::ReceiptsPersistence)> {
+    let now = db::now_unix();
+    let mut left_unpublished = false;
+    if let Some(deferred) = deferral {
+        for (shard_key, shard, shard_dur_ms) in publishable {
+            // The caller publishes the deferral after its kernel verdict, so there is no row
+            // to read back yet; a shard the lookup has no hash for can never be served,
+            // whatever the caller writes.
+            left_unpublished |= !attested_kths.contains_key(&shard_key);
+            let receipt = make_attested_shard_receipt_bytes(
+                shard.decl_name(),
+                &shard.prefix_env_hash,
+                &shard.stmt_hash,
+                &shard.proof_hash,
+                now,
+                attested_kths.get(&shard_key).map(String::as_str),
+            )?;
+            let standard_key = compute_shard_key_with_args(toolchain, shard, file_lean_args, None);
+            deferred.push(DeferredShardPublish {
+                engine_key: shard_key,
+                standard_key,
+                decl_name: shard.decl_name().to_string(),
+                receipt,
+                dur_ms: shard_dur_ms,
+            });
+        }
+    } else {
+        let mut batch_items = Vec::with_capacity(publishable.len());
+        for (shard_key, shard, shard_dur_ms) in publishable {
+            // The batch entrance drops only degrade-marked keys, and a degraded split hands
+            // nothing here, so every item lands or the publish fails; the one the lookup
+            // still cannot serve is an item it has no hash for.
+            left_unpublished |= !attested_kths.contains_key(&shard_key);
+            let receipt = make_attested_shard_receipt_bytes(
+                shard.decl_name(),
+                &shard.prefix_env_hash,
+                &shard.stmt_hash,
+                &shard.proof_hash,
+                now,
+                attested_kths.get(&shard_key).map(String::as_str),
+            )?;
+            batch_items.push((
+                shard_key,
+                shard.decl_name().to_string(),
+                receipt,
+                shard_dur_ms,
+            ));
+        }
+        store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
+    }
+    Ok(super::receipts_outcome_after_publish(true, true, degraded, left_unpublished))
+}
+
+/// The sharded modulo-sorry arm's publish of its clean receipts (none under a degrade, which
+/// mints none) as one batch. Returns whether one of them is a receipt the next run's lookup
+/// cannot serve: that lookup serves a row only under the kernel type hash it reads from
+/// `attested_kths`, so a receipt minted for a key with no entry there is published but never
+/// served. The batch entrance drops only degrade-marked keys, so every other receipt lands or
+/// the publish fails.
+pub(super) fn publish_sharded_clean_receipts(
+    store: &mut TurboStore,
+    toolchain: &str,
+    clean_batch_items: &[(String, String, Vec<u8>, i64)],
+    attested_kths: &HashMap<String, String>,
+) -> Result<bool> {
+    let left_unpublished = clean_batch_items
+        .iter()
+        .any(|(shard_key, ..)| !attested_kths.contains_key(shard_key));
+    if !clean_batch_items.is_empty() {
+        store.batch_publish_theorem_shards(toolchain, "trusted", clean_batch_items)?;
+    }
+    Ok(left_unpublished)
+}
+
+/// The sharded modulo-sorry arm's stored answer: the three-class rule
+/// ([`super::receipts_outcome_by_classes`]), whose `stored` reading (the clean class alone,
+/// on a healthy env) is decided by the after-publish rule
+/// ([`super::receipts_outcome_after_publish`]), so a clean receipt the next run's lookup
+/// cannot serve (`left_unpublished`) turns it into `partial`. Every other state already
+/// claims no store, and stands.
+pub(super) fn sharded_receipts_outcome(
+    clean_verified: usize,
+    uncertified_verified: usize,
+    policy_verified: usize,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, super::ReceiptsPersistence) {
+    match super::receipts_outcome_by_classes(
+        clean_verified > 0,
+        uncertified_verified > 0,
+        policy_verified > 0,
+        degraded,
+    ) {
+        (true, super::ReceiptsPersistence::Stored) => {
+            super::receipts_outcome_after_publish(true, true, degraded, left_unpublished)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The whole-file arm's stored answer, over the two classes its uncached shards fall into:
+/// `keyed_owed`, a verify of a shard the lookup has a kernel type hash for, which the arm
+/// stores when the file is strictly clean, and `hashless_owed`, a verify of a shard it has
+/// none for (a file neither eligible for sharding nor in ambiguous scope), which no run of
+/// this arm can serve, so it is never stored: a policy class on any env, like a hygiene
+/// deferral. Over keyed verifies alone this is [`super::receipts_outcome_after_publish`] (a
+/// keyed publish that left no row the lookup serves turns `stored` into `partial`), so a
+/// file with hashes reads as it did; a hashless verify reads (false, not_due), which a
+/// directory counts as policy-gated, never as a shortfall, and which a degrade does not
+/// turn into a skip (nothing it blocked would have been stored).
+pub(super) fn whole_file_receipts_outcome(
+    keyed_owed: bool,
+    hashless_owed: bool,
+    hygiene_strictly_clean: bool,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, super::ReceiptsPersistence) {
+    let owed = keyed_owed || hashless_owed;
+    match super::receipts_outcome_by_class(
+        keyed_owed && hygiene_strictly_clean,
+        hashless_owed || (owed && !hygiene_strictly_clean),
+        degraded,
+    ) {
+        (true, super::ReceiptsPersistence::Stored) if left_unpublished => {
+            (false, super::ReceiptsPersistence::Partial)
+        }
+        outcome => outcome,
+    }
+}
+
+/// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
+/// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
+/// split was degraded too: the shard-publish gate keys on `split.deps_degraded()`, so a
+/// fresh-degraded read over a healthy cached split would skip the interface and
+/// prefix-env compares and then publish under the old split's unmarked healthy keys —
+/// receipts minted for a prefix this source may no longer have. The mismatch bails in
+/// BOTH directions, naming each side, so a healthy fresh read over a degraded cached
+/// split names the degrade instead of blaming the source.
+pub(super) fn ensure_fresh_read_degrade_states_agree(
+    file: &Path,
+    cached_degraded: bool,
+    fresh_reason: Option<&str>,
+) -> Result<()> {
+    if fresh_reason.is_some() != cached_degraded {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] source `{}` cannot be re-verified against its cached split: the olean search dirs {} when the split was cached but {} on this read; re-run once the environment is stable",
+            file.display(),
+            if cached_degraded { "did not resolve" } else { "resolved" },
+            match fresh_reason {
+                Some(r) => format!("do not resolve now ({r})"),
+                None => "resolve now".to_string(),
+            },
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -157,15 +634,31 @@ pub(super) fn check_single_file(
     }
     let cas_verify_started = Instant::now();
     let hygiene_strictly_clean = split.hygiene.is_clean_for_certification();
+    // The decl arm's one certifiability predicate (`single_decl::decl_certifiable`), applied
+    // per shard: the gate a receipt is served under and the gate a verify is stored under. A
+    // shard whose cone holds an in-file `:= sorry` decl passes the strict check with that
+    // decl exempt as a host stub, so its pass certifies nothing. A shard of a file that is
+    // not clean is certifiable only when the source is at hand to build its cone from, and
+    // then the cone it is judged on comes back with the answer: that cone is the text its
+    // strict check certifies (see `shard_strict_outcome`).
+    let shard_certification = |shard: &splitter::TheoremShard, src: &str| -> (bool, Option<String>) {
+        if hygiene_strictly_clean {
+            return (true, None);
+        }
+        if src.is_empty() {
+            return (false, None);
+        }
+        let cone = shard_cone_source(src, shard);
+        (super::single_decl::decl_certifiable(&split.hygiene, &cone), Some(cone))
+    };
+    let shard_certifiable = |shard: &splitter::TheoremShard, src: &str| shard_certification(shard, src).0;
     for (idx, shard) in split.shards.iter().enumerate() {
         let shard_key = file_shard_keys[idx].clone();
         let client_att_key = &client_attested_keys[idx];
         let raw_present = cached_map.contains_key(&shard_key);
         let client_att_present = cached_map.contains_key(client_att_key);
         let hygiene_ok_for_hit = if allow_sorry {
-            hygiene_strictly_clean
-                || (split.hygiene.is_clean_modulo_sorry()
-                    && !shard_text_contains_sorry_or_admit(shard))
+            shard_certifiable(shard, src)
         } else {
             hygiene_strictly_clean
         };
@@ -181,7 +674,11 @@ pub(super) fn check_single_file(
             && kth_opt.is_some_and(|kth| {
                 store.has_attested_decl_receipt(client_att_key, "trusted", shard.decl_name(), kth)
             });
-        if raw_present && !raw_attested {
+        // A row under a key this lookup has no kernel type hash for is one this arm can
+        // neither serve nor replace (it publishes nothing for such a key, see the whole-file
+        // publish below), while the decl arm serves it under the hash it computes itself, so
+        // the eviction is kept for the keys this arm re-publishes.
+        if raw_present && !raw_attested && kth_opt.is_some() {
             store.invalidate_action_for_reattestation(&shard_key)?;
         }
         if !allow_sorry && client_att_present && !client_attested {
@@ -202,11 +699,7 @@ pub(super) fn check_single_file(
             anyhow::bail!(
                 "Soundness hygiene violation in {}: {}",
                 file.display(),
-                if items.is_empty() {
-                    "file contains forbidden axioms or checking-weakening options".to_string()
-                } else {
-                    items.join(", ")
-                }
+                super::single_decl::not_certifiable_items_text(&items)
             );
         }
         if !split.has_ambiguous_scope && misses == 0 && split.hygiene.is_clean_for_certification() && !split.shards.is_empty() {
@@ -224,6 +717,14 @@ pub(super) fn check_single_file(
                 "elapsed_ms": elapsed_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // Every shard hit: nothing was owed the store.
+            super::note_receipts_persisted(
+                &mut out_json,
+                true,
+                super::ReceiptsPersistence::NotDue,
+                None,
+                file,
+            );
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -255,8 +756,25 @@ pub(super) fn check_single_file(
 
         if split.eligible_for_sharding && !split.shards.is_empty() {
             let now = db::now_unix();
+            // This arm's ONE degrade binding: the mint gates below and the summary both
+            // read it. A degraded split's marked keys would be filtered at the store's
+            // batch entrance, so no receipt is even built for one; `clean_verified`
+            // counts the clean verifies either way, which is what the run OWED.
+            let degraded = super::split_keys_degraded(
+                split.deps_degraded(),
+                uncached_shards.iter().map(|(k, _)| k.as_str()),
+            );
+            // Each class is counted where its verify is decided, never as a remainder, so a
+            // verify no site classed fails the sum check below instead of reading as policy.
+            let mut clean_verified = 0usize;
+            let mut uncertified_verified = 0usize;
+            let mut policy_verified = 0usize;
+            // The time follow-up runs have spent, which no later shard's first run is charged
+            // for (`shard_first_run_clock`).
+            let mut followup_spent = std::time::Duration::ZERO;
             for (shard_key, shard) in &uncached_shards {
                 let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
+                let (certifiable, judged_cone) = shard_certification(shard, src);
                 let rooted_target = shard.rooted_name();
                 let single_set = HashSet::from([rooted_target.clone()]);
                 let shard_src_owned = if shard.shard_source.is_empty() {
@@ -264,14 +782,38 @@ pub(super) fn check_single_file(
                 } else {
                     shard.shard_source.clone()
                 };
+                // The text the strict check certifies is the text the predicate judged. The
+                // shard's own text stubs every earlier theorem as `:= sorry`, and the worker
+                // exempts those stubs, so a pass there says nothing about an in-file
+                // `:= sorry` lemma; only the cone keeps one out, and the cone is a heuristic.
+                // So a shard that is certifiable on its cone runs its strict check on that
+                // cone, as the decl arm does: a dependency the cone missed fails to elaborate
+                // there instead of passing. A clean file's shards, and shards outside the
+                // predicate (whose pass certifies nothing), keep the shard's own text.
+                let strict_on_cone = certifiable && judged_cone.is_some();
+                let strict_src: &str = match &judged_cone {
+                    Some(cone) if strict_on_cone => cone,
+                    _ => &shard_src_owned,
+                };
                 let expected_pair: Vec<(String, String)> = attested_kths
                     .get(shard_key)
                     .map(|k| vec![(shard.decl_name().to_string(), k.clone())])
                     .unwrap_or_default();
                 let shard_t0 = Instant::now();
+                let first_run_clock = shard_first_run_clock(*t0, followup_spent);
                 let targets_vec = vec![rooted_target.clone()];
+                // What the strict check settled (`shard_strict_outcome`); it did not run for a
+                // shard whose own text holds a sorry.
+                let mut strict = ShardStrict::NotRun;
+                // The sorry holders a strict refusal for sorry named, kept as the decl arm keeps
+                // them (`single_decl::strict_sorry_holders`), so both entrances attribute alike.
+                let mut strict_named: Vec<String> = Vec::new();
 
                 if !shard_has_sorry {
+                    // The budget given and the full request budget, both read before the run,
+                    // so the timeout's cause is never guessed from the clock after it.
+                    let strict_budget_ms = crate::zygote::remaining_timeout_ms(None, first_run_clock);
+                    let full_budget_ms = crate::zygote::remaining_timeout_ms(None, Instant::now());
                     // Try strict verification first so clean sibling shards with `0 sorryAx`
                     // in their kernel closure can be certified and cached in `TheoremProofCAS`.
                     let strict_reply = crate::zygote::eval_with_zygote_pool_for_targets(
@@ -280,9 +822,9 @@ pub(super) fn check_single_file(
                         &local_lean_path,
                         &env_vars,
                         Path::new(&lean_bin),
-                        &shard_src_owned,
+                        strict_src,
                         &targets_vec,
-                        Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                        Some(strict_budget_ms),
                         &file_lean_args,
                     )?;
                     let c_abi_sound = unsafe {
@@ -293,39 +835,90 @@ pub(super) fn check_single_file(
                             if strict_reply.ok { 0 } else { 1 },
                         ) != 0
                     };
-                    if strict_reply.import_ok
+                    let strict_passed = strict_reply.import_ok
                         && strict_reply.ok
                         && !strict_reply.crashed
                         && !strict_reply.timed_out
-                        && c_abi_sound
-                    {
+                        && c_abi_sound;
+                    let decl_reading = super::single_decl::strict_outcome_of_reply(&strict_reply, strict_passed);
+                    strict = shard_strict_outcome(Some(decl_reading), strict_on_cone);
+                    strict_named = super::single_decl::strict_sorry_holders(decl_reading, Some(&strict_reply));
+                    if shard_strict_fails_the_check(strict) {
+                        let raw_err = strict_reply
+                            .errors
+                            .join("\n")
+                            .replace("<zygote-decl>", &orig_display)
+                            .replace("<zygote-shard>", &orig_display);
+                        let h_fmt = crate::zygote::format_hotspot_diagnostics(
+                            &strict_reply.timeout_hotspots,
+                            &strict_reply.simp_hotspots,
+                        );
+                        let h_suffix = if h_fmt.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{h_fmt}")
+                        };
+                        let cause = shard_strict_timeout_cause(
+                            clean_verified + uncertified_verified + policy_verified,
+                            strict_budget_ms,
+                            full_budget_ms,
+                        );
+                        anyhow::bail!(
+                            "Check failed for `{}` in {} (lines {}..={}): {cause}\n{}{}",
+                            shard.decl_name(),
+                            orig_display,
+                            shard.start_line,
+                            shard.end_line,
+                            raw_err,
+                            h_suffix
+                        );
+                    }
+                    if strict == ShardStrict::Passed {
                         if !expected_pair.is_empty() {
                             crate::zygote::verify_attested_decl_types(
                                 &strict_reply.decl_types,
                                 &expected_pair,
                             )?;
                         }
-                        let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            attested_kths.get(shard_key).map(String::as_str),
-                        )?;
-                        clean_batch_items.push((
-                            shard_key.clone(),
-                            shard.decl_name().to_string(),
-                            receipt,
-                            shard_dur_ms,
-                        ));
+                        if !certifiable {
+                            // A strict pass outside the predicate certifies nothing: never
+                            // stored, and no sorry is known, so none is attributed.
+                            policy_verified += 1;
+                            continue;
+                        }
+                        clean_verified += 1;
+                        if !degraded {
+                            let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
+                            let receipt = make_attested_shard_receipt_bytes(
+                                shard.decl_name(),
+                                &shard.prefix_env_hash,
+                                &shard.stmt_hash,
+                                &shard.proof_hash,
+                                now,
+                                attested_kths.get(shard_key).map(String::as_str),
+                            )?;
+                            clean_batch_items.push((
+                                shard_key.clone(),
+                                shard.decl_name().to_string(),
+                                receipt,
+                                shard_dur_ms,
+                            ));
+                        }
                         continue;
                     }
                 }
 
                 // Modulo-sorry check for sorry-bearing shards or clean-text shards that depend
-                // on an upstream `sorry`-bearing helper definition. Never cached in CAS!
+                // on an upstream `sorry`-bearing helper definition, always on the shard's own
+                // text. Never cached in CAS! A modulo run that follows a strict run gets a
+                // budget of its own (`single_decl::followup_run_budget_ms`), whatever ended the
+                // strict run (a refusal, a crash, a failed import, or a refusal of the cone
+                // check): a run given only what the strict run left would time out on a spent
+                // budget. A shard whose own text holds a sorry ran no strict check, so this is its
+                // first run, on the file's first-run clock. The compiled-module audit below
+                // spends what is left of the modulo run's clock (`shard_modulo_clock_and_budget`),
+                // and a follow-up's whole time is noted at the end of the shard.
+                let (modulo_clock, modulo_budget_ms) = shard_modulo_clock_and_budget(strict, first_run_clock);
                 let mut shard_verified_modulo = false;
                 let mod_reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
                     store,
@@ -335,7 +928,7 @@ pub(super) fn check_single_file(
                     Path::new(&lean_bin),
                     &shard_src_owned,
                     &targets_vec,
-                    Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                    Some(modulo_budget_ms),
                     &file_lean_args,
                     true,
                 )?;
@@ -360,18 +953,25 @@ pub(super) fn check_single_file(
                         )?;
                     }
                     shard_verified_modulo = true;
-                    let this_used_sorry = shard_has_sorry
-                        || mod_reply.used_sorry
-                        || !mod_reply.sorry_decls.is_empty();
+                    let class = shard_modulo_pass_class(
+                        strict,
+                        certifiable,
+                        mod_reply.used_sorry || !mod_reply.sorry_decls.is_empty(),
+                    );
+                    let this_used_sorry = class == ShardModuloClass::PolicySorry;
                     file_used_sorry |= this_used_sorry;
-                    for sd in mod_reply.sorry_decls {
-                        if !file_sorry_decls.contains(&sd) {
-                            file_sorry_decls.push(sd);
-                        }
+                    if class == ShardModuloClass::Uncertified {
+                        uncertified_verified += 1;
+                    } else {
+                        policy_verified += 1;
                     }
-                    if this_used_sorry && !file_sorry_decls.iter().any(|d| d == shard.decl_name()) {
-                        file_sorry_decls.push(shard.decl_name().to_string());
-                    }
+                    fold_shard_sorry_holders(
+                        &mut file_sorry_decls,
+                        shard.decl_name(),
+                        this_used_sorry,
+                        &strict_named,
+                        mod_reply.sorry_decls,
+                    );
                 } else if mod_reply.crashed || mod_reply.timed_out || mod_reply.import_ok {
                     let raw_err = mod_reply
                         .errors
@@ -402,6 +1002,21 @@ pub(super) fn check_single_file(
                 }
 
                 if !shard_verified_modulo {
+                    // A certifiable shard of a clean file, with no sorry in its text, runs the
+                    // certifying audit first (no `--allow-sorry`) and the diagnostic audit of the
+                    // same compiled module only when that does not pass; only a certifying pass
+                    // may back a receipt. Any other shard takes the one diagnostic audit: that
+                    // includes a shard certifiable only on its cone, because the audit compiles
+                    // the shard's own text, whose prefix stubs it exempts too, so a certifying
+                    // pass there would certify a text the predicate never judged.
+                    // A shard whose strict check refused for a sorry has its verdict; a
+                    // certifying audit could not change the answer, so it takes the diagnostic
+                    // audit alone too (`shard_audit_certifies`).
+                    let audit_mode = if shard_audit_certifies(strict, certifiable, strict_on_cone) {
+                        crate::zygote::AuditSorryMode::CertifyThenDiagnose
+                    } else {
+                        crate::zygote::AuditSorryMode::Diagnostic
+                    };
                     let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                         store,
                         Path::new(&lean_bin),
@@ -411,8 +1026,8 @@ pub(super) fn check_single_file(
                         &single_set,
                         &expected_pair,
                         &file_lean_args,
-                        Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                        true,
+                        Some(crate::zygote::remaining_timeout_ms(None, modulo_clock)),
+                        audit_mode,
                     )?;
                     if !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -442,39 +1057,107 @@ pub(super) fn check_single_file(
                             h_suffix
                         );
                     }
-                    if !shard_has_sorry && !audit_rep.used_sorry && audit_rep.sorry_decls.is_empty()
-                    {
-                        let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            attested_kths.get(shard_key).map(String::as_str),
-                        )?;
-                        clean_batch_items.push((
-                            shard_key.clone(),
-                            shard.decl_name().to_string(),
-                            receipt,
-                            shard_dur_ms,
-                        ));
+                    // A certifying refusal beside the diagnostic pass (a failing diagnostic
+                    // bailed above) is sorry in the closure, so the shard is not clean even
+                    // when the diagnostic report names no sorry; so is a strict refusal for a
+                    // sorry, which survives this modulo route's failed import
+                    // (`shard_audit_class`).
+                    let audit_class = shard_audit_class(
+                        strict,
+                        certifiable,
+                        audit_rep.certification,
+                        audit_rep.used_sorry || !audit_rep.sorry_decls.is_empty(),
+                        audit_rep.certifies(),
+                    );
+                    if audit_class == ShardAuditClass::Policy {
+                        // Verified with no sorry reported, outside the predicate: the
+                        // diagnostic audit certifies nothing. Never stored, nothing to blame.
+                        policy_verified += 1;
+                    } else if audit_class == ShardAuditClass::Uncertified {
+                        // Verified with no sorry, but no certifying verdict: never stored, and
+                        // nothing to blame, so the uncertified class. A clean file's shard runs
+                        // `CertifyThenDiagnose`, whose certifying outcome is `Certified`,
+                        // `Refused` or `Unfinished` once the compile succeeded (a failed
+                        // compile bailed above), and `audit_clean` excludes `Refused`; so only
+                        // `Unfinished` gets here for it. A shard certifiable only on its cone
+                        // ran the diagnostic audit alone, which reads `NotAttempted`.
+                        match audit_rep.certification {
+                            crate::zygote::AuditCertification::Unfinished => {}
+                            crate::zygote::AuditCertification::NotAttempted if strict_on_cone => {}
+                            other => debug_assert!(
+                                false,
+                                "a clean audit with no certifying verdict reads Unfinished, never {other:?}"
+                            ),
+                        }
+                        uncertified_verified += 1;
+                    } else if audit_class == ShardAuditClass::Clean {
+                        clean_verified += 1;
+                        if !degraded {
+                            let shard_dur_ms = (shard_t0.elapsed().as_millis() as i64).max(1);
+                            let receipt = make_attested_shard_receipt_bytes(
+                                shard.decl_name(),
+                                &shard.prefix_env_hash,
+                                &shard.stmt_hash,
+                                &shard.proof_hash,
+                                now,
+                                attested_kths.get(shard_key).map(String::as_str),
+                            )?;
+                            clean_batch_items.push((
+                                shard_key.clone(),
+                                shard.decl_name().to_string(),
+                                receipt,
+                                shard_dur_ms,
+                            ));
+                        }
                     } else {
+                        policy_verified += 1;
                         file_used_sorry = true;
-                        for sd in audit_rep.sorry_decls {
-                            if !file_sorry_decls.contains(&sd) {
-                                file_sorry_decls.push(sd);
-                            }
-                        }
-                        if !file_sorry_decls.iter().any(|d| d == shard.decl_name()) {
-                            file_sorry_decls.push(shard.decl_name().to_string());
-                        }
+                        fold_shard_sorry_holders(
+                            &mut file_sorry_decls,
+                            shard.decl_name(),
+                            true,
+                            &strict_named,
+                            audit_rep.sorry_decls,
+                        );
                     }
+                }
+                // A follow-up's time (the modulo run after a strict run, and any audit after
+                // it) is the shard's own; no later shard's first run pays for it.
+                if shard_modulo_on_own_budget(strict) {
+                    followup_spent += modulo_clock.elapsed();
                 }
             }
 
-            if !clean_batch_items.is_empty() {
-                store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
+            // Every miss above verified (a failure bails), in one of three classes: a clean
+            // verify OWES its receipt; a verify that passed only modulo sorry, with no sorry
+            // used, after a strict check that reached no verdict on the shard (it did not
+            // finish, or its cone check refused) is not certified (never stored, nothing to
+            // blame); and any other modulo-sorry
+            // verify is never stored on any env (policy). The last two verify again on the
+            // next run. A degrade blames only the clean class. The batch is empty under a
+            // degrade by construction (the mints above never built one), so
+            // `clean_shards_cached` says what was stored.
+            debug_assert_eq!(
+                clean_verified + uncertified_verified + policy_verified,
+                uncached_shards.len(),
+                "every miss is counted in exactly one class"
+            );
+            let left_unpublished = publish_sharded_clean_receipts(
+                store,
+                toolchain,
+                &clean_batch_items,
+                &attested_kths,
+            )?;
+            // The note reads `partial` for an uncertified verify, which a strict check that
+            // fails the same way every time (an import it cannot load, or a cone that misses
+            // a dependency) repeats on every run; one line names it, so the shortfall is not
+            // silent.
+            if uncertified_verified > 0 {
+                eprintln!(
+                    "[turbo-lean] warning: `{}` has {} shard(s) the strict check reached no verdict on (it crashed, timed out or failed its import, or the check of the shard's dependency cone refused); they verified only modulo sorry, are not stored, and verify again on the next run",
+                    file.display(),
+                    uncertified_verified
+                );
             }
             file_sorry_decls.sort();
             file_sorry_decls.dedup();
@@ -495,32 +1178,67 @@ pub(super) fn check_single_file(
                 "shard_hits": hits,
                 "shard_misses": misses,
                 "clean_shards_cached": clean_batch_items.len(),
+                "uncertified_verified": uncertified_verified,
+                "policy_verified": policy_verified,
                 "lake_env_cache_hit": env_cache_hit,
                 "interface_hash": split.interface_hash,
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // The facts the mint gates read: each class's count, and the arm's one degrade
+            // binding. A skipped clean verify reads skipped with the reason, an uncertified
+            // verify reads `partial`, and a sorry verify reads (false, not_due). The publish
+            // adds its own fact: a clean receipt the next run's lookup cannot serve turns
+            // `stored` into `partial`.
+            super::note_receipts_state(
+                &mut out_json,
+                sharded_receipts_outcome(
+                    clean_verified,
+                    uncertified_verified,
+                    policy_verified,
+                    degraded,
+                    left_unpublished,
+                ),
+                super::split_degrade_reason(split),
+                file,
+            );
+            // The word the human lines give the CLEAN verifies is the clean class's own
+            // outcome (`sharded_clean_word`), read off the same facts as the note above: the
+            // degrade binding and the publish's own. Both lines name the uncertified and
+            // policy verifies beside them (`sharded_miss_words`), so their counts match
+            // `shard_misses`.
+            let persisted_word = sharded_clean_word(degraded || left_unpublished, clean_verified);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
                 } else if file_used_sorry {
                     println!(
-                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses cached, interface_hash={}.., {} ms)",
+                        "[turbo-lean] VERIFIED MODULO SORRY {} ({} sorry decl(s): [{}], {} clean hits, {}, interface_hash={}.., {} ms)",
                         file.display(),
                         file_sorry_decls.len(),
                         file_sorry_decls.join(", "),
                         hits,
-                        clean_batch_items.len(),
+                        sharded_miss_words(
+                            clean_verified,
+                            uncertified_verified,
+                            policy_verified,
+                            persisted_word
+                        ),
                         &split.interface_hash[..12],
                         dur_ms
                     );
                 } else {
                     println!(
-                        "[turbo-lean] VERIFIED {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                        "[turbo-lean] VERIFIED {} ({} hits, {}, interface_hash={}.., {} ms)",
                         file.display(),
                         hits,
-                        clean_batch_items.len(),
+                        sharded_miss_words(
+                            clean_verified,
+                            uncertified_verified,
+                            policy_verified,
+                            persisted_word
+                        ),
                         &split.interface_hash[..12],
                         dur_ms
                     );
@@ -601,7 +1319,7 @@ pub(super) fn check_single_file(
                 src,
                 &names,
                 false,
-                true,
+                crate::zygote::AuditSorryMode::Diagnostic,
                 &original_types,
                 &file_lean_args,
                 Some(crate::zygote::remaining_timeout_ms(None, *t0)),
@@ -659,6 +1377,16 @@ pub(super) fn check_single_file(
         });
         report_target(&mut out_json, false);
         kernel_prov.insert_json_fields(&mut out_json);
+        // This arm never publishes (see its head), so a run with misses verified
+        // without storing on ANY env: the policy pairing, never a degrade's blame.
+        super::note_receipts_outcome(
+            &mut out_json,
+            misses > 0,
+            false,
+            split.deps_degraded(),
+            None,
+            file,
+        );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
             if json_output {
@@ -739,6 +1467,14 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, true);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        // Every shard hit: nothing was owed the store.
+        super::note_receipts_persisted(
+            &mut out_json,
+            true,
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -756,8 +1492,44 @@ pub(super) fn check_single_file(
 
     let requested_jobs = default_parallel_jobs(jobs);
 
-    if hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty() {
-        if let Some(remote_url) = remote_http {
+    // Marked keys never go on the wire. A degraded split's keys all carry the marker, and
+    // the server's store refuses them as the local one does, so a remote verify could seed
+    // no shared cache; the split takes the local arms instead, which verify fail-closed and
+    // report the skip, and one stderr line names the decline when a remote is configured.
+    // This is the binding every arm below reads (the remote gate, both local arms' publish
+    // gates and their summaries); its drift belt runs once, per key, before the gate reads
+    // the keys.
+    let wire_degraded = super::split_keys_degraded(
+        split.deps_degraded(),
+        uncached_shards.iter().map(|(k, _)| k.as_str()),
+    );
+    let remote_shape =
+        hygiene_strictly_clean && split.eligible_for_sharding && !uncached_shards.is_empty();
+    // The shared entrance: a degrade declines, with its stderr line, and only then is a
+    // request possible. (A kernel a remote verify cannot stand for was declined before this
+    // arm ran, so `remote_http` is already `None` under one.)
+    let remote_url = if remote_shape {
+        super::remote_entrance(remote_http, wire_degraded)
+            .announce(file, super::split_degrade_reason(split))
+    } else {
+        None
+    };
+    // The request's search path, from the one shared derivation. Its sentinel answer
+    // (None) means no request is sent: the file verifies on the local arms below, and one
+    // stderr line says the configured remote was skipped.
+    let remote_lean = match remote_url {
+        Some(_) => {
+            let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
+            if lean.is_none() {
+                super::note_remote_declined_for_search_path(file);
+            }
+            lean
+        }
+        _ => None,
+    };
+    if remote_shape && !wire_degraded {
+        if let (Some(remote_url), Some((env_cache_hit, lean_path_str))) = (remote_url, remote_lean)
+        {
             let elab_started = Instant::now();
             if src.is_empty() {
                 *src = fs::read_to_string(resolved_file)
@@ -768,32 +1540,23 @@ pub(super) fn check_single_file(
                 .iter()
                 .map(|(_, s)| s.rooted_name())
                 .collect();
-            let fast_lib_lean = canon_dir.join(".lake/build/lib/lean");
-            let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
-            let (env_cache_hit, lean_path_str) = if fast_lib_lean.exists() || has_pkg_lib_dir {
-                (db_warm_on_open, resolve_remote_lean_path(canon_dir, None))
-            } else {
-                let cached_env = if db_warm_on_open {
-                    let project_key = TurboStore::compute_lake_env_key(canon_dir);
-                    store.get_lake_env(&project_key)?
-                } else {
-                    None
-                };
-                let hit = cached_env.is_some();
-                let lp = resolve_remote_lean_path(canon_dir, cached_env.as_ref());
-                (hit, lp)
-            };
-            let req_items: Vec<pack::CheckShardBatchItem> = uncached_shards
-                .iter()
-                .map(|(k, s)| pack::CheckShardBatchItem {
-                    shard_key: k.clone(),
-                    decl_name: s.rooted_name(),
-                    prefix_env_hash: s.prefix_env_hash.clone(),
-                    stmt_hash: s.stmt_hash.clone(),
-                    proof_hash: s.proof_hash.clone(),
-                    expected_kernel_type_hash: attested_kths.get(k).cloned(),
-                })
-                .collect();
+            // Each request item and the shard's own decl name, the name this file's lookup
+            // passes, come out of one map, so the read-back below pairs them one to one.
+            let (req_items, req_decls): (Vec<pack::CheckShardBatchItem>, Vec<&str>) =
+                uncached_shards
+                    .iter()
+                    .map(|(k, s)| {
+                        let item = pack::CheckShardBatchItem {
+                            shard_key: k.clone(),
+                            decl_name: s.rooted_name(),
+                            prefix_env_hash: s.prefix_env_hash.clone(),
+                            stmt_hash: s.stmt_hash.clone(),
+                            proof_hash: s.proof_hash.clone(),
+                            expected_kernel_type_hash: attested_kths.get(k).cloned(),
+                        };
+                        (item, s.decl_name())
+                    })
+                    .unzip();
 
             let mut remote_resp = if split.shards.len() <= 1 {
                 None
@@ -863,18 +1626,41 @@ pub(super) fn check_single_file(
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // The receipts this arm mints land in BOTH stores: the remote's cache serves
+            // its re-checks, and the offload helper publishes LOCAL
+            // `client-attested-v1:<shard_key>` rows through the gated batch entrance (the
+            // attested key concatenates the shard key, so a marker rides into it), but only
+            // for items the reply attested. So the stored half reads BACK whether this
+            // file's own lookup would serve each item (its attested-receipt test on each
+            // shard's `decl_name()`, and the attested form only where the lookup reads it:
+            // strictly clean, no `--allow-sorry`), and a failed read reports the receipts
+            // as not persisted rather than failing a verified file; the degrade half reads
+            // the wire keys, which the entrance above keeps unmarked.
+            // `req_items` and `req_decls` are the two halves of one unzip, so this pairs
+            // every item with its own shard's name and drops none.
+            let lookups: Vec<(&pack::CheckShardBatchItem, &str)> =
+                req_items.iter().zip(req_decls.iter().copied()).collect();
+            let unstored = super::items_lookup_would_not_serve(
+                store,
+                &lookups,
+                hygiene_strictly_clean && !allow_sorry,
+                file,
+            );
+            let persisted =
+                super::note_wire_receipts_persisted(&mut out_json, &req_items, unstored, file);
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
                     println!("{}", serde_json::to_string_pretty(&out_json)?);
                 } else {
                     println!(
-                        "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} ({} local hits, {} remote hits, {} remote verified, {} ms)",
+                        "[turbo-lean] VERIFIED {} via remote_coalesced_shards on {} ({} local hits, {} remote hits, {} remote verified{}, {} ms)",
                         file.display(),
                         remote_url,
                         hits,
                         resp.cache_hits,
                         resp.verified_count,
+                        if persisted { "" } else { ", receipts NOT persisted" },
                         dur_ms
                     );
                 }
@@ -902,10 +1688,13 @@ pub(super) fn check_single_file(
     let fast_verified_batch =
         use_parallel_shards && proj_build_verified && prebuilt_batch_mod.is_some();
 
+    // The two arms below resolve from DISK alone (no env at all for the fast batch; a
+    // disk-walked remote path for the daemon arm), so they report `lake_env_cache_hit`
+    // false whatever the store's warm flag says (`remote_lean_path_from_store`).
     let (env_vars, env_cache_hit, lean_bin, local_lean_path) = if fast_verified_batch {
         (
             HashMap::new(),
-            db_warm_on_open,
+            false,
             resolve_lean_bin(canon_dir)?,
             String::new(),
         )
@@ -917,7 +1706,7 @@ pub(super) fn check_single_file(
             let lp = resolve_remote_lean_path(canon_dir, None);
             let mut fast_ev = HashMap::new();
             fast_ev.insert("LEAN_PATH".to_string(), lp.clone());
-            (fast_ev, db_warm_on_open, resolve_lean_bin(canon_dir)?, lp)
+            (fast_ev, false, resolve_lean_bin(canon_dir)?, lp)
         } else {
             let (ev, ech) = resolve_lake_env(store, canon_dir)?;
             let lb = resolve_lean_bin(canon_dir)?;
@@ -931,6 +1720,9 @@ pub(super) fn check_single_file(
     };
 
     if use_parallel_shards {
+        // This arm's ONE degrade binding, read by both publish gates and the summary: the
+        // entrance's fail-closed binding over these same keys.
+        let degraded = wire_degraded;
         let effective_jobs = requested_jobs.min(uncached_shards.len());
         let uncached_names: HashSet<String> = uncached_shards
             .iter()
@@ -1358,7 +2150,13 @@ pub(super) fn check_single_file(
                     }
                 }
             }
-            if !verified.is_empty() && defer_shard_publish.is_none() {
+            // Partial progress persists ONLY on the error path: a clean run reaches the
+            // one gated publish below, so the degrade gate lives in one place per path.
+            if first_err.is_some()
+                && !verified.is_empty()
+                && defer_shard_publish.is_none()
+                && !degraded
+            {
                 let now = db::now_unix();
                 let mut partial_items = Vec::with_capacity(verified.len());
                 for (shard_key, shard, shard_dur_ms) in &verified {
@@ -1386,47 +2184,19 @@ pub(super) fn check_single_file(
             (verified, "parallel_shards")
         };
 
-        let now = db::now_unix();
-        if let Some(ref mut deferred) = defer_shard_publish {
-            for (shard_key, shard, shard_dur_ms) in all_verified {
-                let receipt = make_attested_shard_receipt_bytes(
-                    shard.decl_name(),
-                    &shard.prefix_env_hash,
-                    &shard.stmt_hash,
-                    &shard.proof_hash,
-                    now,
-                    attested_kths.get(&shard_key).map(String::as_str),
-                )?;
-                let standard_key =
-                    compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
-                deferred.push(DeferredShardPublish {
-                    con_leche_key: shard_key,
-                    standard_key,
-                    decl_name: shard.decl_name().to_string(),
-                    receipt,
-                    dur_ms: shard_dur_ms,
-                });
-            }
-        } else {
-            let mut batch_items = Vec::with_capacity(all_verified.len());
-            for (shard_key, shard, shard_dur_ms) in all_verified {
-                let receipt = make_attested_shard_receipt_bytes(
-                    shard.decl_name(),
-                    &shard.prefix_env_hash,
-                    &shard.stmt_hash,
-                    &shard.proof_hash,
-                    now,
-                    attested_kths.get(&shard_key).map(String::as_str),
-                )?;
-                batch_items.push((
-                    shard_key,
-                    shard.decl_name().to_string(),
-                    receipt,
-                    shard_dur_ms,
-                ));
-            }
-            store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
-        }
+        // A degraded dep list poisons every shard key this split produced (its belt entry
+        // is unique to this one call), so the verify above stands but nothing persists or
+        // defers: a receipt under such a key can never be read back by any later run.
+        let publishable = if degraded { Vec::new() } else { all_verified };
+        let receipts = publish_parallel_verified(
+            store,
+            toolchain,
+            &file_lean_args,
+            &attested_kths,
+            publishable,
+            defer_shard_publish.as_deref_mut(),
+            degraded,
+        )?;
         let dur_ms = t0.elapsed().as_millis() as i64;
         let mut out_json = serde_json::json!({
             "status": "file_verified",
@@ -1441,22 +2211,37 @@ pub(super) fn check_single_file(
         });
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        // This arm publishes (or hands the caller's deferral vec) everything it
+        // verified, so a degraded split withholds the store, and a receipt the next run's
+        // lookup cannot serve reads `partial` (`publish_parallel_verified`).
+        let persisted = super::note_receipts_state(
+            &mut out_json,
+            receipts,
+            super::split_degrade_reason(split),
+            file,
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else {
                 println!(
-                    "[turbo-lean] VERIFIED {} via {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                    "[turbo-lean] VERIFIED {} via {} ({} hits, {} misses {}, interface_hash={}.., {} ms)",
                     file.display(),
                     verify_mode,
                     hits,
                     misses,
+                    if persisted { "cached" } else { "NOT persisted" },
                     &split.interface_hash[..12],
                     dur_ms
                 );
             }
         }
-        if !fast_verified_batch && remote_http.is_none() && !crate::zygote::daemon_disabled() {
+        // This arm verified locally: a run that sent its request returned from the remote
+        // arm above, so none reaches here. A configured remote that was declined (a degrade
+        // or an unresolved search path) or never applied is a local run, and the next run of
+        // the same file declines the same way, so the local daemon is warmed for it. (One
+        // declined for the kernel reaches this arm as no remote at all.)
+        if !fast_verified_batch && !crate::zygote::daemon_disabled() {
             let ev = if env_vars.is_empty() {
                 resolve_lake_env(store, canon_dir)
                     .map(|(m, _)| m)
@@ -1480,6 +2265,23 @@ pub(super) fn check_single_file(
             *src = fs::read_to_string(resolved_file)
                 .with_context(|| format!("Failed to read {}", resolved_file.display()))?;
             let actual_deps = compute_imported_olean_interface_hashes(src, canon_dir, None);
+            // A degraded hash computation (no usable search dirs) carries a per-call belt
+            // entry that makes every recomputation's DEP-FOLDED fields differ ON PURPOSE,
+            // so the full divergence compare below would blame the SOURCE for what is
+            // really the degrade. Under a degraded recomputation, compare only the
+            // dep-independent fields instead of bailing outright: a large file whose
+            // source did not change must still verify under a degraded env, exactly
+            // like a small one whose cached hash matched.
+            // ONE predicate on BOTH sides, by construction: the cached side's
+            // `split.deps_degraded()` derives from the reason the splitter recorded through
+            // `list_degrade_reason` over its dep list, so the fresh side calls the SAME
+            // fold over its own: two separately spelled readers here could diverge and
+            // bail on a clean, unchanged file. The reason rides along for the error text.
+            let degraded_reason = crate::lake_build::list_degrade_reason(&actual_deps);
+            // The agreement gate runs as soon as both degrade states are known: on a
+            // mismatch nothing after it is usable, so the split, the hygiene scan and the
+            // ambiguous-scope identity probe below would be wasted work.
+            ensure_fresh_read_degrade_states_agree(file, split.deps_degraded(), degraded_reason)?;
             let mut actual_split = split_lean_source(src, &actual_deps);
             if split.has_ambiguous_scope {
                 super::identity::resolve_scope_identities(
@@ -1498,18 +2300,38 @@ pub(super) fn check_single_file(
                 );
             }
             actual_hygiene_strictly_clean &= actual_split.hygiene.is_clean_for_certification();
-            if actual_split.interface_hash != split.interface_hash
-                || actual_split.shards.len() != split.shards.len()
+            // `interface_hash` is DEP-INDEPENDENT (its hasher starts unseeded and is fed
+            // only source-skeleton text), so it compares in every arm: a prefix edit —
+            // a new `open`, a helper body, an import line — must bail under a degraded
+            // env too, with the same theorem texts.
+            let dep_independent_diverged = actual_split.shards.len() != split.shards.len()
+                || actual_split.interface_hash != split.interface_hash
                 || actual_split
                     .shards
                     .iter()
                     .zip(split.shards.iter())
                     .any(|(a, b)| {
                         a.rooted_name() != b.rooted_name()
-                            || a.prefix_env_hash != b.prefix_env_hash
                             || a.stmt_hash != b.stmt_hash
                             || a.proof_hash != b.proof_hash
-                    })
+                    });
+            if let Some(reason) = degraded_reason {
+                // Both sides degraded (the gate above): only the dep-independent fields
+                // can be compared (the belt entry moves every dep-folded one); a REAL
+                // mismatch still bails, with the degrade named so the source is not
+                // blamed for the belt.
+                if dep_independent_diverged {
+                    anyhow::bail!(
+                        "[TurboLean.KernelGate] source `{}` diverged from cached split before whole-file verification (and its olean search dirs did not resolve: {reason})",
+                        file.display()
+                    );
+                }
+            } else if dep_independent_diverged
+                || actual_split
+                    .shards
+                    .iter()
+                    .zip(split.shards.iter())
+                    .any(|(a, b)| a.prefix_env_hash != b.prefix_env_hash)
             {
                 anyhow::bail!(
                     "[TurboLean.KernelGate] source `{}` diverged from cached split before whole-file verification",
@@ -1537,10 +2359,13 @@ pub(super) fn check_single_file(
             })
             .collect()
         };
+        // The audit checks the reported decl types against `whole_expected_types` itself; the
+        // publish below reads each receipt's hash from `attested_kths`, so only the stdout
+        // comes back.
         let run_cli_audit =
-            |label: &str| -> Result<(String, std::collections::BTreeMap<String, String>)> {
+            |label: &str| -> Result<String> {
                 let names: HashSet<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
-                let (out, cli_types) = crate::zygote::run_audited_lean_shard_at_with_types_report(
+                let (out, _cli_types) = crate::zygote::run_audited_lean_shard_at_with_types_report(
                     &store.root,
                     &store.fast_staging_dir(),
                     Path::new(&lean_bin),
@@ -1575,7 +2400,7 @@ pub(super) fn check_single_file(
                         file.display()
                     );
                 }
-                Ok((String::from_utf8_lossy(&out.stdout).to_string(), cli_types))
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
             };
         // Always run whole-file verification under the zygote's `strict_all` kernel gate first
         // when strictly hygiene-clean (`evalMode = false` -> `processCommandsChecked` +
@@ -1594,7 +2419,6 @@ pub(super) fn check_single_file(
                 t == "module" || t.starts_with("module ")
             });
         let mut kernel_audited = false;
-        let mut whole_verified_types = std::collections::BTreeMap::new();
         if can_audit_in_zygote {
             let rep = crate::zygote::eval_with_zygote_pool_audit_all(
                 store,
@@ -1620,7 +2444,6 @@ pub(super) fn check_single_file(
                     verified_via_zygote_eval = true;
                     eval_stdout_text = rep.stdout;
                     eval_messages = rep.messages;
-                    whole_verified_types = rep.decl_types;
                     kernel_audited = true;
                     if src.contains("#eval") {
                         match crate::zygote::try_local_zygote_eval_with_args(
@@ -1667,7 +2490,6 @@ pub(super) fn check_single_file(
                 } else if !src.contains("#eval") {
                     eval_stdout_text = rep.stdout;
                     eval_messages = rep.messages;
-                    whole_verified_types = rep.decl_types;
                     kernel_audited = true;
                 }
             } else if rep.crashed || rep.timed_out || rep.import_ok {
@@ -1708,9 +2530,7 @@ pub(super) fn check_single_file(
             }
         }
         if !kernel_audited {
-            let (stdout_text, cli_types) = run_cli_audit("Check")?;
-            eval_stdout_text = stdout_text;
-            whole_verified_types = cli_types;
+            eval_stdout_text = run_cli_audit("Check")?;
         }
         if emit_stdout && !json_output {
             if !eval_stdout_text.is_empty() {
@@ -1729,14 +2549,51 @@ pub(super) fn check_single_file(
             }
         }
         let dur_ms = t0.elapsed().as_millis() as i64;
-        if actual_hygiene_strictly_clean && !uncached_shards.is_empty() {
+        // The summary reports THIS guard: with uncached shards in hand, only a strictly
+        // clean hygiene verdict under a healthy env publishes them (a kernel-gate
+        // deferral stores nothing, a degraded split's keys are refused), and the JSON
+        // must not claim otherwise. No uncached shards = NOTHING OWED, whatever the
+        // env: a degraded def-only file has no publish to skip, so it reads true —
+        // `false` there would blame a store that was never due. A hygiene deferral
+        // dominates a degrade: it reads the policy pairing (false, "not_due"), since the
+        // arm would not have stored on a healthy env either. The two classes below are bound
+        // here because the publish loop consumes `uncached_shards`. `degraded` is the
+        // entrance's fail-closed binding over these same keys.
+        //
+        // The uncached shards fall into two classes. A KEYED shard is one the lookup above
+        // has an expected kernel type hash for (`attested_kths`), so a receipt published for
+        // it is served by this arm's next run. A HASHLESS one has none: a file that is
+        // neither eligible for sharding nor in ambiguous scope (one with `#eval`, say)
+        // leaves `attested_kths` empty, and that is a property of the source, so no run of
+        // this arm can ever serve a row for it. It is verified and never published, a
+        // policy class like a hygiene deferral, and the summary reads (false, not_due) for
+        // it rather than `partial` on every warm run. (A `--decl` check of the same theorem
+        // goes to the single-decl arm, which computes the decl's hash itself and stores its
+        // own receipt; the lookup above leaves that row alone.)
+        let keyed_owed = uncached_shards
+            .iter()
+            .any(|(k, _)| attested_kths.contains_key(k));
+        let hashless_owed = uncached_shards
+            .iter()
+            .any(|(k, _)| !attested_kths.contains_key(k));
+        let degraded = wire_degraded;
+        // Set when a keyed shard the gate below publishes leaves no row the next run's
+        // lookup serves: no lease for its key, a lease-backed write that wrote nothing, or a
+        // row that fails the lookup's own test. The summary reads it, so it reports the
+        // publishes that happened, not the ones the gate expected.
+        let mut left_unpublished = false;
+        // A degraded split pre-skips the shard publishes (economy): its marked keys
+        // would be refused at the store's lease and batch gates anyway.
+        if keyed_owed && actual_hygiene_strictly_clean && !degraded {
             let now = db::now_unix();
+            let keyed_shards = uncached_shards
+                .into_iter()
+                .filter(|(k, _)| attested_kths.contains_key(k));
             if let Some(ref mut deferred) = defer_shard_publish {
-                for (shard_key, shard) in uncached_shards {
-                    let kth_opt = attested_kths
-                        .get(&shard_key)
-                        .or_else(|| whole_verified_types.get(shard.decl_name()))
-                        .map(String::as_str);
+                for (shard_key, shard) in keyed_shards {
+                    // The caller publishes the deferral after its kernel verdict, so there is
+                    // no row to read back yet.
+                    let kth_opt = attested_kths.get(&shard_key).map(String::as_str);
                     let receipt = make_attested_shard_receipt_bytes(
                         shard.decl_name(),
                         &shard.prefix_env_hash,
@@ -1748,7 +2605,7 @@ pub(super) fn check_single_file(
                     let standard_key =
                         compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
                     deferred.push(DeferredShardPublish {
-                        con_leche_key: shard_key,
+                        engine_key: shard_key,
                         standard_key,
                         decl_name: shard.decl_name().to_string(),
                         receipt,
@@ -1756,33 +2613,65 @@ pub(super) fn check_single_file(
                     });
                 }
             } else {
-                for (shard_key, shard) in uncached_shards {
-                    if let SingleflightOutcome::Leader(lease) =
-                        store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
-                    {
-                        let kth_opt = attested_kths
-                            .get(&shard_key)
-                            .or_else(|| whole_verified_types.get(shard.decl_name()))
-                            .map(String::as_str);
-                        let receipt = make_attested_shard_receipt_bytes(
-                            shard.decl_name(),
-                            &shard.prefix_env_hash,
-                            &shard.stmt_hash,
-                            &shard.proof_hash,
-                            now,
-                            kth_opt,
-                        )?;
-                        let rel_path = format!("thm:{}", shard.decl_name());
-                        store.publish_action_with_blob(
+                // The rows that landed, each with the hash the lookup expects for it, read
+                // back after the loop by the lookup's own test.
+                let mut landed: Vec<(String, &str, Option<&str>)> = Vec::new();
+                for (shard_key, shard) in keyed_shards {
+                    // Verification already ran above; this loop only builds and publishes
+                    // receipts, so only a lease publishes one.
+                    let lease =
+                        match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
+                            SingleflightOutcome::Leader(lease) => lease,
+                            // A completed row already holds a receipt (a concurrent run's,
+                            // or one a cold run's lookup never invalidated). This run's
+                            // lookup did not serve it, so it is read back by the lookup's
+                            // own test below, like a row this loop writes.
+                            SingleflightOutcome::CacheHit { .. } => {
+                                let lookup_kth = attested_kths.get(&shard_key).map(String::as_str);
+                                landed.push((shard_key, shard.decl_name(), lookup_kth));
+                                continue;
+                            }
+                            // Only a degrade-marked key answers `VerifyOnly`, and a degraded
+                            // split never reaches this loop, so no shard here should; one
+                            // that does persists nothing and the summary says so.
+                            SingleflightOutcome::VerifyOnly => {
+                                left_unpublished = true;
+                                continue;
+                            }
+                        };
+                    let kth_opt = attested_kths.get(&shard_key).map(String::as_str);
+                    let receipt = make_attested_shard_receipt_bytes(
+                        shard.decl_name(),
+                        &shard.prefix_env_hash,
+                        &shard.stmt_hash,
+                        &shard.proof_hash,
+                        now,
+                        kth_opt,
+                    )?;
+                    let rel_path = format!("thm:{}", shard.decl_name());
+                    let wrote = store
+                        .publish_action_with_blob(
                             &lease,
                             &receipt,
                             "expr_shard",
                             &rel_path,
                             dur_ms,
                             "trusted",
-                        )?;
+                        )?
+                        .is_some();
+                    if wrote {
+                        let lookup_kth = attested_kths.get(&shard_key).map(String::as_str);
+                        landed.push((shard_key, shard.decl_name(), lookup_kth));
+                    } else {
+                        left_unpublished = true;
                     }
                 }
+                let rows: Vec<(&str, &str, Option<&str>)> = landed
+                    .iter()
+                    .map(|(key, decl, kth)| (key.as_str(), *decl, *kth))
+                    .collect();
+                // The plain key only: this arm writes no client-attested row.
+                left_unpublished |= super::rows_lookup_would_not_serve(store, &rows, false, file) > 0;
             }
         }
         let mut out_json = serde_json::json!({
@@ -1800,21 +2689,35 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, false);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        let persisted = super::note_receipts_state(
+            &mut out_json,
+            whole_file_receipts_outcome(
+                keyed_owed,
+                hashless_owed,
+                actual_hygiene_strictly_clean,
+                degraded,
+                left_unpublished,
+            ),
+            super::split_degrade_reason(split),
+            file,
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else {
                 println!(
-                    "[turbo-lean] VERIFIED {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                    "[turbo-lean] VERIFIED {} ({} hits, {} misses {}, interface_hash={}.., {} ms)",
                     file.display(),
                     hits,
                     misses,
+                    if persisted { "cached" } else { "NOT persisted" },
                     &split.interface_hash[..12],
                     dur_ms
                 );
             }
         }
-        if remote_http.is_none() && !verified_via_zygote_eval && !crate::zygote::daemon_disabled() {
+        // A local run, as in the arm above: a run that went remote returned before here.
+        if !verified_via_zygote_eval && !crate::zygote::daemon_disabled() {
             pack::warm_local_zygote_daemon_nonblocking(store, &env_vars);
         }
         crate::phase_timing::record_active_span_since("elaboration", elab_started);

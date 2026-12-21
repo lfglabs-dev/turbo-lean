@@ -18,7 +18,7 @@ use super::diagnostics::{
 };
 use super::identity::{confirm_decl_identity_with_budget, prewarm_local_check_zygote};
 use super::make_attested_shard_receipt_bytes;
-use super::remote::emit_remote_decl_result;
+use super::remote::{emit_remote_decl_result, remote_decl_receipts_outcome, RemoteDeclStdout};
 
 #[cfg(test)]
 mod regression_tests {
@@ -3150,7 +3150,7 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
         "Soundness hygiene violation: checking weakening in declaration source"
     );
     let cone = build_cone_scoped_decl_audit_source(src, shard);
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone));
+    let hygiene = cone_hygiene(&cone);
     anyhow::ensure!(
         hygiene.is_clean_or_deferred_to_kernel_gate(),
         "Soundness hygiene violation in declaration cone: {}",
@@ -3159,7 +3159,7 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
     Ok(cone)
 }
 
-fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard) -> String {
+pub(super) fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard) -> String {
     let clean = splitter::strip_lean_comments(src);
     if clean.len() != src.len() {
         return src.to_string();
@@ -3861,6 +3861,289 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     out
 }
 
+/// The one certifiability predicate of a decl shard: the gate a receipt is served under,
+/// the gate a verify is stored under, and the gate a strict pass reads `theorem_verified`
+/// under, in both arms. True when the file is clean for certification, or clean modulo
+/// sorry with a `cone_src` (the decl's dependency cone, as the host builds it) that is
+/// clean for certification.
+///
+/// It is read from the SOURCE TEXT alone, by the host, never from a zygote reply, and that
+/// is the point. A pooled strict pass is not certification evidence on its own: the host
+/// classes every non-target declaration whose proof is exactly `sorry` as a stub it wrote
+/// (`stub_mode_flag`), and the worker exempts those stubs from the sorry gate in the strict
+/// run and from the prefix sorry scan in the modulo run alike (`stubExemptSet`,
+/// `unexemptPrefixStub`; `isExplicitSorryStub` cannot tell a user's `:= sorry` from a host
+/// stub, both elaborating to the same explicit `sorryAx`), and an axiom closure never
+/// enters a prefix theorem's proof (`collectDeclAxiomsWithState`). So a decl that uses an
+/// in-file `theorem L : P := sorry` passes both checks with no sorry reported. The cone
+/// text holds `L`'s sorry, so the decl is not certifiable. The plain path reaches the same
+/// line from the other side: it runs the zygote only on a clean file, and decides any other
+/// file in the compiled-module audit behind `audited_cone_source`'s gate.
+pub(super) fn decl_certifiable(file: &splitter::HygieneReport, cone_src: &str) -> bool {
+    file.is_clean_for_certification()
+        || (file.is_clean_modulo_sorry() && cone_hygiene(cone_src).is_clean_for_certification())
+}
+
+/// The hygiene of a decl's cone as the host reads it, the cone text without its comments: the
+/// one reading that `decl_certifiable`, the `--allow-sorry` arm's cone-sorry cause and the
+/// plain path's cone gate (`audited_cone_source`) all take, so none judges a different text.
+pub(super) fn cone_hygiene(cone_src: &str) -> splitter::HygieneReport {
+    splitter::audit_hygiene(&splitter::strip_lean_comments(cone_src))
+}
+
+/// The items that keep a file from certification for a reason other than sorry (an `extern`
+/// or an `implemented_by`, say), named in an `--allow-sorry` answer whatever cause it states:
+/// `None` when the file is clean modulo sorry. A cone sorry named as the cause beside such an
+/// item does not hide the item. Pinned by `allow_sorry_names_a_non_sorry_blocker_whatever_the_cause`.
+pub(super) fn file_not_certifiable_items(file: &splitter::HygieneReport) -> Option<Vec<String>> {
+    // One read of the list: `is_clean_modulo_sorry` is its emptiness, so a second read could
+    // only disagree if the axiom policy changed between them.
+    let items = file.disallowed_items_modulo_sorry();
+    (!items.is_empty()).then_some(items)
+}
+
+/// A file's non-sorry blockers as text, in both arms: the items, or the hygiene gate's own
+/// words when the list names none, so a line never reads "not certifiable: , N ms".
+pub(super) fn not_certifiable_items_text(items: &[String]) -> String {
+    if items.is_empty() {
+        "file contains forbidden axioms or checking-weakening options".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// What the strict check of an `--allow-sorry` decl reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StrictOutcome {
+    /// It did not run: the decl's own text holds a sorry.
+    NotRunOwnSorry,
+    /// It passed.
+    Passed,
+    /// It refused at its verdict, and every reason is a sorry the modulo run tolerates
+    /// (`crate::zygote::strict_refusal_is_sorry_caused`).
+    RefusedForSorry,
+    /// It refused at its verdict for another reason, a proof failure among them.
+    RefusedOther,
+    /// It timed out.
+    TimedOut,
+    /// It reached no verdict: it crashed, failed its import, or the request itself failed.
+    Unfinished,
+}
+
+/// What follows the strict check of an `--allow-sorry` decl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuloRun {
+    /// Nothing: the strict pass is the run of record.
+    None,
+    /// The modulo run, on the run's budget: no strict run came first.
+    OnRunBudget,
+    /// The modulo run, on a budget of its own counted from its own start.
+    OnOwnBudget,
+    /// Nothing: the check fails with the strict reply's errors.
+    FailWithStrictReply,
+}
+
+/// The arm's run plan. A strict pass is the answer. A strict refusal for sorry, and a
+/// strict check that reached no verdict, are followed by the modulo run, which gives the
+/// status, on a budget of its own: every modulo run after a strict run gets one, so a crash,
+/// an import failure and a refusal leave the same budget. (A run given what the first did
+/// not spend would time out on a spent budget and lose an answer its own budget could
+/// reach; under an explicit request timeout a spent budget is `0`, which the zygote reads
+/// as a deadline already past.) A strict refusal for any other reason, a broken proof among
+/// them, is the check's failure in one run, and so is a strict timeout: no status run
+/// starts on a spent budget.
+///
+/// The cost this names: one check can take close to twice the configured timeout, when a
+/// sorry-caused refusal or a crash triggers the follow-up. Outer deadlines (an MCP request,
+/// a CI step) budget for that.
+pub(super) fn allow_sorry_modulo_run(strict: StrictOutcome) -> ModuloRun {
+    match strict {
+        StrictOutcome::Passed => ModuloRun::None,
+        StrictOutcome::NotRunOwnSorry => ModuloRun::OnRunBudget,
+        StrictOutcome::RefusedForSorry | StrictOutcome::Unfinished => ModuloRun::OnOwnBudget,
+        StrictOutcome::RefusedOther | StrictOutcome::TimedOut => ModuloRun::FailWithStrictReply,
+    }
+}
+
+/// What the modulo route answered, when it ran and did not fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuloOutcome {
+    /// It did not run.
+    NotRun,
+    /// The zygote modulo-sorry check passed; `sorry` is whether it reported sorry.
+    Passed { sorry: bool },
+    /// The zygote run failed its import, and the compiled-module audit answered.
+    Audited { certification: crate::zygote::AuditCertification, sorry: bool },
+}
+
+/// The `--allow-sorry` decl arm's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DeclAnswer {
+    pub(super) status: &'static str,
+    pub(super) used_sorry: bool,
+    pub(super) sorry_unaudited: bool,
+    /// The verify is stored: a certifying verdict on a certifiable decl.
+    pub(super) stored: bool,
+    /// A certifiable decl that no check certified, because none reached a verdict.
+    pub(super) uncertified: bool,
+}
+
+/// The decision table: the answer for a strict outcome, a modulo-route outcome and the
+/// certifiability predicate (`decl_certifiable`). Pinned row by row by
+/// `allow_sorry_decl_decision_table`.
+///
+/// A sorry is known when the decl's own text holds one, when the strict check refused for
+/// sorry (the two runs differ only in `--allow-sorry`, so that refusal is sorry in the
+/// closure whatever a later run reports, its failed import included), when a modulo reply
+/// or the audit reports one, and when a certifying audit refused. A decl is certified by a
+/// strict pass or a certifying audit's pass. It reads `theorem_verified`, and is stored,
+/// only when certified, certifiable and free of known sorry. Any other decl with no known
+/// sorry reads `verified_modulo_sorry` with its sorry unaudited, `used_sorry` false: no
+/// sorry is known, so none is attributed. That covers a strict pass outside the predicate,
+/// whose cone may hold a sorry the stub exemption hid. A certifiable one of those is
+/// uncertified: no check reached a verdict.
+pub(super) fn allow_sorry_decl_answer(
+    strict: StrictOutcome,
+    modulo: ModuloOutcome,
+    certifiable: bool,
+) -> DeclAnswer {
+    use crate::zygote::AuditCertification as Cert;
+    let used_sorry = matches!(strict, StrictOutcome::NotRunOwnSorry | StrictOutcome::RefusedForSorry)
+        || matches!(
+            modulo,
+            ModuloOutcome::Passed { sorry: true }
+                | ModuloOutcome::Audited { sorry: true, .. }
+                | ModuloOutcome::Audited { certification: Cert::Refused, .. }
+        );
+    let certified = strict == StrictOutcome::Passed
+        || matches!(modulo, ModuloOutcome::Audited { certification: Cert::Certified, .. });
+    let verified = certified && certifiable && !used_sorry;
+    DeclAnswer {
+        status: if verified { "theorem_verified" } else { "verified_modulo_sorry" },
+        used_sorry,
+        sorry_unaudited: !used_sorry && !verified,
+        stored: verified,
+        uncertified: certifiable && !used_sorry && !certified,
+    }
+}
+
+/// What a strict check's reply names as sorry holders, kept as attribution only when the
+/// check refused for a sorry: a pass names none, and a check that reached no verdict, or
+/// refused for another reason, settled nothing about sorry.
+pub(super) fn strict_sorry_holders(
+    strict: StrictOutcome,
+    reply: Option<&crate::zygote::ZygoteEvalReply>,
+) -> Vec<String> {
+    match (strict, reply) {
+        (StrictOutcome::RefusedForSorry, Some(r)) => r.sorry_decls.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The sorry holders an `--allow-sorry` decl answer names, sorted and without repeats: what
+/// the reply of record or the audit named, and what a strict check that refused for a sorry
+/// named (`strict_named`), since that refusal is sorry in the closure and the worker named
+/// where it met it; a later run that names none would otherwise leave the target blamed for
+/// a sorry the strict check found in another declaration. The target is named only when a
+/// sorry is known and no run named any, so a modulo-sorry status always names one. Pinned by
+/// `allow_sorry_decl_arm_keeps_the_strict_checks_attribution`.
+pub(super) fn allow_sorry_sorry_holders(
+    target: &str,
+    used_sorry: bool,
+    strict_named: &[String],
+    mut named: Vec<String>,
+) -> Vec<String> {
+    if used_sorry {
+        named.extend(strict_named.iter().cloned());
+        if named.is_empty() {
+            named.push(target.to_string());
+        }
+    }
+    named.sort();
+    named.dedup();
+    named
+}
+
+/// The strict outcome a reply reached; `passed` is the run's own pass test (import, verdict,
+/// no crash or timeout, the C ABI soundness check). A pass that reports a sorry is a
+/// refusal for sorry: `ok` alone is not proof of no sorry, the same belt the certifying
+/// audit applies (`certifying_reply`). The strict run reports a sorry only where the worker
+/// met one it did not exempt, so the report is sorry in the closure, and a pass beside it
+/// never certifies. Pinned by `allow_sorry_strict_outcome_reads_a_reported_sorry`.
+pub(super) fn strict_outcome_of_reply(r: &crate::zygote::ZygoteEvalReply, passed: bool) -> StrictOutcome {
+    if r.timed_out {
+        StrictOutcome::TimedOut
+    } else if passed && (r.used_sorry || !r.sorry_decls.is_empty()) {
+        StrictOutcome::RefusedForSorry
+    } else if passed {
+        StrictOutcome::Passed
+    } else if super::single_file::strict_reply_unfinished(r) {
+        StrictOutcome::Unfinished
+    } else if crate::zygote::strict_refusal_is_sorry_caused(r) {
+        StrictOutcome::RefusedForSorry
+    } else {
+        StrictOutcome::RefusedOther
+    }
+}
+
+/// Why an `--allow-sorry` decl answer is unaudited, stated as its true cause: never a sorry
+/// that does not exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnauditedReason {
+    /// The file is not certifiable for reasons other than sorry (an `extern` or an
+    /// `implemented_by`, say), so no verdict of this arm certifies any decl in it. A run
+    /// reaches this answer only when the blocker is outside the decl's cone (an unrelated
+    /// blocker after the decl): the cone keeps every earlier `implemented_by` or `csimp` decl as
+    /// an implicit dependency, and the worker's kernel gate refuses a run that adds one, so the
+    /// check fails naming it.
+    FileNotCertifiable,
+    /// The decl's dependency cone holds a sorry, which the strict check exempts as a host
+    /// stub, so its pass certifies nothing.
+    ConeHoldsSorry,
+    /// The decl is certifiable, but no strict or certifying check reached a verdict.
+    NoVerdict,
+}
+
+impl UnauditedReason {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::FileNotCertifiable => "file_not_certifiable",
+            Self::ConeHoldsSorry => "cone_holds_sorry",
+            Self::NoVerdict => "no_verdict",
+        }
+    }
+}
+
+/// The cause of an unaudited answer, from the answer, the predicate, whether the file is
+/// clean modulo sorry (`decl_certifiable` needs that for any decl of a file that is not
+/// clean for certification) and whether the decl's cone text holds a sorry. A cone sorry is
+/// named before a non-sorry blocker beside it: the decl's proof goes through that sorry,
+/// which the strict check exempts as a host stub, so "no sorry is known" would be false.
+/// `None` when the answer is not unaudited. Pinned by
+/// `allow_sorry_unaudited_reason_names_the_true_cause`.
+pub(super) fn allow_sorry_unaudited_reason(
+    answer: &DeclAnswer,
+    certifiable: bool,
+    file_clean_modulo_sorry: bool,
+    cone_has_sorry: bool,
+) -> Option<UnauditedReason> {
+    if !answer.sorry_unaudited {
+        None
+    } else if certifiable {
+        Some(UnauditedReason::NoVerdict)
+    } else if cone_has_sorry || file_clean_modulo_sorry {
+        Some(UnauditedReason::ConeHoldsSorry)
+    } else {
+        Some(UnauditedReason::FileNotCertifiable)
+    }
+}
+
+/// The budget of a run that follows another in the `--allow-sorry` decl arm: a request
+/// with a budget of its own, counted from its own start (see `allow_sorry_modulo_run`).
+pub(super) fn followup_run_budget_ms() -> u64 {
+    crate::zygote::remaining_timeout_ms(None, Instant::now())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_append_hotspot_diagnostics_for_source(
     store: &TurboStore,
@@ -3971,12 +4254,10 @@ pub(super) fn check_single_decl(
     } else {
         audited_cone_source(&active_src, shard)?
     };
-    let cone_clean_for_certification =
-        splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
-            .is_clean_for_certification();
     let clean_for_certification = split.hygiene.is_clean_for_certification();
-    let allow_attested_cache_hit = clean_for_certification
-        || (split.hygiene.is_clean_modulo_sorry() && cone_clean_for_certification);
+    // The one certifiability predicate: the hit gates below, and the `--allow-sorry` arm's
+    // status and store gates, all read this value.
+    let certifiable = decl_certifiable(&split.hygiene, &cone_src);
     // Stat/split caches are not evidence of the identity in the current source.
     if active_src.is_empty() {
         active_src = fs::read_to_string(&active_file)?;
@@ -3994,7 +4275,7 @@ pub(super) fn check_single_decl(
         attested.decl_name.clone(),
         attested.kernel_type_hash.clone(),
     )];
-    let cas_lookup_started = Instant::now();
+    let mut cas_lookup_started = Instant::now();
     let file_lean_args =
         crate::module_builder::try_resolve_lean_args_for_path(canon_dir, Some(&active_file))?;
 
@@ -4004,6 +4285,12 @@ pub(super) fn check_single_decl(
         &file_lean_args,
         kernel_prov.shard_cache_digest().as_deref(),
     );
+    // The decl's ONE degrade binding, failing closed: the split flag or the marker on this
+    // key. Every arm below that gates a publish or reports one reads it (the allow-sorry
+    // arm, the remote entrance with its publish and summary, the CAS path's publishes and
+    // summary), so the store's refusal of a marked key and each report name the same
+    // condition, and the debug belt beside it runs once per decl.
+    let degraded = super::split_keys_degraded(split.deps_degraded(), [shard_key.as_str()]);
     let make_cache_hit_json = |coalesced: bool, elapsed_ms: u128| {
         let cached_consts =
             crate::shm_cache::lookup_distilled_constants(target_decl, &shard.signature_text);
@@ -4040,12 +4327,28 @@ pub(super) fn check_single_decl(
             "elapsed_ms": elapsed_ms
         });
         insert_allow_sorry_fields(&mut hit_json, allow_sorry, false, &[]);
+        // Every `--allow-sorry` decl answer carries `sorry_unaudited`, so no reader takes a
+        // missing field for false. A hit serves a trusted receipt, which only a certifying
+        // verdict may back (see `AuditSorryMode`), so its sorry is audited.
+        if allow_sorry {
+            if let Some(obj) = hit_json.as_object_mut() {
+                obj.insert("sorry_unaudited".to_string(), serde_json::Value::Bool(false));
+            }
+        }
         kernel_prov.insert_json_fields(&mut hit_json);
+        // A hit owes the store nothing; every cache-hit return goes through here.
+        super::note_receipts_persisted(
+            &mut hit_json,
+            true,
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
+        );
         hit_json
     };
 
     if !allow_sorry && !clean_for_certification {
-        let dirty_hit = allow_attested_cache_hit
+        let dirty_hit = certifiable
             && !shard_has_sorry
             && db_warm_on_open
             && (store.has_attested_decl_receipt(
@@ -4088,7 +4391,7 @@ pub(super) fn check_single_decl(
             &cone_src,
             &HashSet::from([shard.rooted_name()]),
             false,
-            false,
+            crate::zygote::AuditSorryMode::Certifying,
             &expected_type_pair,
             &file_lean_args,
             Some(crate::zygote::remaining_timeout_ms(None, *t0)),
@@ -4175,6 +4478,19 @@ pub(super) fn check_single_decl(
             "elapsed_ms": t0.elapsed().as_millis(),
             "compact_summary": format!("OK decl={target_decl} stage=kernel_audit"),
         });
+        // This kernel-audit arm PERSISTS NOTHING by design: everything between the gate
+        // and this summary only reads (the attested-receipt lookups, the audit run), so
+        // the field is false by construction, healthy key or marked — reporting true
+        // off the key's health alone would claim a store this arm never made. It would
+        // not store on a healthy env either, so the truth is the policy pairing; the
+        // resolve-time warning names any degrade.
+        super::note_receipts_persisted(
+            &mut result,
+            false,
+            super::ReceiptsPersistence::NotDue,
+            None,
+            file,
+        );
         insert_allow_sorry_fields(&mut result, false, false, &[]);
         kernel_prov.insert_json_fields(&mut result);
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
@@ -4195,7 +4511,7 @@ pub(super) fn check_single_decl(
         // `sorry`-free so a transitive `sorryAx` dependency from an imported workspace module
         // is reported as `verified_modulo_sorry` (and never cached in `TheoremProofCAS`).
         let sorry_clean_hit = !shard_has_sorry
-            && allow_attested_cache_hit
+            && certifiable
             && db_warm_on_open
             && store.has_attested_decl_receipt(
                 &shard_key,
@@ -4240,35 +4556,152 @@ pub(super) fn check_single_decl(
         let mut rss_delta_mb = 0i64;
         let mut peak_rss_mb = crate::zygote::measure_process_rss_mb(std::process::id());
         let mut used_constants: Vec<String> = Vec::new();
-        let mut used_sorry = shard_has_sorry;
         let mut sorry_decls: Vec<String> = Vec::new();
 
-        let reply = crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
-            store,
-            toolchain,
-            &local_lean_path,
-            &env_vars,
-            Path::new(&lean_bin),
-            &full_shard_src,
-            &stub_targets,
-            Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-            &file_lean_args,
-            true,
-        )
-        .with_context(|| {
-            format!(
-                "Zygote check failed for `{}` in {} (lines {}..={})",
+        // Only a STRICT verdict certifies a shard, the rule the file arm keeps: a modulo-sorry
+        // pass that reports no sorry is not equivalent to a strict pass, because the worker
+        // forgives some sorry without recording it (a prefix run's own sorry list is dropped,
+        // and the final run re-collects prefix sorry by name only, skipping auxiliary names
+        // such as a partial def's `_unsafe_rec`). And a strict pass certifies only a
+        // certifiable decl (`decl_certifiable`: the stub exemption the worker applies in
+        // both runs hides an in-file `:= sorry` lemma from both). So every decl with no sorry
+        // in its own text runs the strict check first, on the run's budget, and the plan that
+        // follows (`allow_sorry_modulo_run`) and the answer (`allow_sorry_decl_answer`) come
+        // from the decision table: a pass is the answer in one run (`theorem_verified` and
+        // stored when certifiable); a refusal for sorry, a crash, an import failure and a
+        // request that failed outright are followed by the modulo run on a budget of its own;
+        // any other refusal, a broken proof among them, and a timeout fail the check in one
+        // run with the strict reply's errors and hotspots. A decl whose own text holds a sorry
+        // takes the modulo run alone. A strict failure never gates a servable modulo answer,
+        // and a strict refusal, once reached, is sorry in the closure on every path that
+        // follows. A modulo failure ends the check, with that run's errors and hotspots.
+        let run_modulo = |budget_ms: u64| {
+            crate::zygote::eval_with_zygote_pool_for_targets_modulo_sorry(
+                store,
+                toolchain,
+                &local_lean_path,
+                &env_vars,
+                Path::new(&lean_bin),
+                &full_shard_src,
+                &stub_targets,
+                Some(budget_ms),
+                &file_lean_args,
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "Zygote check failed for `{}` in {} (lines {}..={})",
+                    target_decl,
+                    file.display(),
+                    shard.start_line,
+                    shard.end_line
+                )
+            })
+        };
+        let run_strict = |budget_ms: u64| {
+            crate::zygote::eval_with_zygote_pool_for_targets(
+                store,
+                toolchain,
+                &local_lean_path,
+                &env_vars,
+                Path::new(&lean_bin),
+                &full_shard_src,
+                &stub_targets,
+                Some(budget_ms),
+                &file_lean_args,
+            )
+            .with_context(|| {
+                format!(
+                    "Zygote strict check failed for `{}` in {} (lines {}..={})",
+                    target_decl,
+                    file.display(),
+                    shard.start_line,
+                    shard.end_line
+                )
+            })
+        };
+        let reply_passed = |r: &crate::zygote::ZygoteEvalReply| {
+            let c_abi_sound = unsafe {
+                crate::splitter::turbo_spec_is_sound_decl_summary(0, 0, 0, if r.ok { 0 } else { 1 })
+                    != 0
+            };
+            r.import_ok && r.ok && !r.crashed && !r.timed_out && c_abi_sound
+        };
+        // The failure a run that did not pass is reported as: its errors, with any type
+        // mismatch and its hotspots.
+        let reply_failure = |r: &crate::zygote::ZygoteEvalReply| {
+            let orig_display = file.display().to_string();
+            let raw_err = r
+                .errors
+                .join("\n")
+                .replace("<zygote-decl>", &orig_display)
+                .replace("<zygote-shard>", &orig_display);
+            let m_diags = extract_mismatch_diagnostics(&raw_err);
+            let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
+            let h_fmt = crate::zygote::format_hotspot_diagnostics(&r.timeout_hotspots, &r.simp_hotspots);
+            let h_suffix = if h_fmt.is_empty() {
+                String::new()
+            } else {
+                format!("\n{h_fmt}")
+            };
+            anyhow::anyhow!(
+                "lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
                 target_decl,
                 file.display(),
                 shard.start_line,
-                shard.end_line
+                shard.end_line,
+                raw_err,
+                m_suffix,
+                h_suffix
             )
-        })?;
-        let c_abi_sound = unsafe {
-            crate::splitter::turbo_spec_is_sound_decl_summary(0, 0, 0, if reply.ok { 0 } else { 1 })
-                != 0
         };
-        if reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out && c_abi_sound {
+        let (strict, strict_reply) = if shard_has_sorry {
+            (StrictOutcome::NotRunOwnSorry, None)
+        } else {
+            match run_strict(crate::zygote::remaining_timeout_ms(None, *t0)) {
+                Ok(r) => {
+                    let outcome = strict_outcome_of_reply(&r, reply_passed(&r));
+                    (outcome, Some(r))
+                }
+                // A request that failed outright (the pool could not spawn or answer) reached
+                // no verdict, and can only have upgraded the label: the modulo run answers.
+                Err(e) => {
+                    eprintln!(
+                        "[turbo-lean] warning: the strict check of `{target_decl}` could not run ({e:#}); the modulo-sorry check answers, and the decl is not certified"
+                    );
+                    (StrictOutcome::Unfinished, None)
+                }
+            }
+        };
+        // A strict check that refused for a sorry named where it met it; the answer keeps
+        // that attribution whatever the modulo route names (`allow_sorry_sorry_holders`).
+        let strict_named = strict_sorry_holders(strict, strict_reply.as_ref());
+        // The modulo route's budget clock: the run's own when no strict run came first, a
+        // fresh one otherwise. The compiled-module audit that stands in for a modulo run
+        // whose import failed spends what is left of it, so the check stays within twice
+        // the configured timeout.
+        let plan = allow_sorry_modulo_run(strict);
+        let modulo_clock = if plan == ModuloRun::OnOwnBudget { Instant::now() } else { *t0 };
+        let modulo_reply = match plan {
+            ModuloRun::None => None,
+            ModuloRun::FailWithStrictReply => match &strict_reply {
+                Some(r) => return Err(reply_failure(r)),
+                None => anyhow::bail!("the strict check of `{target_decl}` failed with no reply"),
+            },
+            ModuloRun::OnRunBudget => Some(run_modulo(crate::zygote::remaining_timeout_ms(None, *t0))?),
+            ModuloRun::OnOwnBudget => Some(run_modulo(followup_run_budget_ms())?),
+        };
+
+        // The reply of record: a strict pass, otherwise the modulo run's.
+        let reply = match (strict, strict_reply, modulo_reply) {
+            (StrictOutcome::Passed, Some(strict_reply), _) => strict_reply,
+            (_, _, Some(modulo_reply)) => modulo_reply,
+            _ => anyhow::bail!(
+                "the --allow-sorry check of `{target_decl}` ended with no reply of record"
+            ),
+        };
+        let mut modulo = ModuloOutcome::NotRun;
+        if reply_passed(&reply) {
             crate::zygote::verify_attested_decl_types(&reply.decl_types, &expected_type_pair)?;
             verified_via_zygote = true;
             zygote_env_cache_hit = reply.env_cache_hit;
@@ -4279,36 +4712,12 @@ pub(super) fn check_single_decl(
             rss_delta_mb = reply.rss_delta_mb;
             peak_rss_mb = peak_rss_mb.max(reply.peak_rss_mb);
             used_constants = reply.used_constants;
-            used_sorry |= reply.used_sorry || !reply.sorry_decls.is_empty();
+            if strict != StrictOutcome::Passed {
+                modulo = ModuloOutcome::Passed { sorry: reply.used_sorry || !reply.sorry_decls.is_empty() };
+            }
             sorry_decls = reply.sorry_decls;
         } else if reply.crashed || reply.timed_out || reply.import_ok {
-            let orig_display = file.display().to_string();
-            let raw_err = reply
-                .errors
-                .join("\n")
-                .replace("<zygote-decl>", &orig_display)
-                .replace("<zygote-shard>", &orig_display);
-            let m_diags = extract_mismatch_diagnostics(&raw_err);
-            let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
-            let h_fmt = crate::zygote::format_hotspot_diagnostics(
-                &reply.timeout_hotspots,
-                &reply.simp_hotspots,
-            );
-            let h_suffix = if h_fmt.is_empty() {
-                String::new()
-            } else {
-                format!("\n{h_fmt}")
-            };
-            anyhow::bail!(
-                "lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
-                target_decl,
-                file.display(),
-                shard.start_line,
-                shard.end_line,
-                raw_err,
-                m_suffix,
-                h_suffix
-            );
+            return Err(reply_failure(&reply));
         }
 
         if !verified_via_zygote {
@@ -4319,6 +4728,18 @@ pub(super) fn check_single_decl(
                 .unwrap_or_else(|| "262144".to_string());
             let mut fallback_env = env_vars.clone();
             fallback_env.insert("LEAN_STACK_SIZE_KB".to_string(), default_stack);
+            // The fallback runs only after the modulo run of record failed its import. A
+            // certifiable decl whose strict check reached no verdict runs the certifying audit
+            // first (no `--allow-sorry`) and the diagnostic audit of the same compiled module
+            // only when that does not pass; only a certifying pass may back a receipt. Any
+            // other decl takes the one diagnostic audit: its own sorry or a strict refusal
+            // already settled that it cannot be certified, or the predicate did. It spends what
+            // is left of the modulo route's budget.
+            let audit_mode = if certifiable && strict == StrictOutcome::Unfinished {
+                crate::zygote::AuditSorryMode::CertifyThenDiagnose
+            } else {
+                crate::zygote::AuditSorryMode::Diagnostic
+            };
             let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
                 store,
                 Path::new(&lean_bin),
@@ -4328,8 +4749,8 @@ pub(super) fn check_single_decl(
                 &single_set,
                 &expected_type_pair,
                 &file_lean_args,
-                Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                true,
+                Some(crate::zygote::remaining_timeout_ms(None, modulo_clock)),
+                audit_mode,
             )
             .with_context(|| {
                 format!(
@@ -4369,22 +4790,36 @@ pub(super) fn check_single_decl(
                     h_suffix
                 );
             }
-            used_sorry |= audit_rep.used_sorry || !audit_rep.sorry_decls.is_empty();
+            // A certifying refusal beside a diagnostic pass (a failing diagnostic returned
+            // above) is sorry in the closure, the same reading as the strict check's; the
+            // table reads it from the certification.
+            modulo = ModuloOutcome::Audited {
+                certification: audit_rep.certification,
+                sorry: audit_rep.used_sorry || !audit_rep.sorry_decls.is_empty(),
+            };
             sorry_decls = audit_rep.sorry_decls;
         }
+        let answer = allow_sorry_decl_answer(strict, modulo, certifiable);
+        let used_sorry = answer.used_sorry;
 
-        if used_sorry && sorry_decls.is_empty() {
-            sorry_decls.push(target_decl.to_string());
-        }
-        sorry_decls.sort();
-        sorry_decls.dedup();
+        sorry_decls = allow_sorry_sorry_holders(target_decl, used_sorry, &strict_named, std::mem::take(&mut sorry_decls));
 
         let dur_ms = t0.elapsed().as_millis() as i64;
-        if !used_sorry
-            && !shard_has_sorry
-            && sorry_decls.is_empty()
-            && split.hygiene.is_clean_for_certification()
-        {
+        // The arm's gate, read from the table so the summary reports the same facts: the
+        // decl verified without a receipt (a hit returned above); a certifying verdict on a
+        // certifiable decl is stored; a certifiable verify that no check certified, because
+        // none reached a verdict, is uncertified; and the decl's ONE degrade binding, bound
+        // beside the key above, skips a storable one (a marked key would be refused at the
+        // entrance).
+        let storable = answer.stored;
+        let uncertified = answer.uncertified;
+        if uncertified {
+            eprintln!(
+                "[turbo-lean] warning: the strict check of `{}` did not finish (it crashed, failed its import, or could not run); it verified only modulo sorry, is not stored, and verifies again on the next run",
+                target_decl
+            );
+        }
+        if storable && !degraded {
             let receipt = make_attested_shard_receipt_bytes(
                 target_decl,
                 &shard.prefix_env_hash,
@@ -4415,16 +4850,31 @@ pub(super) fn check_single_decl(
         let stmt_feats =
             crate::matryoshka::parse_lean_stmt_features(target_decl, &shard.signature_text);
         let tactic_skeleton = crate::matryoshka::extract_tactic_skeleton(&shard.proof_text);
-        let status_str = if used_sorry {
-            "verified_modulo_sorry"
-        } else {
-            "theorem_verified"
-        };
-        let compact_summary = if used_sorry {
+        let (status_str, sorry_unaudited) = (answer.status, answer.sorry_unaudited);
+        // The stated cause of an unaudited answer is the true one: a file that is not
+        // certifiable for a reason other than sorry names that reason, never a sorry, unless
+        // the decl's cone text holds a sorry its proof goes through. The non-sorry items that
+        // block the file are named whatever the cause stated, so a cone sorry named first
+        // never hides them.
+        let cone_has_sorry = cone_hygiene(&cone_src).has_sorry;
+        let unaudited_reason = allow_sorry_unaudited_reason(
+            &answer,
+            certifiable,
+            split.hygiene.is_clean_modulo_sorry(),
+            cone_has_sorry,
+        );
+        let not_certifiable_items = file_not_certifiable_items(&split.hygiene);
+        let compact_summary = if unaudited_reason == Some(UnauditedReason::FileNotCertifiable) {
             format!(
-                "MODULO_SORRY decl={} sorry_count={} ms={} hbs={}",
+                "UNAUDITED decl={} reason=file_not_certifiable ms={} hbs={}",
+                target_decl, dur_ms, heartbeats_used
+            )
+        } else if used_sorry || sorry_unaudited {
+            format!(
+                "MODULO_SORRY decl={} sorry_count={}{} ms={} hbs={}",
                 target_decl,
                 sorry_decls.len(),
+                if sorry_unaudited { " unaudited" } else { "" },
                 dur_ms,
                 heartbeats_used
             )
@@ -4445,6 +4895,7 @@ pub(super) fn check_single_decl(
             "status": status_str,
             "allow_sorry": true,
             "used_sorry": used_sorry,
+            "sorry_unaudited": sorry_unaudited,
             "sorry_count": sorry_decls.len(),
             "sorry_decls": sorry_decls,
             "decl": target_decl,
@@ -4477,19 +4928,62 @@ pub(super) fn check_single_decl(
             "estimated_tokens": 18,
             "elapsed_ms": dur_ms
         });
+        if let Some(obj) = out_json.as_object_mut() {
+            if let Some(reason) = unaudited_reason {
+                obj.insert("unaudited_reason".to_string(), serde_json::json!(reason.as_str()));
+            }
+            if let Some(items) = &not_certifiable_items {
+                obj.insert("not_certifiable_items".to_string(), serde_json::json!(items));
+            }
+        }
         kernel_prov.insert_json_fields(&mut out_json);
+        // The three classes this verify can fall into, read from the gate above: stored
+        // (a strict verdict), uncertified (`partial`: the strict check never finished) and
+        // policy (any other modulo-sorry verify, never stored on any env).
+        super::note_receipts_state(
+            &mut out_json,
+            super::receipts_outcome_by_classes(
+                storable,
+                uncertified,
+                !storable && !uncertified,
+                degraded,
+            ),
+            super::split_degrade_reason(split),
+            file,
+        );
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
+            let blockers = not_certifiable_items_text(not_certifiable_items.as_deref().unwrap_or_default());
+            let also_blocked = if not_certifiable_items.is_some() {
+                format!("; the file is also not certifiable: {blockers}")
+            } else {
+                String::new()
+            };
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else if used_sorry {
                 println!(
-                    "[turbo-lean] VERIFIED MODULO SORRY `{}` ({} sorry decl(s): [{}], {} ms)",
+                    "[turbo-lean] VERIFIED MODULO SORRY `{}` ({} sorry decl(s): [{}]{also_blocked}, {} ms)",
                     target_decl,
                     sorry_decls.len(),
                     sorry_decls.join(", "),
                     dur_ms
                 );
+            } else if let Some(reason) = unaudited_reason {
+                match reason {
+                    UnauditedReason::FileNotCertifiable => println!(
+                        "[turbo-lean] VERIFIED, NOT CERTIFIED `{}` (no sorry is known; unaudited: the file is not certifiable: {}, {} ms)",
+                        target_decl, blockers, dur_ms
+                    ),
+                    UnauditedReason::ConeHoldsSorry => println!(
+                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (unaudited: its dependency cone holds a sorry the strict check exempts{also_blocked}, {} ms)",
+                        target_decl, dur_ms
+                    ),
+                    UnauditedReason::NoVerdict => println!(
+                        "[turbo-lean] VERIFIED MODULO SORRY `{}` (no sorry reported, unaudited: no strict or certifying check reached a verdict, {} ms)",
+                        target_decl, dur_ms
+                    ),
+                }
             } else {
                 println!(
                     "[turbo-lean] SHARD VERIFIED `{}` ({}/{} shards in file, env_cache_hit={}, fast_olean=false, zygote={}, interface_hash={}.., {} ms)",
@@ -4507,7 +5001,20 @@ pub(super) fn check_single_decl(
     }
 
     if split.hygiene.is_clean_for_certification() {
-        if let Some(remote_url) = remote_http {
+        // Marked keys never go on the wire: a degraded split's key carries the marker, which
+        // the server's store refuses as the local one does, so a remote verify could seed no
+        // shared cache. One stderr line names the decline, and the local path below verifies
+        // fail-closed and reports the skip. This gate, the arm's publish gate and its
+        // summary all read the decl's ONE degrade binding.
+        // The shared entrance: the degrade declines, with its stderr line. (A kernel a remote
+        // verify cannot stand for was declined before this arm ran, so `remote_http` is
+        // already `None` under one.)
+        // A warm local hit answers before any remote work: the probe needs no search path,
+        // so the resolve below, and the store read inside it, runs only when a request
+        // will be sent.
+        let remote_url = super::remote_entrance(remote_http, degraded)
+            .announce(file, super::split_degrade_reason(split));
+        if remote_url.is_some() {
             let remote_local_hit = db_warm_on_open
                 && (store.has_attested_decl_receipt(
                     &shard_key,
@@ -4520,8 +5027,12 @@ pub(super) fn check_single_decl(
                     target_decl,
                     &attested.kernel_type_hash,
                 ));
-            crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
+            // The lookup span is recorded once per run, by the path that ends it: this hit,
+            // the request below, or the local CAS path when the search path declines the
+            // remote. The ledger sums a phase's spans, so a second record from the same
+            // start would count the probe twice.
             if remote_local_hit {
+                crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
                 let elapsed_ms = t0.elapsed().as_millis();
                 let out_json = make_cache_hit_json(false, elapsed_ms);
                 if emit_stdout {
@@ -4536,6 +5047,27 @@ pub(super) fn check_single_decl(
                 }
                 return Ok(out_json);
             }
+        }
+        // The request's search path, from the one derivation the file arm shares. Its
+        // sentinel answer (None) means no request is sent: the decl verifies on the local
+        // path below, and one stderr line says the configured remote was skipped.
+        let remote_lean = match remote_url {
+            Some(_) => {
+                let lean = super::remote_request_lean_path(store, canon_dir, db_warm_on_open)?;
+                if lean.is_none() {
+                    super::note_remote_declined_for_search_path(file);
+                    // The CAS path below runs its own lookup and records `cas_lookup`
+                    // again. The probe above already recorded the span up to here, so the
+                    // CAS path's span starts now: spans add up per name, and reusing the
+                    // first start would count that interval, and this resolve, twice.
+                    cas_lookup_started = Instant::now();
+                }
+                lean
+            }
+            None => None,
+        };
+        if let (Some(remote_url), Some((_, local_lean_path))) = (remote_url, remote_lean) {
+            crate::phase_timing::record_active_span_since("cas_lookup", cas_lookup_started);
             let elab_started = Instant::now();
             if active_src.is_empty() {
                 active_src = fs::read_to_string(&active_file)
@@ -4565,13 +5097,6 @@ pub(super) fn check_single_decl(
                 )
             };
             let endpoint = format!("{}/check-shard", remote_url.trim_end_matches('/'));
-            let cached_env = if db_warm_on_open {
-                let env_key = TurboStore::compute_lake_env_key(canon_dir);
-                store.get_lake_env(&env_key).ok().flatten()
-            } else {
-                None
-            };
-            let local_lean_path = resolve_remote_lean_path(canon_dir, cached_env.as_ref());
 
             let fast_candidates: Vec<(&str, bool)> = fast_olean_src
                 .as_ref()
@@ -4739,28 +5264,45 @@ pub(super) fn check_single_decl(
                 .get("server_elapsed_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let receipt = make_attested_shard_receipt_bytes(
-                target_decl,
-                &shard.prefix_env_hash,
-                &shard.stmt_hash,
-                &shard.proof_hash,
-                db::now_unix(),
-                Some(&attested.kernel_type_hash),
-            )?;
-            store.batch_publish_theorem_shards(
-                toolchain,
-                "trusted",
-                &[(
-                    shard_key.clone(),
-                    target_decl.to_string(),
-                    receipt,
-                    (server_elapsed_ms as i64).max(dur_ms),
-                )],
-            )?;
+            // The belt behind the entrance: this arm never publishes a marked key even if
+            // the entrance moves, and the summary reads the same binding.
+            let publish_ok = !degraded;
+            if publish_ok {
+                let receipt = make_attested_shard_receipt_bytes(
+                    target_decl,
+                    &shard.prefix_env_hash,
+                    &shard.stmt_hash,
+                    &shard.proof_hash,
+                    db::now_unix(),
+                    Some(&attested.kernel_type_hash),
+                )?;
+                store.batch_publish_theorem_shards(
+                    toolchain,
+                    "trusted",
+                    &[(
+                        shard_key.clone(),
+                        target_decl.to_string(),
+                        receipt,
+                        (server_elapsed_ms as i64).max(dur_ms),
+                    )],
+                )?;
+            }
+            // The summary reports what landed, read back from the store, not the publish
+            // call's success.
+            let persistence = remote_decl_receipts_outcome(
+                store,
+                shard,
+                &shard_key,
+                &attested.kernel_type_hash,
+                degraded,
+                file,
+            );
 
             let (_, out_json) = emit_remote_decl_result(
-                json_output,
-                emit_stdout,
+                RemoteDeclStdout {
+                    json_output,
+                    emit_stdout,
+                },
                 kernel_prov,
                 &resp_json,
                 &remote_status,
@@ -4772,6 +5314,9 @@ pub(super) fn check_single_decl(
                 &shard.prefix_env_hash,
                 split.shards.len(),
                 dur_ms,
+                persistence,
+                super::split_degrade_reason(split),
+                file,
             )?;
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             return Ok(out_json);
@@ -4782,6 +5327,8 @@ pub(super) fn check_single_decl(
         split.hygiene.is_clean_for_certification(),
         "Internal invariant violation: dirty file reached TheoremProofCAS path for `{target_decl}`"
     );
+    // Every publish below (the receipt, the fission subshard publish, the fission seeds)
+    // and the summary read the decl's ONE degrade binding, bound beside the key.
 
     let local_client_hit = !shard_has_sorry
         && db_warm_on_open
@@ -4824,7 +5371,8 @@ pub(super) fn check_single_decl(
                     store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
                 }
             }
-            other => other,
+            // Passed through to the match below, which handles each variant explicitly.
+            leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly) => leading,
         };
     crate::phase_timing::record_active_span_since("cas_lookup", sf_lookup_started);
 
@@ -4844,7 +5392,13 @@ pub(super) fn check_single_decl(
             }
             Ok(out_json)
         }
-        SingleflightOutcome::Leader(lease) => {
+        // A degrade-marked key answers `VerifyOnly`: it runs the SAME verification with
+        // no lease and persists nothing, so it shares this arm; only the lease-backed
+        // receipt publish below needs the lease.
+        leading @ (SingleflightOutcome::Leader(_) | SingleflightOutcome::VerifyOnly) => {
+            // `leading` is one of these two, and both answer for `shard_key`, the key
+            // acquired above; the lease-backed calls below take their key from the lease.
+            let lease_opt = if let SingleflightOutcome::Leader(lease) = leading { Some(lease) } else { None };
             let elab_started = Instant::now();
             let same_as_initial = active_file == resolved_file;
             let canon_file = if same_as_initial {
@@ -4926,11 +5480,14 @@ pub(super) fn check_single_decl(
             } else {
                 None
             };
+            // These two arms resolve from DISK alone (no env at all via the zygote; a
+            // disk-walked remote path), so they report `lake_env_cache_hit` false whatever
+            // the store's warm flag says (`remote_lean_path_from_store`).
             let (mut env_vars, mut env_cache_hit, mut lean_bin, local_lean_path) =
                 if verified_via_zygote {
                     (
                         HashMap::new(),
-                        db_warm_on_open,
+                        false,
                         resolve_lean_bin(canon_dir)?,
                         String::new(),
                     )
@@ -4941,7 +5498,7 @@ pub(super) fn check_single_decl(
                     let lp = resolve_remote_lean_path(canon_dir, None);
                     let mut fast_ev = HashMap::new();
                     fast_ev.insert("LEAN_PATH".to_string(), lp.clone());
-                    (fast_ev, db_warm_on_open, resolve_lean_bin(canon_dir)?, lp)
+                    (fast_ev, false, resolve_lean_bin(canon_dir)?, lp)
                 } else {
                     let (ev, ech) = resolve_lake_env(store, canon_dir)?;
                     let lb = resolve_lean_bin(canon_dir)?;
@@ -5139,10 +5696,15 @@ pub(super) fn check_single_decl(
                                         per_sub_dur_ms,
                                     ));
                                 }
-                                store.batch_put_theorem_shards(
-                                    toolchain,
-                                    &newly_verified_subshards,
-                                )?;
+                                // The verify above stands; a degraded split's subshard
+                                // keys (they concatenate the marked prefix) are never
+                                // stored, so the publish skips on the arm's binding.
+                                if !degraded {
+                                    store.batch_put_theorem_shards(
+                                        toolchain,
+                                        &newly_verified_subshards,
+                                    )?;
+                                }
                                 fission_cached_subshards = cached_hits;
                                 fission_verified_subshards = uncached_subs.len();
                                 verified_via_zygote = true;
@@ -5215,7 +5777,13 @@ pub(super) fn check_single_decl(
                         z_url,
                         &zreq,
                         || {
-                            if !inflight_tx_open {
+                            // A degraded split's receipt can never match a later read, so
+                            // the callback never BEGINS its publish — an ECONOMY pre-skip:
+                            // the store's one publish entrance refuses the marked key and
+                            // stages nothing either way, so beginning would only build
+                            // receipt bytes the filter throws away. It reads the CAS path's
+                            // fail-closed binding, so the skip and the summary agree.
+                            if !inflight_tx_open && !degraded {
                                 if let Ok(r_bytes) = make_attested_shard_receipt_bytes(
                                     target_decl,
                                     &shard.prefix_env_hash,
@@ -5230,14 +5798,17 @@ pub(super) fn check_single_decl(
                                         r_bytes,
                                         1i64,
                                     )];
-                                    if store
-                                        .begin_inflight_publish_theorem_shards(
+                                    // The flag means "a transaction is open", so it reads
+                                    // the STAGED outcome, never bare `Ok`: a begin whose
+                                    // filter dropped every item opens no transaction.
+                                    if matches!(
+                                        store.begin_inflight_publish_theorem_shards(
                                             toolchain,
                                             "trusted",
                                             &single_pub,
-                                        )
-                                        .is_ok()
-                                    {
+                                        ),
+                                        Ok(crate::db::InflightBegin::Staged)
+                                    ) {
                                         inflight_tx_open = true;
                                     }
                                 }
@@ -5784,9 +6355,31 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
-            if inflight_tx_open {
-                store.commit_inflight_publish_for_lease(&lease.action_key)?;
-            } else {
+            // The publishes below ride this key's lease. A degrade-marked key's acquire
+            // answers VerifyOnly, so no lease exists for one, and `degraded` (the decl's
+            // fail-closed binding above: the split flag or that same marker) skips
+            // the publish. `wrote` records whether a lease-backed write landed, as the
+            // store answers it on both branches, and the summary after it reads that, so it
+            // reports what happened.
+            let wrote = if inflight_tx_open {
+                match &lease_opt {
+                    Some(lease) => store.commit_inflight_publish_for_lease(lease)?,
+                    // The staged batch opens only on an unmarked key, which leads, so a
+                    // batch with no lease to commit it is dropped as the reply-failure
+                    // path above drops one.
+                    None => {
+                        store.rollback_inflight_publish();
+                        store.remove_singleflight_done(&shard_key);
+                        false
+                    }
+                }
+            } else if degraded {
+                // Verified fail-closed above, but a receipt keyed on this computation's
+                // degraded `prefix_env_hash` (the split flag, or the marker on its key)
+                // can never match a later read: skip the persist, keep the verdict. The
+                // skip reads the same binding as the summary below.
+                false
+            } else if let Some(lease) = &lease_opt {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
                     &shard.prefix_env_hash,
@@ -5795,18 +6388,31 @@ pub(super) fn check_single_decl(
                     db::now_unix(),
                     Some(&attested.kernel_type_hash),
                 )?;
-                store.publish_action_with_blob(
-                    &lease,
-                    &receipt,
-                    "expr_shard",
-                    &format!("thm:{}", target_decl),
-                    dur_ms,
-                    "trusted",
-                )?;
-            }
-            drop(lease);
+                store
+                    .publish_action_with_blob(
+                        lease,
+                        &receipt,
+                        "expr_shard",
+                        &format!("thm:{}", target_decl),
+                        dur_ms,
+                        "trusted",
+                    )?
+                    .is_some()
+            } else {
+                false
+            };
+            drop(lease_opt);
+            super::note_receipts_state(
+                &mut out_json,
+                super::receipts_outcome_after_publish(true, true, degraded, !degraded && !wrote),
+                super::split_degrade_reason(split),
+                file,
+            );
 
             if db_warm_on_open
+                // Fission seeds persist under the same degraded-keyed hashes as the
+                // receipt above, so they skip on the same binding.
+                && !degraded
                 && fission_sub_shards.len() >= 2
                 && fission_cached_subshards == 0
                 && fission_verified_subshards == 0
@@ -5857,10 +6463,10 @@ pub(super) fn check_single_decl(
                     );
                 }
             }
-            if remote_http.is_none()
-                && fast_local_zygote_url.is_none()
-                && !crate::zygote::daemon_disabled()
-            {
+            // This path verified locally: a decl whose request was sent returned from the
+            // remote arm, so a configured remote reaching here was declined or never
+            // applied, and the next run declines the same way.
+            if fast_local_zygote_url.is_none() && !crate::zygote::daemon_disabled() {
                 let ev = if !env_vars.is_empty() {
                     env_vars
                 } else if fast_lib_dir.exists() || has_pkg_lib_dir {

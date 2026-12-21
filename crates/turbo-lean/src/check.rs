@@ -22,9 +22,9 @@ use std::time::Instant;
 use crate::db;
 use crate::db::TurboStore;
 use crate::lake_build::{
-    collect_lean_files, compact_split_for_shm_cache, compute_imported_olean_interface_hashes,
-    compute_single_stat_hash, detect_toolchain, shm_file_splits_dir, split_and_audit_cached,
-    ShmCachedFileSplit,
+    collect_lean_files, compute_imported_olean_interface_hashes, compute_single_stat_hash,
+    detect_toolchain, shm_file_splits_dir, split_and_audit_cached, write_shm_cached_split,
+    ShmCachedFileSplit, ShmCachedSplitRow,
 };
 use crate::pr_verify::{try_fast_split_single_file, try_fast_split_single_file_from_path};
 use crate::splitter::{self, split_lean_source};
@@ -204,28 +204,6 @@ pub(crate) fn make_attested_shard_receipt_bytes(
     Ok(serde_json::to_vec(&obj)?)
 }
 
-pub(super) fn write_shm_cached_split(
-    st_path: &Path,
-    split_key: String,
-    src_blake3: String,
-    split: &splitter::SplitResult,
-    prefix_src: String,
-    known_modified: bool,
-    dep_hashes: Vec<String>,
-) {
-    let entry = ShmCachedFileSplit {
-        split_key,
-        src_blake3,
-        split: compact_split_for_shm_cache(split),
-        prefix_src,
-        known_modified,
-        dep_hashes,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&entry) {
-        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-    }
-}
-
 pub(super) fn cache_shm_stat_split_with_prefix(
     store: &TurboStore,
     canon_file: &Path,
@@ -241,12 +219,14 @@ pub(super) fn cache_shm_stat_split_with_prefix(
         let st_path = shm_file_splits_dir(store).join(format!("st_{}.json", &st_hash[..24]));
         write_shm_cached_split(
             &st_path,
-            TurboStore::compute_file_split_key_from_src_hash(src_b3),
-            src_b3.to_string(),
-            split,
-            prefix_src,
-            false,
-            dep_hashes,
+            ShmCachedSplitRow {
+                split_key: TurboStore::compute_file_split_key_from_src_hash(src_b3),
+                src_blake3: src_b3.to_string(),
+                split,
+                prefix_src,
+                known_modified: false,
+                dep_hashes,
+            },
         );
     }
 }
@@ -590,6 +570,9 @@ pub(crate) fn run_check_command_inner(
         &toolchain,
         emit_olean.then_some(canon_dir.as_path()),
     )?;
+    // The run's one kernel decision about its remote: every arm below, and every sub-run a
+    // directory starts, reads this binding, so a declined remote is no remote at all.
+    let remote_http = remote_for_kernel(remote_http, &kernel_prov, &file);
 
     if resolved_file.is_dir() && decl.is_none() {
         if emit_olean {
@@ -621,6 +604,7 @@ pub(crate) fn run_check_command_inner(
                 );
             }
             let mut out_json = dir_res?;
+            debug_assert_receipts_fields(&out_json);
             phase_timer.attach_to_json(&mut out_json);
             if emit_stdout && json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
@@ -677,8 +661,7 @@ pub(crate) fn run_check_command_inner(
                         hygiene.disallowed_items()
                     } else if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
                         let cone = single_decl::audited_cone_source(&source, &split.shards[idx])?;
-                        splitter::audit_hygiene(&splitter::strip_lean_comments(&cone))
-                            .disallowed_items()
+                        single_decl::cone_hygiene(&cone).disallowed_items()
                     } else {
                         Vec::new()
                     }
@@ -779,17 +762,18 @@ pub(crate) fn run_check_command_inner(
     {
         known_modified_vs_head = true;
         if let Some((ref st_path, _)) = st_paths_opt {
-            let entry = ShmCachedFileSplit {
-                split_key: String::new(),
-                src_blake3: String::new(),
-                split: compact_split_for_shm_cache(&fast_sp),
-                prefix_src: pref_src.clone(),
-                known_modified: true,
-                dep_hashes: fast_deps,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&entry) {
-                let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-            }
+            // Through the shm-split persist gate's single-row entrance.
+            write_shm_cached_split(
+                st_path,
+                ShmCachedSplitRow {
+                    split_key: String::new(),
+                    src_blake3: String::new(),
+                    split: &fast_sp,
+                    prefix_src: pref_src.clone(),
+                    known_modified: true,
+                    dep_hashes: fast_deps,
+                },
+            );
         }
         (pref_src, None, fast_sp, 0usize)
     } else {
@@ -803,12 +787,14 @@ pub(crate) fn run_check_command_inner(
             if let Some((ref st_path, _)) = st_paths_opt {
                 write_shm_cached_split(
                     st_path,
-                    TurboStore::compute_file_split_key_from_src_hash(&src_b3),
-                    src_b3.clone(),
-                    &sp,
-                    String::new(),
-                    false,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key: TurboStore::compute_file_split_key_from_src_hash(&src_b3),
+                        src_blake3: src_b3.clone(),
+                        split: &sp,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             opt_src_b3 = Some(src_b3);
@@ -849,12 +835,14 @@ pub(crate) fn run_check_command_inner(
                 };
                 write_shm_cached_split(
                     st_path,
-                    split_key,
-                    src_b3,
-                    &fast_res.0,
-                    pref_src,
-                    fast_res.1 == 0,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key,
+                        src_blake3: src_b3,
+                        split: &fast_res.0,
+                        prefix_src: pref_src,
+                        known_modified: fast_res.1 == 0,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             if fast_res.2 > 0 && fast_res.2 < loaded_src.len() {
@@ -885,12 +873,14 @@ pub(crate) fn run_check_command_inner(
             if let Some((ref st_path, _)) = st_paths_opt {
                 write_shm_cached_split(
                     st_path,
-                    split_key,
-                    src_b3.clone(),
-                    &sp,
-                    String::new(),
-                    false,
-                    dep_hashes.clone(),
+                    ShmCachedSplitRow {
+                        split_key,
+                        src_blake3: src_b3.clone(),
+                        split: &sp,
+                        prefix_src: String::new(),
+                        known_modified: false,
+                        dep_hashes: dep_hashes.clone(),
+                    },
                 );
             }
             opt_src_b3 = Some(src_b3);
@@ -933,7 +923,7 @@ pub(crate) fn run_check_command_inner(
                     "`--emit-olean` cannot be combined with `--allow-sorry`"
                 );
             }
-            let defer_con_leche_shards = emit_olean && kernel_prov.shard_cache_digest().is_some();
+            let defer_engine_shards = emit_olean && kernel_prov.shard_cache_digest().is_some();
             let mut deferred_shards: Vec<single_file::DeferredShardPublish> = Vec::new();
             let mut out_json = check_single_file(
                 store,
@@ -955,7 +945,7 @@ pub(crate) fn run_check_command_inner(
                 parallel_shards,
                 remote_http.as_deref(),
                 allow_sorry,
-                defer_con_leche_shards.then_some(&mut deferred_shards),
+                defer_engine_shards.then_some(&mut deferred_shards),
                 decl.as_deref(),
             )?;
             if emit_olean {
@@ -1046,72 +1036,122 @@ pub(crate) fn run_check_command_inner(
                         olean_path.display()
                     );
                 }
-                if matches!(
-                    kernel_prov.kernel_engine,
+                // The deferral's promise: the verifier reported its receipts as persisted on
+                // the promise that THIS caller publishes the deferred shards, so the match
+                // names every engine and has no wildcard. An engine added later fails to
+                // compile here until its arm says how its deferred shards publish.
+                match kernel_prov.kernel_engine {
                     crate::kernel::ResolvedKernelEngine::ConLeche
-                        | crate::kernel::ResolvedKernelEngine::Both
-                ) {
-                    let (lp, _ldp) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
-                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .collect();
-                    let ctx_label = format!("`--emit-olean` module `{}`", mod_spec.module_name);
-                    match crate::kernel::verify_and_run_con_leche_olean(
-                        &kernel_prov,
-                        &search_paths,
-                        std::slice::from_ref(&mod_spec.module_name),
-                        &[],
-                        None,
-                        None,
-                        &ctx_label,
-                    )? {
-                        crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
-                            if !deferred_shards.is_empty() {
-                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    deferred_shards
-                                        .into_iter()
-                                        .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
-                                        .collect();
-                                store.batch_publish_theorem_shards(
+                    | crate::kernel::ResolvedKernelEngine::Both => {
+                        let (lp, _ldp) =
+                            crate::module_builder::try_build_lean_search_path(&cfg, false)?;
+                        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .collect();
+                        let ctx_label =
+                            format!("`--emit-olean` module `{}`", mod_spec.module_name);
+                        match crate::kernel::verify_and_run_con_leche_olean(
+                            &kernel_prov,
+                            &search_paths,
+                            std::slice::from_ref(&mod_spec.module_name),
+                            &[],
+                            None,
+                            None,
+                            &ctx_label,
+                        )? {
+                            crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
+                                publish_deferred(
+                                    store,
                                     &toolchain,
-                                    "trusted",
-                                    &batch_items,
+                                    &mut deferred_shards,
+                                    DeferredKey::Engine,
                                 )?;
                             }
-                        }
-                        crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                            downgraded,
-                            ..
-                        } => {
-                            // Standard Lean kernel already built and verified the emitted `.olean`.
-                            // Publish deferred shards ONLY under their `Standard` keys (`digest = None`),
-                            // never under the declined `con-leche` key (kills M7).
-                            kernel_prov = downgraded;
-                            kernel_prov.insert_json_fields(&mut out_json);
-                            if !deferred_shards.is_empty() {
-                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
-                                    deferred_shards
-                                        .into_iter()
-                                        .map(|d| (d.standard_key, d.decl_name, d.receipt, d.dur_ms))
-                                        .collect();
-                                store.batch_publish_theorem_shards(
+                            crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                                downgraded,
+                                ..
+                            } => {
+                                // Standard Lean kernel already built and verified the emitted
+                                // `.olean`. Publish deferred shards ONLY under their `Standard`
+                                // keys (`digest = None`), never under the declined `con-leche`
+                                // key (kills M7). No other row exists under that key to undo:
+                                // the deferral holds every local mint, and a remote verify,
+                                // whose helper publishes on its reply, was declined for this
+                                // kernel before any arm ran (`remote_for_kernel`).
+                                // Those rows serve a standard-kernel check, but not a repeat
+                                // of this run, whose lookup reads the con-leche keys: the
+                                // summary says so (`note_con_leche_fallback_receipts`).
+                                kernel_prov = downgraded;
+                                kernel_prov.insert_json_fields(&mut out_json);
+                                let standard_published = deferred_shards.len();
+                                publish_deferred(
+                                    store,
                                     &toolchain,
-                                    "trusted",
-                                    &batch_items,
+                                    &mut deferred_shards,
+                                    DeferredKey::Standard,
                                 )?;
+                                note_con_leche_fallback_receipts(
+                                    &mut out_json,
+                                    standard_published,
+                                    &file,
+                                );
                             }
                         }
                     }
-                } else if matches!(
-                    kernel_prov.kernel_engine,
-                    crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
-                ) {
-                    let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
-                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
-                    crate::kernel::verify_and_run_alien_olean(
-                        &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
-                        None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
-                    )?;
+                    crate::kernel::ResolvedKernelEngine::Alien
+                    | crate::kernel::ResolvedKernelEngine::BothAlien => {
+                        let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
+                        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+                        let verdict = verify_emitted_alien_olean(
+                            &mut kernel_prov,
+                            &canon_dir,
+                            &search_paths,
+                            &mod_spec.module_name,
+                        );
+                        // The verifier takes the provenance mutably. Today it writes only its
+                        // `export` field, which `KernelProvenance::insert_json_fields` does
+                        // not read, so the re-insert below changes nothing; it is there so
+                        // the summary keeps describing the provenance the publish runs under
+                        // if the verifier ever writes a field the summary carries (the
+                        // ConLeche arm above re-inserts for the same reason, after its
+                        // downgrade replaces the provenance whole).
+                        kernel_prov.insert_json_fields(&mut out_json);
+                        publish_deferred_after_alien_verdict(
+                            store,
+                            &toolchain,
+                            &mut deferred_shards,
+                            verdict,
+                        )?;
+                    }
+                    crate::kernel::ResolvedKernelEngine::Standard => {
+                        // Standard provenance carries no shard digest (`shard_cache_digest()`
+                        // is `None` for it, which kernel.rs's own tests pin), and the
+                        // deferral above is taken only when a digest exists, so a Standard
+                        // run deferred nothing.
+                        debug_assert!(
+                            deferred_shards.is_empty(),
+                            "a Standard run deferred shards it has no arm to publish"
+                        );
+                    }
+                }
+                // The belt behind the deferral's promise: every arm above publishes the whole
+                // deferral after its verifier's `Ok`, and any other verdict has already
+                // failed the check. A deferral still here was never published, so the
+                // verifier's persisted claim is withdrawn: verified, no row a repeat run
+                // reads, nothing to blame.
+                if !deferred_shards.is_empty() {
+                    eprintln!(
+                        "[turbo-lean] warning: `{}` left {} deferred shard receipt(s) unpublished after its kernel verdict; reporting its receipts as not persisted",
+                        file.display(),
+                        deferred_shards.len()
+                    );
+                    note_receipts_persisted(
+                        &mut out_json,
+                        false,
+                        ReceiptsPersistence::Partial,
+                        None,
+                        &file,
+                    );
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
@@ -1179,6 +1219,7 @@ pub(crate) fn run_check_command_inner(
         recheck_res?;
         phase_timer.record_span_since("dependent_recheck", recheck_started);
     }
+    debug_assert_receipts_fields(&res);
     phase_timer.attach_to_json(&mut res);
     if emit_stdout && json_output {
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1293,6 +1334,748 @@ pub(crate) struct UntrustedCutsVerdict {
     pub(crate) original_kernel_type_hash: String,
 }
 
+/// The alien verifier's answer for an `--emit-olean` module, as the type the publishing
+/// arm matches on. It guards this file's side only: a variant added here is a compile
+/// error at that match. It does not see inside the verifier.
+/// `crate::kernel::verify_and_run_alien_olean` returns `Ok` only after the alien verifier
+/// accepted every root module, and any other outcome (a rejection, a missing exporter) is
+/// an `Err`, so `Accepted` is the only variant today; [`verify_emitted_alien_olean`] maps
+/// every `Ok` to it without reading the value. If that function ever reports a soft
+/// downgrade inside its `Ok` (as the con-leche verifier does with `FallbackToStandard`),
+/// this mapping must read it and grow a variant, or the shards would publish under the
+/// alien key; nothing fails to compile on its own.
+#[derive(Debug, PartialEq, Eq)]
+enum AlienEmitOutcome {
+    Accepted,
+}
+
+fn verify_emitted_alien_olean(
+    kernel_prov: &mut crate::kernel::KernelProvenance,
+    canon_dir: &Path,
+    search_paths: &[PathBuf],
+    module_name: &str,
+) -> Result<AlienEmitOutcome> {
+    crate::kernel::verify_and_run_alien_olean(
+        kernel_prov,
+        Some(canon_dir),
+        search_paths,
+        &[module_name.to_string()],
+        None,
+        &format!("`--emit-olean` module `{module_name}`"),
+    )?;
+    Ok(AlienEmitOutcome::Accepted)
+}
+
+/// Which of its two keys a deferred shard publishes under once the emitted module's
+/// verifier answered: the key of the engine that verified it (`engine_key`, computed with
+/// that engine's digest), or the `Standard` key (`standard_key`, no digest) when the
+/// engine declined and the standard kernel's verdict stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredKey {
+    Engine,
+    Standard,
+}
+
+/// The one publish of an `--emit-olean` run's deferred shards, which every engine arm calls
+/// after its verifier's `Ok`: it takes the whole deferral and publishes it under `key`, so
+/// no arm can publish part of it, and nothing is left for the caller's belt to find.
+fn publish_deferred(
+    store: &mut TurboStore,
+    toolchain: &str,
+    deferred_shards: &mut Vec<single_file::DeferredShardPublish>,
+    key: DeferredKey,
+) -> Result<()> {
+    if deferred_shards.is_empty() {
+        return Ok(());
+    }
+    let batch_items: Vec<(String, String, Vec<u8>, i64)> = std::mem::take(deferred_shards)
+        .into_iter()
+        .map(|d| {
+            let shard_key = match key {
+                DeferredKey::Engine => d.engine_key,
+                DeferredKey::Standard => d.standard_key,
+            };
+            (shard_key, d.decl_name, d.receipt, d.dur_ms)
+        })
+        .collect();
+    store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)
+}
+
+/// The alien arm's publish of the deferred shards: under an alien engine their keys were
+/// computed with the alien engine digest (`engine_key` holds whichever engine digest keyed
+/// the run), so they publish under the engine key, and only on an `Accepted` verdict. A
+/// verdict that is an `Err` returns before any publish, so a module the alien verifier did
+/// not accept leaves no row under the alien engine key, and the error fails the check.
+fn publish_deferred_after_alien_verdict(
+    store: &mut TurboStore,
+    toolchain: &str,
+    deferred_shards: &mut Vec<single_file::DeferredShardPublish>,
+    verdict: Result<AlienEmitOutcome>,
+) -> Result<()> {
+    match verdict? {
+        AlienEmitOutcome::Accepted => {
+            publish_deferred(store, toolchain, deferred_shards, DeferredKey::Engine)
+        }
+    }
+}
+
+/// What a run did about persisting receipts, beside the bool the JSON has always carried
+/// (`receipts_persistence`). The states partition on the PERSIST GATE, and the bool reads
+/// true only when the next run of the same input finds every verify it made:
+/// - `Stored`: the arm's publishes ran for everything the run owed the store.
+/// - `NotDue`: no publish was due. Two shapes share it: nothing to store (every shard
+///   hit), which reads true, and receipts this arm never stores by design (modulo-sorry
+///   replays, a kernel-gate deferral, the kernel-audit arm, a whole-file verify of a shard
+///   its lookup has no kernel type hash for), which reads false: the
+///   pairing (false, "not_due") is the machine-readable policy-gated signature, which
+///   directory mode counts apart from degrade skips. A directory reads it the same way:
+///   any policy-gated file in it makes the directory (false, "not_due").
+/// - `SkippedDegraded`: receipts that were otherwise due were skipped because the split
+///   was degraded. Always carries the reason tag.
+/// - `Partial`: some verified shards were left with no row under a key the next run's own
+///   lookup reads, with no degrade to blame. The shapes: a keyed remote file arm whose
+///   reply did not attest every item (the offload helper mints a row only for an attested
+///   item; the arm reads its rows back to know); a directory's remote cross-file verify
+///   whose read-back of its client-attested rows finds shards the directory's lookup
+///   would not serve (an item sent with no expected kernel type, because its file's
+///   identity confirmation failed or the file is not eligible for sharding; a read that
+///   failed; or any item of an `--allow-sorry` run, whose lookup does not serve the
+///   attested form, so such a run always reads `partial`; `remote_unmirrored` names the
+///   count); a sharded modulo-sorry run with a verify the strict check never finished
+///   (`uncertified_verified`); an `--emit-olean` run whose
+///   con-leche verifier declined the module, so its deferred shards were stored under the
+///   standard kernel's keys, which a repeat `--emit-olean` run under con-leche does not
+///   read (they still serve a standard-kernel check); an `--emit-olean` deferral still
+///   unpublished after the engine match (a belt no arm reaches today); a gate-expected
+///   store whose publish left no row the lookup serves (`receipts_outcome_after_publish`;
+///   the parallel and sharded modulo-sorry publish helpers fold a receipt minted with no
+///   kernel type hash into it, a belt no input reaches today); and one
+///   release-only fallback for a sub-run that broke its contract (a directory sub-run
+///   summary the fold could not read). Always reads false.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReceiptsPersistence {
+    Stored,
+    NotDue,
+    SkippedDegraded,
+    Partial,
+}
+
+impl ReceiptsPersistence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::NotDue => "not_due",
+            Self::SkippedDegraded => "skipped_degraded",
+            Self::Partial => "partial",
+        }
+    }
+}
+
+/// The summary's truth about PERSISTENCE, shared by every check arm that prints one:
+/// `persisted` is the SAME condition that guarded the arm's publishes, so the JSON can
+/// never claim a store that did not happen. `state` refines the false cases: a degrade
+/// skip names its reason on stderr and in the JSON (`degrade_reason`), naming the
+/// subject; a policy-gated run (receipts this arm never stores) stays silent on stderr —
+/// the resolve-time warning already named any degrade once per project and cause.
+/// Returns the flag so each arm's human line can say which. The legal pairings are
+/// (true, stored), (true, not_due), (false, not_due), (false, skipped_degraded) and
+/// (false, partial), and the reason rides exactly the skipped state. (Children of `check`
+/// see this without a `pub`.)
+fn note_receipts_persisted(
+    out_json: &mut serde_json::Value,
+    persisted: bool,
+    state: ReceiptsPersistence,
+    degrade_reason: Option<&str>,
+    subject: &Path,
+) -> bool {
+    debug_assert!(
+        matches!(
+            (persisted, state),
+            (true, ReceiptsPersistence::Stored)
+                | (true, ReceiptsPersistence::NotDue)
+                | (false, ReceiptsPersistence::NotDue)
+                | (false, ReceiptsPersistence::SkippedDegraded)
+                | (false, ReceiptsPersistence::Partial)
+        ),
+        "illegal receipts pairing: persisted={persisted}, state={state:?}"
+    );
+    debug_assert_eq!(
+        state == ReceiptsPersistence::SkippedDegraded,
+        degrade_reason.is_some(),
+        "the degrade reason rides exactly the skipped_degraded state"
+    );
+    out_json["receipts_persisted"] = serde_json::Value::Bool(persisted);
+    out_json["receipts_persistence"] = serde_json::Value::String(state.as_str().to_string());
+    if state == ReceiptsPersistence::SkippedDegraded {
+        if let Some(reason) = degrade_reason {
+            out_json["degrade_reason"] = serde_json::Value::String(reason.to_string());
+            eprintln!(
+                "[turbo-lean] warning: receipts for `{}` were NOT persisted (the olean search dirs did not resolve: {reason}); the next run re-verifies it",
+                subject.display()
+            );
+        }
+    } else if let Some(obj) = out_json.as_object_mut() {
+        // A summary noted a second time with another state drops a reason an earlier note
+        // left, so the reason never sits beside a state other than the skipped one.
+        obj.remove("degrade_reason");
+    }
+    persisted
+}
+
+/// The receipts truth after a con-leche decline published an `--emit-olean` run's
+/// deferred shards under their standard keys: those rows serve a standard-kernel check,
+/// but a repeat `--emit-olean` run resolves con-leche again and looks its shards up under
+/// the con-leche keys only, so it finds none of them and verifies them again. When the
+/// fallback published any shard (`standard_published`), the summary is re-noted as
+/// (false, partial) with one stderr line naming `subject`. A summary already reading a
+/// degrade skip keeps it (the skip outranks a shortfall), and a fallback that published
+/// nothing changes nothing.
+fn note_con_leche_fallback_receipts(
+    out_json: &mut serde_json::Value,
+    standard_published: usize,
+    subject: &Path,
+) {
+    if standard_published == 0
+        || out_json["receipts_persistence"]
+            == ReceiptsPersistence::SkippedDegraded.as_str()
+    {
+        return;
+    }
+    eprintln!(
+        "[turbo-lean] warning: the con-leche kernel declined `{}`, so its {} verified shard receipt(s) were stored under the standard kernel's keys, which a repeat `--emit-olean` run under con-leche does not read; reporting its receipts as not persisted",
+        subject.display(),
+        standard_published
+    );
+    note_receipts_persisted(out_json, false, ReceiptsPersistence::Partial, None, subject);
+}
+
+/// The owed-first rule every gate-keyed arm reports by, over the two classes a run's
+/// verifies (of shards that lacked a receipt) fall into: `storable_owed`, a verify the arm
+/// stores a receipt for on a healthy env, and `policy_owed`, a verify it never stores on
+/// any env (a modulo-sorry replay, a decl in a file that is not clean for certification,
+/// a kernel-gate deferral, an audit-only arm). Nothing owed reads true whatever the env
+/// (a skip of a publish that was never due blames nothing). A degrade blames only the
+/// storable class, so it decides the state whenever a storable verify was skipped. A
+/// policy verify otherwise reads (false, not_due): the next run verifies it again, and
+/// on a healthy env too.
+fn receipts_outcome_by_class(
+    storable_owed: bool,
+    policy_owed: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    if storable_owed && degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if policy_owed {
+        (false, ReceiptsPersistence::NotDue)
+    } else if storable_owed {
+        (true, ReceiptsPersistence::Stored)
+    } else {
+        (true, ReceiptsPersistence::NotDue)
+    }
+}
+
+/// [`receipts_outcome_by_class`] with a third class, `uncertified_owed`: a verify that
+/// passed only the modulo-sorry check, with no sorry used, because the strict check never
+/// reached a verdict (it crashed, timed out or failed its import). It is never stored, and
+/// it is neither a policy (nothing in the shard needs a sorry) nor a degrade, so it reads
+/// `partial`: verified, with no row a repeat run reads and nothing to blame. A degrade that
+/// skipped a storable verify still decides first, as the directory note's order has it.
+fn receipts_outcome_by_classes(
+    storable_owed: bool,
+    uncertified_owed: bool,
+    policy_owed: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    if storable_owed && degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if uncertified_owed {
+        (false, ReceiptsPersistence::Partial)
+    } else {
+        receipts_outcome_by_class(storable_owed, policy_owed, degraded)
+    }
+}
+
+/// [`receipts_outcome_by_class`] for an arm whose verifies all share one class: `owed`
+/// (it verified anything that lacked a receipt) and `policy_stores` (it stores receipts of
+/// this kind at all).
+fn receipts_outcome(
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+) -> (bool, ReceiptsPersistence) {
+    receipts_outcome_by_class(owed && policy_stores, owed && !policy_stores, degraded)
+}
+
+/// [`receipts_outcome`] for an arm that knows whether its publishes left the next run a
+/// row to serve. `left_unpublished` is set when a verify the gate expected to store left
+/// no row the next run's lookup serves: no lease was granted for its key, the lease-backed
+/// write wrote nothing, the row it wrote fails the lookup's own test
+/// (`rows_lookup_would_not_serve`), or the receipt was minted for a key the lookup has no
+/// kernel type hash for. That turns a gate's `stored` into `partial`; every other state
+/// stands, since it already claims no store. The first two causes are belts (only a
+/// degrade-marked key goes without a lease, only a marked lease writes nothing, and both
+/// lease-publishing arms skip their publishes on a degrade). The third is a belt in the
+/// whole-file arm, which publishes only the shards its lookup has a kernel type hash for
+/// (`single_file::whole_file_receipts_outcome` classes the others as policy) and reads back
+/// a row a concurrent run left under a hash the lookup does not expect. The fourth is the
+/// parallel and sharded modulo-sorry arms' fold over their mints
+/// (`single_file::publish_parallel_verified`, `single_file::publish_sharded_clean_receipts`),
+/// a belt no input reaches today: both arms run only once every shard key has its hash.
+fn receipts_outcome_after_publish(
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+    left_unpublished: bool,
+) -> (bool, ReceiptsPersistence) {
+    match receipts_outcome(owed, policy_stores, degraded) {
+        (true, ReceiptsPersistence::Stored) if left_unpublished => (false, ReceiptsPersistence::Partial),
+        outcome => outcome,
+    }
+}
+
+/// [`note_receipts_persisted`] for an outcome one of the rules above computed: the reason
+/// (with the unknown-tag belt, so a marked state always names one) rides only the skipped
+/// state.
+fn note_receipts_state(
+    out_json: &mut serde_json::Value,
+    (persisted, state): (bool, ReceiptsPersistence),
+    degrade_reason: Option<&str>,
+    subject: &Path,
+) -> bool {
+    let reason = (state == ReceiptsPersistence::SkippedDegraded)
+        .then(|| degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON));
+    note_receipts_persisted(out_json, persisted, state, reason, subject)
+}
+
+/// [`note_receipts_state`] driven by [`receipts_outcome`]: the arm passes the facts its
+/// gate read.
+fn note_receipts_outcome(
+    out_json: &mut serde_json::Value,
+    owed: bool,
+    policy_stores: bool,
+    degraded: bool,
+    degrade_reason: Option<&str>,
+    subject: &Path,
+) -> bool {
+    note_receipts_state(
+        out_json,
+        receipts_outcome(owed, policy_stores, degraded),
+        degrade_reason,
+        subject,
+    )
+}
+
+/// Whether a remote verify may stand for this run's kernel: only the standard kernel. A
+/// remote request names no kernel, so the remote verifies under its own configuration,
+/// while every arm keys its receipts with the run's kernel digest
+/// (`KernelProvenance::shard_cache_digest`), and the offload helper publishes its local
+/// rows under those keys on the reply. The match names every engine, so an engine added
+/// later fails to compile here until it says whether a remote serves it.
+///
+/// What declining closes, and what it only contains. CLOSURE: an `--emit-olean` run under
+/// another kernel defers its local mints until that kernel's verdict on the emitted module,
+/// and a remote verify would have published before it, rows no fallback verdict can take
+/// back. CONTAINMENT: a plain run under another kernel never runs that kernel in `check` at
+/// all (its engine runs only in the `--emit-olean` verdict); its local arms verify on the
+/// standard Lean kernel and publish under the engine-digest keys just as a remote verify
+/// would. The decline does not make such a run sound; it keeps those rows out of the
+/// remote's shared store, which keys them as this client sent them and serves them to
+/// every client on that kernel.
+fn remote_serves_kernel(kernel_prov: &crate::kernel::KernelProvenance) -> bool {
+    use crate::kernel::ResolvedKernelEngine as E;
+    match kernel_prov.kernel_engine {
+        E::Standard => true,
+        E::ConLeche | E::Both | E::Alien | E::BothAlien => false,
+    }
+}
+
+/// The run's one kernel decision about its remote, made once right after the kernel
+/// resolves and before any arm runs: under a kernel a remote verify cannot stand for
+/// ([`remote_serves_kernel`]) the remote is dropped, with one stderr line, so every arm
+/// downstream, the directory's sub-runs included, sees no remote configured and takes its
+/// local route (build shortcut, fast paths, warm) by construction.
+fn remote_for_kernel(
+    remote_http: Option<String>,
+    kernel_prov: &crate::kernel::KernelProvenance,
+    subject: &Path,
+) -> Option<String> {
+    if remote_http.is_some() && !remote_serves_kernel(kernel_prov) {
+        note_remote_declined_for_kernel(subject, kernel_prov.kernel_engine);
+        return None;
+    }
+    remote_http
+}
+
+/// What a remote-configured arm does with its request, decided at its entrance from the
+/// arm's one degrade binding; the directory arm adds its search-path check after it. The
+/// kernel was decided once before any arm ran ([`remote_for_kernel`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteEntrance<'a> {
+    NotConfigured,
+    Send(&'a str),
+    DeclinedForDegrade,
+}
+
+fn remote_entrance(remote_http: Option<&str>, degraded: bool) -> RemoteEntrance<'_> {
+    match remote_http {
+        None => RemoteEntrance::NotConfigured,
+        Some(_) if degraded => RemoteEntrance::DeclinedForDegrade,
+        Some(url) => RemoteEntrance::Send(url),
+    }
+}
+
+impl<'a> RemoteEntrance<'a> {
+    /// Print the decline line, if any, and give the remote to send to, if any.
+    fn announce(self, subject: &Path, degrade_reason: Option<&str>) -> Option<&'a str> {
+        match self {
+            RemoteEntrance::NotConfigured => None,
+            RemoteEntrance::Send(url) => Some(url),
+            RemoteEntrance::DeclinedForDegrade => {
+                note_remote_declined_for_degrade(subject, degrade_reason);
+                None
+            }
+        }
+    }
+}
+
+/// The one stderr line a run prints when its kernel is one a remote verify cannot stand
+/// for ([`remote_for_kernel`]).
+fn note_remote_declined_for_kernel(subject: &Path, engine: crate::kernel::ResolvedKernelEngine) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: a remote request names no kernel, so it cannot verify for this run's `{}` kernel; it verifies locally",
+        subject.display(),
+        engine
+    );
+}
+
+/// The one stderr line a remote-configured arm prints when a degraded split keeps it
+/// local. Marked keys never go on the wire: the server's store refuses them as the local
+/// one does, so a remote verify could seed no shared cache, and the arm verifies here
+/// instead. The receipts note that follows names the same reason for the skipped
+/// publishes.
+fn note_remote_declined_for_degrade(subject: &Path, degrade_reason: Option<&str>) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: its keys carry the degrade marker (the olean search dirs did not resolve: {}), so it verifies locally",
+        subject.display(),
+        degrade_reason.unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
+    );
+}
+
+/// The one stderr line a remote-configured arm prints when the remote request's search
+/// path does not resolve (the resolver's sentinel answer) and the arm verifies locally
+/// instead. The resolver's own warning names the cause; this line says the remote was
+/// skipped, which the summary shows only through its `mode`. The local arms' post-verify
+/// warm of the local zygote daemon runs as for any local run: it is gated on whether the
+/// request went out, not on whether a remote is configured.
+fn note_remote_declined_for_search_path(subject: &Path) {
+    eprintln!(
+        "[turbo-lean] warning: remote check declined for `{}`: the remote request's search path did not resolve (see the warning above), so it verifies locally",
+        subject.display()
+    );
+}
+
+/// The one stderr line a remote-configured arm prints when its request went out but left
+/// no verdict to use (the request failed, or the reply was not `ok`), so the arm verifies
+/// locally instead. Without it the fallback would show only in the summary's `mode`.
+fn note_remote_verify_fell_back(subject: &Path, cause: &str) {
+    eprintln!("{}", remote_verify_fell_back_line(subject, cause));
+}
+
+/// The most a fall-back line quotes of its cause, in bytes: enough to name the cause.
+const FELL_BACK_CAUSE_MAX_BYTES: usize = 240;
+
+/// The fall-back line itself. It quotes only the first non-empty line of `cause`, cut to
+/// `FELL_BACK_CAUSE_MAX_BYTES` on a char boundary, and names no cause when there is none, so
+/// it stays one line whatever the cause holds. A failed remote batch's stderr is Lean's whole
+/// output for the coalesced source, and the local verify that follows prints its own errors.
+fn remote_verify_fell_back_line(subject: &Path, cause: &str) -> String {
+    match first_cause_line(cause) {
+        Some(cause) => format!(
+            "[turbo-lean] warning: remote check for `{}` left no verdict to use ({}), so it verifies locally",
+            subject.display(),
+            diagnostics::truncate_at_char_boundary(cause, FELL_BACK_CAUSE_MAX_BYTES)
+        ),
+        None => format!(
+            "[turbo-lean] warning: remote check for `{}` left no verdict to use, so it verifies locally",
+            subject.display()
+        ),
+    }
+}
+
+/// The first non-empty line of `text`, trimmed.
+fn first_cause_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+/// The cause a fall-back line gives for a reply that was not `ok`: the reply's error when it
+/// says anything, else the first line of its stderr, else no detail.
+fn not_ok_reply_cause(error: Option<&str>, stderr: &str) -> String {
+    let why = error
+        .and_then(first_cause_line)
+        .or_else(|| first_cause_line(stderr));
+    match why {
+        Some(why) => format!("the reply was not ok: {why}"),
+        None => "the reply was not ok".to_string(),
+    }
+}
+
+/// True when any wire item's key carries the degrade marker: the one read both the
+/// publish gate and the summary of a KEYED remote arm use, since the keys are what the
+/// local batch entrance and the server's store gate on.
+fn wire_items_degraded(items: &[crate::pack::CheckShardBatchItem]) -> bool {
+    items
+        .iter()
+        .any(|i| crate::lake_build::key_carries_degrade(&i.shard_key))
+}
+
+/// The persistence note of a KEYED remote arm: the degrade half reads the same wire keys
+/// its publish gate reads ([`wire_items_degraded`]), never the split flag, and the stored
+/// half reads what actually landed: `unstored` is the arm's read-back count of items the
+/// single-file lookup would not serve under either form it reads
+/// ([`items_lookup_would_not_serve`]),
+/// so a reply that did not attest every item, a stale row the lookup would invalidate, or
+/// a read-back that failed, reads `partial`, never `stored`.
+fn note_wire_receipts_persisted(
+    out_json: &mut serde_json::Value,
+    items: &[crate::pack::CheckShardBatchItem],
+    unstored: usize,
+    subject: &Path,
+) -> bool {
+    let degraded = wire_items_degraded(items);
+    let reason = degraded.then(|| {
+        items
+            .iter()
+            .find_map(|i| crate::lake_build::degrade_reason_in(&i.shard_key))
+            .unwrap_or(crate::lake_build::UNKNOWN_DEGRADE_REASON)
+    });
+    let (persisted, state) = if degraded {
+        (false, ReceiptsPersistence::SkippedDegraded)
+    } else if unstored > 0 {
+        (false, ReceiptsPersistence::Partial)
+    } else {
+        (true, ReceiptsPersistence::Stored)
+    };
+    note_receipts_persisted(out_json, persisted, state, reason, subject)
+}
+
+/// How many of the wire `items` a repeat single-file check would NOT serve as a hit, read
+/// back from the store after a publish: the truth a summary reports, rather than a
+/// prediction of what the store's entrance filter or its upsert rule admitted. The keyed
+/// remote arms whose rows a single-file re-check serves both call it, and so does the
+/// directory's remote cross-file arm, whose lookup serves the same rows under the same
+/// test; each pairs every request item with the shard's own `decl_name()`, the name the
+/// lookup passes. The two remote `--decl` arms call it too (`remote_decl_receipts_outcome`),
+/// with the attested form not served, since the plain key is the only row they write.
+///
+/// It applies the lookup's own test, not row presence, through the same store call the
+/// lookup makes (`try_has_attested_decl_receipt`, the error-keeping form of
+/// `has_attested_decl_receipt`): an item counts as stored only when the plain key, or its
+/// `client-attested-v1:` form where the lookup reads that form at all
+/// (`attested_form_served`, which the single-file lookup grants only to a strictly clean
+/// file checked without `--allow-sorry`), holds a trusted, completed, intact row whose
+/// receipt names the shard's decl and its expected kernel type hash under current verifier
+/// versions. A row that fails that test is one the lookup invalidates and re-verifies, so
+/// it was never a stored receipt. A trusted publish replaces the row it lands on (the upsert
+/// updates the action and swaps its outputs), but a row this run did not write keeps
+/// whatever receipt it had: a plain key the offload helper never writes, or an attested key
+/// whose item the reply did not attest. An item with no expected kernel type hash can never
+/// pass the lookup, so it counts as missing. The callers run only on strictly clean files,
+/// where the lookup's gate on the plain form is open.
+///
+/// The read-back only fills in the summary, and the verdict already stands, so a failed
+/// read (a busy shared store, say) does not fail the check: it warns once, naming
+/// `subject`, and counts each item it could not read as missing, which reports the
+/// receipts as not persisted. Under-claiming is the safe direction for a receipt report.
+fn items_lookup_would_not_serve(
+    store: &TurboStore,
+    items: &[(&crate::pack::CheckShardBatchItem, &str)],
+    attested_form_served: bool,
+    subject: &Path,
+) -> usize {
+    let rows: Vec<(&str, &str, Option<&str>)> = items
+        .iter()
+        .map(|(item, decl)| {
+            (item.shard_key.as_str(), *decl, item.expected_kernel_type_hash.as_deref())
+        })
+        .collect();
+    rows_lookup_would_not_serve(store, &rows, attested_form_served, subject)
+}
+
+/// [`items_lookup_would_not_serve`] over plain rows, for an arm that publishes under keys it
+/// derived itself: each row is a key, the decl the lookup passes, and the kernel type hash
+/// the lookup expects for it. `None` means the lookup has no hash to pass, so it can never
+/// serve the row, and the row counts as missing whatever landed under its key.
+fn rows_lookup_would_not_serve(
+    store: &TurboStore,
+    rows: &[(&str, &str, Option<&str>)],
+    attested_form_served: bool,
+    subject: &Path,
+) -> usize {
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut missing = 0usize;
+    for (shard_key, decl, kth) in rows {
+        let Some(kth) = kth else {
+            missing += 1;
+            continue;
+        };
+        let serves =
+            |key: &str| store.try_has_attested_decl_receipt(key, "trusted", decl, kth);
+        let attested_key = crate::pack::client_attested_receipt_key(shard_key);
+        let served = serves(shard_key).and_then(|plain| {
+            Ok(plain || (attested_form_served && serves(&attested_key)?))
+        });
+        match served {
+            Ok(true) => {}
+            Ok(false) => missing += 1,
+            Err(e) => {
+                missing += 1;
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        eprintln!(
+            "[turbo-lean] warning: could not read back the receipts of `{}` ({e:#}); reporting them as not persisted",
+            subject.display()
+        );
+    }
+    missing
+}
+
+/// The drift belt beside an arm's ONE degrade binding: the split flag and the marker on
+/// the keys the arm derived must agree. They agree today only because
+/// `compute_shard_key_with_args` re-prepends the marker the split put on each
+/// `prefix_env_hash`; a precomputed split riding beside a fresh dep list is the drift
+/// case `split_row_degraded` names.
+fn debug_assert_split_keys_agree<'a>(degraded: bool, keys: impl IntoIterator<Item = &'a str>) {
+    if cfg!(debug_assertions) {
+        for key in keys {
+            debug_assert_eq!(
+                degraded,
+                crate::lake_build::key_carries_degrade(key),
+                "split flag and key marker diverged on `{key}`"
+            );
+        }
+    }
+}
+
+/// An arm's ONE degrade binding, failing closed: the split flag OR a marker on any key the
+/// arm derived. Debug builds pin the two to agree (the belt above); a release build where
+/// they drifted reads degraded, so its publish gates and its summary name the same
+/// condition the store's entrance refuses, never a store it skipped.
+fn split_keys_degraded<'a, I>(split_degraded: bool, keys: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    let keys = keys.into_iter();
+    debug_assert_split_keys_agree(split_degraded, keys.clone());
+    split_degraded || keys.into_iter().any(crate::lake_build::key_carries_degrade)
+}
+
+/// The degrade reason a split carries on its marked shards (the split writes
+/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above: the reason the split
+/// recorded at fold time, and for an old row that carried only the flag, the reason off the
+/// shards' marked keys (the store-enforced carrier) through
+/// [`crate::lake_build::degrade_reason_in`], the one marker reader. For a split this binary
+/// built the two agree, since the split marks its shards with the reason it records.
+fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
+    split.deps_degrade_reason().or_else(|| {
+        split
+            .shards
+            .iter()
+            .find_map(|s| crate::lake_build::degrade_reason_in(&s.prefix_env_hash))
+    })
+}
+
+/// ONE derivation of a remote check request's `LEAN_PATH`, shared by the file arm and
+/// the `--decl` arm so the two requests cannot drift: the project's own disk when a lib
+/// dir exists (no env-cache row is read, so the returned hit flag is `false`, one meaning
+/// on both branches: "a checked cache row contributed to a resolve that succeeded"),
+/// else the checked store-backed read with the shared error policy
+/// (`remote_lean_path_from_store`: a row that fails to parse heals to None there, so an
+/// `Err` is a real store failure and propagates).
+///
+/// The disk branch serves the same entries the store branch would, minus three kinds the
+/// row adds: declared dirs that do not exist yet (no `.olean` to serve), the client
+/// toolchain's own `lib/lean` (the server resolves and runs its own toolchain), and a stale
+/// row's dirs the disk no longer has. Path dependencies are not among them: the project
+/// lib-dir collector reads the Lake manifest's packages wherever they live.
+///
+/// `None` is the resolver's in-band failure answer (the search-path sentinel), never a
+/// search path: the caller verifies locally, as the stateless fast path does, instead of
+/// sending a request the server would refuse, and prints
+/// [`note_remote_declined_for_search_path`] so the skipped remote is visible. Callers derive
+/// the path only once a remote request is certain (after any local hit), so a warm hit
+/// never pays the resolve or its store read.
+fn remote_request_lean_path(
+    store: &TurboStore,
+    canon_dir: &Path,
+    db_warm_on_open: bool,
+) -> Result<Option<(bool, String)>> {
+    #[cfg(test)]
+    {
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.set(n.get() + 1));
+        if REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.get()) {
+            anyhow::bail!("planted failure of the remote search-path read");
+        }
+    }
+    let fast_lib_lean = canon_dir.join(".lake/build/lib/lean");
+    let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
+    let (hit, path) = if fast_lib_lean.exists() || has_pkg_lib_dir {
+        (false, crate::lake_build::resolve_remote_lean_path(canon_dir, None))
+    } else {
+        crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?
+    };
+    Ok((!crate::module_builder::is_invalid_lean_path(&path)).then_some((hit, path)))
+}
+
+// Test-only probes of `remote_request_lean_path`, per thread: how many times it was entered,
+// and a switch that makes it fail as a store error would, so a test can show which paths
+// reach it.
+#[cfg(test)]
+thread_local! {
+    static REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static REMOTE_LEAN_PATH_FAILS_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Resets the entry count and sets the failure switch for the current thread, and clears
+/// the switch on drop, so a failing assert cannot leave it set for a later step.
+#[cfg(test)]
+struct RemoteLeanPathProbe;
+
+#[cfg(test)]
+impl RemoteLeanPathProbe {
+    fn new(fails: bool) -> Self {
+        REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.set(fails));
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.set(0));
+        Self
+    }
+
+    fn entries(&self) -> usize {
+        REMOTE_LEAN_PATH_ENTRIES_FOR_TESTS.with(|n| n.get())
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteLeanPathProbe {
+    fn drop(&mut self) {
+        REMOTE_LEAN_PATH_FAILS_FOR_TESTS.with(|f| f.set(false));
+    }
+}
+
+/// The arm-coverage rule, made permanent at the one egress every check summary passes:
+/// a summary without its persistence fields is an arm that broke the rule, and every
+/// test that exercises it fails here.
+fn debug_assert_receipts_fields(res: &serde_json::Value) {
+    debug_assert!(
+        res.get("receipts_persisted").is_some() && res.get("receipts_persistence").is_some(),
+        "a check arm emitted a summary without its persistence fields"
+    );
+}
+
 /// Receipt key of one element of an untrusted set, derived from what its replay depended on: the
 /// toolchain, the text it replayed over (`env_source`), the digests of the modules that text
 /// imports (`imports`, as the check path feeds the splitter) and the element itself. The `trusted`
@@ -1313,7 +2096,17 @@ pub(crate) fn untrusted_cut_store_key(
     let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
-    format!("untrusted-cuts-v5:{key}")
+    let base = format!("untrusted-cuts-v5:{key}");
+    // The import-digest hash above would destroy the degraded marker the digests carry;
+    // re-prepend it, with the list's own reason tag (`key_carries_degrade`'s doc), read by
+    // the same list fold the splitter records its reason with.
+    if let Some(reason) = crate::lake_build::list_degrade_reason(imports) {
+        return format!(
+            "{}:{reason}:{base}",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+        );
+    }
+    base
 }
 
 /// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
@@ -1328,6 +2121,12 @@ pub(crate) fn untrusted_cut_store_key(
 ///
 /// The text is untrusted, so each replay runs in a worker under `bwrap` (`sandbox`), never in the
 /// shared pool: elaboration can run code, and the worker is all that stands between it and the host.
+///
+/// A key carrying the degrade marker verifies without storing its receipt: the key was
+/// built over a DEGRADED import-hash list, whose per-call belt entry no later run can
+/// re-derive, so the receipt would never be read back (and the hit probe never fires for
+/// one). The skip reads the marker off the key (`key_carries_degrade`), the same bytes
+/// the store's gates read.
 #[allow(clippy::too_many_arguments)]
 fn replay_untrusted_cuts_audited(
     store: &mut TurboStore,
@@ -1407,7 +2206,9 @@ fn replay_untrusted_cuts_audited(
             receipt["kernel_type_hash"] = hash.as_str().into();
         }
         let receipt = serde_json::to_vec(&receipt)?;
-        store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        if !crate::lake_build::key_carries_degrade(key) {
+            store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        }
         verified += 1;
     }
     Ok((hits, verified))
@@ -1662,6 +2463,8 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
     let sandbox = crate::zygote::UntrustedSandboxSpec {
         project_dir: project_dir.to_path_buf(),
     };
+    // Degraded import hashes mark every cut key built below (`untrusted_cut_store_key`),
+    // so the replays still run fail-closed and skip storing their receipts.
     let replay = |store: &mut TurboStore,
                   env: &str,
                   items: &[(String, String, String)],

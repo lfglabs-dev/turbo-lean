@@ -418,8 +418,12 @@ pub(crate) fn try_resolve_zygote_context(
                 dir,
                 caller_cwd_opt.as_deref(),
             )?;
-            let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
-            let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+            // The anchor holds the SPELLED entry to the entry rule, so a `:` the caller
+            // cwd spells is refused even when its symlink target is clean: the serving
+            // anchor's rule, the stricter reading kept on purpose. Canonicalize follows
+            // symlinks, so the resolved text joins `path_parts.join(":")` below and must
+            // pass the rule as well; the shared helper owns that resolve+check pair.
+            let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
             if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) && !path_parts.contains(&norm) {
                 path_parts.push(norm);
             }
@@ -442,16 +446,17 @@ pub(crate) fn try_resolve_zygote_context(
             .map(|r| r.join("lean"))
             .filter(|p| p.join(".lake/build/lib/lean").exists())
         {
-            for d in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir) {
+            let repo_lean_dir = crate::lake_build::absolute_project_dir(&repo_lean_dir)?;
+            for (d, s) in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir)? {
                 if d.exists() {
-                    add_part(&crate::module_builder::path_to_utf8_lean_path_entry(&d)?)?;
+                    add_part(&s)?;
                 }
             }
         }
     }
     if let Some(ref tc_lib_lean) = tc_lib {
-        let norm_pb = fs::canonicalize(tc_lib_lean).unwrap_or_else(|_| tc_lib_lean.clone());
-        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+        let norm =
+            crate::module_builder::canonicalized_checked_lean_path_entry(tc_lib_lean.clone())?;
         if !path_parts.contains(&norm) {
             path_parts.push(norm);
         }
@@ -3980,21 +3985,19 @@ fn cow_pool_effective_lean_path(
                     "`lean_path` entry must be a directory: `{}`",
                     canon.display()
                 );
-                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&canon)?;
-                if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
-                    && !parts.iter().any(|x| x == &norm)
-                {
-                    parts.push(norm);
-                }
+                // `canon` is already canonical (the re-resolve inside is a no-op);
+                // the helper adds the entry-rule check on the RESOLVED text, which a
+                // symlink target can fail even when the spelled path passed above.
+                let norm = crate::module_builder::canonicalized_checked_lean_path_entry(canon)?;
+                push_pool_entry(&mut parts, norm, tc_lib.as_deref());
             } else {
                 let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
-                let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
-                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
-                if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
-                    && !parts.iter().any(|x| x == &norm)
-                {
-                    parts.push(norm);
-                }
+                // The anchor holds the spelled entry to the entry rule (a spelled `:` is
+                // refused even when its symlink target is clean, as everywhere), and the
+                // resolve-then-recheck through the shared helper covers the symlink
+                // target's text, which is what joins the final LEAN_PATH.
+                let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
+                push_pool_entry(&mut parts, norm, tc_lib.as_deref());
             }
         }
         Ok(())
@@ -4006,30 +4009,334 @@ fn cow_pool_effective_lean_path(
         if !resolved.is_empty() {
             add_raw(&resolved, false)?;
         }
-        let local_lib = worktree.join(".lake/build/lib/lean");
-        if local_lib.is_dir() {
-            add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&local_lib)?, false)?;
-        }
-        let pkgs_dir = worktree.join(".lake/packages");
-        if let Ok(entries) = fs::read_dir(&pkgs_dir) {
-            let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            pkg_dirs.sort();
-            for pkg in pkg_dirs {
-                let lib = pkg.join(".lake/build/lib/lean");
-                if lib.is_dir() {
-                    add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&lib)?, false)?;
-                }
+        // The pool's own `.lake/packages` scan joins dirs as PATHS, never stringified and
+        // re-split through `add_raw`: a `:` in a dir's text would split into a bogus absolute
+        // entry and a relative one resolved against the cwd. A dir found only by scanning is
+        // a stray when its checks fail, skipped with the remote resolve's warning
+        // (`warn_scan_skip_once`, whose latch it shares): a leftover folder is not
+        // necessarily a dependency, so one bad folder must not fail every attach. The scan
+        // has exactly the resolve's two outcomes, skip or join, because its first check IS
+        // the resolve's (`scan_package_lib_entries`). A dir the resolve serves never reaches
+        // a third outcome here: `add_raw` above meets it first, and one whose clean spelling
+        // resolves to a `:`-carrying dir is refused there by name, as the daemon's
+        // request-time resolve (`try_resolve_zygote_context`) refuses the same entry, both
+        // joining the resolved text. The worktree's own lib dir needs no arm here: the
+        // remote resolve declares it (`collect_project_lean_lib_dirs`) and serves it whenever
+        // it exists, so `add_raw` above has already joined it or refused it by name. Both
+        // callers hand in a canonical worktree, so the resolve reads no cwd.
+        for (lib, checked) in scan_package_lib_entries(worktree) {
+            match checked {
+                Ok(norm) => push_pool_entry(&mut parts, norm, tc_lib.as_deref()),
+                Err(e) => crate::lake_build::warn_scan_skip_once(&lib, &e),
             }
         }
     }
     if let Some(ref tc) = tc_lib {
-        let norm_pb = fs::canonicalize(tc).unwrap_or_else(|_| tc.clone());
-        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+        // The toolchain dir joins like every entry above: resolved, then the entry rule
+        // on the RESOLVED text (the shared helper), so a `:` anywhere in it (a toolchain
+        // home under a `:`-carrying dir, a symlink target carrying one) is refused by name
+        // instead of splitting the joined LEAN_PATH, as the zygote context resolve
+        // already refuses the same dir.
+        let norm = crate::module_builder::canonicalized_checked_lean_path_entry(tc.clone())?;
         if !parts.iter().any(|x| x == &norm) {
             parts.push(norm);
         }
     }
     Ok(parts.join(":"))
+}
+
+/// The one push the pool's search-path arms share: a resolved entry joins unless it is the
+/// toolchain's own dir (which joins last, once) or is already present.
+fn push_pool_entry(parts: &mut Vec<String>, norm: String, tc_lib: Option<&Path>) {
+    if !is_toolchain_dir_match(Path::new(&norm), tc_lib) && !parts.iter().any(|x| x == &norm) {
+        parts.push(norm);
+    }
+}
+
+/// The pool's scan of a worktree's `.lake/packages`: each package's existing
+/// `.lake/build/lib/lean`, in name order, with the entry it would join or the reason it
+/// cannot. The caller decides the disposition, so a test can read the scan's answer without
+/// the warning latch in the way. Each dir takes two checks, in order. The SPELLED text goes
+/// first, through the remote resolve's own check (`scanned_lean_dir_entry`), so a dir the
+/// resolve skips is skipped here too, a spelled `:` whose symlink target is clean included.
+/// The RESOLVED text goes second (`canonicalized_checked_lean_path_entry`), since that is
+/// what joins the pool's LEAN_PATH.
+fn scan_package_lib_entries(worktree: &Path) -> Vec<(PathBuf, Result<String>)> {
+    let Ok(entries) = fs::read_dir(worktree.join(".lake/packages")) else {
+        return Vec::new();
+    };
+    let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    pkg_dirs.sort();
+    pkg_dirs
+        .into_iter()
+        .map(|pkg| pkg.join(".lake/build/lib/lean"))
+        .filter(|lib| lib.is_dir())
+        .map(|lib| {
+            let checked = crate::lake_build::scanned_lean_dir_entry(&lib).and_then(|_| {
+                crate::module_builder::canonicalized_checked_lean_path_entry(lib.clone())
+            });
+            (lib, checked)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod cow_pool_lean_path_tests {
+    use super::*;
+
+    /// A fake toolchain at `root/<name>`: a placeholder `bin/lean` (never run) and an
+    /// existing `lib/lean` dir, which is all the pool derives from the compiler path.
+    fn fake_toolchain(root: &Path, name: &str) -> PathBuf {
+        let tc = root.join(name);
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir_all(tc.join("lib/lean")).unwrap();
+        fs::write(tc.join("bin/lean"), b"").unwrap();
+        tc.join("bin/lean")
+    }
+
+    /// The toolchain lib dir takes the pool's resolve-then-check arm like every other
+    /// entry: a `:` in its resolved text is refused with the dir named, never joined into
+    /// a LEAN_PATH that would split it in two.
+    #[test]
+    fn toolchain_lib_dir_with_a_separator_is_refused_not_joined() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_tc_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        let lib = root.join("lib_ok");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        let lib_s = fs::canonicalize(&lib).unwrap().display().to_string();
+        // Control: a separator-free toolchain joins after the override entry.
+        let ok_bin = fake_toolchain(&root, "tc_ok");
+        let ok_tc = fs::canonicalize(root.join("tc_ok/lib/lean")).unwrap();
+        let lp = cow_pool_effective_lean_path(&wt, Some(&lib_s), &ok_bin)
+            .expect("a separator-free toolchain lib dir joins");
+        assert_eq!(lp, format!("{}:{}", lib_s, ok_tc.display()));
+        let bad_bin = fake_toolchain(&root, "tc:sep");
+        let bad_tc = fs::canonicalize(root.join("tc:sep/lib/lean"))
+            .unwrap()
+            .display()
+            .to_string();
+        let err = cow_pool_effective_lean_path(&wt, Some(&lib_s), &bad_bin)
+            .expect_err("a `:`-carrying toolchain lib dir was joined into LEAN_PATH");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_tc, crate::module_builder::SearchPathVar::LeanPath);
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{bad_tc}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `.lake/packages` folder found only by scanning, whose name carries a `:`, is a
+    /// stray: the pool skips it with a warning, as the remote resolve skips the same folder,
+    /// and the attach goes on with exactly the LEAN_PATH it had before the folder appeared.
+    /// The folder is never split into a bogus absolute entry plus a relative one resolved
+    /// against the cwd, and it does not fail every attach. Control: a clean package dir
+    /// joins under its canonical spelling.
+    #[test]
+    fn stray_package_lib_dir_with_a_separator_is_skipped_not_split() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_pkg_stray_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        let ok_lib = wt.join(".lake/packages/okpkg/.lake/build/lib/lean");
+        fs::create_dir_all(&ok_lib).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let wt = fs::canonicalize(&wt).unwrap();
+        let bin = fake_toolchain(&root, "tc_ok");
+        let ok_s = fs::canonicalize(&ok_lib).unwrap().display().to_string();
+        let before = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect("a worktree with a clean package dir resolves");
+        assert!(
+            before.split(':').any(|e| e == ok_s),
+            "control: the clean package lib must join: {before}"
+        );
+        fs::create_dir_all(wt.join(".lake/packages/bad:pkg/.lake/build/lib/lean")).unwrap();
+        let after = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect("a stray `:`-named package folder must be skipped, not fail the attach");
+        assert_eq!(after, before, "the stray must change nothing in the joined LEAN_PATH");
+    }
+
+    /// The worktree's own lib dir is never skipped as a stray. The remote resolve declares
+    /// it and, its spelled text being clean, serves it; `add_raw`'s resolve-then-check then
+    /// refuses it, since its `.lake/build` resolves to a `:`-carrying dir, and the attach
+    /// fails with the resolved dir named. The pool has no separate arm for this dir, so this
+    /// cell pins that `add_raw` path.
+    #[cfg(unix)]
+    #[test]
+    fn own_lib_dir_resolving_to_a_separator_still_fails_the_attach() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_own_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        let target = root.join("build:sep");
+        fs::create_dir_all(target.join("lib/lean")).unwrap();
+        fs::create_dir_all(wt.join(".lake")).unwrap();
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        std::os::unix::fs::symlink(&target, wt.join(".lake/build")).unwrap();
+        let wt = fs::canonicalize(&wt).unwrap();
+        let bin = fake_toolchain(&root, "tc_ok");
+        let bad_s = fs::canonicalize(target.join("lib/lean"))
+            .unwrap()
+            .display()
+            .to_string();
+        let err = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect_err("a worktree lib dir resolving to a `:`-carrying dir was joined or skipped");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_s, crate::module_builder::SearchPathVar::LeanPath);
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{bad_s}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+    }
+
+    /// A canonical worktree whose `.lake/packages` holds a clean `okpkg` lib, a built
+    /// `target` dir outside it (`<root>/<target>/.lake/build/lib/lean`) for a test to link a
+    /// package name to, and a fake toolchain. Returns `(root, worktree, lean_bin, target)`;
+    /// the caller holds the cleanup guard.
+    fn worktree_with_link_target(tag: &str, target: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_{tag}_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        fs::create_dir_all(wt.join(".lake/packages/okpkg/.lake/build/lib/lean")).unwrap();
+        let target = root.join(target);
+        fs::create_dir_all(target.join(".lake/build/lib/lean")).unwrap();
+        let wt = fs::canonicalize(&wt).unwrap();
+        let bin = fake_toolchain(&root, "tc_ok");
+        (root, wt, bin, target)
+    }
+
+    /// A scan-only package link whose SPELLED name carries a `:` is a stray to both readers,
+    /// even when its target is clean: the remote resolve skips it (the spelled text fails
+    /// the entry rule), and the pool skips it too instead of joining the clean target, so
+    /// the daemon's LEAN_PATH gains no package the CLI's Lake env excludes. Neither search
+    /// path changes when the link appears.
+    #[cfg(unix)]
+    #[test]
+    fn spelled_separator_package_link_is_skipped_by_the_resolve_and_the_pool() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let (root, wt, bin, target) = worktree_with_link_target("spelled_sep", "clean_b");
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let resolve_before = crate::lake_build::try_resolve_remote_lean_path(&wt, None)
+            .expect("a worktree with a clean package resolves");
+        let pool_before = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect("a worktree with a clean package attaches");
+        let ok_s = wt.join(".lake/packages/okpkg/.lake/build/lib/lean").display().to_string();
+        assert!(pool_before.split(':').any(|e| e == ok_s), "control: {pool_before}");
+        std::os::unix::fs::symlink(&target, wt.join(".lake/packages/a:b")).unwrap();
+        let resolve_after = crate::lake_build::try_resolve_remote_lean_path(&wt, None)
+            .expect("the resolve skips a stray, it does not fail");
+        assert_eq!(resolve_after, resolve_before, "the resolve must skip the spelled-`:` link");
+        let pool_after = cow_pool_effective_lean_path(&wt, None, &bin)
+            .expect("the pool skips a stray, it does not fail the attach");
+        assert_eq!(
+            pool_after, pool_before,
+            "the pool must skip what the resolve skips, not join the link's clean target"
+        );
+    }
+
+    /// The two readers of the scan skip a stray under one key with one cause: the path the
+    /// pool's scan refuses is the path the remote resolve's collector derives for the same
+    /// package (`resolve_package_lean_lib_dir`), and the refusal is the resolve's own check
+    /// (`scanned_lean_dir_entry`), so `warn_scan_skip_once` prints one line, whichever reader
+    /// meets the folder first.
+    #[cfg(unix)]
+    #[test]
+    fn the_pool_scan_skips_a_stray_under_the_resolves_key() {
+        let (root, wt, _bin, target) = worktree_with_link_target("stray_key", "clean_b");
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        let link = wt.join(".lake/packages/a:b");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let entries = scan_package_lib_entries(&wt);
+        let (lib, checked) = entries
+            .iter()
+            .find(|(l, _)| l.starts_with(&link))
+            .expect("the pool's scan meets the link");
+        let resolve_key = crate::module_builder::resolve_package_lean_lib_dir(&link, None);
+        assert_eq!(*lib, resolve_key, "one stray, one latch key");
+        let pool_cause =
+            format!("{:#}", checked.as_ref().expect_err("the pool must refuse the spelled `:`"));
+        let resolve_cause = format!(
+            "{:#}",
+            crate::lake_build::scanned_lean_dir_entry(&resolve_key)
+                .expect_err("the resolve refuses the spelled `:`")
+        );
+        assert_eq!(pool_cause, resolve_cause, "one check, one cause");
+    }
+
+    /// The other half of the mirror: a scan-only package whose CLEAN spelling resolves to a
+    /// `:`-carrying dir. The remote resolve serves it, since its check reads the spelled text,
+    /// and the CLI's Lake env joins that spelled text. The daemon joins RESOLVED text, so its
+    /// request-time resolve refuses the same entry with the resolved dir named, and the pool
+    /// refuses it at attach the same way, through `add_raw`. Joining it would move the
+    /// failure into every request, and skipping it would drop a package the request's env
+    /// still carries.
+    #[cfg(unix)]
+    #[test]
+    fn clean_package_link_to_a_separator_target_fails_as_the_daemon_resolve_does() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let (root, wt, bin, target) = worktree_with_link_target("target_sep", "y:z");
+        let _cleanup = crate::pack::tests::RemoveOnDrop(root.clone());
+        std::os::unix::fs::symlink(&target, wt.join(".lake/packages/clean")).unwrap();
+        let bad_s = fs::canonicalize(target.join(".lake/build/lib/lean"))
+            .unwrap()
+            .display()
+            .to_string();
+        let served = crate::lake_build::try_resolve_remote_lean_path(&wt, None)
+            .expect("the remote resolve serves the clean spelling");
+        let spelled = wt.join(".lake/packages/clean/.lake/build/lib/lean").display().to_string();
+        assert!(served.split(':').any(|e| e == spelled), "the CLI side joins it: {served}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_s, crate::module_builder::SearchPathVar::LeanPath);
+        let named = format!("`{bad_s}` cannot be a LEAN_PATH entry");
+        let pool = format!(
+            "{:#}",
+            cow_pool_effective_lean_path(&wt, None, &bin)
+                .expect_err("the pool must refuse it at attach")
+        );
+        assert!(pool.contains(&needle) && pool.contains(&named), "{pool}");
+        let request = format!(
+            "{:#}",
+            try_resolve_zygote_context("tc", &served, &std::collections::HashMap::new(), &bin, "")
+                .err()
+                .expect("the daemon's request-time resolve must refuse it")
+        );
+        assert!(request.contains(&needle) && request.contains(&named), "{request}");
+    }
 }
 
 /// Resolve Lean source roots for `canon_wt` honoring Lake `srcDir` (package and library-level)

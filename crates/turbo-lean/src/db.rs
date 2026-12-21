@@ -41,9 +41,11 @@ fn trace_outputs_null(bytes: &[u8]) -> serde_json::Result<bool> {
 
 // Only an orphan hash paired with a trace needs a content check. Match the
 // cleanup namespace exactly, including nested packages and module directories.
+// A reader answers `None` for a trace it has no bytes for and may skip (a marked
+// publish whose outputs were never staged); the path shape is checked either way.
 fn check_trace_companions<'a, T>(
     rows: impl Iterator<Item = (&'a str, T)> + Clone,
-    read: impl Fn(&str, T) -> Result<Vec<u8>>,
+    read: impl Fn(&str, T) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     if !rows.clone().any(|(path, _)| path.ends_with(".c.hash")) {
         return Ok(());
@@ -53,7 +55,8 @@ fn check_trace_companions<'a, T>(
         let Some((prefix, module)) = trace_module(path) else { continue };
         let c = format!("{prefix}/ir/{module}.c");
         if !paths.contains(c.as_str()) && paths.contains(format!("{c}.hash").as_str()) {
-            let null = trace_outputs_null(&read(path, row)?)
+            let Some(bytes) = read(path, row)? else { continue };
+            let null = trace_outputs_null(&bytes)
                 .with_context(|| format!("Invalid trace {path} for orphan {c}.hash"))?;
             anyhow::ensure!(!null, "Refusing orphan {c}.hash without {c}: {path} has null outputs");
         }
@@ -67,7 +70,7 @@ pub(crate) fn check_worktree_trace_companions<'a>(
 ) -> Result<()> {
     check_trace_companions(paths.map(|path| (path, ())), |path, ()| {
         let fd = open_dir_fd(&root.canonicalize()?, true)?;
-        read_worktree_trace(&fd, path)
+        read_worktree_trace(&fd, path).map(Some)
     })
 }
 
@@ -394,13 +397,43 @@ struct UnitStage {
     borrowed: std::collections::HashSet<String>,
 }
 
+/// A leader's lease on one action key. Its key, toolchain, kind and trust domain are fixed
+/// when the store grants it and are read-only outside the store. The lease-taking writers
+/// (`publish_action`, `publish_action_with_blob`, `commit_inflight_publish_for_lease`)
+/// take the key from the lease, so no caller can point a granted lease at another key; the
+/// inflight commit, whose rows were staged earlier, also refuses a batch with no row under
+/// the lease's key; the worktree publisher, which also takes key, toolchain and kind as
+/// arguments, refuses a lease that does not match all three. The writers that take the
+/// trust domain as an argument (`publish_action`, `publish_action_with_blob` and the
+/// worktree publisher) refuse a domain other than the one the lease was granted in, so a
+/// lease taken in an untrusted domain cannot publish a trusted row. (Each publisher draws
+/// its own fencing token from the store's counter; a lease carries none.)
 pub struct SingleflightLease {
     unit_stage: Option<UnitStage>,
-    pub action_key: String,
-    pub toolchain: String,
-    pub kind: String,
-    pub fencing_token: i64,
-    pub lock_file: File,
+    action_key: String,
+    toolchain: String,
+    kind: String,
+    trust_domain: String,
+    lock_file: File,
+}
+
+/// The publishers' check that a publish runs under the trust domain its lease was granted
+/// in. `writer` names the publish for the error.
+fn ensure_lease_trust_domain(lease: &SingleflightLease, trust_domain: &str, writer: &str) -> Result<()> {
+    anyhow::ensure!(
+        lease.trust_domain == trust_domain,
+        "Refusing to publish {writer} {} in trust domain {trust_domain}: its lease was granted in {}",
+        lease.action_key,
+        lease.trust_domain
+    );
+    Ok(())
+}
+
+impl SingleflightLease {
+    /// The key this lease leads.
+    pub fn action_key(&self) -> &str {
+        &self.action_key
+    }
 }
 
 impl Drop for SingleflightLease {
@@ -418,6 +451,45 @@ pub enum SingleflightOutcome {
         coalesced: bool,
     },
     Leader(SingleflightLease),
+    /// The degraded-persist outcome: the acquired key carries the degrade marker, so the
+    /// computation VERIFIES but persists nothing. No lock file, no `.done`, no row and
+    /// no lease, so a lease's key is never marked. It carries no key: the caller passed
+    /// the key in and still holds it, so the cause is read from that key
+    /// (`degrade_reason_in`).
+    VerifyOnly,
+}
+
+/// What `publish_ingested_worktree_action` did, with its two refusals told apart so a
+/// caller reports the right cause and the worktree links that did happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreePublish {
+    /// The action row was published: its output manifest hash, and the worktree files
+    /// recorded for linking.
+    Published { manifest: String, linked: usize },
+    /// The degraded-persist gate refused a marked key: nothing persisted.
+    Degraded,
+    /// An untrusted publish refused over a trusted row: no action row, no attestation and
+    /// no `.done`, but the blob registrations and the worktree bookkeeping landed, and
+    /// `linked` worktree files were recorded.
+    TrustRefused { linked: usize },
+}
+
+impl WorktreePublish {
+    /// The published row's manifest hash and linked count, or `None` for either refusal.
+    pub fn published(self) -> Option<(String, usize)> {
+        match self {
+            Self::Published { manifest, linked } => Some((manifest, linked)),
+            Self::Degraded | Self::TrustRefused { .. } => None,
+        }
+    }
+
+    /// The worktree files this call recorded, whether or not the action row landed.
+    pub fn linked(&self) -> usize {
+        match self {
+            Self::Published { linked, .. } | Self::TrustRefused { linked } => *linked,
+            Self::Degraded => 0,
+        }
+    }
 }
 
 const WORKTREE_LEASES_DDL: &str = "
@@ -1044,6 +1116,67 @@ fn begin_bulk_write<'a>(
     write_tx(conn)
 }
 
+/// The trusted-row admission rule, as an `actions` upsert's conflict condition: a write
+/// replaces a row unless that row is trusted and the write is not. Every publisher's upsert
+/// and the pack import use this text, and `trusted_row_holds_sql!` is the same rule read
+/// ahead of a write, so the places cannot drift apart.
+macro_rules! trusted_row_admits_sql {
+    () => {
+        "(actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted')"
+    };
+}
+
+/// Whether the action keyed `?1` holds a trusted row: the rule `trusted_row_admits_sql!`
+/// writes, read ahead of a write that it would refuse.
+macro_rules! trusted_row_holds_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM actions WHERE action_key = ?1 AND trust_domain = 'trusted')"
+    };
+}
+
+/// Whether `action_key` holds a trusted row (`trusted_row_holds_sql!`).
+fn trusted_row_holds(conn: &rusqlite::Connection, action_key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(concat!("SELECT ", trusted_row_holds_sql!()))?
+        .query_row(params![action_key], |r| r.get(0))?)
+}
+
+/// The one rule every action publisher applies before its upsert: a publish the upsert
+/// admits keeps only the attestations of `action_key` that describe the row it writes, a
+/// row of `trust_domain` whose output manifest is `manifest_hash`. It drops them when the
+/// row it replaces is of another domain (an untrusted run's claims under a trusted
+/// publish, say), when that row's output manifest differs, and when no row is under them
+/// at all. The native-peer borrow check reads a `module_full` row's attestations and joins
+/// them by action key alone, so a claim left over changed outputs would vouch for blobs it
+/// never saw. A republish of the same outputs in the same domain keeps them. The foreign
+/// key from `attestations` to `actions` refuses a claim with no row and cascades a deleted
+/// row's claims, so the last case needs a writer that bypassed it; the predicate does not
+/// rely on that.
+///
+/// It runs inside the publish transaction, before the upsert: afterwards the prior row is
+/// gone (SQLite's RETURNING yields only the new values). The transaction is IMMEDIATE, so
+/// no writer can change the row in between. The upsert always admits a trusted publish,
+/// and admits any other only when no trusted row holds the key; a publish it will refuse
+/// drops nothing here, since the trusted row's claims must then survive. Both statements
+/// are cached: a bulk publish runs them once per row under its write lock.
+fn drop_stale_attestations_before_publish(
+    tx: &rusqlite::Transaction<'_>,
+    action_key: &str,
+    manifest_hash: &str,
+    trust_domain: &str,
+) -> Result<()> {
+    if trust_domain != "trusted" && trusted_row_holds(tx, action_key)? {
+        return Ok(());
+    }
+    tx.prepare_cached(
+        "DELETE FROM attestations WHERE action_key = ?1
+           AND NOT EXISTS (SELECT 1 FROM actions WHERE action_key = ?1
+                             AND trust_domain = ?3 AND output_manifest_hash IS ?2)",
+    )?
+    .execute(params![action_key, manifest_hash, trust_domain])?;
+    Ok(())
+}
+
 impl TurboStore {
     fn upsert(&self, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Result<usize> {
         sqlite_busy_retry(|| Ok(self.conn.execute(sql, values)?))
@@ -1507,7 +1640,8 @@ impl TurboStore {
     }
 
     /// Batch-store raw `(file_hash, split_json)` pairs into `file_splits.sst` (`LeanSys.Lsm`)
-    /// and `file_split_cache`.
+    /// and `file_split_cache`. Unlike `batch_put_file_splits`, this raw form takes no degrade
+    /// gate (it never parses the JSON), so callers that hold a split use that typed put.
     pub fn batch_put_cached_file_splits(&self, entries: &[(String, String)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -1539,6 +1673,15 @@ impl TurboStore {
     }
 
     /// Batch-store multiple parsed `SplitResult`s into `file_split_cache` in a single SQLite transaction.
+    ///
+    /// The store's belt for the split persist gate: an entry whose split is marked
+    /// `deps_degraded` is left out, in every build, and the rest are stored. The writers
+    /// already skip such rows (the shm-split write helpers in `lake_build`); this catches a
+    /// writer that does not. The belt sees only the split's flag, not its dep list (the key
+    /// is a plain hash), so the full two-signal check stays in the writers. A split computed
+    /// from a degraded dep list records the flag at fold time, so the flag is set for every
+    /// such split; a row that slipped through anyway could never be read back, since its key
+    /// embeds a per-call nonce.
     pub fn batch_put_file_splits(
         &self,
         entries: &[(String, &crate::splitter::SplitResult)],
@@ -1547,6 +1690,9 @@ impl TurboStore {
             return Ok(());
         }
         let raw_entries = par_filter_map(entries, |(fh, split)| {
+            if split.deps_degraded() {
+                return None;
+            }
             let mut compact = (*split).clone();
             let keep_proof_text = compact.hygiene.has_sorry;
             compact.skeleton_source.clear();
@@ -1596,6 +1742,21 @@ impl TurboStore {
         batch_put_file_stats(&self.conn, entries)
     }
 
+    /// Test-only row counts for `file_split_cache` and `file_stat_cache`. The
+    /// degraded-batch pin counts ROWS rather than reading a key back: a degraded split's
+    /// key embeds a per-call belt entry, so no recomputed key can address the row a
+    /// broken write gate would have left behind — a read-back there passes vacuously.
+    #[cfg(test)]
+    pub(crate) fn file_split_and_stat_row_counts(&self) -> Result<(usize, usize)> {
+        let splits: usize =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM file_split_cache", [], |r| r.get(0))?;
+        let stats: usize =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM file_stat_cache", [], |r| r.get(0))?;
+        Ok((splits, stats))
+    }
+
     /// Compute the deterministic BLAKE3 cache key for `resolve_lake_env`:
     /// `BLAKE3(canon_project_dir + lean-toolchain + lakefile.lean + lake-manifest.json)`
     pub fn compute_lake_env_key(canon_project_dir: &Path) -> String {
@@ -1622,33 +1783,79 @@ impl TurboStore {
         hasher.finalize().to_hex().to_string()
     }
 
-    pub fn get_lake_env(
+    /// A PURE read of a project's cached Lake env row: an unreadable one (NULL, not UTF-8,
+    /// unparsable JSON) is named and left in place (`LakeEnvRowRead::Unreadable`), and the
+    /// resolvers decide what it costs (`lake_build::read_lake_env_row`, the one heal). Only a
+    /// real SQLite failure is an `Err`.
+    pub(crate) fn get_lake_env(
         &self,
         project_key: &str,
-    ) -> Result<Option<std::collections::HashMap<String, String>>> {
-        let env_json: Option<String> = self
+    ) -> Result<crate::lake_build::LakeEnvRowRead> {
+        use crate::lake_build::LakeEnvRowRead;
+        // CAST so a BLOB, INTEGER or REAL row reads as its bytes: a plain String read fails
+        // with a column-type error that `.optional()` keeps, which the heal could never
+        // reach.
+        let env_bytes: Option<Option<Vec<u8>>> = self
             .conn
             .query_row(
-                "SELECT env_json FROM lake_env_cache WHERE project_key = ?1",
+                "SELECT CAST(env_json AS BLOB) FROM lake_env_cache WHERE project_key = ?1",
                 params![project_key],
                 |r| r.get(0),
             )
             .optional()?;
-        match env_json {
-            Some(s) => {
-                let map: std::collections::HashMap<String, String> = serde_json::from_str(&s)?;
-                Ok(Some(map))
+        let bytes = match env_bytes {
+            None => return Ok(LakeEnvRowRead::Miss),
+            Some(None) => {
+                // Unreachable under the current schema (`env_json` is declared NOT NULL);
+                // read as unreadable in case an older or foreign writer ever leaves a NULL.
+                // There are no bytes for the heal's byte-compare delete to name.
+                return Ok(LakeEnvRowRead::Unreadable {
+                    raw: None,
+                    cause: "the stored value is NULL".to_string(),
+                });
             }
-            None => Ok(None),
-        }
+            Some(Some(b)) => b,
+        };
+        // Non-UTF-8 bytes read as unreadable like an unparsable row (below).
+        let env_json = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(LakeEnvRowRead::Unreadable {
+                    raw: Some(e.into_bytes()),
+                    cause: "the stored value is not UTF-8 text".to_string(),
+                });
+            }
+        };
+        Ok(
+            match serde_json::from_str::<std::collections::HashMap<String, String>>(&env_json) {
+                Ok(map) => LakeEnvRowRead::Hit(crate::lake_build::CachedLakeEnvRow::from_cache(
+                    map, env_json,
+                )),
+                // A row that no longer deserializes heals like one that no longer validates:
+                // the resolver drops it and falls through to a fresh spawn.
+                Err(e) => LakeEnvRowRead::Unreadable {
+                    raw: Some(env_json.into_bytes()),
+                    cause: e.to_string(),
+                },
+            },
+        )
     }
 
-    pub fn put_lake_env(
+    /// Takes the cache-form newtype, never a bare map: only the resolver's spawn and
+    /// validated-shm paths can build one, so a served or hand-built env cannot be persisted
+    /// under a project's key (the write side of the cache-form contract).
+    pub(crate) fn put_lake_env(
         &self,
         project_key: &str,
-        env_map: &std::collections::HashMap<String, String>,
+        env_map: &crate::lake_build::CacheFormLakeEnv,
     ) -> Result<()> {
-        let env_json = serde_json::to_string(env_map)?;
+        self.put_lake_env_json(project_key, &serde_json::to_string(env_map.as_map())?)
+    }
+
+    /// The one upsert EVERY put path shares, so the SQL cannot drift between them. Generic
+    /// over the value (`&str` from the real writers, `&[u8]` from the heal pins' byte
+    /// planter) so the test-only variant cannot carry its own copy of the SQL.
+    fn put_lake_env_json<V: rusqlite::ToSql>(&self, project_key: &str, env_json: V) -> Result<()> {
         let now = now_unix();
         self.upsert(
             "INSERT INTO lake_env_cache (project_key, env_json, updated_at)
@@ -1657,6 +1864,51 @@ impl TurboStore {
                 env_json = excluded.env_json,
                 updated_at = excluded.updated_at",
             params![project_key, env_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Test-only: plant a raw `env_json` string, for pinning the unreadable-row heal.
+    #[cfg(test)]
+    pub(crate) fn put_lake_env_raw_for_tests(&self, project_key: &str, env_json: &str) -> Result<()> {
+        self.put_lake_env_json(project_key, env_json)
+    }
+
+    /// Test-only: plant raw BYTES (a BLOB `env_json`), for pinning the byte-level
+    /// unreadable-row heal and its byte-compare delete.
+    #[cfg(test)]
+    pub(crate) fn put_lake_env_bytes_for_tests(
+        &self,
+        project_key: &str,
+        env_json: &[u8],
+    ) -> Result<()> {
+        self.put_lake_env_json(project_key, env_json)
+    }
+
+    /// Test-only: the raw `env_json` column as bytes, for asserting a heal really deleted
+    /// the row. CAST, like the production read, so a surviving non-UTF-8 row fails the
+    /// test's own assert rather than this probe.
+    #[cfg(test)]
+    pub(crate) fn lake_env_row_bytes_for_tests(&self, project_key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CAST(env_json AS BLOB) FROM lake_env_cache WHERE project_key = ?1",
+                params![project_key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Drop a project's cached Lake env row, but only the exact row that was read: the heals
+    /// call this when a cached env stops validating or parsing, and the `env_json` guard
+    /// keeps a concurrent writer's fresh row alive (A reads a bad row, B upserts a good one,
+    /// A's by-key delete would take B's).
+    pub(crate) fn delete_lake_env(&self, project_key: &str, env_json: &[u8]) -> Result<()> {
+        // Compare as bytes on both sides: a BLOB row never equals a TEXT parameter.
+        self.upsert(
+            "DELETE FROM lake_env_cache WHERE project_key = ?1 AND CAST(env_json AS BLOB) = ?2",
+            params![project_key, env_json],
         )?;
         Ok(())
     }
@@ -1977,6 +2229,19 @@ impl TurboStore {
             && self.entries_intact_on_disk(outputs)
     }
 
+    /// Whether the action publishers would refuse a `trust_domain` publish of `action_key`
+    /// now: their upsert admits a trusted publish always, and any other only when no
+    /// trusted row holds the key (in any status). A caller that stages blobs ahead of its
+    /// publish reads this first, so a refusal it can see coming stages nothing: staged
+    /// blobs with no action row stay registered (and pinned at the staging level) until GC.
+    /// The publish's own upsert still decides; this is the early read of the same rule.
+    pub(crate) fn publish_would_be_refused(&self, action_key: &str, trust_domain: &str) -> Result<bool> {
+        if trust_domain == "trusted" {
+            return Ok(false);
+        }
+        trusted_row_holds(&self.conn, action_key)
+    }
+
     pub fn get_cached_action_no_hit_bump(
         &self,
         action_key: &str,
@@ -2108,6 +2373,16 @@ impl TurboStore {
         kind: &str,
         trust_domain: &str,
     ) -> Result<SingleflightOutcome> {
+        // The lease half of the degraded-persist gate, in the type: a marked key answers
+        // `VerifyOnly` before anything touches the store (no `locks/<key>.lock`, no flock,
+        // no `.done` read, no row), so verification proceeds with no lease, in every trust
+        // domain, and a lease's key is never marked. The writer gates (`publish_action`,
+        // `publish_action_with_blob`, `publish_ingested_worktree_action`,
+        // `write_singleflight_done`, `record_attestation`, `stage_blob_batch`) stay as
+        // defense in depth: for the leaseless writers and for any lease built in this module.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(SingleflightOutcome::VerifyOnly);
+        }
         let done_name = format!("{action_key}.done");
         if trust_domain == "trusted" {
             if let Some((done_bytes, _)) = read_in_store_subdir(&self.root, "locks", &done_name)? {
@@ -2255,7 +2530,7 @@ impl TurboStore {
             action_key: action_key.to_string(),
             toolchain: toolchain.to_string(),
             kind: kind.to_string(),
-            fencing_token: 0,
+            trust_domain: trust_domain.to_string(),
             lock_file,
         }))
     }
@@ -2529,17 +2804,42 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
     ) -> Result<Vec<BlobEntry>> {
-        self.stage_blob_batch(items, trust_domain, pin_level, None)
+        // `None` needs a lease to fire on; this path passes none (and acquire never
+        // mints a marked lease), so the refusal arm is unreachable and the fold-away
+        // keeps the wrapper's shape. Callers that store blobs here and then publish
+        // under a lease therefore never stage for a marked key: their lease's key is
+        // never marked, so no gate parameter is needed on this path.
+        Ok(self
+            .stage_blob_batch(items, trust_domain, pin_level, None)?
+            .unwrap_or_default())
     }
 
+    /// Stages the batch and answers `Some(entries)`. `None` is the degraded-persist
+    /// refusal (a marked lease staged nothing), distinct from `Some(vec![])` for an empty
+    /// input, and it outranks the empty-input fold. It fires only for a lease handed in
+    /// through `ingest` (the trusted native-ingest path); `acquire_singleflight` answers
+    /// `VerifyOnly` for a marked key, so no caller holds such a lease and the refusal is a
+    /// backstop.
     pub(crate) fn stage_blob_batch(
         &mut self,
         items: &[(String, Vec<u8>, String, String, u64)],
         trust_domain: &str,
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
-    ) -> Result<Vec<BlobEntry>> {
-        if items.is_empty() { return Ok(Vec::new()); }
+    ) -> Result<Option<Vec<BlobEntry>>> {
+        // The degraded-persist gate, this writer's own belt: unreachable through acquire
+        // (no caller holds a marked lease) and kept fail-closed for a lease built in this
+        // module, since a marked lease must not register and pin blobs no action points at.
+        // Before the pub guard and the empty-input fold, so nothing is written and a marked
+        // lease never reads as any kind of success.
+        if let Some((_, lease)) = &ingest {
+            if crate::lake_build::key_carries_degrade(&lease.action_key) {
+                return Ok(None);
+            }
+        }
+        if items.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
@@ -2631,7 +2931,7 @@ impl TurboStore {
             AFTER_UNIT_STAGE.with(|hook| { if let Some(run) = hook.take() { run(); } });
         }
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        Ok(entries)
+        Ok(Some(entries))
     }
 
     /// Batch-insert pre-linked immutable CAS blobs `(blob_hash, kind, size_bytes, inode)` in a single SQLite transaction.
@@ -2693,10 +2993,32 @@ impl TurboStore {
         expected_decl: &str,
         expected_kernel_type_hash: &str,
     ) -> bool {
-        let Ok(Some(entries)) = self.get_cached_action_no_hit_bump(action_key, trust_domain) else {
-            return false;
-        };
-        self.outputs_have_attested_decl_receipt(&entries, expected_decl, expected_kernel_type_hash)
+        self.try_has_attested_decl_receipt(
+            action_key,
+            trust_domain,
+            expected_decl,
+            expected_kernel_type_hash,
+        )
+        .unwrap_or(false)
+    }
+
+    /// [`Self::has_attested_decl_receipt`] with the read's error kept, for a caller that
+    /// reports a failed read rather than reading it as a miss.
+    pub fn try_has_attested_decl_receipt(
+        &self,
+        action_key: &str,
+        trust_domain: &str,
+        expected_decl: &str,
+        expected_kernel_type_hash: &str,
+    ) -> Result<bool> {
+        Ok(match self.get_cached_action_no_hit_bump(action_key, trust_domain)? {
+            Some(entries) => self.outputs_have_attested_decl_receipt(
+                &entries,
+                expected_decl,
+                expected_kernel_type_hash,
+            ),
+            None => false,
+        })
     }
 
     pub fn outputs_have_attested_decl_receipt(
@@ -2848,15 +3170,24 @@ impl TurboStore {
         prestage_theorem_shard_blobs_at(&self.root, items)
     }
 
+    /// Answers what was STAGED, as the `#[must_use]` type `InflightBegin`: a caller that
+    /// tracks an open transaction reads the variant, never bare `Ok` — the type-level
+    /// must_use warns even on `store.begin_…(..)?;`, which a bare bool cannot.
     pub fn begin_inflight_publish_theorem_shards(
         &self,
         toolchain: &str,
         trust_domain: &str,
         items: &[(String, String, Vec<u8>, i64)],
-    ) -> Result<()> {
+    ) -> Result<InflightBegin> {
         let _ = self.inflight_staged_shards.borrow_mut().take();
-        if items.is_empty() {
-            return Ok(());
+        // The degraded-persist gate, batch half (`key_carries_degrade`'s doc): every batch
+        // publish route funnels through this entrance, so a new route must funnel here too.
+        // The receipts were still verified; only the persist is skipped. The filter runs in
+        // place (the staging loop skips marked items), so no receipt payload is cloned, and
+        // an empty or all-marked batch answers before the publication guard is taken.
+        let kept = |t: &(String, String, Vec<u8>, i64)| !crate::lake_build::key_carries_degrade(&t.0);
+        if !items.iter().any(kept) {
+            return Ok(InflightBegin::NothingStaged);
         }
         let pub_guard = acquire_cas_publication_guard(&self.root)?;
         let now = now_unix();
@@ -2866,7 +3197,7 @@ impl TurboStore {
         let mut seen_prefix = [false; 256];
         let mut created_parents = std::collections::HashSet::new();
 
-        for (action_key, decl_name, receipt_bytes, dur_ms) in items {
+        for (action_key, decl_name, receipt_bytes, dur_ms) in items.iter().filter(|t| kept(t)) {
             let hash = blake3::hash(receipt_bytes).to_hex().to_string();
             let (inode, size) = if let Some(&(ino, sz)) = seen_blobs.get(&hash) {
                 (ino, sz)
@@ -2921,13 +3252,38 @@ impl TurboStore {
             rows: staged,
             _pub_guard: pub_guard,
         });
-        Ok(())
+        Ok(InflightBegin::Staged)
     }
 
-    fn commit_inflight_publish_inner(&self, lease_action_key: Option<&str>) -> Result<()> {
+    /// Commits the staged batch and answers whether the lease's own row was written
+    /// (always false with no lease). Nothing staged writes nothing.
+    fn commit_inflight_publish_inner(&self, lease: Option<&SingleflightLease>) -> Result<bool> {
         let Some(staged) = self.inflight_staged_shards.borrow_mut().take() else {
-            return Ok(());
+            return Ok(false);
         };
+        // A lease commits only a batch that holds its own key, of its own toolchain and
+        // kind, the three the worktree publisher checks: the waiters sealed, the hit credit
+        // and the `.done` below all name the lease's key, so a batch staged for another key,
+        // toolchain or kind would seal the lease's singleflight with a row it does not ask
+        // for. Refused before anything is sealed; the staging is dropped, as the worktree
+        // publisher drops its journal on a mismatched lease.
+        if let Some(lease) = lease {
+            let ak = lease.action_key();
+            if !staged.rows.iter().any(|r| r.action_key == ak) {
+                drop(staged);
+                anyhow::bail!("Refusing to commit the staged theorem-shard batch under the lease for {ak}: no staged row has that key");
+            }
+            if lease.toolchain != staged.toolchain || lease.kind != "theorem_shard" {
+                let batch_toolchain = staged.toolchain.clone();
+                drop(staged);
+                anyhow::bail!(
+                    "Refusing to commit the staged theorem-shard batch ({batch_toolchain}, theorem_shard) under the lease for {ak}: the lease was granted for ({}, {})",
+                    lease.toolchain,
+                    lease.kind
+                );
+            }
+        }
+        let lease_action_key = lease.map(SingleflightLease::action_key);
         for row in &staged.rows {
             if !matches!(
                 probe_blob_digest(
@@ -2948,6 +3304,9 @@ impl TurboStore {
             .map(|ak| self.seal_singleflight_waiters(ak))
             .unwrap_or(0);
         let mut lease_done_entry: Option<(String, BlobEntry)> = None;
+        // Whether the upsert wrote the lease's own row: an untrusted batch never replaces a
+        // trusted row, so a matching key alone does not say it landed.
+        let mut lease_row_written = false;
 
         let commit_now = now_unix().max(staged.now);
         let res = (|| -> Result<()> {
@@ -2969,7 +3328,7 @@ impl TurboStore {
                     pin_level = MAX(blobs.pin_level, excluded.pin_level),
                     trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
             )?;
-            let mut ins_act = self.conn.prepare_cached(
+            let mut ins_act = self.conn.prepare_cached(concat!(
                 "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                       output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                  VALUES (?1, ?2, 'theorem_shard', 'completed', ?3, ?4, ?5, 0, 0, ?6, ?7, ?8)
@@ -2981,8 +3340,9 @@ impl TurboStore {
                     trust_domain = excluded.trust_domain,
                     updated_at = excluded.updated_at,
                     hit_count = actions.hit_count + excluded.hit_count
-                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
-            )?;
+                 WHERE ",
+                trusted_row_admits_sql!()
+            ))?;
             let mut del_out = self
                 .conn
                 .prepare_cached("DELETE FROM action_outputs WHERE action_key = ?1")?;
@@ -3004,18 +3364,15 @@ impl TurboStore {
                 }
                 let fencing_token = base_fencing_token + (idx as i64) + 1;
                 let rel_path = format!("thm:{}", row.decl_name);
-                let mut mh = blake3::Hasher::new();
-                mh.update(rel_path.as_bytes());
-                mh.update(b":");
-                mh.update(row.blob_hash.as_bytes());
-                mh.update(b"\n");
-                let manifest_hash = mh.finalize().to_hex().to_string();
+                let manifest_hash =
+                    Self::action_output_manifest_hash(std::iter::once((rel_path.as_str(), row.blob_hash.as_str())));
                 let hit_inc = if lease_action_key == Some(row.action_key.as_str()) {
                     waiters
                 } else {
                     0
                 };
 
+                drop_stale_attestations_before_publish(&tx, &row.action_key, &manifest_hash, &staged.trust_domain)?;
                 let updated = ins_act.execute(params![
                     row.action_key,
                     staged.toolchain,
@@ -3029,6 +3386,7 @@ impl TurboStore {
                 if updated > 0 {
                     del_out.execute(params![row.action_key])?;
                     ins_out.execute(params![row.action_key, rel_path, row.blob_hash])?;
+                    lease_row_written |= lease_action_key == Some(row.action_key.as_str());
                     if staged.trust_domain == "trusted"
                         && lease_action_key == Some(row.action_key.as_str())
                     {
@@ -3059,15 +3417,23 @@ impl TurboStore {
         if let Some((ak, entry)) = lease_done_entry {
             self.write_singleflight_done(&ak, &[entry])?;
         }
-        Ok(())
+        Ok(lease_row_written)
     }
 
     pub fn commit_inflight_publish(&self) -> Result<()> {
-        self.commit_inflight_publish_inner(None)
+        self.commit_inflight_publish_inner(None).map(|_| ())
     }
 
-    pub fn commit_inflight_publish_for_lease(&self, action_key: &str) -> Result<()> {
-        self.commit_inflight_publish_inner(Some(action_key))
+    /// Commits the staged theorem-shard batch for `lease`'s singleflight: the waiters it
+    /// seals, the hit count it credits and the `.done` it writes all name the LEASE's key,
+    /// so the call cannot complete another key's singleflight. A batch with no row under
+    /// the lease's key, or of another toolchain than the lease's, or under a lease for a
+    /// kind other than `theorem_shard`, is refused before anything is sealed, and its
+    /// staging is dropped. Answers whether the lease's own row was written: false when
+    /// nothing was staged, or when the upsert kept a trusted row an untrusted batch could
+    /// not replace.
+    pub fn commit_inflight_publish_for_lease(&self, lease: &SingleflightLease) -> Result<bool> {
+        self.commit_inflight_publish_inner(Some(lease))
     }
 
     pub fn rollback_inflight_publish(&self) {
@@ -3083,8 +3449,10 @@ impl TurboStore {
         if items.is_empty() {
             return Ok(());
         }
-        self.begin_inflight_publish_theorem_shards(toolchain, trust_domain, items)?;
-        self.commit_inflight_publish()
+        match self.begin_inflight_publish_theorem_shards(toolchain, trust_domain, items)? {
+            InflightBegin::Staged => self.commit_inflight_publish(),
+            InflightBegin::NothingStaged => Ok(()),
+        }
     }
 
     fn seal_singleflight_waiters(&self, action_key: &str) -> i64 {
@@ -3110,7 +3478,15 @@ impl TurboStore {
         count
     }
 
-    pub fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
+    fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
+        // Degraded-persist gate, `.done` half (the belt every done-writer funnels
+        // through): a marked key can never be read back, so a `.done` for it is a
+        // file that only ever lies to the next leader. The refusal is a silent `Ok(())`
+        // on purpose: a bare-key side-writer has no caller that acts on it, and the
+        // action publishers carry the persisted signal (`Option<T>`).
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(());
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let bytes = serde_json::to_vec(outputs)?;
         write_in_store_subdir_durable(&self.root, "locks", &format!("{action_key}.done"), 0o644, &bytes)
@@ -3172,7 +3548,13 @@ impl TurboStore {
         Ok(())
     }
 
-    /// Fence-checked publication of all outputs for an action.
+    /// Fence-checked publication of all outputs for an action. Answers the action's
+    /// output-manifest hash IFF this call published the action (its row and outputs),
+    /// so persisted-ness is in the type and no caller can read an unpublished call as
+    /// published. `None` covers both refusals: a marked (degraded) lease persists
+    /// nothing, and an untrusted publish never overwrites a trusted row (the
+    /// `ON CONFLICT .. WHERE` below updates zero rows, so the outputs and `.done`
+    /// writes are skipped too). `publish_action_with_blob` shares the convention.
     pub fn publish_action(
         &mut self,
         lease: &SingleflightLease,
@@ -3181,7 +3563,13 @@ impl TurboStore {
         peak_pss_bytes: i64,
         heartbeats: i64,
         trust_domain: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
+        ensure_lease_trust_domain(lease, trust_domain, "action")?;
+        // Degraded-persist gate, lease half (belt: no caller feeds a marked lease
+        // here today): a marked lease persists nothing, so there is no manifest.
+        if crate::lake_build::key_carries_degrade(&lease.action_key) {
+            return Ok(None);
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let checked = trust_domain == "trusted"
             && matches!(lease.kind.as_str(), "module_unit" | "csimp_obs");
@@ -3204,14 +3592,8 @@ impl TurboStore {
                 );
             }
         }
-        let mut manifest_hasher = blake3::Hasher::new();
-        for o in outputs {
-            manifest_hasher.update(o.rel_path.as_bytes());
-            manifest_hasher.update(b":");
-            manifest_hasher.update(o.blob_hash.as_bytes());
-            manifest_hasher.update(b"\n");
-        }
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        let manifest_hash =
+            Self::action_output_manifest_hash(outputs.iter().map(|o| (o.rel_path.as_str(), o.blob_hash.as_str())));
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
@@ -3236,8 +3618,10 @@ impl TurboStore {
             |r| r.get(0),
         )?;
 
+        drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
         let act_updated = tx.execute(
-            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+            concat!(
+                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                   output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
              VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(action_key) DO UPDATE SET
@@ -3250,7 +3634,9 @@ impl TurboStore {
                 trust_domain = excluded.trust_domain,
                 updated_at = excluded.updated_at,
                 hit_count = actions.hit_count + excluded.hit_count
-             WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+             WHERE ",
+                trusted_row_admits_sql!()
+            ),
             params![
                 lease.action_key,
                 lease.toolchain,
@@ -3305,10 +3691,32 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(&lease.action_key, outputs)?;
         }
-        Ok(manifest_hash)
+        Ok((act_updated > 0).then_some(manifest_hash))
     }
 
-    /// Stage an immutable CAS blob and fence-publish its single-output action in one atomic SQLite transaction.
+    /// The one definition of an action's output-manifest hash: per output, IN THE GIVEN
+    /// ORDER, the bytes `rel_path` `:` `blob_hash` `\n`, digested with blake3 and written
+    /// as hex. Every publisher calls this. The bytes are persisted in action rows and
+    /// attested in pack manifests, so they must never change: no sorting and no other
+    /// framing, and a caller that wants a canonical order must sort before calling.
+    fn action_output_manifest_hash<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+        let mut manifest_hasher = blake3::Hasher::new();
+        for (rel_path, blob_hash) in outputs {
+            manifest_hasher.update(rel_path.as_bytes());
+            manifest_hasher.update(b":");
+            manifest_hasher.update(blob_hash.as_bytes());
+            manifest_hasher.update(b"\n");
+        }
+        manifest_hasher.finalize().to_hex().to_string()
+    }
+
+    /// Stage an immutable CAS blob and fence-publish its single-output action in one
+    /// atomic SQLite transaction. Answers the action's output-manifest hash IFF this call
+    /// published the action, the same convention as `publish_action`: a marked
+    /// (degraded) lease persists nothing and answers `None`, and so does an untrusted
+    /// publish refused over a trusted row — whose blob stays registered with no new
+    /// action pointing at it (GC owns it), so `None` means "no action published",
+    /// not "no bytes written".
     pub fn publish_action_with_blob(
         &mut self,
         lease: &SingleflightLease,
@@ -3317,20 +3725,22 @@ impl TurboStore {
         rel_path: &str,
         duration_ms: i64,
         trust_domain: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
+        ensure_lease_trust_domain(lease, trust_domain, "action")?;
+        // Degraded-persist gate, lease half: a marked lease VERIFIES but persists
+        // nothing — no blob, no action row, no `.done` — so there is no manifest to
+        // answer with, and `None` says so in the type.
+        if crate::lake_build::key_carries_degrade(&lease.action_key) {
+            return Ok(None);
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let blob_hash = blake3::hash(bytes).to_hex().to_string();
         validate_cas_digest_gate(&blob_hash)?;
         let dest = self.blob_path(&blob_hash);
         let size = bytes.len() as i64;
         let staged_opt = self.prestage_cas_if_needed(&dest, &blob_hash, bytes, true)?;
-
-        let mut manifest_hasher = blake3::Hasher::new();
-        manifest_hasher.update(rel_path.as_bytes());
-        manifest_hasher.update(b":");
-        manifest_hasher.update(blob_hash.as_bytes());
-        manifest_hasher.update(b"\n");
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        // The one definition of the manifest bytes (`action_output_manifest_hash`).
+        let manifest_hash = Self::action_output_manifest_hash(std::iter::once((rel_path, blob_hash.as_str())));
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
@@ -3347,8 +3757,10 @@ impl TurboStore {
                     [], |r| r.get(0),
                 )?;
                 tx.execute(BLOBS_SYNC_UPSERT_SQL, params![blob_hash, kind, size, inode, now, 0i64, trust_domain])?;
+                drop_stale_attestations_before_publish(&tx, &lease.action_key, &manifest_hash, trust_domain)?;
                 act_updated = tx.execute(
-                    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                    concat!(
+                        "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                           output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                      VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
                      ON CONFLICT(action_key) DO UPDATE SET
@@ -3356,7 +3768,9 @@ impl TurboStore {
                         output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
                         peak_pss_bytes = 0, heartbeats = 0, trust_domain = excluded.trust_domain,
                         updated_at = excluded.updated_at, hit_count = actions.hit_count + excluded.hit_count
-                     WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                     WHERE ",
+                        trusted_row_admits_sql!()
+                    ),
                     params![lease.action_key, lease.toolchain, lease.kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
                 )?;
                 if act_updated > 0 {
@@ -3384,29 +3798,62 @@ impl TurboStore {
             }];
             self.write_singleflight_done(&lease.action_key, &single_out)?;
         }
-        Ok(manifest_hash)
+        Ok((act_updated > 0).then_some(manifest_hash))
     }
 
+    /// Records `checker_name`'s claim about `action_key`'s outputs, for a run in
+    /// `trust_domain`. Only a trusted run attests a TRUSTED row: the native-peer borrow
+    /// check reads a `module_full` row's attestations by action key alone, so an untrusted
+    /// run that could attach a claim to a trusted key would vouch for outputs it never
+    /// built. Its callers, ci-verify's two cache-hit arms, use the ci-verify action key,
+    /// whose header binds the trust domain (`ci_verify_action_key_header`, for the key and
+    /// for the standard-kernel key a ConLeche decline falls back to), so an untrusted run
+    /// cannot name a trusted key today. A new caller whose key does not bind the domain (the
+    /// exe-link and module-unit keys do not) meets this refusal as an error. This keeps the
+    /// rule on every route that writes an attestation, and refuses a violation loudly. The
+    /// check and the write are one
+    /// statement, so no trusted publish can land between them. The other order, a trusted
+    /// publish over a row an untrusted run attested, is the publishers' rule
+    /// (`drop_stale_attestations_before_publish`).
     pub fn record_attestation(
         &self,
         action_key: &str,
+        trust_domain: &str,
         checker_name: &str,
         checker_version: &str,
         axioms: &[String],
         signature: Option<&str>,
     ) -> Result<()> {
+        // Degraded-persist gate, attestation half: a marked key's action row never
+        // exists, so an attestation for it would be an orphan that can never be
+        // read back with its action. Ahead of the serialization: a refused key does
+        // no work. A silent `Ok(())` like `write_singleflight_done`'s: a bare-key
+        // side-writer, whose action row's publisher carries the persisted signal.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(());
+        }
         let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
-        self.upsert(
-            "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        let written = self.upsert(
+            concat!(
+                "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+              WHERE ?7 = 'trusted'
+                 OR NOT ",
+                trusted_row_holds_sql!(),
+                "
              ON CONFLICT(action_key, checker_name) DO UPDATE SET
                 checker_version = excluded.checker_version,
                 axioms_json = excluded.axioms_json,
                 signature = excluded.signature,
-                verified_at = excluded.verified_at",
-            params![action_key, checker_name, checker_version, axioms_json, signature, now],
+                verified_at = excluded.verified_at"
+            ),
+            params![action_key, checker_name, checker_version, axioms_json, signature, now, trust_domain],
         )?;
+        anyhow::ensure!(
+            written > 0,
+            "Refusing a {trust_domain} attestation for {action_key}: its action row is trusted, and only a trusted run attests a trusted row"
+        );
         Ok(())
     }
 
@@ -3919,17 +4366,42 @@ impl TurboStore {
             .map_or(0, |(replay, _)| replay))
     }
 
-    fn check_cas_trace_companions(&self, outputs: &[BlobEntry]) -> Result<()> {
+    /// Checks the trace companions of `outputs` against their CAS bytes. With
+    /// `unstaged_skips`, a trace whose blob is absent from the CAS checks only its path
+    /// shape: a marked publish, whose callers stage nothing, has no bytes to read, and a
+    /// healthy run would not fail on that shape. A blob that is present is read and
+    /// verified either way, so staged bytes still fail the same way on a marked call.
+    fn check_cas_trace_companions(&self, outputs: &[BlobEntry], unstaged_skips: bool) -> Result<()> {
         check_trace_companions(outputs.iter().map(|o| (o.rel_path.as_str(), o)), |path, o| {
-            read_cas_blob_verified(&self.blob_path(&o.blob_hash), &o.blob_hash, Some(o.size_bytes))
+            let blob = self.blob_path(&o.blob_hash);
+            if unstaged_skips
+                && matches!(fs::symlink_metadata(&blob), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            read_cas_blob_verified(&blob, &o.blob_hash, Some(o.size_bytes))
+                .map(Some)
                 .with_context(|| format!("Cannot verify trace {path} for orphan C hash"))
         })
     }
 
     /// Single-transaction publication of an ingested worktree build action:
     /// atomically registers `reg_blobs`, publishes `action_key` + `outputs`, records
-    /// `worktrees` + `worktree_installations`, optionally caches `lake_env`, and optionally
-    /// records a verification `attestation`.
+    /// `worktrees` + `worktree_installations`, and optionally records a verification
+    /// `attestation`. This never writes `lake_env_cache`: the resolvers' own
+    /// validated-then-persisted copy is the only cache write, and `put_lake_env`'s
+    /// cache-form newtype is the write gate. Answers `WorktreePublish::Published` IFF this
+    /// call published the action row; `Degraded` when the degraded-persist gate refused it
+    /// (nothing persisted); and `TrustRefused` when an untrusted publish is refused over a
+    /// trusted row. That refusal still lands the blob registrations and the worktree
+    /// bookkeeping (`worktrees`, `worktree_file_blobs`, `worktree_installations`), which
+    /// describe this worktree, but no `action_outputs`, no attestation and no `.done`,
+    /// which describe the action row, so it carries the linked count. In the other
+    /// direction, a trusted publish drops the attestations of a row it replaces when they no
+    /// longer describe it: the row was not trusted, or its output manifest differs
+    /// (`drop_stale_attestations_before_publish`). A trusted republish of the same
+    /// outputs keeps them, and this call's own `attestation`, when given, is then upserted
+    /// for the row it published.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -3944,11 +4416,76 @@ impl TurboStore {
         duration_ms: i64,
         trust_domain: &str,
         pin_level: i64,
-        lake_env: Option<(&str, &std::collections::HashMap<String, String>)>,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
-    ) -> Result<(String, usize)> {
+    ) -> Result<WorktreePublish> {
+        // A lease, when given, must lead this very key: the waiters sealed and the `.done`
+        // written below both name `action_key`, so a lease for another key would seal and
+        // complete the wrong singleflight. It must also match the toolchain and kind the
+        // row is written with: the row's kind decides what the borrow check admits (a
+        // `module_unit` row is borrowable with no attestation). Refused like any other bad
+        // input, with the journal rolled back.
+        //
+        // The CAS rollback journal is call-owned: when this call starts it holds exactly
+        // the staging this call registered, so every exit below commits or rolls back the
+        // whole of it. Its one writer, `PreparedNativeBatch::publish`, rolls back whatever
+        // an earlier batch left before it stages its own, and its one caller, ci-verify's
+        // publish, hands that batch's registrations to this call with no store call in
+        // between. Every other caller stages without the journal. A journal holding
+        // staging this call did not register breaks that contract, and is refused first
+        // with the staging rolled back: committing it would publish another key's blobs
+        // with this row, and keeping it would hold them for a publish that never comes.
+        let own_hashes: std::collections::HashSet<&str> = reg_blobs.iter().map(|b| b.0.as_str()).collect();
+        let foreign = self.cas_rollback_journal.borrow().iter().filter(|e| match e {
+            CasRollbackEntry::UnlinkCreated { hash, .. }
+            | CasRollbackEntry::RestoreDisplaced { hash, .. } => !own_hashes.contains(hash.as_str()),
+        }).count();
+        if foreign > 0 {
+            self.rollback_cas_journal(false);
+            anyhow::bail!(
+                "Refusing to publish ingested action {action_key}: the CAS rollback journal holds {foreign} staged blob(s) this call did not register"
+            );
+        }
+        if let Some(lease) = lease_opt.filter(|l| l.action_key() != action_key) {
+            self.rollback_cas_journal(false);
+            anyhow::bail!("Refusing to publish ingested action {action_key}: its lease leads {}", lease.action_key());
+        }
+        if let Some(lease) = lease_opt.filter(|l| l.toolchain != toolchain || l.kind != kind) {
+            self.rollback_cas_journal(false);
+            anyhow::bail!(
+                "Refusing to publish ingested action {action_key} as ({toolchain}, {kind}): its lease was granted for ({}, {})",
+                lease.toolchain,
+                lease.kind
+            );
+        }
+        if let Some(lease) = lease_opt {
+            if let Err(e) = ensure_lease_trust_domain(lease, trust_domain, "ingested action") {
+                self.rollback_cas_journal(false);
+                return Err(e);
+            }
+        }
+        // Input validation runs BEFORE the degrade gate, so malformed outputs fail the
+        // same way on a degraded run as on a healthy one (a refused call must not
+        // hide a staging bug that a healthy run would surface). It only reads staged
+        // blobs and verifies each by its hash; a caller that staged them holds its
+        // own publication guard, and the torn-blob probes below re-check the disk
+        // under this call's guard. A marked call's callers stage nothing, so its
+        // check skips the content read of a trace that is not in the CAS and keeps
+        // the path shape: the healthy shape answers `Degraded` below, not an error.
+        let marked = crate::lake_build::key_carries_degrade(action_key);
+        self.check_cas_trace_companions(outputs, marked).inspect_err(|_| self.rollback_cas_journal(false))?;
+        // Degraded-persist gate, ahead of the publication guard: a marked key does not
+        // take the guard in this call (the guard file itself already exists, since the
+        // store's open takes the guard once), gets no blob registration, no
+        // action/worktree/attestation rows and no `.done`, and answers `Degraded`. The module-full callers skip staging for a marked key (and the
+        // exe-link key is a bare hex digest), so no caller should arrive with staged
+        // bytes for one; one that does has the journal rolled back, so nothing it
+        // staged outlives the refusal. The torn-blob probes stay BELOW the gate: they
+        // check staged disk state that a refused call never created.
+        if marked {
+            self.rollback_cas_journal(false);
+            return Ok(WorktreePublish::Degraded);
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
-        self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
         for (hash, _, size, _) in reg_blobs {
             if !matches!(probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64), BlobDisk::Intact) {
                 self.rollback_cas_journal(false);
@@ -3961,14 +4498,8 @@ impl TurboStore {
                 anyhow::bail!("Refusing to publish ingested action {action_key}: CAS blob {} ({}) missing or torn on disk", o.blob_hash, o.rel_path);
             }
         }
-        let mut manifest_hasher = blake3::Hasher::new();
-        for o in outputs {
-            manifest_hasher.update(o.rel_path.as_bytes());
-            manifest_hasher.update(b":");
-            manifest_hasher.update(o.blob_hash.as_bytes());
-            manifest_hasher.update(b"\n");
-        }
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        let manifest_hash =
+            Self::action_output_manifest_hash(outputs.iter().map(|o| (o.rel_path.as_str(), o.blob_hash.as_str())));
         let waiters = if lease_opt.is_some() {
             self.seal_singleflight_waiters(action_key)
         } else {
@@ -4010,12 +4541,10 @@ impl TurboStore {
                         "Native CI registration changed before commit: {hash}");
                 }
             } else {
-                let j_hashes: Vec<String> = self.cas_rollback_journal.borrow().iter().map(|e| match e {
-                    CasRollbackEntry::UnlinkCreated { hash, .. } | CasRollbackEntry::RestoreDisplaced { hash, .. } => hash.clone(),
-                }).collect();
-                unchecked_stripes = self.lock_cas_stripes_for_hashes(
-                    reg_blobs.iter().map(|b| b.0.as_str()).chain(j_hashes.iter().map(String::as_str)),
-                )?;
+                // The journal holds only this call's registrations (refused above
+                // otherwise), so these stripes cover every entry the commit or rollback
+                // below acts on, and no other key's.
+                unchecked_stripes = self.lock_cas_stripes_for_hashes(reg_blobs.iter().map(|b| b.0.as_str()))?;
             }
 
             tx.execute("UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'", [])?;
@@ -4057,8 +4586,11 @@ impl TurboStore {
                 }
             }
 
+            drop_stale_attestations_before_publish(&tx, action_key, &manifest_hash, trust_domain)?;
+
             act_updated = tx.execute(
-                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                concat!(
+                    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                       output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
                  VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
                  ON CONFLICT(action_key) DO UPDATE SET
@@ -4066,7 +4598,9 @@ impl TurboStore {
                     output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
                     trust_domain = excluded.trust_domain, updated_at = excluded.updated_at,
                     hit_count = actions.hit_count + excluded.hit_count
-                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                 WHERE ",
+                    trusted_row_admits_sql!()
+                ),
                 params![action_key, toolchain, kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
             )?;
 
@@ -4100,18 +4634,13 @@ impl TurboStore {
                 }
             }
 
-            if let Some((env_key, env_map)) = lake_env {
-                if !env_map.is_empty() {
-                    let env_json = serde_json::to_string(env_map)?;
-                    tx.execute(
-                        "INSERT INTO lake_env_cache (project_key, env_json, updated_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(project_key) DO UPDATE SET env_json = excluded.env_json, updated_at = excluded.updated_at",
-                        params![env_key, env_json, now],
-                    )?;
-                }
-            }
-
-            if let Some((checker_name, checker_version, axioms, signature)) = attestation {
+            // No `lake_env_cache` write here (the fn doc's contract): the resolvers'
+            // validated copy through `put_lake_env` is the only cache write.
+            // An attestation describes the action row this call published. A publish
+            // refused over a trusted row (an untrusted run; no row updated) records none:
+            // the attestation table is keyed by action key alone, so that run's gate claim
+            // would otherwise attach to, or overwrite, the trusted row's.
+            if let Some((checker_name, checker_version, axioms, signature)) = attestation.filter(|_| act_updated > 0) {
                 let axioms_json = serde_json::to_string(axioms)?;
                 tx.execute(
                     "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
@@ -4145,7 +4674,11 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(action_key, outputs)?;
         }
-        Ok((manifest_hash, linked))
+        Ok(if act_updated > 0 {
+            WorktreePublish::Published { manifest: manifest_hash, linked }
+        } else {
+            WorktreePublish::TrustRefused { linked }
+        })
     }
 
     /// Materialize CAS blobs into a worktree using FICLONE reflink (if supported),
@@ -4163,7 +4696,7 @@ impl TurboStore {
         if crate::lake_build::worktree_auto_link_disabled(worktree_root) {
             return reuse_worktree_outputs(worktree_root, outputs);
         }
-        self.check_cas_trace_companions(outputs)?;
+        self.check_cas_trace_companions(outputs, false)?;
         let (canon_root, root_fd) = anchor_worktree(worktree_root)?;
         let pinned = root_fd.metadata()?;
         let root_str = canon_root.to_string_lossy().to_string();
@@ -5601,7 +6134,7 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
         for (blob_hash, kind, size_bytes, inode) in blobs {
             ins_blob.execute(params![blob_hash, kind, size_bytes, inode, now, td])?;
         }
-        let mut ins_act = conn.prepare_cached(
+        let mut ins_act = conn.prepare_cached(concat!(
             "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
                                   output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at)
              VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -5610,11 +6143,13 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
                 output_manifest_hash = excluded.output_manifest_hash,
                 trust_domain = excluded.trust_domain,
                 updated_at = excluded.updated_at
-             WHERE (actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted')
+             WHERE ",
+            trusted_row_admits_sql!(),
+            "
                AND (actions.status != 'completed'
                     OR actions.trust_domain != excluded.trust_domain
                     OR actions.output_manifest_hash IS NOT excluded.output_manifest_hash)",
-        )?;
+        ))?;
         let mut del_out =
             conn.prepare_cached("DELETE FROM action_outputs WHERE action_key = ?1")?;
         let mut ins_out = conn.prepare_cached(
@@ -5624,6 +6159,14 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
             "UPDATE blobs SET trust_domain = 'trusted', last_accessed = ?2 WHERE blob_hash = ?1",
         )?;
         for act in actions {
+            // An import is a publisher too: a trusted import over changed outputs drops the
+            // claims about the outputs it replaces, the rule every publisher applies.
+            drop_stale_attestations_before_publish(
+                &tx,
+                &act.action_key,
+                &act.output_manifest_hash,
+                td,
+            )?;
             let _ = ins_act.execute(params![
                 act.action_key,
                 act.toolchain_githash,
@@ -5636,15 +6179,10 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
                 td,
                 now
             ])?;
-            if td == "trusted"
-                || conn
-                    .query_row(
-                        "SELECT 1 FROM actions WHERE action_key = ?1 AND status = 'completed' AND trust_domain = 'trusted'",
-                        params![act.action_key],
-                        |_| Ok(()),
-                    )
-                    .is_err()
-            {
+            // The outputs are rewritten only for the row the upsert above admitted, by the
+            // rule it applies (`trusted_row_holds`): an untrusted import leaves a trusted row's
+            // outputs alone whatever that row's status.
+            if td == "trusted" || !trusted_row_holds(conn, &act.action_key)? {
                 del_out.execute(params![act.action_key])?;
                 for out in &act.outputs {
                     if td == "trusted" {
@@ -5699,6 +6237,21 @@ pub fn batch_get_file_splits(
     }
     tx.commit()?;
     Ok(hits)
+}
+
+/// What the batch publish entrance STAGED. `#[must_use]` at the TYPE level, so even
+/// `store.begin_inflight_publish_theorem_shards(..)?;` warns — a caller that drops the
+/// answer and assumes an open transaction would read a fully filtered (degraded or
+/// empty) batch as published: no transaction is open and a later commit is a no-op.
+/// It answers whether a commit is owed, not whether anything persisted, so it stays its
+/// own type rather than the publishers' `Option<T>` "nothing persisted" convention.
+#[must_use = "a NothingStaged begin opens no transaction; do not assume one"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InflightBegin {
+    /// Blobs staged and the in-flight set recorded: a commit is owed.
+    Staged,
+    /// The degrade filter (or an empty batch) left nothing to stage.
+    NothingStaged,
 }
 
 /// Batch-insert or update `file_split_cache` rows inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
@@ -6447,6 +7000,8 @@ impl PreparedNativeBatch {
         _guard: &File,
         registrations: &mut Vec<(String, String, i64, i64)>,
     ) -> Result<()> {
+        // The journal is call-owned (`publish_ingested_worktree_action`): a batch starts
+        // it afresh, and the publish that follows owns what this batch journals.
         store.rollback_cas_journal(false);
         let orig_reg_len = registrations.len();
         let Self { entries, backup } = self;
@@ -8189,12 +8744,26 @@ pub fn prestage_theorem_shard_blobs_at(
     if items.is_empty() {
         return Ok(());
     }
+    // An all-marked batch stages nothing (the per-item gate below skips each item), so
+    // it answers before the publication guard, like the batch entrance does: a no-op
+    // must not take the shared lock. (The lock file already exists, since the store's
+    // open takes the guard once; what the early answer avoids is taking it here.)
+    if items.iter().all(|(k, ..)| crate::lake_build::key_carries_degrade(k)) {
+        return Ok(());
+    }
     let _pub_guard = acquire_cas_publication_guard(store_root)?;
     let mut seen_blobs = std::collections::HashSet::with_capacity(items.len());
     let mut seen_prefix = [false; 256];
     let mut created_parents = std::collections::HashSet::new();
 
-    for (_action_key, _decl_name, receipt_bytes, _dur_ms) in items {
+    for (action_key, _decl_name, receipt_bytes, _dur_ms) in items {
+        // Degraded-persist gate, blob half: the row entrance
+        // (`begin_inflight_publish_theorem_shards`) filters marked keys, so a blob
+        // prestaged for one would sit orphaned — a CAS file with no row — until GC.
+        // The same substring read keeps "ZERO rows, no blobs" one promise.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            continue;
+        }
         let hash = blake3::hash(receipt_bytes).to_hex().to_string();
         if !seen_blobs.insert(hash.clone()) {
             continue;
@@ -8829,7 +9398,7 @@ mod tests {
         let restore = store.materialize_into_worktree(&root, "proj", &pair);
         let publish = store.publish_ingested_worktree_action(
             None, "orphan", "tc", "module_full", &root, "proj", &[], &pair,
-            1, "trusted", 0, None, None,
+            1, "trusted", 0, None,
         );
         assert!(restore.is_err() && publish.is_err(), "{restore:?}, {publish:?}");
         assert_eq!(fs::read(&dst)?, b"sentinel");
@@ -8852,6 +9421,1142 @@ mod tests {
         fs::write(root.join(&c.rel_path), b"stale")?;
         store.materialize_into_worktree(&root, "proj", &[trace])?;
         assert!(!dst.exists() && !root.join(&c.rel_path).exists());
+        Ok(())
+    }
+
+    /// An untrusted publish over a trusted row updates nothing (the `ON CONFLICT .. WHERE`
+    /// refuses it), so both action publishers answer `None` for it: the answer is "this
+    /// call published the action", never just "the call returned".
+    #[test]
+    fn publish_action_conflict_refused_answers_none() -> Result<()> {
+        let (dir, mut store) = tmp_store("conflict_refused")?;
+        let lead = |st: &mut TurboStore, key: &str, domain: &str| -> Result<SingleflightLease> {
+            match st.acquire_singleflight(key, "tc", "olean", domain)? {
+                SingleflightOutcome::Leader(lease) => Ok(lease),
+                _ => anyhow::bail!("expected a lease for {key} in {domain}"),
+            }
+        };
+        let row = |st: &TurboStore, key: &str| -> Result<(String, String)> {
+            Ok(st.conn.query_row(
+                "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+        let outputs_of = |st: &TurboStore, key: &str| -> Result<Vec<String>> {
+            let mut stmt = st.conn.prepare("SELECT blob_hash FROM action_outputs WHERE action_key = ?1")?;
+            let hashes = stmt.query_map([key], |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(hashes)
+        };
+        let entry = |st: &TurboStore, bytes: &[u8], domain: &str, rel: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                blob_hash: st.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+                rel_path: rel.into(),
+            })
+        };
+
+        // `publish_action`: a trusted publish lands, then an untrusted one is refused.
+        let trusted_out = entry(&store, b"trusted-output", "trusted", "A.olean")?;
+        let untrusted_out = entry(&store, b"untrusted-output", "untrusted:pr", "A.olean")?;
+        let lease = lead(&mut store, "conflict_pa", "trusted")?;
+        let landed = store.publish_action(&lease, std::slice::from_ref(&trusted_out), 1, 0, 0, "trusted")?;
+        drop(lease);
+        let trusted_manifest = landed.expect("control: the trusted publish answers its manifest");
+        // The untrusted domain never reads the trusted row as a hit, so it leads.
+        let lease = lead(&mut store, "conflict_pa", "untrusted:pr")?;
+        let refused = store.publish_action(&lease, std::slice::from_ref(&untrusted_out), 1, 0, 0, "untrusted:pr")?;
+        drop(lease);
+        assert_eq!(refused, None, "an untrusted publish refused over a trusted row answers None");
+        // What the zero-row update decides: the row and its outputs keep the trusted publish.
+        assert_eq!(row(&store, "conflict_pa")?, (trusted_manifest, "trusted".to_string()));
+        assert_eq!(outputs_of(&store, "conflict_pa")?, vec![trusted_out.blob_hash.clone()]);
+
+        // `publish_action_with_blob`: the same refusal, the same answer.
+        let lease = lead(&mut store, "conflict_pawb", "trusted")?;
+        let landed = store.publish_action_with_blob(&lease, b"trusted-bytes", "zygote", "out.json", 1, "trusted")?;
+        drop(lease);
+        let trusted_manifest = landed.expect("control: the trusted blob publish answers its manifest");
+        let lease = lead(&mut store, "conflict_pawb", "untrusted:pr")?;
+        let refused =
+            store.publish_action_with_blob(&lease, b"untrusted-bytes", "zygote", "out.json", 1, "untrusted:pr")?;
+        drop(lease);
+        assert_eq!(refused, None, "an untrusted blob publish refused over a trusted row answers None");
+        assert_eq!(row(&store, "conflict_pawb")?, (trusted_manifest, "trusted".to_string()));
+        assert_eq!(
+            outputs_of(&store, "conflict_pawb")?,
+            vec![blake3::hash(b"trusted-bytes").to_hex().to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn degrade_marked_key(tail: &str) -> String {
+        format!("{}:test_reason:{tail}", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX)
+    }
+
+    /// Removes the publication-guard file so a test can see whether the CALL under test
+    /// takes the guard: taking it recreates the file. A fresh store already has the file,
+    /// because its cold open takes the guard once (the orphan-sidecar purge), so the file's
+    /// presence alone says nothing about the call. Safe here: the test's own fresh store
+    /// holds no guard by now, and the next taker simply recreates the file.
+    fn clear_publication_guard_file(store: &TurboStore) -> Result<PathBuf> {
+        let guard_lock = store.root.join("locks").join("gc_publish.lock");
+        match fs::remove_file(&guard_lock) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        assert!(!guard_lock.exists(), "precondition: the guard file is gone before the call under test");
+        Ok(guard_lock)
+    }
+
+    /// The prestage writer skips every marked item, so an all-marked batch is a no-op —
+    /// and a no-op takes no publication guard, so the cleared guard file stays absent.
+    /// The clean control takes the guard (the file comes back) and stages its blob.
+    #[test]
+    fn all_marked_prestage_takes_no_publication_guard() -> Result<()> {
+        let (dir, store) = tmp_store("prestage_all_marked")?;
+        let guard_lock = clear_publication_guard_file(&store)?;
+        let marked_receipt = b"marked-prestage-receipt".to_vec();
+        let marked_blob = store.blob_path(&blake3::hash(&marked_receipt).to_hex().to_string());
+        let marked_item = (degrade_marked_key("prestage"), "d".to_string(), marked_receipt, 1i64);
+        store.prestage_theorem_shard_blobs(std::slice::from_ref(&marked_item))?;
+        assert!(!guard_lock.exists(), "an all-marked prestage must take no publication guard");
+        assert!(!marked_blob.exists(), "an all-marked prestage must stage no blob");
+        let clean_receipt = b"clean-prestage-receipt".to_vec();
+        let clean_blob = store.blob_path(&blake3::hash(&clean_receipt).to_hex().to_string());
+        store.prestage_theorem_shard_blobs(&[
+            marked_item,
+            ("clean_prestage_key".to_string(), "d".to_string(), clean_receipt, 1),
+        ])?;
+        assert!(guard_lock.exists(), "control: a batch with a clean item takes the guard");
+        assert!(clean_blob.exists() && !marked_blob.exists(), "control: only the clean blob is staged");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The batch entrance filters marked keys IN PLACE and answers before the
+    /// publication guard: an all-marked begin stages nothing and leaves the cleared guard
+    /// file absent; a mixed batch takes the guard (the file comes back) and stages exactly
+    /// its clean member.
+    #[test]
+    fn batch_entrance_filters_marked_keys_before_the_guard() -> Result<()> {
+        let (dir, store) = tmp_store("entrance_marked")?;
+        let guard_lock = clear_publication_guard_file(&store)?;
+        let marked = degrade_marked_key("entrance");
+        let item = |key: &str, receipt: &[u8]| (key.to_string(), "same".to_string(), receipt.to_vec(), 1i64);
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[item(&marked, b"marked-receipt"), item(&format!("{marked}:again"), b"marked-receipt-2")],
+        )?;
+        assert_eq!(begin, InflightBegin::NothingStaged, "an all-marked begin stages nothing");
+        assert!(!guard_lock.exists(), "an all-marked begin must answer before the publication guard");
+        store.commit_inflight_publish()?;
+        assert!(!guard_lock.exists(), "an empty commit takes no guard, so the control below is the mixed begin's");
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[item(&marked, b"marked-receipt"), item("clean_entrance_key", b"clean-receipt")],
+        )?;
+        assert_eq!(begin, InflightBegin::Staged, "control: a mixed batch stages its clean member");
+        assert!(guard_lock.exists(), "control: a mixed begin takes the guard");
+        store.commit_inflight_publish()?;
+        assert!(store.has_theorem_shard("clean_entrance_key") && !store.has_theorem_shard(&marked));
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0))?;
+        assert_eq!(rows, 1, "exactly the clean row lands");
+        assert!(
+            !store.blob_path(&blake3::hash(b"marked-receipt").to_hex().to_string()).exists(),
+            "the marked member's receipt is never staged"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher validates its outputs BEFORE the degrade gate: an orphan
+    /// C hash beside a null-outputs trace fails on a marked call exactly as on a clean
+    /// one, instead of a quiet refusal that hides the staging bug until a healthy run.
+    #[test]
+    fn worktree_publish_validates_outputs_before_the_degrade_gate() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_validate_first")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |path: &str, kind: &str, bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: format!(".lake/build/{path}"),
+                blob_hash: store.store_immutable_blob(bytes, kind, "trusted", 0)?,
+                kind: kind.into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trace = entry("lib/lean/Sub/M.trace", "trace", br#"{"outputs":null}"#)?;
+        let orphan_hash = entry("ir/Sub/M.c.hash", "hash", b"hash")?;
+        let malformed = [orphan_hash, trace];
+        // The clean key is the control: the validation itself did not move for healthy runs.
+        for key in [degrade_marked_key("worktree"), "clean_wt_validate".to_string()] {
+            let res = store.publish_ingested_worktree_action(
+                None, &key, "tc", "module_full", &root, "proj", &[], &malformed, 1, "trusted", 0, None,
+            );
+            match res {
+                Err(err) => assert!(
+                    format!("{err:#}").contains("Refusing orphan"),
+                    "{key}: the failure must be the companion check: {err:#}"
+                ),
+                Ok(answer) => panic!("{key}: malformed outputs must fail before the degrade gate, got {answer:?}"),
+            }
+        }
+        for table in ["actions", "worktree_installations", "worktree_file_blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// An untrusted worktree publish over a trusted row updates no action row, so the
+    /// worktree publisher answers `TrustRefused`, never `Degraded`: the cause is the trust
+    /// rule, and the trusted row keeps its manifest. The refusal still records this
+    /// worktree's files, and the answer carries how many.
+    #[test]
+    fn worktree_publish_refused_over_a_trusted_row_answers_trust_refused() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_conflict_refused")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-worktree-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-worktree-olean", "untrusted:pr")?;
+        let publish = |st: &mut TurboStore, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, "wt_conflict", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        let landed = publish(&mut store, &trusted_out, "trusted")?;
+        let (trusted_manifest, _) = landed.published().expect("control: the trusted worktree publish lands");
+        let refused = publish(&mut store, &untrusted_out, "untrusted:pr")?;
+        assert_eq!(
+            refused,
+            WorktreePublish::TrustRefused { linked: 1 },
+            "an untrusted worktree publish refused over a trusted row answers TrustRefused, with its one recorded file"
+        );
+        let installed: i64 = store.conn.query_row(
+            "SELECT count(*) FROM worktree_installations WHERE rel_path = ?1 AND blob_hash = ?2",
+            params![untrusted_out.rel_path, untrusted_out.blob_hash],
+            |r| r.get(0),
+        )?;
+        assert_eq!(installed, 1, "the count matches the worktree row the refusal wrote");
+        let row: (String, String) = store.conn.query_row(
+            "SELECT output_manifest_hash, trust_domain FROM actions WHERE action_key = 'wt_conflict'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(row, (trusted_manifest, "trusted".to_string()), "the trusted row keeps its manifest");
+        let outputs: String = store.conn.query_row(
+            "SELECT blob_hash FROM action_outputs WHERE action_key = 'wt_conflict'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(outputs, trusted_out.blob_hash, "the trusted row keeps its outputs");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worktree publish refused over a trusted row records no attestation: the table is
+    /// keyed by action key, so an untrusted run's CI-gate claim must not attach to the
+    /// trusted row. The control, an untrusted publish of a fresh key with the same
+    /// attestation, records it.
+    #[test]
+    fn refused_worktree_publish_records_no_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_refused_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-attested-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-attested-olean", "untrusted:ci")?;
+        let axioms: Vec<String> = Vec::new();
+        let gate = Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None));
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let landed = store.publish_ingested_worktree_action(
+            None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.published().is_some(), "control: the trusted worktree publish lands");
+        let refused = store.publish_ingested_worktree_action(
+            None, "wt_attested", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, gate,
+        )?;
+        assert!(
+            matches!(refused, WorktreePublish::TrustRefused { .. }),
+            "the untrusted publish is refused over the trusted row: {refused:?}"
+        );
+        assert_eq!(attestations(&store, "wt_attested")?, 0, "a refused publish must record no attestation");
+        let fresh = store.publish_ingested_worktree_action(
+            None, "wt_attested_fresh", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, gate,
+        )?;
+        assert!(fresh.published().is_some(), "control: an untrusted publish of a fresh key lands");
+        assert_eq!(attestations(&store, "wt_attested_fresh")?, 1, "control: a published row records its attestation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A publish refused over a trusted row leaves that row's own attestation exactly as it
+    /// was: the refused run's claim neither attaches nor overwrites. The seeded version and
+    /// axioms differ from the refused run's, so an overwrite would show.
+    #[test]
+    fn refused_worktree_publish_keeps_the_trusted_rows_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_refused_keeps_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"trusted-seeded-olean", "trusted")?;
+        let untrusted_out = entry(b"untrusted-seeded-olean", "untrusted:ci")?;
+        let landed = store.publish_ingested_worktree_action(
+            None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.published().is_some(), "control: the trusted worktree publish lands");
+        store.record_attestation("wt_seeded", "trusted", "turbo-lean-ci-gate", "trusted-version", &["seeded".to_string()], None)?;
+        let read = |st: &TurboStore| -> Result<(String, String, i64)> {
+            Ok(st.conn.query_row(
+                "SELECT checker_version, axioms_json, verified_at FROM attestations
+                  WHERE action_key = 'wt_seeded' AND checker_name = 'turbo-lean-ci-gate'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let seeded = read(&store)?;
+        let axioms: Vec<String> = Vec::new();
+        let refused = store.publish_ingested_worktree_action(
+            None, "wt_seeded", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "untrusted-version", axioms.as_slice(), None)),
+        )?;
+        assert!(
+            matches!(refused, WorktreePublish::TrustRefused { .. }),
+            "the untrusted publish is refused over the trusted row: {refused:?}"
+        );
+        assert_eq!(read(&store)?, seeded, "the trusted row's attestation must be left as it was");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish that replaces an untrusted row drops the untrusted run's
+    /// attestation: a CI-gate claim made about the untrusted outputs must not survive onto
+    /// the now-trusted row, where the native-peer borrow check reads it. The control, a
+    /// trusted republish over a trusted row, keeps that row's attestation.
+    #[test]
+    fn trusted_publish_over_an_untrusted_row_drops_its_attestation() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_trust_flip_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let untrusted_out = entry(b"untrusted-flip-olean", "untrusted:ci")?;
+        let trusted_out = entry(b"trusted-flip-olean", "trusted")?;
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let axioms: Vec<String> = Vec::new();
+        let untrusted = store.publish_ingested_worktree_action(
+            None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&untrusted_out),
+            1, "untrusted:ci", 0, Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None)),
+        )?;
+        assert!(untrusted.published().is_some(), "precondition: the untrusted publish of a fresh key lands");
+        assert_eq!(attestations(&store, "wt_flip")?, 1, "precondition: it lands with its attestation");
+        let trusted = store.publish_ingested_worktree_action(
+            None, "wt_flip", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(trusted.published().is_some(), "the trusted publish replaces the untrusted row");
+        let domain: String = store.conn.query_row("SELECT trust_domain FROM actions WHERE action_key = 'wt_flip'", [], |r| r.get(0))?;
+        assert_eq!(domain, "trusted", "the row is now trusted");
+        assert_eq!(attestations(&store, "wt_flip")?, 0, "the untrusted run's attestation must not survive onto the trusted row");
+        for round in ["first", "republish"] {
+            let kept = store.publish_ingested_worktree_action(
+                None, "wt_kept", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&trusted_out),
+                1, "trusted", 0, None,
+            )?;
+            assert!(kept.published().is_some(), "control: the trusted publish lands ({round})");
+            if round == "first" {
+                store.record_attestation("wt_kept", "trusted", "turbo-lean-ci-gate", "trusted-version", &[], None)?;
+            }
+        }
+        assert_eq!(attestations(&store, "wt_kept")?, 1, "control: a trusted republish keeps the trusted row's attestation");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish that CHANGES a trusted row's outputs drops that row's attestations:
+    /// a CI-gate claim about the old outputs must not vouch for the new ones, which the
+    /// native-peer borrow check would then accept. All three action publishers apply the
+    /// one rule. Controls: a trusted republish of the same outputs keeps the claim, and an
+    /// untrusted publish refused over the trusted row leaves it alone.
+    #[test]
+    fn trusted_publish_of_changed_outputs_drops_the_attestation_in_every_publisher() -> Result<()> {
+        let (dir, mut store) = tmp_store("trusted_changed_outputs_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let out_a = entry(b"changed-outputs-a", "trusted")?;
+        let out_b = entry(b"changed-outputs-b", "trusted")?;
+        let out_untrusted = entry(b"changed-outputs-untrusted", "untrusted:ci")?;
+        let attestations = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let attest = |st: &TurboStore, key: &str| -> Result<()> {
+            st.record_attestation(key, "trusted", "turbo-lean-ci-gate", "test", &[], None)
+        };
+        let mut handles = 0usize;
+        let mut lease = |key: &str, kind: &str| -> Result<SingleflightLease> {
+            handles += 1;
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "tc".into(),
+                kind: kind.into(),
+                trust_domain: "trusted".into(),
+                lock_file: File::create(dir.join(format!("lease_handle_{handles}")))?,
+            })
+        };
+
+        // The worktree publisher.
+        let publish_wt = |st: &mut TurboStore, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, "wt_changed", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.published().is_some(), "precondition: A lands");
+        attest(&store, "wt_changed")?;
+        assert!(publish_wt(&mut store, &out_a, "trusted")?.published().is_some());
+        assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(
+            matches!(publish_wt(&mut store, &out_untrusted, "untrusted:ci")?, WorktreePublish::TrustRefused { .. }),
+            "precondition: refused over the trusted row"
+        );
+        assert_eq!(attestations(&store, "wt_changed")?, 1, "control: a refused untrusted publish drops nothing");
+        assert!(publish_wt(&mut store, &out_b, "trusted")?.published().is_some(), "B replaces A");
+        assert_eq!(attestations(&store, "wt_changed")?, 0, "worktree publisher: the claim about A must not survive onto B");
+
+        // `publish_action`.
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_a), 1, 0, 0, "trusted")?.is_some());
+        attest(&store, "act_changed")?;
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_a), 1, 0, 0, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "act_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(store.publish_action(&lease("act_changed", "zygote")?, std::slice::from_ref(&out_b), 1, 0, 0, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "act_changed")?, 0, "publish_action: the claim about A must not survive onto B");
+
+        // `publish_action_with_blob`.
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-a", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        attest(&store, "blob_changed")?;
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-a", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "blob_changed")?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(store.publish_action_with_blob(&lease("blob_changed", "expr_shard")?, b"receipt-b", "expr_shard", "thm:x", 1, "trusted")?.is_some());
+        assert_eq!(attestations(&store, "blob_changed")?, 0, "publish_action_with_blob: the claim about A must not survive onto B");
+
+        // The pack import.
+        let imported = |out: &BlobEntry, manifest: &str| ActionRecord {
+            action_key: "pack_changed".into(),
+            toolchain_githash: "tc".into(),
+            kind: "module_full".into(),
+            status: "completed".into(),
+            fencing_token: 0,
+            output_manifest_hash: manifest.into(),
+            duration_ms: 1,
+            peak_pss_bytes: 0,
+            heartbeats: 0,
+            trust_domain: "trusted".into(),
+            outputs: vec![out.clone()],
+        };
+        let import = |st: &mut TurboStore, out: &BlobEntry, manifest: &str, domain: &str| {
+            st.batch_import_pack_metadata_with_domain(&[], &[imported(out, manifest)], domain)
+        };
+        import(&mut store, &out_a, "pack-manifest-a", "trusted")?;
+        attest(&store, "pack_changed")?;
+        import(&mut store, &out_a, "pack-manifest-a", "trusted")?;
+        assert_eq!(attestations(&store, "pack_changed")?, 1, "control: a same-outputs import keeps the claim");
+        import(&mut store, &out_untrusted, "pack-manifest-untrusted", "untrusted")?;
+        assert_eq!(attestations(&store, "pack_changed")?, 1, "control: an untrusted import refused over the trusted row drops nothing");
+        import(&mut store, &out_b, "pack-manifest-b", "trusted")?;
+        let manifest: String = store.conn.query_row(
+            "SELECT output_manifest_hash FROM actions WHERE action_key = 'pack_changed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(manifest, "pack-manifest-b", "precondition: the import replaced A with B");
+        assert_eq!(attestations(&store, "pack_changed")?, 0, "pack import: the claim about A must not survive onto B");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A publish that is not trusted, admitted because no trusted row holds its key, keeps
+    /// only the claims that describe the row it writes in its own domain, so an untrusted
+    /// republish of changed outputs drops the claim about the old ones. Control: an
+    /// untrusted republish of the same outputs keeps it. (A publish refused over a trusted
+    /// row keeps that row's claim: the test above.)
+    #[test]
+    fn untrusted_republish_of_changed_outputs_drops_the_claim() -> Result<()> {
+        let (dir, mut store) = tmp_store("untrusted_changed_outputs_attestation")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", "untrusted:ci", 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let (out_a, out_b) = (entry(b"untrusted-changed-a")?, entry(b"untrusted-changed-b")?);
+        let claims = |st: &TurboStore| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = 'untrusted_changed'", [], |r| r.get(0))?)
+        };
+        let publish = |st: &mut TurboStore, out: &BlobEntry| {
+            st.publish_ingested_worktree_action(
+                None, "untrusted_changed", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, "untrusted:ci", 0, None,
+            )
+        };
+        assert!(publish(&mut store, &out_a)?.published().is_some(), "precondition: A lands");
+        store.record_attestation("untrusted_changed", "untrusted:ci", "turbo-lean-ci-gate", "test", &[], None)?;
+        assert!(publish(&mut store, &out_a)?.published().is_some());
+        assert_eq!(claims(&store)?, 1, "control: a same-outputs republish keeps the claim");
+        assert!(publish(&mut store, &out_b)?.published().is_some(), "B replaces A");
+        assert_eq!(claims(&store)?, 0, "the untrusted claim about A must not survive onto B");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Only a trusted run attests a trusted row: an untrusted run's attestation for a
+    /// trusted key is refused and writes nothing, and leaves the trusted run's claim as it
+    /// was. Controls: the trusted run attests its row, an untrusted run still attests its
+    /// own untrusted row, and a key with no row takes no claim from anyone (the foreign key
+    /// refuses it).
+    #[test]
+    fn an_untrusted_run_cannot_attest_a_trusted_row() -> Result<()> {
+        let (dir, mut store) = tmp_store("untrusted_attestation_on_trusted_row")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let entry = |bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: store.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(b"attestation-guard-trusted", "trusted")?;
+        let untrusted_out = entry(b"attestation-guard-untrusted", "untrusted:ci")?;
+        let version = |st: &TurboStore, key: &str| -> Result<Option<String>> {
+            Ok(st
+                .conn
+                .query_row(
+                    "SELECT checker_version FROM attestations WHERE action_key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let publish = |st: &mut TurboStore, key: &str, out: &BlobEntry, domain: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "module_full", &root, "proj", &[], std::slice::from_ref(out),
+                1, domain, 0, None,
+            )
+        };
+        assert!(publish(&mut store, "guarded_trusted", &trusted_out, "trusted")?.published().is_some(), "precondition: the trusted row lands");
+        let refused = store
+            .record_attestation("guarded_trusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .expect_err("an untrusted run's claim about a trusted row");
+        assert!(format!("{refused:#}").contains("only a trusted run attests a trusted row"), "{refused:#}");
+        assert_eq!(version(&store, "guarded_trusted")?, None, "the refusal writes nothing");
+        store.record_attestation("guarded_trusted", "trusted", "turbo-lean-ci-gate", "trusted", &[], None)?;
+        assert_eq!(version(&store, "guarded_trusted")?.as_deref(), Some("trusted"), "control: the trusted run attests its row");
+        assert!(store
+            .record_attestation("guarded_trusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .is_err());
+        assert_eq!(version(&store, "guarded_trusted")?.as_deref(), Some("trusted"), "the refusal leaves the trusted claim as it was");
+
+        assert!(publish(&mut store, "guarded_untrusted", &untrusted_out, "untrusted:ci")?.published().is_some(), "precondition: the untrusted row lands");
+        store.record_attestation("guarded_untrusted", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)?;
+        assert_eq!(version(&store, "guarded_untrusted")?.as_deref(), Some("untrusted"), "control: an untrusted run attests its own row");
+        let no_row = store
+            .record_attestation("guarded_no_row", "untrusted:ci", "turbo-lean-ci-gate", "untrusted", &[], None)
+            .expect_err("a claim about a key with no row");
+        assert!(format!("{no_row:#}").contains("FOREIGN KEY constraint failed"), "{no_row:#}");
+        assert_eq!(version(&store, "guarded_no_row")?, None, "control: a key with no row takes no claim");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The trusted-row admission rule is written once, in `trusted_row_admits_sql!` and
+    /// `trusted_row_holds_sql!`: no statement in this file spells either condition out on
+    /// its own, so the publishers, the pack import, the early refusal read, the stale-claim
+    /// drop and the attestation gate cannot drift apart. The needles are assembled at run
+    /// time so this test's own text does not count; the macro bodies are the one hit each.
+    /// The read is also caught with other qualifiers between the key and the domain (a
+    /// status-qualified copy disagreed with the rule on a non-completed trusted row): one
+    /// statement in the file reads an action's row by key and requires it trusted, the
+    /// macro's. A cache read that admits a trusted row as one arm of a domain choice (the
+    /// `?2 = 'local_unaudited'` fallback) is a different rule and does not count.
+    ///
+    /// Every statement is matched by its shape, not its layout (`sql_shape`): a copy written
+    /// across lines, with `\n` escapes in a one-line literal, with a line continuation, or
+    /// without spaces around `=` as other statements in this file are, is caught as the
+    /// one-line macro text is. Each span between two `"` is read, whatever the quote parity,
+    /// so a string literal is always one of them (SQL holds no `"`). Planted copies in each
+    /// layout must be caught, the escaped one written as its literal reads in source, and a
+    /// planted domain-choice read must not. Not caught: a copy assembled across two literals
+    /// with `concat!`.
+    #[test]
+    fn the_trusted_row_rule_is_written_once() {
+        // Whitespace runs read as one space, none around `=`, `!`, `<`, `>`, `(`, `)` or `,`;
+        // a line continuation and the escapes `\n`, `\t` and `\r`, as they read in source, read
+        // as spaces.
+        fn sql_shape(s: &str) -> String {
+            let unescaped = s.replace("\\\n", " ").replace("\\n", " ").replace("\\t", " ").replace("\\r", " ");
+            let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tight = |c: char| "=!<>(),".contains(c);
+            let chars: Vec<char> = collapsed.chars().collect();
+            let mut out = String::with_capacity(collapsed.len());
+            for (i, &c) in chars.iter().enumerate() {
+                let beside_tight = (i > 0 && tight(chars[i - 1])) || chars.get(i + 1).is_some_and(|&n| tight(n));
+                if c == ' ' && beside_tight {
+                    continue;
+                }
+                out.push(c);
+            }
+            out
+        }
+        // An `OR` keyword in a shaped text: bounded by a space or a parenthesis.
+        fn has_or(s: &str) -> bool {
+            let b = s.as_bytes();
+            s.match_indices("OR").any(|(i, _)| {
+                (i == 0 || matches!(b[i - 1], b' ' | b')')) && b.get(i + 2).is_none_or(|&c| c == b' ' || c == b'(')
+            })
+        }
+        let shaped = |src: &str| src.split('"').map(sql_shape).collect::<Vec<_>>();
+        let admits = sql_shape(&["(actions.trust_domain != 'trusted'", " OR excluded.trust_domain = 'trusted')"].concat());
+        let holds = sql_shape(&["WHERE action_key = ?1", " AND trust_domain = 'trusted')"].concat());
+        let by_key = sql_shape(&["FROM actions", " WHERE action_key = ?1"].concat());
+        let trusted = sql_shape(&["trust_domain", " = 'trusted'"].concat());
+        let count = |src: &str, needle: &str| shaped(src).iter().map(|s| s.matches(needle).count()).sum::<usize>();
+        // A span that reads an action's row by key and requires it trusted: the trusted
+        // condition before the key, or after it with no `OR` between, so it is conjoined.
+        let requires_trusted = |span: &str| {
+            span.match_indices(by_key.as_str()).any(|(k, _)| {
+                let after = &span[k + by_key.len()..];
+                span[..k].contains(trusted.as_str())
+                    || after.match_indices(trusted.as_str()).any(|(t, _)| !has_or(&after[..t]))
+            })
+        };
+        let reads_by_key = |src: &str| shaped(src).iter().filter(|s| requires_trusted(s)).count();
+
+        let src = include_str!("db.rs");
+        assert_eq!(count(src, &admits), 1, "the upsert rule lives in its macro alone");
+        assert_eq!(count(src, &holds), 1, "the read of the rule lives in its macro alone");
+        assert_eq!(reads_by_key(src), 1, "a trusted-row read by key, however qualified, lives in its macro alone");
+
+        // Must-catch controls, assembled at run time so this text does not count: the upsert
+        // rule and the read across lines with no spaces, a status-qualified read across
+        // lines, a read with a line continuation, and a one-line literal with `\n` escapes as
+        // its text reads in source (each escape two characters). Must-not-catch: a
+        // domain-choice read.
+        let planted = [
+            src,
+            "\nconst A: &str = \"ON CONFLICT DO UPDATE WHERE (actions.trust_",
+            "domain!='trusted'\n  OR excluded.trust_domain='trusted')\";",
+            "\nconst B: &str = \"SELECT 1 FROM act",
+            "ions\n    WHERE action_key=?1\n    AND trust_",
+            "domain='trusted')\";",
+            "\nconst C: &str = \"SELECT 1 FROM act",
+            "ions WHERE action_key = ?1 AND status = 'completed'\n    AND trust_",
+            "domain = 'trusted'\";",
+            "\nconst D: &str = \"SELECT 1 FROM act",
+            "ions WHERE action_key = ?1 \\\n    AND trust_",
+            "domain = 'trusted')\";",
+            "\nconst F: &str = \"SELECT 1 FROM act",
+            "ions\\n    WHERE action_key = ?1\\n    AND trust_",
+            "domain = 'trusted')\";",
+        ]
+        .concat();
+        assert_eq!(count(&planted, &admits), 2, "control: a multi-line upsert copy with no spaces is caught");
+        assert_eq!(count(&planted, &holds), 4, "control: multi-line, continued and escaped copies of the read are caught");
+        assert_eq!(reads_by_key(&planted), 5, "control: each planted trusted read by key is caught");
+        let domain_choice = [
+            src,
+            "\nconst E: &str = \"SELECT d FROM act",
+            "ions WHERE action_key = ?1\n    AND (trust_domain = ?2 OR (?2 = 'x' AND trust_",
+            "domain = 'trusted'))\";",
+        ]
+        .concat();
+        assert_eq!(reads_by_key(&domain_choice), 1, "control: a domain-choice read is a different rule");
+    }
+
+    /// An untrusted pack import leaves a trusted row's outputs alone whatever that row's
+    /// status, by the rule its own upsert applies (`trusted_row_holds`): a read that asked
+    /// only for a completed trusted row let the import replace the outputs of a trusted row
+    /// in any other status, under a row the upsert had refused to replace. Control: with no
+    /// trusted row, the untrusted import writes its outputs.
+    #[test]
+    fn an_untrusted_import_keeps_a_non_completed_trusted_rows_outputs() -> Result<()> {
+        let (dir, mut store) = tmp_store("import_noncompleted_trusted")?;
+        let entry = |st: &TurboStore, bytes: &[u8], domain: &str| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: ".lake/build/lib/lean/A.olean".into(),
+                blob_hash: st.store_immutable_blob(bytes, "olean", domain, 0)?,
+                kind: "olean".into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trusted_out = entry(&store, b"import-trusted-out", "trusted")?;
+        let untrusted_out = entry(&store, b"import-untrusted-out", "untrusted")?;
+        store.conn.execute(
+            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+             VALUES ('held_key', 'tc', 'module_full', 'running', 1, 'trusted-manifest', 1, 0, 0, 'trusted', 0, 0)",
+            [],
+        )?;
+        store.conn.execute(
+            "INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES ('held_key', ?1, ?2)",
+            params![trusted_out.rel_path, trusted_out.blob_hash],
+        )?;
+        let record = |key: &str| ActionRecord {
+            action_key: key.into(),
+            toolchain_githash: "tc".into(),
+            kind: "module_full".into(),
+            status: "completed".into(),
+            fencing_token: 0,
+            output_manifest_hash: "untrusted-manifest".into(),
+            duration_ms: 1,
+            peak_pss_bytes: 0,
+            heartbeats: 0,
+            trust_domain: "untrusted".into(),
+            outputs: vec![untrusted_out.clone()],
+        };
+        let outputs_of = |st: &TurboStore, key: &str| -> Result<Vec<String>> {
+            let mut stmt = st.conn.prepare("SELECT blob_hash FROM action_outputs WHERE action_key = ?1")?;
+            let hashes = stmt.query_map([key], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(hashes)
+        };
+        store.batch_import_pack_metadata_with_domain(&[], &[record("held_key")], "untrusted")?;
+        let held_domain: String =
+            store.conn.query_row("SELECT trust_domain FROM actions WHERE action_key = 'held_key'", [], |r| r.get(0))?;
+        assert_eq!(held_domain, "trusted", "precondition: the upsert refused to replace the trusted row");
+        assert_eq!(
+            outputs_of(&store, "held_key")?,
+            vec![trusted_out.blob_hash.clone()],
+            "the trusted row's outputs stand under it"
+        );
+        store.batch_import_pack_metadata_with_domain(&[], &[record("free_key")], "untrusted")?;
+        assert_eq!(
+            outputs_of(&store, "free_key")?,
+            vec![untrusted_out.blob_hash.clone()],
+            "control: with no trusted row the import writes its outputs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A trusted publish keeps only the claims that describe the row it writes, so a claim
+    /// with no action row under it does not survive onto a new trusted row of that key. The
+    /// foreign key refuses such a claim and cascades a deleted row's claims, so no store
+    /// path writes one; the test plants it with the key check off. Control: an orphan under
+    /// a key no publish touches stays, since only a publish of a key drops its claims.
+    #[test]
+    fn trusted_publish_drops_a_claim_that_has_no_row_under_it() -> Result<()> {
+        let (dir, mut store) = tmp_store("trusted_publish_orphan_claim")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"orphan-claim-trusted";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let claims = |st: &TurboStore, key: &str| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        store.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO attestations VALUES ('orphan_published','c','v','[]',NULL,0);
+             INSERT INTO attestations VALUES ('orphan_untouched','c','v','[]',NULL,0);
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let fk: i64 = store.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert_eq!(
+            (fk, claims(&store, "orphan_published")?, claims(&store, "orphan_untouched")?),
+            (1, 1, 1),
+            "precondition: both orphans are planted and the key check is back on"
+        );
+        assert!(
+            store
+                .publish_ingested_worktree_action(
+                    None, "orphan_published", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                    1, "trusted", 0, None,
+                )?
+                .published()
+                .is_some(),
+            "precondition: the trusted row lands"
+        );
+        assert_eq!(claims(&store, "orphan_untouched")?, 1, "control: a key no publish touched keeps its orphan");
+        assert_eq!(claims(&store, "orphan_published")?, 0, "a claim with no row under it must not survive onto the trusted row");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher refuses a lease that leads another key: the waiters it seals
+    /// and the `.done` it writes name the key argument, so a mismatched lease would
+    /// complete the wrong singleflight. Nothing lands for the argument's key; the control
+    /// publishes the lease's own key with the same lease.
+    #[test]
+    fn worktree_publish_refuses_a_lease_for_another_key() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_lease_mismatch")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"lease-mismatch-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("wt_lease_a", "tc", "module_full", "trusted")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_b", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another key must be refused");
+        assert!(format!("{err:#}").contains("its lease leads wt_lease_a"), "{err:#}");
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE action_key = 'wt_lease_b'", [], |r| r.get(0))?;
+        assert_eq!(rows, 0, "no row lands for the argument's key");
+        assert!(!store.root.join("locks").join("wt_lease_b.done").exists(), "no `.done` for the argument's key");
+        let landed = store.publish_ingested_worktree_action(
+            Some(&lease), "wt_lease_a", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.published().is_some(), "control: the lease's own key publishes");
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The worktree publisher refuses a lease granted for the same key under another
+    /// toolchain or another kind: the row's kind decides what the borrow check admits, so a
+    /// lease must not let a caller write its key as a kind it was not granted for. Neither
+    /// mismatch lands a row; the control publishes the granted toolchain and kind with the
+    /// same lease.
+    #[test]
+    fn worktree_publish_refuses_a_lease_for_another_toolchain_or_kind() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_lease_tc_kind")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let bytes = b"lease-tc-kind-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "trusted", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("wt_lease_k", "tc", "module_full", "trusted")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let rows = |st: &TurboStore| -> Result<i64> {
+            Ok(st.conn.query_row("SELECT count(*) FROM actions WHERE action_key = 'wt_lease_k'", [], |r| r.get(0))?)
+        };
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_k", "tc_other", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another toolchain must be refused");
+        assert!(format!("{err:#}").contains("its lease was granted for (tc, module_full)"), "{err:#}");
+        assert_eq!(rows(&store)?, 0, "no row lands under the other toolchain");
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "wt_lease_k", "tc", "module_unit", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a lease for another kind must be refused");
+        assert!(format!("{err:#}").contains("its lease was granted for (tc, module_full)"), "{err:#}");
+        assert_eq!(rows(&store)?, 0, "no row lands as the other kind");
+        let landed = store.publish_ingested_worktree_action(
+            Some(&lease), "wt_lease_k", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+            1, "trusted", 0, None,
+        )?;
+        assert!(landed.published().is_some(), "control: the granted toolchain and kind publish");
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A publish runs under the trust domain its lease was granted in: a lease taken in an
+    /// untrusted domain refuses a trusted publish at every writer that takes the domain as
+    /// an argument (`publish_action_with_blob`, `publish_action` and the worktree publisher),
+    /// so a caller that spells the domain wrongly once cannot overwrite a trusted row. No
+    /// trusted row lands; the control publishes in the lease's own domain.
+    #[test]
+    fn a_lease_granted_untrusted_refuses_a_trusted_publish() -> Result<()> {
+        let (dir, mut store) = tmp_store("lease_trust_domain")?;
+        let root = dir.join("project");
+        fs::create_dir_all(&root)?;
+        let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight("lease_td_key", "tc", "module_full", "untrusted:pr")?
+        else {
+            panic!("precondition: a fresh key must lead");
+        };
+        let refused = |err: anyhow::Error, writer: &str| {
+            assert!(
+                format!("{err:#}").contains("in trust domain trusted: its lease was granted in untrusted:pr"),
+                "{writer}: {err:#}"
+            );
+        };
+        let err = store
+            .publish_action_with_blob(&lease, b"lease-td-bytes", "module_full", "out.json", 1, "trusted")
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "publish_action_with_blob");
+        let bytes = b"lease-td-olean";
+        let out = BlobEntry {
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            blob_hash: store.store_immutable_blob(bytes, "olean", "untrusted:pr", 0)?,
+            kind: "olean".into(),
+            size_bytes: bytes.len() as u64,
+        };
+        let err = store
+            .publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "trusted")
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "publish_action");
+        let err = store
+            .publish_ingested_worktree_action(
+                Some(&lease), "lease_td_key", "tc", "module_full", &root, "proj", &[], std::slice::from_ref(&out),
+                1, "trusted", 0, None,
+            )
+            .expect_err("a trusted publish under an untrusted lease");
+        refused(err, "the worktree publisher");
+        assert!(
+            !store.has_cached_action_readonly("lease_td_key", "trusted")?,
+            "no trusted row lands under an untrusted lease"
+        );
+        assert!(
+            store.publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "untrusted:pr")?.is_some(),
+            "control: the lease's own domain publishes"
+        );
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The output-manifest hash is persisted in action rows and attested in pack
+    /// manifests, so its bytes are pinned here against a hasher written out in the test:
+    /// per output, in the given order, `rel_path:blob_hash\n`. Two orders of the same pair
+    /// set give two hashes, so the helper never sorts.
+    #[test]
+    fn action_output_manifest_hash_pins_its_bytes_and_order() {
+        let by_hand = |pairs: &[(&str, &str)]| {
+            let mut h = blake3::Hasher::new();
+            for (rel, blob) in pairs {
+                h.update(rel.as_bytes());
+                h.update(b":");
+                h.update(blob.as_bytes());
+                h.update(b"\n");
+            }
+            h.finalize().to_hex().to_string()
+        };
+        let helper = |pairs: &[(&str, &str)]| TurboStore::action_output_manifest_hash(pairs.iter().copied());
+        let one = [("thm:Demo.decl", "aa11")];
+        assert_eq!(helper(&one), by_hand(&one), "one output");
+        let ab = [("lib/A.olean", "11aa"), ("lib/B.olean", "22bb")];
+        let ba = [("lib/B.olean", "22bb"), ("lib/A.olean", "11aa")];
+        assert_eq!(helper(&ab), by_hand(&ab), "two outputs, given order");
+        assert_eq!(helper(&ba), by_hand(&ba), "two outputs, the other order");
+        assert_ne!(helper(&ab), helper(&ba), "the helper hashes in caller order and never sorts");
+        assert_eq!(helper(&[]), blake3::hash(b"").to_hex().to_string(), "no outputs is the empty digest");
+    }
+
+    /// A marked worktree publish answers before the publication guard: it answers
+    /// `Degraded` and leaves the cleared guard file absent, though its one output was never
+    /// stored.
+    /// The clean control with the same absent output takes the guard (the file comes back)
+    /// and dies at the blob probe.
+    #[test]
+    fn marked_worktree_publish_takes_no_publication_guard() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_marked_guard")?;
+        let guard_lock = clear_publication_guard_file(&store)?;
+        let absent = BlobEntry {
+            blob_hash: blake3::hash(b"never-stored-worktree-bytes").to_hex().to_string(),
+            kind: "file".into(),
+            size_bytes: b"never-stored-worktree-bytes".len() as u64,
+            rel_path: "out/wt.olean".into(),
+        };
+        let publish = |st: &mut TurboStore, key: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "worktree", &dir, "proj", &[], std::slice::from_ref(&absent),
+                1, "trusted", 0, None,
+            )
+        };
+        let refused = publish(&mut store, &degrade_marked_key("wt_guard"))?;
+        assert_eq!(refused, WorktreePublish::Degraded, "a marked worktree publish answers Degraded");
+        assert!(!guard_lock.exists(), "a marked worktree publish must take no publication guard");
+        let err = publish(&mut store, "wt_guard_clean")
+            .expect_err("control: a clean worktree publish must reach the blob probe");
+        assert!(
+            format!("{err:#}").contains("missing or torn"),
+            "control: the clean publish dies at the blob probe: {err:#}"
+        );
+        assert!(guard_lock.exists(), "control: a clean worktree publish takes the guard");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A marked worktree publish whose outputs are the healthy orphan shape (an `ir/` C
+    /// hash beside a trace, nothing staged, since marked callers stage nothing) answers
+    /// `Degraded`: the trace check reads no CAS bytes that were never stored. The clean
+    /// control with the same outputs still reads the trace, and fails on its absence.
+    #[test]
+    fn marked_worktree_publish_of_an_unstaged_orphan_hash_answers_degraded() -> Result<()> {
+        let (dir, mut store) = tmp_store("wt_marked_orphan")?;
+        let unstaged = |rel: &str, bytes: &[u8]| BlobEntry {
+            blob_hash: blake3::hash(bytes).to_hex().to_string(),
+            kind: "file".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path: rel.into(),
+        };
+        let outputs = [
+            unstaged(".lake/build/lib/lean/M.trace", br#"{"outputs":["M.c"]}"#),
+            unstaged(".lake/build/ir/M.c.hash", b"orphan-c-hash"),
+        ];
+        assert!(!store.blob_path(&outputs[0].blob_hash).exists(), "precondition: the trace is not staged");
+        let publish = |st: &mut TurboStore, key: &str| {
+            st.publish_ingested_worktree_action(
+                None, key, "tc", "module_full", &dir, "proj", &[], &outputs, 1, "trusted", 0, None,
+            )
+        };
+        let marked = publish(&mut store, &degrade_marked_key("wt_orphan"));
+        assert!(
+            matches!(marked, Ok(WorktreePublish::Degraded)),
+            "a marked publish of the healthy unstaged shape answers Degraded: {marked:?}"
+        );
+        let err = publish(&mut store, "wt_orphan_clean")
+            .expect_err("control: a clean publish reads the trace bytes");
+        assert!(format!("{err:#}").contains("Cannot verify trace"), "control: {err:#}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A degrade-marked key answers `VerifyOnly` and touches NOTHING: no lock file, no
+    /// `.done`, no row, on every acquire and in every trust domain. The clean control
+    /// takes a real lease, whose lock file appears.
+    #[test]
+    fn marked_acquire_answers_verify_only() -> Result<()> {
+        let (dir, mut store) = tmp_store("verify_only")?;
+        let marked = degrade_marked_key("acquire");
+        let locks = store.root.join("locks");
+        let entries = |d: &Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
+        let before = entries(&locks);
+        for (attempt, domain) in [("first", "trusted"), ("repeat", "trusted"), ("untrusted", "untrusted:pr")] {
+            match store.acquire_singleflight(&marked, "tc", "theorem_shard", domain)? {
+                SingleflightOutcome::VerifyOnly => {}
+                SingleflightOutcome::Leader(_) => panic!("a marked key must never mint a lease ({attempt})"),
+                SingleflightOutcome::CacheHit { .. } => panic!("a marked key must never hit ({attempt})"),
+            }
+            assert_eq!(entries(&locks), before, "a marked acquire creates nothing under locks/ ({attempt})");
+        }
+        assert!(!locks.join(format!("{marked}.lock")).exists() && !locks.join(format!("{marked}.done")).exists());
+        let rows: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE action_key = ?1", [&marked], |r| r.get(0))?;
+        assert_eq!(rows, 0, "a marked acquire writes no row");
+        let SingleflightOutcome::Leader(lease) = store.acquire_singleflight("clean_verify_only_ctl", "tc", "theorem_shard", "trusted")?
+        else {
+            panic!("control: a fresh clean key must lead");
+        };
+        assert!(locks.join("clean_verify_only_ctl.lock").exists(), "control: a clean acquire creates its lock file");
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The store's own degrade belts refuse a marked LEASE even though acquire never mints
+    /// one: a lease can still be built inside this module (as here), so every lease-taking
+    /// writer keeps its early return. Nothing is written by any of them.
+    #[test]
+    fn store_belts_refuse_a_hand_built_marked_lease() -> Result<()> {
+        let (dir, mut store) = tmp_store("hand_built_lease")?;
+        let marked = degrade_marked_key("belts");
+        let handle_path = dir.join("hand_built_lease_handle");
+        let mut lease = SingleflightLease {
+            unit_stage: None,
+            action_key: marked.clone(),
+            toolchain: "tc".into(),
+            kind: "zygote".into(),
+            trust_domain: "trusted".into(),
+            lock_file: File::create(&handle_path)?,
+        };
+        let bytes = b"belt-bytes";
+        let bytes_hash = blake3::hash(bytes).to_hex().to_string();
+        let out = BlobEntry { blob_hash: bytes_hash.clone(), kind: "zygote".into(), size_bytes: bytes.len() as u64, rel_path: "out.json".into() };
+        assert_eq!(store.publish_action(&lease, std::slice::from_ref(&out), 1, 0, 0, "trusted")?, None);
+        assert_eq!(store.publish_action_with_blob(&lease, bytes, "zygote", "out.json", 1, "trusted")?, None);
+        // The stager sees the lease only through `ingest`; the guard handle is never used
+        // on a refusal, so any open file stands in for it.
+        let guard_stand_in = File::open(&handle_path)?;
+        let items = vec![(bytes_hash.clone(), bytes.to_vec(), "zygote".to_string(), "out.json".to_string(), bytes.len() as u64)];
+        assert!(
+            store.stage_blob_batch(&items, "trusted", 1, Some((&guard_stand_in, &mut lease)))?.is_none(),
+            "the stager refuses a marked lease with None, never an empty success"
+        );
+        store.write_singleflight_done(&marked, std::slice::from_ref(&out))?;
+        store.record_attestation(&marked, "trusted", "turbo-lean-ci-gate", "test", &[], None)?;
+        assert!(store.read_verified_blob(&bytes_hash).is_none() && !store.blob_path(&bytes_hash).exists(), "no blob");
+        assert!(!store.root.join("locks").join(format!("{marked}.done")).exists(), "no `.done`");
+        for table in ["actions", "action_outputs", "attestations", "blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -9106,7 +10811,8 @@ mod tests {
         prestage_theorem_shard_blobs_at(&dir, &items)?;
         assert_eq!(fs::read(&path)?, payload);
         tear_blob(&path, 3)?;
-        store.begin_inflight_publish_theorem_shards("tc", "trusted", &items)?;
+        let begin = store.begin_inflight_publish_theorem_shards("tc", "trusted", &items)?;
+        assert_eq!(begin, InflightBegin::Staged);
         assert_eq!(fs::read(&path)?, payload);
         assert_eq!(store.restore_blob_to_path(&bh, &dst)?, "hardlink");
         assert_eq!(fs::read(&dst)?, payload);
@@ -9175,6 +10881,7 @@ mod tests {
                 assert_eq!(l.lock_file.metadata()?.ino(), lock_ino_before);
             }
             SingleflightOutcome::CacheHit { .. } => panic!("hit for action missing from DB"),
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let hits: i64 = store
             .conn
@@ -9295,6 +11002,7 @@ mod tests {
                 assert_eq!(a, b, "leader holds the lock file currently on disk");
             }
             SingleflightOutcome::CacheHit { .. } => panic!("unexpected hit"),
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -9315,21 +11023,28 @@ mod tests {
 
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
         let key1 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(store.get_lake_env(&key1)?.is_none());
+        assert!(store.get_lake_env(&key1)?.is_miss());
+        // All three spawn keys: `cache_form_lean_path` below runs the form check, which
+        // requires them present and non-empty (a keyless row heals instead of serving).
         store.put_lake_env(
             &key1,
-            &HashMap::from([("LEAN_PATH".to_string(), "/tmp/test/lib".to_string())]),
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([
+                ("LEAN_PATH".to_string(), "/tmp/test/lib".to_string()),
+                ("LEAN_SRC_PATH".to_string(), "/tmp/test/src".to_string()),
+                ("LD_LIBRARY_PATH".to_string(), "/tmp/test/ld".to_string()),
+            ])),
         )?;
         assert_eq!(
             store
                 .get_lake_env(&key1)?
-                .and_then(|m| m.get("LEAN_PATH").cloned()),
+                .into_hit()
+                .and_then(|row| row.cache_form_lean_path().map(str::to_owned)),
             Some("/tmp/test/lib".to_string())
         );
 
         fs::write(proj_dir.join("lakefile.lean"), "import Lake\n-- modified\n")?;
         let key2 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(key1 != key2 && store.get_lake_env(&key2)?.is_none());
+        assert!(key1 != key2 && store.get_lake_env(&key2)?.is_miss());
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
@@ -9644,6 +11359,7 @@ mod tests {
             match store_leader.acquire_singleflight(action_key, tc, "theorem_shard", "trusted")? {
                 SingleflightOutcome::Leader(l) => l,
                 SingleflightOutcome::CacheHit { .. } => panic!("expected Leader for first caller"),
+                SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
             };
 
         let mut handles = Vec::new();
@@ -10007,11 +11723,12 @@ mod tests {
             7i64,
         )];
         client_store.prestage_theorem_shard_blobs(&inflight_items)?;
-        client_store.begin_inflight_publish_theorem_shards(
+        let begin = client_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &inflight_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
 
         // Simulate a concurrent writer (e.g. local serve handler or sibling worker) writing while
         // the HTTP request is still in flight; with a 50ms busy_timeout this would fail immediately
@@ -10038,17 +11755,31 @@ mod tests {
             b"{\"decl\":\"thm_rollback_1\",\"ok\":false}".to_vec(),
             2i64,
         )];
-        rollback_store.begin_inflight_publish_theorem_shards(
+        let begin = rollback_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &rollback_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
         rollback_store.rollback_inflight_publish();
         rollback_store.commit_inflight_publish()?;
         assert!(!concurrent_writer.has_cached_action_readonly("rollback_key_1", "trusted")?);
 
+        // The commit takes its key from a lease; these leases are built by hand, as the
+        // store's grant would build them, so the test needs no live singleflight.
+        let hand_lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
+                lock_file: File::create(tmp_dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+
         // Now complete the inflight publish and verify atomic visibility + `.done` marker on lease commit.
-        client_store.commit_inflight_publish_for_lease("inflight_key_1")?;
+        client_store.commit_inflight_publish_for_lease(&hand_lease("inflight_key_1")?)?;
         assert!(concurrent_writer.has_cached_action_readonly("inflight_key_1", "trusted")?);
         assert!(cache_dir.join("locks").join("inflight_key_1.done").exists());
 
@@ -10064,13 +11795,14 @@ mod tests {
             b"{\"decl\":\"thm_auto_rollback_1\",\"ok\":true}".to_vec(),
             5i64,
         )];
-        client_store.begin_inflight_publish_theorem_shards(
+        let begin = client_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &auto_rollback_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
         assert!(client_store
-            .commit_inflight_publish_for_lease("auto_rollback_key_1")
+            .commit_inflight_publish_for_lease(&hand_lease("auto_rollback_key_1")?)
             .is_err());
         let sync_mode: i64 = client_store
             .conn
@@ -10089,6 +11821,184 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.abort_inflight_test;")?;
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    /// A lease commits only a batch that holds the lease's own key. The waiters the commit
+    /// seals, the hit credit and the `.done` all name the lease's key, so a batch staged for
+    /// another key would seal the lease's singleflight with no row and land the other key
+    /// without completing its own. The commit refuses it, leaves the lease's waiters
+    /// unsealed and drops the staging. Control: the same batch commits under its own key's
+    /// lease, which seals that key's waiters.
+    #[test]
+    fn commit_for_lease_refuses_a_batch_without_the_lease_key() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_lease_key")?;
+        let lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
+                lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+        let locks = dir.join("locks");
+        fs::create_dir_all(&locks)?;
+        let items = vec![(
+            "staged_key_b".to_string(),
+            "thm_staged_b".to_string(),
+            b"{\"decl\":\"thm_staged_b\",\"ok\":true}".to_vec(),
+            3i64,
+        )];
+        let stage = || store.begin_inflight_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &items);
+
+        fs::write(locks.join("lease_key_a.waiters"), b"1")?;
+        assert_eq!(stage()?, InflightBegin::Staged);
+        let err = store
+            .commit_inflight_publish_for_lease(&lease("lease_key_a")?)
+            .expect_err("a batch without the lease's key must be refused");
+        assert!(format!("{err:#}").contains("lease_key_a"), "the refusal names the lease's key: {err:#}");
+        assert!(!store.has_cached_action_readonly("staged_key_b", "trusted")?, "the refused batch lands nothing");
+        assert_eq!(fs::read(locks.join("lease_key_a.waiters"))?, b"1", "the lease's waiters stay unsealed");
+        assert!(!locks.join("lease_key_a.done").exists(), "no `.done` for the lease's key");
+        store.commit_inflight_publish()?;
+        assert!(
+            !store.has_cached_action_readonly("staged_key_b", "trusted")?,
+            "the refusal dropped the staging, so a later commit has nothing to write"
+        );
+
+        fs::write(locks.join("staged_key_b.waiters"), b"1")?;
+        assert_eq!(stage()?, InflightBegin::Staged);
+        store.commit_inflight_publish_for_lease(&lease("staged_key_b")?)?;
+        assert!(store.has_cached_action_readonly("staged_key_b", "trusted")?, "control: its own lease commits it");
+        assert!(!locks.join("staged_key_b.waiters").exists(), "control: the commit seals its own key's waiters");
+        assert!(locks.join("staged_key_b.done").exists(), "control: and writes its `.done`");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A lease commits only a batch of its own toolchain and kind, as the worktree publisher
+    /// checks all three: a lease granted for another toolchain, or for a kind other than
+    /// `theorem_shard`, would seal and complete a singleflight the batch does not answer. The
+    /// commit refuses it, writes nothing, leaves the waiters unsealed and drops the staging.
+    /// Control: the matching lease commits the batch.
+    #[test]
+    fn commit_for_lease_refuses_a_lease_for_another_toolchain_or_kind() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_lease_tc_kind")?;
+        let lease = |toolchain: &str, kind: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: "tc_kind_key".to_string(),
+                toolchain: toolchain.into(),
+                kind: kind.into(),
+                trust_domain: "trusted".into(),
+                lock_file: File::create(dir.join(format!("{kind}.lease_handle")))?,
+            })
+        };
+        let locks = dir.join("locks");
+        fs::create_dir_all(&locks)?;
+        let items = vec![(
+            "tc_kind_key".to_string(),
+            "thm_tc_kind".to_string(),
+            b"{\"decl\":\"thm_tc_kind\",\"ok\":true}".to_vec(),
+            3i64,
+        )];
+        let stage = || store.begin_inflight_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &items);
+        fs::write(locks.join("tc_kind_key.waiters"), b"1")?;
+        for (toolchain, kind) in [("leanprover/lean4:v4.35.0", "theorem_shard"), ("leanprover/lean4:v4.36.0", "module_full")] {
+            assert_eq!(stage()?, InflightBegin::Staged);
+            let err = store
+                .commit_inflight_publish_for_lease(&lease(toolchain, kind)?)
+                .expect_err("a lease for another toolchain or kind must be refused");
+            assert!(format!("{err:#}").contains("the lease was granted for"), "{toolchain} {kind}: {err:#}");
+            assert!(!store.has_cached_action_readonly("tc_kind_key", "trusted")?, "{toolchain} {kind}: nothing lands");
+            assert_eq!(fs::read(locks.join("tc_kind_key.waiters"))?, b"1", "{toolchain} {kind}: the waiters stay unsealed");
+            store.commit_inflight_publish()?;
+            assert!(!store.has_cached_action_readonly("tc_kind_key", "trusted")?, "{toolchain} {kind}: the staging was dropped");
+        }
+        assert_eq!(stage()?, InflightBegin::Staged);
+        assert!(store.commit_inflight_publish_for_lease(&lease("leanprover/lean4:v4.36.0", "theorem_shard")?)?);
+        assert!(store.has_cached_action_readonly("tc_kind_key", "trusted")?, "control: the matching lease commits it");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The lease commit answers whether the lease's own row was written, so its caller
+    /// reports what landed instead of assuming it. A trusted batch writes the row (true).
+    /// An untrusted batch over that trusted row writes nothing, because the upsert never
+    /// lets an untrusted run replace a trusted row (false). A commit with nothing staged
+    /// writes nothing (false). The trusted row standing at the end is the control that the
+    /// false cells read a real store.
+    #[test]
+    fn commit_for_lease_answers_whether_the_lease_row_was_written() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_lease_wrote")?;
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let lease = |key: &str| -> Result<SingleflightLease> {
+            Ok(SingleflightLease {
+                unit_stage: None,
+                action_key: key.to_string(),
+                toolchain: toolchain.into(),
+                kind: "theorem_shard".into(),
+                trust_domain: "trusted".into(),
+                lock_file: File::create(dir.join(format!("{key}.lease_handle")))?,
+            })
+        };
+        let items = vec![(
+            "lease_row_key".to_string(),
+            "thm_lease_row".to_string(),
+            b"{\"decl\":\"thm_lease_row\",\"ok\":true}".to_vec(),
+            2i64,
+        )];
+        assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, "trusted", &items)?, InflightBegin::Staged);
+        assert!(
+            store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "a trusted batch writes the lease's row"
+        );
+        assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, "untrusted", &items)?, InflightBegin::Staged);
+        assert!(
+            !store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "an untrusted batch cannot replace the trusted row, so the lease's row was not written"
+        );
+        assert!(
+            !store.commit_inflight_publish_for_lease(&lease("lease_row_key")?)?,
+            "a commit with nothing staged writes nothing"
+        );
+        assert!(store.has_cached_action_readonly("lease_row_key", "trusted")?, "control: the trusted row stands");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The in-flight theorem-shard batch applies the rule every publisher applies before
+    /// its upsert: a trusted batch keeps only the claims that describe the row it writes.
+    /// Controls: a trusted rebatch of the same outputs keeps the claim. Then a batch of
+    /// changed outputs drops it, and a trusted batch over an untrusted row drops the claim
+    /// recorded on that row.
+    #[test]
+    fn inflight_trusted_batch_drops_claims_that_no_longer_describe_the_row() -> Result<()> {
+        let (dir, store) = tmp_store("inflight_stale_claims")?;
+        let toolchain = "leanprover/lean4:v4.36.0";
+        let claims = |key: &str| -> Result<i64> {
+            Ok(store.conn.query_row("SELECT count(*) FROM attestations WHERE action_key = ?1", [key], |r| r.get(0))?)
+        };
+        let batch = |key: &str, domain: &str, bytes: &[u8]| -> Result<()> {
+            let items = vec![(key.to_string(), "thm_claims".to_string(), bytes.to_vec(), 2i64)];
+            assert_eq!(store.begin_inflight_publish_theorem_shards(toolchain, domain, &items)?, InflightBegin::Staged);
+            store.commit_inflight_publish()
+        };
+        let (first, changed) = (&b"{\"decl\":\"thm_claims\",\"ok\":true}"[..], &b"{\"decl\":\"thm_claims\",\"ok\":true,\"rev\":2}"[..]);
+        batch("shard_claims", "trusted", first)?;
+        store.record_attestation("shard_claims", "trusted", "turbo-lean-ci-gate", "test", &[], None)?;
+        batch("shard_claims", "trusted", first)?;
+        assert_eq!(claims("shard_claims")?, 1, "control: a trusted rebatch of the same outputs keeps the claim");
+        batch("shard_claims", "trusted", changed)?;
+        assert_eq!(claims("shard_claims")?, 0, "a trusted batch of changed outputs must drop the claim about the old ones");
+        batch("shard_was_untrusted", "untrusted", first)?;
+        store.record_attestation("shard_was_untrusted", "untrusted", "turbo-lean-ci-gate", "test", &[], None)?;
+        assert_eq!(claims("shard_was_untrusted")?, 1, "precondition: the untrusted row carries a claim");
+        batch("shard_was_untrusted", "trusted", first)?;
+        assert_eq!(claims("shard_was_untrusted")?, 0, "a trusted batch over an untrusted row must drop that row's claim");
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -11200,6 +13110,7 @@ mod tests {
             SingleflightOutcome::CacheHit { .. } => {
                 panic!("corrupt blob behind .done marker must not produce CacheHit")
             }
+            SingleflightOutcome::VerifyOnly => panic!("an unmarked key must not answer VerifyOnly"),
         }
 
         // 4. Same-uncompressed-length forged `TLZ1` cold blob (valid TLZ1 stream of different bytes
@@ -12124,7 +14035,13 @@ mod tests {
     #[test]
     fn sqlite_v8_to_v9_migration_drops_unnamed_authority_rows_only() -> Result<()> {
         let (dir, store) = tmp_store("authority_v8_v9")?;
-        store.put_lake_env("proj_v8", &HashMap::from([("LEAN_PATH".to_string(), "kept".to_string())]))?;
+        store.put_lake_env(
+            "proj_v8",
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([(
+                "LEAN_PATH".to_string(),
+                "kept".to_string(),
+            )])),
+        )?;
         store.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Old.M", &[])?;
         store.conn.execute_batch(
             "DROP TABLE kernel_replayed_oleans_auth;
@@ -12145,7 +14062,10 @@ mod tests {
         let migrated = TurboStore::open(Some(&dir))?;
         let uv: i64 = migrated.conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
-        assert!(migrated.get_lake_env("proj_v8")?.is_some(), "v8 -> v9 keeps non-authority caches");
+        assert!(
+            migrated.get_lake_env("proj_v8")?.into_hit().is_some(),
+            "v8 -> v9 keeps non-authority caches"
+        );
         let n: i64 = migrated.conn.query_row("SELECT COUNT(*) FROM kernel_replayed_oleans_auth", [], |r| r.get(0))?;
         assert_eq!(n, 0);
         assert!(!migrated.has_kernel_replayed_olean("Old.M", "aa", "ee", 2, "tc", &[]));
@@ -12194,7 +14114,10 @@ mod tests {
         let store = TurboStore::open(Some(&cache_dir))?;
         store.put_lake_env(
             "proj_v7",
-            &HashMap::from([("LEAN_PATH".to_string(), "stale".to_string())]),
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([(
+                "LEAN_PATH".to_string(),
+                "stale".to_string(),
+            )])),
         )?;
         let sp = crate::splitter::split_lean_source("theorem t : 1 = 1 := rfl\n", &[]);
         store.batch_put_file_splits(&[("split_v7".to_string(), &sp)])?;
@@ -12217,7 +14140,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
-        assert!(migrated.get_lake_env("proj_v7")?.is_none());
+        assert!(migrated.get_lake_env("proj_v7")?.is_miss());
         assert!(migrated
             .batch_get_file_splits(&["split_v7".to_string()])?
             .is_empty());
@@ -12585,7 +14508,6 @@ mod sealpolicy {
             0,
             "trusted",
             1,
-            None,
             Some(("turbo-lean-ci-gate", "test", &[], None)),
         )?;
         Ok(())
@@ -12720,6 +14642,7 @@ mod sealpolicy {
                     s.batch_store_immutable_blobs(&items, "trusted", pin)?
                 } else {
                     s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?
+                        .expect("staged under an unmarked lease")
                 };
                 assert_eq!(lease.unit_stage.is_some(), !legacy);
                 assert_eq!(
@@ -12850,7 +14773,9 @@ mod sealpolicy {
                     if case == "abort" {
                         s.conn.execute_batch("DROP TRIGGER fail_unit")?;
                     }
-                    entries = s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?;
+                    entries = s
+                        .stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?
+                        .expect("staged under an unmarked lease");
                     s.publish_action(&lease, &entries, 0, 0, 0, "trusted")?;
                 }
                 let end = dest.metadata()?.ino();
@@ -13097,7 +15022,9 @@ mod sealpolicy {
         let mut lease = unit_lease(&mut s, "module_unit")?;
         let _gc = acquire_cas_publication_guard(&s.root)?;
         let guard = s.native_ingest_guard()?;
-        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+        let entries = s
+            .stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?
+            .expect("staged under an unmarked lease");
         let root = s.root.clone();
         let chash = corrupt_hash.clone();
         let cpath = corrupt_path.clone();
@@ -13183,7 +15110,9 @@ mod sealpolicy {
         let mut lease = unit_lease(&mut s, "module_unit")?;
         let _gc = acquire_cas_publication_guard(&s.root)?;
         let guard = s.native_ingest_guard()?;
-        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+        let entries = s
+            .stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?
+            .expect("staged under an unmarked lease");
 
         s.conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;")?;
@@ -13250,7 +15179,9 @@ mod sealpolicy {
                 e.size_bytes,
             )];
             let mut lease = unit_lease(&mut s, "module_unit")?;
-            let entries = s.stage_blob_batch(&items, "trusted", 0, Some((&guard, &mut lease)))?;
+            let entries = s
+                .stage_blob_batch(&items, "trusted", 0, Some((&guard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             assert_eq!(entries[0].blob_hash, e.blob_hash);
             let m = s.blob_path(&e.blob_hash).metadata()?;
             assert_ne!(old, m.ino());
@@ -13765,11 +15696,169 @@ mod sealpolicy {
         let guard = s.native_ingest_guard()?;
         batch.publish(&s, &guard, &mut rows)?;
         assert!(rows.len() == 2 && !s.cas_rollback_journal.borrow().is_empty());
-        let err = s.publish_ingested_worktree_action(None, "orphan", "test", "module_full", &project, "fixture", &rows, &entries, 0, "trusted", 1, None, None).unwrap_err();
+        let err = s.publish_ingested_worktree_action(None, "orphan", "test", "module_full", &project, "fixture", &rows, &entries, 0, "trusted", 1, None).unwrap_err();
         // The rejected publication rolls the journal back now, not when the store drops.
         assert!(format!("{err:#}").contains("Refusing orphan") && s.conn.is_autocommit() && s.cas_rollback_journal.borrow().is_empty(), "{err:#}");
         assert!(specs.iter().all(|(e, _)| !s.blob_path(&e.blob_hash).exists()) && s.root.join("staging").read_dir()?.next().is_none());
         assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    /// A marked worktree publish that is handed staged bytes anyway (no caller does this
+    /// today) answers `Degraded` and rolls its own journal entries back: the
+    /// staged blob is gone from the CAS and no row lands.
+    #[test]
+    fn marked_worktree_refusal_rolls_back_cas_journal() -> Result<()> {
+        let (mut s, mut batch, mut rows, e) = (store("markedrefusal")?, PreparedNativeBatch::default(), Vec::new(), entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&e.rel_path), DATA)?;
+        batch.prepare(&s, &e, DATA)?;
+        let guard = s.native_ingest_guard()?;
+        batch.publish(&s, &guard, &mut rows)?;
+        assert!(rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&e.blob_hash).exists());
+        let marked = format!("{}:test_reason:refusal", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let answer = s.publish_ingested_worktree_action(None, &marked, "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&e), 0, "trusted", 1, None)?;
+        assert_eq!(answer, WorktreePublish::Degraded, "a marked worktree publish answers Degraded");
+        assert!(s.cas_rollback_journal.borrow().is_empty(), "the refusal rolls the journal back now, not when the store drops");
+        assert!(!s.blob_path(&e.blob_hash).exists() && s.root.join("staging").read_dir()?.next().is_none(), "the staged blob must not outlive the refusal");
+        assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    /// Stages `e` (whose bytes are `DATA`) as one native batch and answers its
+    /// registrations: the journal then holds exactly this staging, uncommitted.
+    fn stage_one(s: &TurboStore, e: &BlobEntry) -> Result<Vec<(String, String, i64, i64)>> {
+        let (mut batch, mut rows) = (PreparedNativeBatch::default(), Vec::new());
+        batch.prepare(s, e, DATA)?;
+        let guard = s.native_ingest_guard()?;
+        batch.publish(s, &guard, &mut rows)?;
+        anyhow::ensure!(
+            rows.len() == 1 && !s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&e.blob_hash).exists(),
+            "precondition: the blob is staged and uncommitted"
+        );
+        Ok(rows)
+    }
+
+    /// Whether a refused publish left nothing: no journal entry, no staged blob, nothing in
+    /// the staging dir and no blob or action row.
+    fn nothing_persisted(s: &TurboStore, e: &BlobEntry) -> Result<bool> {
+        let rows: i64 = s.conn.query_row(
+            "SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(s.cas_rollback_journal.borrow().is_empty()
+            && !s.blob_path(&e.blob_hash).exists()
+            && s.root.join("staging").read_dir()?.next().is_none()
+            && rows == 0)
+    }
+
+    /// The rollback journal is call-owned. A publish handed a journal that holds staging it
+    /// did not register refuses before anything else, marked or not, and rolls that staging
+    /// back: an unmarked call would otherwise commit another key's blobs with its own row
+    /// (here, one whose outputs name those bytes). A publish of its own staging then
+    /// commits the whole journal, which is exactly its own.
+    #[test]
+    fn worktree_publish_refuses_staging_it_did_not_register() -> Result<()> {
+        let (mut s, a) = (store("foreignjournal")?, entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&a.rel_path), DATA)?;
+        let marked = format!("{}:test_reason:other", crate::lake_build::INVALID_SEARCH_DIRS_PREFIX);
+        let same_bytes = BlobEntry { rel_path: "other.ir.sig".into(), ..a.clone() };
+        let cases: [(&str, Vec<BlobEntry>); 3] = [
+            (marked.as_str(), Vec::new()),
+            (marked.as_str(), vec![same_bytes.clone()]),
+            ("clean_b", vec![same_bytes]),
+        ];
+        for (key, outputs) in cases {
+            stage_one(&s, &a)?;
+            let err = s
+                .publish_ingested_worktree_action(None, key, "test", "module_full", &project, "fixture", &[], &outputs, 0, "trusted", 1, None)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("1 staged blob(s) this call did not register"), "{key}: {err:#}");
+            assert!(nothing_persisted(&s, &a)?, "{key}: the foreign staging is rolled back and nothing lands");
+        }
+        let rows = stage_one(&s, &a)?;
+        let published = s.publish_ingested_worktree_action(None, "clean_a", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)?;
+        assert!(published.published().is_some(), "A publishes its own staging");
+        assert!(
+            s.cas_rollback_journal.borrow().is_empty() && s.blob_path(&a.blob_hash).exists(),
+            "the commit takes the whole journal, which was A's"
+        );
+        Ok(())
+    }
+
+    /// An input refusal (a lease that leads another key, or a trace it cannot read) fails
+    /// the call and rolls its staging back: nothing it staged outlives the refusal.
+    #[test]
+    fn worktree_input_refusals_roll_back_their_staging() -> Result<()> {
+        let (mut s, a) = (store("inputrefusal")?, entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&a.rel_path), DATA)?;
+        let lease = SingleflightLease {
+            unit_stage: None,
+            action_key: "lease_key".into(),
+            toolchain: "test".into(),
+            kind: "module_full".into(),
+            trust_domain: "trusted".into(),
+            lock_file: File::create(project.join("lease_handle"))?,
+        };
+        let rows = stage_one(&s, &a)?;
+        let led = s
+            .publish_ingested_worktree_action(Some(&lease), "other_key", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)
+            .unwrap_err();
+        assert!(format!("{led:#}").contains("its lease leads lease_key"), "{led:#}");
+        assert!(nothing_persisted(&s, &a)?, "a lease refusal rolls its staging back");
+        let mut unread: Vec<BlobEntry> = [("lib/lean/Sub/M.trace", "trace", &br#"{"outputs":null}"#[..]), ("ir/Sub/M.c.hash", "hash", b"orphan-c-hash")]
+            .into_iter()
+            .map(|(rel, kind, b)| BlobEntry {
+                blob_hash: blake3::hash(b).to_hex().to_string(),
+                size_bytes: b.len() as u64,
+                kind: kind.into(),
+                rel_path: format!(".lake/build/{rel}"),
+            })
+            .collect();
+        unread.push(a.clone());
+        let rows = stage_one(&s, &a)?;
+        let trace = s
+            .publish_ingested_worktree_action(None, "trace_key", "test", "module_full", &project, "fixture", &rows, &unread, 0, "trusted", 1, None)
+            .unwrap_err();
+        assert!(format!("{trace:#}").contains("Cannot verify trace"), "{trace:#}");
+        assert!(nothing_persisted(&s, &a)?, "a trace refusal rolls its staging back");
+        Ok(())
+    }
+
+    /// The exits past the publication guard roll the journal back too: a staged blob that
+    /// is gone from the CAS at the torn-blob probe, and a body failure inside the write
+    /// transaction (a checked publish whose registration no longer names the blob's
+    /// inode). No exit commits or keeps staging the call does not publish.
+    #[test]
+    fn worktree_publish_post_guard_exits_roll_back_the_journal() -> Result<()> {
+        let (mut s, a) = (store("postguard")?, entry());
+        let (_gc, project) = (acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&a.rel_path), DATA)?;
+        let rows = stage_one(&s, &a)?;
+        fs::remove_file(s.blob_path(&a.blob_hash))?;
+        let torn = s
+            .publish_ingested_worktree_action(None, "torn", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1, None)
+            .unwrap_err();
+        assert!(format!("{torn:#}").contains("missing or torn"), "{torn:#}");
+        assert!(nothing_persisted(&s, &a)?, "the torn-blob exit rolls the journal back");
+        let mut rows = stage_one(&s, &a)?;
+        rows[0].3 += 1;
+        let axioms: Vec<String> = Vec::new();
+        let body = s
+            .publish_ingested_worktree_action(
+                None, "body", "test", "module_full", &project, "fixture", &rows, std::slice::from_ref(&a), 0, "trusted", 1,
+                Some(("turbo-lean-ci-gate", "test", axioms.as_slice(), None)),
+            )
+            .unwrap_err();
+        assert!(format!("{body:#}").contains("Native CI registration changed before commit"), "{body:#}");
+        assert!(s.conn.is_autocommit() && nothing_persisted(&s, &a)?, "a failure inside the write transaction rolls the journal back");
         Ok(())
     }
 
@@ -13822,7 +15911,7 @@ mod sealpolicy {
             s.conn.execute_batch("CREATE TEMP TRIGGER fail_sat BEFORE INSERT ON attestations BEGIN SELECT RAISE(ABORT,'sat rollback'); END;")?;
             let err = s.publish_ingested_worktree_action(
                 None, "full", "test", "module_full", &project, "fixture", &rows, &entries,
-                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+                0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)),
             ).unwrap_err();
             assert!(format!("{err:#}").contains("sat rollback") && s.conn.is_autocommit());
             drop(guard);
@@ -13851,7 +15940,7 @@ mod sealpolicy {
             b2.publish(&s, &guard, &mut rows2)?;
             s.publish_ingested_worktree_action(
                 None, "full", "test", "module_full", &project, "fixture", &rows2, &entries,
-                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+                0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)),
             )?;
             drop(guard);
             for (i, (e, b)) in specs.iter().enumerate() {
@@ -13877,7 +15966,9 @@ mod sealpolicy {
             let mut lease = unit_lease(&mut us, "module_unit")?;
             let _ugc = acquire_cas_publication_guard(&us.root)?;
             let uguard = us.native_ingest_guard()?;
-            let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            let staged = us
+                .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             let unit_inos: Vec<u64> = items.iter().map(|(h, _, _, _, _)| {
                 let m = us.blob_path(h).metadata()?;
                 assert!(is_exclusively_created_immutable_cas_inode(&m, h));
@@ -13892,7 +15983,9 @@ mod sealpolicy {
                 (1, 2)
             );
             us.conn.execute_batch("DROP TRIGGER fail_usat;")?;
-            let staged2 = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            let staged2 = us
+                .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             us.publish_action(&lease, &staged2, 0, 0, 0, "trusted")?;
             let probe = us.root.join("pkg_probe/.lake/packages/dep/.lake/build/lib/lean/Dep");
             fs::create_dir_all(&probe)?;
@@ -14000,7 +16093,9 @@ mod sealpolicy {
     }
     fn publish_unit_one(st: &mut TurboStore, e: &BlobEntry) -> Result<()> {
         let (mut lease, _gc, g) = (unit_lease(st, "module_unit")?, acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-        let ents = st.stage_blob_batch(&[(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)], "trusted", 1, Some((&g, &mut lease)))?;
+        let ents = st
+            .stage_blob_batch(&[(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)], "trusted", 1, Some((&g, &mut lease)))?
+            .expect("staged under an unmarked lease");
         st.publish_action(&lease, &ents, 0, 0, 0, "trusted").map(|_| ())
     }
 
@@ -14027,7 +16122,9 @@ mod sealpolicy {
         assert_eq!(exclusively_created_cas_registry().lock().unwrap().pinned_fds, cap);
         let items: Vec<_> = unit_specs.iter().map(|(e, b)| (e.blob_hash.clone(), b.clone(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)).collect();
         let (mut lease, _ugc, uguard) = (unit_lease(&mut us, "module_unit")?, acquire_cas_publication_guard(&us.root)?, us.native_ingest_guard()?);
-        let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+        let staged = us
+            .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+            .expect("staged under an unmarked lease");
         assert!(staged.len() == 256 && fs::read_dir("/proc/self/fd")?.count() < 256);
         us.publish_action(&lease, &staged, 0, 0, 0, "trusted")?;
         drop((uguard, _ugc, lease));
@@ -14050,7 +16147,7 @@ mod sealpolicy {
         let project = fs_store.root.join("fixture");
         fs::create_dir_all(&project)?;
         for (e, b) in &full_specs { fs::write(project.join(&e.rel_path), b)?; }
-        fs_store.publish_ingested_worktree_action(None, "full", "test", "module_full", &project, "fixture", &rows, &full_entries, 0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)))?;
+        fs_store.publish_ingested_worktree_action(None, "full", "test", "module_full", &project, "fixture", &rows, &full_entries, 0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)))?;
         fs::remove_dir_all(&project)?;
         fs::create_dir(&project)?;
         fs::write(project.join("out.ir.sig"), DATA)?;
@@ -14121,7 +16218,9 @@ mod sealpolicy {
                 for round in 0..4 {
                     let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("u8c_{round}"), "test", "module_unit", "trusted")? else { anyhow::bail!("hit") };
                     let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-                    let ents = st.stage_blob_batch(&items, "trusted", 1, Some((&g, &mut l)))?;
+                    let ents = st
+                        .stage_blob_batch(&items, "trusted", 1, Some((&g, &mut l)))?
+                        .expect("staged under an unmarked lease");
                     st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
                 }
                 Ok(())
@@ -14137,7 +16236,9 @@ mod sealpolicy {
                 for round in 0..4 {
                     let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("cs16_{round}"), "test", "csimp_obs", "trusted")? else { anyhow::bail!("hit") };
                     let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-                    let ents = st.stage_blob_batch(&items, "trusted", 0, Some((&g, &mut l)))?;
+                    let ents = st
+                        .stage_blob_batch(&items, "trusted", 0, Some((&g, &mut l)))?
+                        .expect("staged under an unmarked lease");
                     drop(st.lock_unit_shards(&all16)?);
                     st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
                 }
