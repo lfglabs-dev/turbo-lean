@@ -351,8 +351,16 @@ graph), so `initFn._@` carries the `Wire` module component with identical stable
 (b) `walkHotspotMessageData`'s matcher-aux set renumbers because the earlier ranges are
 imported modules, changing delta-reduction paths during equation compilation. -/
 def expectedPrivateMangledStrings : List String := [
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditRejectedTag",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditTicks",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditSample",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit._sparseCasesOn_5",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_1",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_10",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_3",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_5",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_8",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatAttrKind",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatAttrKind.match_1",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatCoeFnType",

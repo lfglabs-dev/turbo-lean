@@ -15987,6 +15987,7 @@ root = "Main"
                 false,
                 None,
                 Some(512),
+                false,
             )
         };
         let drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
@@ -16196,6 +16197,7 @@ root = "Main"
             false,
             None,
             Some(512),
+            false,
         )
         .expect_err("Stub.D's reply never validates");
         let outer = format!("{chunk_err}");
@@ -18939,6 +18941,230 @@ globs = ["Down.+"]
         Ok(())
     }
 
+    // ---- W1 (PR-C2): sharded persistent zygote `--audit` ------------------------------------
+
+    /// W1 fixture: `n` independent root modules under one lib; `src_of` writes each source.
+    /// `lake` pre-builds the `.olean`s so the audit/replay phases run over compiled artifacts.
+    fn w1_proj(dir: &Path, tag: &str, n: usize, src_of: &dyn Fn(usize) -> String) -> Result<(PathBuf, ProjectConfig, String)> {
+        let proj = dir.join(tag);
+        fs::create_dir_all(proj.join("W1"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), format!("name = \"{tag}\"\ndefaultTargets = [\"W1\"]\n[[lean_lib]]\nname = \"W1\"\nglobs = [\"W1.+\"]\n"))?;
+        for i in 0..n {
+            fs::write(proj.join(format!("W1/M{i}.lean")), src_of(i))?;
+        }
+        let out = Command::new("lake").args(["build"]).env("LEAN_NUM_THREADS", "4").current_dir(&proj).output()?;
+        anyhow::ensure!(out.status.success(), "lake build {tag} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, true);
+        Ok((proj, cfg, lp))
+    }
+
+    /// W1 admission matrix (default off; replay miss, unpinned, custom axioms, low budget,
+    /// chunks beyond slots all decline) and fast-reply frame validation (missing/mismatched
+    /// shard confirmation, malformed JSON, negative without violations, panic + success all
+    /// fail; a clean reply passes; a well-formed negative parses). The ZW `forkAudit` frame
+    /// rules (unique id, exact count, zero wait status) run live through the real worker in
+    /// `w1_audit_strict_parity` / `w1_audit_fork_isolation_reuse`.
+    #[test]
+    fn w1_audit_admission_and_frames() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = native_build_env_guard();
+        let reply = |body: &str, code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: body.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mods = vec!["W1.M0".to_string()];
+        {
+            let _off = ScopedEnvVar::unset("TURBO_LEAN_AUDIT_ZYGOTE");
+            assert!(host_effects::audit_fanout(true, 4, 4, true).is_none(), "default off");
+        }
+        let _on = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        assert!(host_effects::audit_fanout(false, 4, 4, true).is_none(), "replay miss declines");
+        assert!(host_effects::audit_fanout(true, 4, 4, false).is_none(), "unpinned declines");
+        {
+            let _ax = ScopedEnvVar::set(crate::splitter::ALLOWED_AXIOMS_ENV, "My.ax");
+            assert!(host_effects::audit_fanout(true, 4, 4, true).is_none(), "custom axioms decline");
+        }
+        assert!(
+            host_effects::audit_fanout(true, 4, 2, true).is_none()
+                && host_effects::audit_fanout(true, 8, 4, true).is_none(),
+            "low budget and chunks-beyond-slots decline"
+        );
+        assert_eq!(host_effects::audit_fanout(true, 4, 4, true).map(|f| f.shards), Some(3), "N = min(chunks, slots - 1)");
+        let clean = r#"{"ok":true,"audited":["W1.M0"],"violations":[],"module_csimp":{"W1.M0":[]},"audit_forks":3,"shards_completed":3}"#;
+        let parse = |body: &str, code: i32| host_effects::parse_audit_fanout_reply(&reply(body, code), &mods, 3);
+        assert!(parse("garbage", 0).is_err(), "malformed JSON");
+        assert!(parse(r#"{"ok":true,"audited":["W1.M0"],"violations":[]}"#, 0).is_err(), "missing shard confirmation");
+        assert!(parse(r#"{"ok":true,"audited":["W1.M0"],"violations":[],"audit_forks":3,"shards_completed":2}"#, 0).is_err(), "count mismatch");
+        assert!(parse(r#"{"ok":false,"audited":["W1.M0"],"violations":[],"audit_forks":3,"shards_completed":3}"#, 1).is_err(), "negative without violations");
+        let mut panicked = reply(clean, 0);
+        panicked.stderr = b"PANIC at Lean.EnvExtension.panicUnloggedWrite".to_vec();
+        assert!(host_effects::parse_audit_fanout_reply(&panicked, &mods, 3).is_err(), "panic + success");
+        assert!(parse(clean, 0).unwrap().is_some(), "clean fast reply parses");
+        assert!(parse(r#"{"ok":false,"audited":["W1.M0"],"violations":["rejected"],"audit_forks":3,"shards_completed":3}"#, 1).unwrap().is_none(), "well-formed negative parses");
+        Ok(())
+    }
+
+    /// W1: real compiled fixtures — the sharded worker (`--audit-forks=2`, strict standard
+    /// axioms) matches the stock verdict on every policy: standard axioms pass; hidden
+    /// `sorry`, used `native_decide` and a custom axiom all fail in both dispatch modes.
+    #[test]
+    fn w1_audit_strict_parity() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w1_strict_parity");
+        let clean_src = "theorem w1_thm : True := trivial\n".to_string();
+        let bad_src = "theorem w1_sorry : False := by sorry\ntheorem w1_nd : True := by native_decide\naxiom w1_ax : Nat\ntheorem w1_use : True := trivial\n".to_string();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        for (tag, bad) in [("clean", ""), ("bad", bad_src.as_str())] {
+            let (_, cfg, lp) = w1_proj(&dir, tag, 2, &|i| if i == 1 { bad.to_string() } else { clean_src.clone() })?;
+            let mut verdicts = Vec::new();
+            for forks in [None, Some(2)] {
+                let (mut cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, &lp, &[], false)?;
+                cmd.arg("--audit-modules").arg("--skip-child-replay");
+                if let Some(n) = forks {
+                    cmd.arg(format!("--audit-forks={n}")).env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+                }
+                cmd.args(["W1.M0", "W1.M1"]);
+                let v: serde_json::Value = serde_json::from_slice(&cmd.output()?.stdout)?;
+                if forks.is_some() {
+                    assert_eq!(v["audit_forks"].as_u64(), Some(2), "shards dispatched: {v}");
+                    assert_eq!(v["shards_completed"].as_u64(), Some(2), "shards validated: {v}");
+                }
+                verdicts.push(v["ok"].as_bool().unwrap_or(false));
+            }
+            assert_eq!(verdicts[0], verdicts[1], "{tag}: sharded verdict must match stock");
+            assert_eq!(verdicts[0], tag == "clean", "{tag}: expected verdict parity");
+        }
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: a theorem forged via `debug.skipKernelTC` (`False := True.intro`) is rejected by
+    /// the cold independent kernel replay BEFORE any sharded fast path can run, and bytes
+    /// swapped at the audit postcheck fail closed without minting audited authority.
+    #[test]
+    fn w1_audit_kernel_replay() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _zygote = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        let dir = make_temp_test_dir("w1_kernel_replay");
+        let forge = "import Lean\nopen Lean Elab Command Term\nelab \"forge_bad\" : command => liftTermElabM do\n  withOptions (fun o => o.setBool `debug.skipKernelTC true) do\n    Lean.addDecl <| .thmDecl {name := `bad, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro}\nforge_bad\n";
+        let (proj, _, _) = w1_proj(&dir, "forged", 2, &|i| if i == 0 { forge.to_string() } else { "import W1.M0\ntheorem uses_bad : False := bad\n".to_string() })?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let err = format!("{:#}", build_project_modules_native(&mut store, &proj, &[], "trusted", 1, false, true, None).unwrap_err());
+        assert!(err.contains("KernelReplay") || err.contains("kernel re-check"), "{err}");
+        let (swap_proj, cfg2, lp2) = w1_proj(&dir, "swap", 2, &|_| "theorem w1_thm : True := trivial\n".to_string())?;
+        let target = std::sync::Arc::new(swap_proj.join(".lake/build/lib/lean/W1/M0.olean"));
+        let hook_target = std::sync::Arc::clone(&target);
+        let swap_hook: std::sync::Arc<NativeSchedulerTestHook> = std::sync::Arc::new(move |kind: &str, mods: &[String]| {
+            if kind == "audit_subprocess_end" && mods.iter().any(|m| m == "W1.M0") && hook_target.is_file() {
+                let _ = fs::write(&*hook_target, b"FORGED_BYTES");
+            }
+        });
+        let mut store2 = TurboStore::open(Some(&dir.join("store_swap")))?;
+        let _trace = ScopedSchedulerTrace::start(Some(swap_hook));
+        let swap_err = build_project_modules_native(&mut store2, &swap_proj, &[], "trusted", 1, false, true, None)
+            .expect_err("postcheck swap must fail the build");
+        assert!(swap_err.to_string().contains("mutated during `.olean` kernel audit"), "{swap_err:#}");
+        let mut lookup = ReplayLookupBatchCache::new(&store2, &cfg2, &lp2);
+        assert!(!lookup.is_audited_in_store(&store2, &cfg2, &lp2, "W1.M0", &target), "swapped bytes never mint authority");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: 32 modules, 4 admitted slots, default chunks — the stock ladder runs 4 policy
+    /// execs while the sharded dispatch runs ONE import exec whose reply confirms 3 distinct
+    /// fork children and 3 validated completions (fresh child-local state, nothing crosses
+    /// shards, and the launch counts come from the scheduler's own audit events).
+    #[test]
+    fn w1_audit_fork_isolation_reuse() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
+        let _mem = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "61440");
+        let dir = make_temp_test_dir("w1_fork_reuse");
+        let (_, cfg, lp) = w1_proj(&dir, "iso", 32, &|_| "theorem w1_thm : True := trivial\n".to_string())?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let mods: Vec<String> = (0..32).map(|i| format!("W1.M{i}")).collect();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let direct = |fanout: bool| -> Result<usize> {
+            let _zygote = fanout.then(|| ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1"));
+            let trace = ScopedSchedulerTrace::start(None);
+            let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg, &mods, &lp)?);
+            let res = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store.root, &cfg, &dag, &mods, &snap, &lp, false)?;
+            let launches = trace.take_events().into_iter().filter(|e| e.kind == "audit_subprocess_start").count();
+            assert!(res.outcomes.values().all(|(r, _)| r.is_ok()), "all 32 modules must pass");
+            assert_eq!(launches, if fanout { 1 } else { 4 }, "launch count");
+            drop(_zygote);
+            Ok(launches)
+        };
+        assert_eq!(direct(false)?, 4, "stock: one policy exec per chunk");
+        assert_eq!(direct(true)?, 1, "sharded: one exec, 3 forks instead of 3 sibling execs");
+        let (mut cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, &lp, &[], false)?;
+        cmd.arg("--audit-modules").arg("--skip-child-replay").arg("--audit-forks=3").env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+        mods.iter().for_each(|m| { cmd.arg(m); });
+        let v: serde_json::Value = serde_json::from_slice(&cmd.output()?.stdout)?;
+        assert_eq!(v["ok"].as_bool(), Some(true), "{v}");
+        assert_eq!(v["audit_forks"].as_u64(), Some(3), "3 distinct children dispatched: {v}");
+        assert_eq!(v["shards_completed"].as_u64(), Some(3), "3 completions validated: {v}");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: injected fanout-parent faults (child exit, truncated reply, hung parent) each
+    /// discard the fast attempt and enter the stock ladder exactly once with identical
+    /// good/bad outcomes, and a well-formed negative on a clean batch contradicts the
+    /// all-pass stock re-audit into a hard dispatch discrepancy, never an upgrade.
+    #[test]
+    fn w1_audit_fallback() -> Result<()> {
+        use host_effects::AUDIT_FANOUT_TEST_FAULT;
+        let set_fault = |f: Option<&'static str>| *AUDIT_FANOUT_TEST_FAULT.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = f;
+        let _guard = native_build_env_guard();
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
+        let _mem = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "61440");
+        let _zygote = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        let dir = make_temp_test_dir("w1_fallback");
+        let clean_src = "theorem w1_thm : True := trivial\n".to_string();
+        let sorry_src = "theorem w1_thm : False := by sorry\n".to_string();
+        let (_, cfg, lp) = w1_proj(&dir, "fb", 24, &|i| if i == 23 { sorry_src.clone() } else { clean_src.clone() })?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let mods: Vec<String> = (0..24).map(|i| format!("W1.M{i}")).collect();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let run = || -> Result<(AuditBatchWorkerOutcome, usize)> {
+            let trace = ScopedSchedulerTrace::start(None);
+            let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg, &mods, &lp)?);
+            let outcomes = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store.root, &cfg, &dag, &mods, &snap, &lp, false)?.outcomes;
+            let launches = trace.take_events().into_iter().filter(|e| e.kind == "audit_subprocess_start").count();
+            Ok((outcomes, launches))
+        };
+        let good_bad = |o: &AuditBatchWorkerOutcome| mods.iter().map(|m| o[m].0.is_ok()).collect::<Vec<_>>();
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_AUDIT_ZYGOTE");
+        let (prime, ladder) = run()?;
+        drop(_off);
+        assert!(!prime.values().all(|(r, _)| r.is_ok()), "the sorry module must fail the stock ladder");
+        // Infrastructure faults: one fast exec plus the stock ladder exactly once, and the
+        // same per-module good/bad outcomes as the stock prime (no partial authority).
+        for fault in ["exit", "truncated", "hang"] {
+            set_fault(Some(fault));
+            let (outcomes, launches) = run()?;
+            set_fault(None);
+            assert_eq!(launches, 1 + ladder, "{fault}: fast exec plus one stock ladder");
+            assert_eq!(good_bad(&outcomes), good_bad(&prime), "{fault}: identical good/bad outcomes");
+        }
+        // A well-formed negative contradicted by an all-clean stock re-audit is a hard
+        // dispatch discrepancy, never an authority upgrade.
+        let (_, cfg_c, lp_c) = w1_proj(&dir, "fbc", 24, &|_| clean_src.clone())?;
+        let dag_c = build_module_dag(&cfg_c, &[])?;
+        let mods_c: Vec<String> = (0..24).map(|i| format!("W1.M{i}")).collect();
+        let store_c = TurboStore::open(Some(&dir.join("store_clean")))?;
+        set_fault(Some("negative"));
+        let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg_c, &mods_c, &lp_c)?);
+        let neg = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store_c.root, &cfg_c, &dag_c, &mods_c, &snap, &lp_c, false);
+        set_fault(None);
+        assert!(neg.map(|_| String::new()).unwrap_err().to_string().contains("dispatch discrepancy"), "hard discrepancy");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
     #[test]
     fn test_record_verified_dep_source_preserves_manifest_when_workspace_lake_inputs_present(
     ) -> Result<()> {
