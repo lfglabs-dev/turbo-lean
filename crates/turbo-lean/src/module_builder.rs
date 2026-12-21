@@ -15987,6 +15987,7 @@ root = "Main"
                 false,
                 None,
                 Some(512),
+                false,
             )
         };
         let drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
@@ -16196,6 +16197,7 @@ root = "Main"
             false,
             None,
             Some(512),
+            false,
         )
         .expect_err("Stub.D's reply never validates");
         let outer = format!("{chunk_err}");

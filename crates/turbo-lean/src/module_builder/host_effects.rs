@@ -3493,6 +3493,7 @@ pub(super) fn run_audit_chunk_subprocess(
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
+    strict_axioms: bool,
 ) -> Result<()> {
     run_audit_chunk_subprocess_with_csimp(
         store_root,
@@ -3504,6 +3505,7 @@ pub(super) fn run_audit_chunk_subprocess(
         skip_child_replay,
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
+        strict_axioms,
     )
     .map(|_| ())
 }
@@ -3519,6 +3521,7 @@ pub(super) fn run_audit_chunk_subprocess_with_csimp(
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
+    strict_axioms: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     run_audit_chunk_subprocess_inner(
         store_root,
@@ -3531,6 +3534,7 @@ pub(super) fn run_audit_chunk_subprocess_with_csimp(
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
         true,
+        strict_axioms,
     )
 }
 
@@ -3570,8 +3574,9 @@ pub(super) fn audit_fanout(
 
 /// Build and run one `--audit-modules` worker exec. `None` is the stock worker; `Some(n)`
 /// passes the internal `--audit-forks=n` flag and pins `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`
-/// (the strict halves/singles inherit it by environment). Same path, binds, RLIMIT, process
-/// group and pinned-FD timeout as the stock exec.
+/// (the strict halves/singles inherit it by environment); `strict_axioms` pins the same
+/// standard-only policy on fallback retries spawned with `audit_forks = None` after fanout
+/// admission. Same path, binds, RLIMIT, process group and pinned-FD timeout as the stock exec.
 #[allow(clippy::too_many_arguments)]
 fn spawn_audit_worker(
     store_root: &Path,
@@ -3584,6 +3589,7 @@ fn spawn_audit_worker(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
     audit_forks: Option<usize>,
+    strict_axioms: bool,
 ) -> Result<std::process::Output> {
     record_scheduler_test_event("audit_subprocess_start", mod_names);
     let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
@@ -3601,6 +3607,8 @@ fn spawn_audit_worker(
     }
     if let Some(n) = audit_forks {
         cmd.arg(format!("--audit-forks={n}"));
+    }
+    if audit_forks.is_some() || strict_axioms {
         cmd.env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
     }
     for a in crate::zygote::pinned_ffi_allow_args(cfg, mod_names) {
@@ -3703,12 +3711,14 @@ fn run_audit_chunk_subprocess_inner(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
     top_level: bool,
+    strict_axioms: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
     let out = spawn_audit_worker(store_root, cfg, mod_names, lean_path_env, extra_ro_binds,
-        is_untrusted, skip_child_replay, pinned_dir_raw_fd, per_worker_rlimit_mb, None);
+        is_untrusted, skip_child_replay, pinned_dir_raw_fd, per_worker_rlimit_mb, None,
+        strict_axioms);
     let chunk_status = out.as_ref().ok().map(|o| o.status);
     // An allocation failure under the worker cap names the knob inside the error
     // message itself, so `error_names_memory_cap` can classify it and a `{}` display
@@ -3756,6 +3766,7 @@ fn run_audit_chunk_subprocess_inner(
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
                 false,
+                strict_axioms,
             )
             .and_then(|mut left| {
                 let right = run_audit_chunk_subprocess_inner(
@@ -3769,6 +3780,7 @@ fn run_audit_chunk_subprocess_inner(
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
                     false,
+                    strict_axioms,
                 )?;
                 for (k, vs) in right {
                     let slot = left.entry(k).or_default();
@@ -4197,6 +4209,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             ),
         );
     };
+    // W1 (PR-C2) §2.6: once the sharded parent is admitted, every fallback retry it enters
+    // (stock chunks, halves, singles) runs with `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`.
+    let strict_fallback = std::sync::atomic::AtomicBool::new(false);
     // Retry `mods` one module at a time, recording each outcome; true when every
     // module passed.
     let per_module_retry = |per_mod: &mut AuditBatchWorkerOutcome, mods: &[String]| -> bool {
@@ -4217,6 +4232,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                             single_skip_replay,
                             pinned_fd,
                             audit_rlimit_mb,
+                            strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
                         )?;
                         record_mod_csimp(mod_csimp);
                         let _ = crate::zygote::ensure_bound_audit_closure(
@@ -4252,6 +4268,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             chunk_skip_replay,
             pinned_fd,
             audit_rlimit_mb,
+            strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
         ) {
             Ok(mod_csimp) => {
                 record_mod_csimp(mod_csimp);
@@ -4279,6 +4296,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                         half_skip_replay,
                         pinned_fd,
                         audit_rlimit_mb,
+                        strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
                     )?;
                     record_mod_csimp(mod_csimp);
                     let _ = crate::zygote::ensure_bound_audit_closure(
@@ -4333,15 +4351,21 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             // for attribution; any infrastructure failure discards the attempt and falls back
             // (the pin revalidation stays fatal on changed bytes).
             if let Some(fan) = audit_fanout(pre_replayed, chunks.len(), parallelism, pinned_fd.is_some()) {
+                // §2.6: from admission on, every fallback retry this batch worker enters runs
+                // the same strict standard-axiom policy as the sharded parent.
+                strict_fallback.store(true, std::sync::atomic::Ordering::Relaxed);
+                // §2.2: the pin revalidation stays fatal on changed bytes, so both checks are
+                // hoisted out of the attempt — a mismatch fails closed immediately and never
+                // reaches the `Err(_) => {}` stock-ladder fallback below.
+                let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
                 let fanout_attempt = || -> Result<Option<BTreeMap<String, Vec<String>>>> {
-                    let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
                     let out = spawn_audit_worker(store_root, cfg, &audit, &snap_lp, &snap_binds,
-                        is_untrusted, true, pinned_fd, audit_rlimit_mb, Some(fan.shards));
-                    let verdict = out.and_then(|o| parse_audit_fanout_reply(&o, &audit, fan.shards));
-                    let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
-                    verdict
+                        is_untrusted, true, pinned_fd, audit_rlimit_mb, Some(fan.shards), false);
+                    out.and_then(|o| parse_audit_fanout_reply(&o, &audit, fan.shards))
                 };
-                match fanout_attempt() {
+                let fanout_verdict = fanout_attempt();
+                let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
+                match fanout_verdict {
                     Ok(Some(mod_csimp)) => {
                         record_mod_csimp(mod_csimp);
                         for m in &audit {

@@ -2399,9 +2399,11 @@ private def auditRejectedTag : String := "audit_rejected"
     child-local state, no parent-protocol writes, no child reuse). The parent requires each
     frame to be complete with the unique expected id, the exact expected visited count, a
     positive reaped PID and a zero wait status; returns the validated shard count. Any invalid
-    frame, crash or fork error kills and reaps every unfinished sibling and throws (no verdict);
-    a complete `ok=false` frame throws tagged `audit_rejected`. Never synthesizes shard counts:
-    the result counts only frames that validated. -/
+    frame, crash or fork error kills and reaps every unfinished sibling — an already-reaped
+    shard is never SIGKILLed, re-closed or reaped again, because its PID is reusable and its
+    pipe read end is closed — and throws (no verdict); a failed fork closes both fresh pipe
+    ends. A complete `ok=false` frame throws tagged `audit_rejected`. Never synthesizes shard
+    counts: the result counts only frames that validated. -/
 private def forkAudit (counts : Array Nat) (visit : Nat → IO (Nat × Bool)) : IO Nat := do
   let mut children : Array (UInt32 × UInt32 × Nat) := #[]
   let mut rejected? : Option Nat := none
@@ -2409,13 +2411,18 @@ private def forkAudit (counts : Array Nat) (visit : Nat → IO (Nat × Bool)) : 
     for i in [:counts.size] do
       let (rFd, wFd) ← TurboLean.ZygoteFork.posixPipe
       let openReads := children.map (fun (_, fd, _) => fd)
-      let pid ← TurboLean.ZygoteFork.spawnQuiescedForkChild 1 do
+      let pid ← try
+        TurboLean.ZygoteFork.spawnQuiescedForkChild 1 do
+          TurboLean.ZygoteFork.posixClose rFd
+          for fd in openReads do TurboLean.ZygoteFork.posixClose fd
+          let (visited, ok) ← visit i
+          let wrote ← TurboLean.ZygoteFork.posixWriteAll wFd s!"{i}:{visited}:{if ok then 1 else 0}".toUTF8
+          TurboLean.ZygoteFork.posixClose wFd
+          pure (if wrote then 0 else 2)
+      catch e =>
         TurboLean.ZygoteFork.posixClose rFd
-        for fd in openReads do TurboLean.ZygoteFork.posixClose fd
-        let (visited, ok) ← visit i
-        let wrote ← TurboLean.ZygoteFork.posixWriteAll wFd s!"{i}:{visited}:{if ok then 1 else 0}".toUTF8
         TurboLean.ZygoteFork.posixClose wFd
-        pure (if wrote then 0 else 2)
+        throw e
       TurboLean.ZygoteFork.posixClose wFd
       children := children.push (pid, rFd, i)
     let mut validated : Nat := 0
@@ -2423,6 +2430,8 @@ private def forkAudit (counts : Array Nat) (visit : Nat → IO (Nat × Bool)) : 
       let payload ← TurboLean.ZygoteFork.posixReadAll rFd 4096
       TurboLean.ZygoteFork.posixClose rFd
       let (reaped, rawSt) ← TurboLean.ZygoteFork.posixWaitPid pid
+      -- Reaped shards leave the cleanup set: never SIGKILL/close/reap them again.
+      children := children.erase (pid, rFd, i)
       let frameOk : Option Bool := do
         let frame ← (String.fromUTF8? payload).map (·.trimAscii.toString)
         let [idS, cntS, okS] := frame.splitOn ":" | none
@@ -2811,11 +2820,11 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     allUnallowedScopedRef.set (some acc)
     return acc
   -- One shared local visitor over `(module ordinal, constant ordinal)`; the stock pass visits
-  -- in order, the sharded pass visits one hash bucket per fork child. Returns the module's
-  -- local `@[csimp]` candidate, if any, plus this constant's violations and sorry bookkeeping.
+  -- in order, the sharded pass visits one hash bucket per fork child. Returns this constant's
+  -- violations and sorry bookkeeping; `@[csimp]` candidate collection stays in `parentSideChecks`.
   let visitTargetConst (rawStr : String) (modIdx : ModuleIdx) (cinfo : ConstantInfo)
       (seenSorry : Std.HashMap String Bool) (sorryDecls : Array String) :
-      IO (Option (Name × Name × Name) × Array String × Array String × Std.HashMap String Bool) := do
+      IO (Array String × Array String × Std.HashMap String Bool) := do
     let mut vs : Array String := #[]
     let mut sds := sorryDecls
     let mut seen := seenSorry
@@ -2838,11 +2847,6 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
       if iVal.isNested && !unsafeExempt && !nestedInductiveAllowed env iVal then
         vs := vs.push s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"
     | _ => pure ()
-    let mut cand? : Option (Name × Name × Name) := none
-    if let some (lhs, rhs) := csimpCandidatePair? cinfo then
-      let isStrict := (csimpReplacementPair? env cinfo).isSome
-      if !cinfo.isTheorem || !isStrict || !(← csimpAllowed declName) then
-        cand? := some (declName, lhs, rhs)
     -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
     -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
     -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
@@ -2890,7 +2894,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           sds := sds.push userNm
       else if !(allowSorry && ax == sorryAxName) then
         vs := vs.push s!"[TurboLean.KernelGate] declaration `{declName}` in `{rawStr}` transitively depends on disallowed axiom `{ax}`"
-    return (cand?, vs, sds, seen)
+    return (vs, sds, seen)
   -- Parent-side candidate collection only (cheap `@[csimp]` detection): the parent retains the
   -- candidate collection, local-CSimp and auxiliary checks in both dispatch modes.
   let csimpCand? (cinfo : ConstantInfo) : IO (Option (Name × Name × Name)) := do
@@ -2952,7 +2956,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
       for (modIdx, cOrd) in buckets[shard]! do
         let some mdata := env.header.moduleData[modIdx.toNat]? | continue
         let some cinfo := mdata.constants[cOrd]? | continue
-        let (_, vs, _, _) ← visitTargetConst (targetIdxs[modIdx]?.getD "") modIdx cinfo {} #[]
+        let (vs, _, _) ← visitTargetConst (targetIdxs[modIdx]?.getD "") modIdx cinfo {} #[]
         if !vs.isEmpty then ok := false
         n := n + 1
       return (n, ok)
@@ -2983,7 +2987,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         if h : modIdx.toNat < env.header.moduleData.size then
           let mdata := env.header.moduleData[modIdx.toNat]
           for cinfo in mdata.constants do
-            let (_, vs, sds, sn) ← visitTargetConst rawStr modIdx cinfo seenSorry sorryDecls
+            let (vs, sds, sn) ← visitTargetConst rawStr modIdx cinfo seenSorry sorryDecls
             violations := violations ++ vs
             sorryDecls := sds
             seenSorry := sn
