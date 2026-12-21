@@ -11,8 +11,11 @@ import json
 import os
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+
+from pr_triage import IMPLICIT_PROTECTED_PATHS, path_glob_match
 
 
 def git(*args):
@@ -25,7 +28,7 @@ def is_doc(path):
     )
 
 
-def classify(paths, event="pull_request", ref=""):
+def classify(paths, event="pull_request", ref="", tcb_globs=None):
     force = event in {"workflow_dispatch", "schedule"} or (
         event == "push" and ref in {"main", "refs/heads/main"}
     )
@@ -72,13 +75,29 @@ def classify(paths, event="pull_request", ref=""):
             # Unknown inputs, manifests, dependencies and policy fail closed.
             full = True
     docs = bool(paths) and all(map(is_doc, paths))
+    # EXP-ARM01: derive `tier:spec-or-tcb-delta` from the changed paths themselves
+    # (never PR label metadata, which races `opened`); no glob set fails closed.
+    globs = IMPLICIT_PROTECTED_PATHS if tcb_globs is None else tcb_globs
     return dict(
         domains,
         docs_only=docs,
         force_full=force,
         run_lean_build=force or not docs,
         run_conformance_full=full,
+        is_tcb_delta=force or any(not is_doc(p) and any(path_glob_match(g, p) for g in globs) for p in paths),
     )
+
+
+def protected_path_globs(head):
+    """Implicit protected paths + `[verify] protected_paths` from the head tree (git show)."""
+    globs = list(IMPLICIT_PROTECTED_PATHS)
+    try:
+        extra = tomllib.loads(git("show", f"{head}:turbo-lean.toml").decode("utf-8"))["verify"]["protected_paths"]
+        if isinstance(extra, list) and all(isinstance(v, str) for v in extra):
+            globs.extend(extra)
+    except Exception:
+        pass  # missing/invalid policy file: the implicit protected set still applies
+    return tuple(globs)
 
 
 def digest_records(records):
@@ -107,7 +126,7 @@ def plan_trees(base, head, event, ref):
         for p in git("diff", "--name-only", "--no-renames", "-z", base, head).split(b"\0")
         if p
     ]
-    plan = classify(paths, event, ref)
+    plan = classify(paths, event, ref, tcb_globs=protected_path_globs(head))
     plan["impact_digest"] = tree_digest(head)
     plan["base_impact_digest"] = tree_digest(base)
     plan["inputs_unchanged"] = plan["impact_digest"] == plan["base_impact_digest"]
@@ -178,6 +197,18 @@ class Tests(unittest.TestCase):
         ):
             p = classify([path])
             self.assertFalse(p["run_lean_build"] and any(p[k] for k in job), path)
+
+    def test_tcb_delta(self):
+        # EXP-ARM01: diff-derived `tier:spec-or-tcb-delta`; no PR labels involved.
+        for path, globs, want in (
+            ("Cargo.lock", None, True), (".github/workflows/ci.yml", None, True),
+            ("README.md", None, False),
+            ("crates/turbo-lean/src/cli.rs", None, False),  # mechanical on the implicit set
+            ("crates/turbo-lean/src/cli.rs", ("crates/**",), True),  # policy globs extend it
+            ("lean/TurboLean/PolicyGates.lean", ("lean/TurboLean/PolicyGates.lean",), True),
+            ("crates/turbo-lean/src/cli.rs", (), False),  # explicit empty set is honored
+        ):
+            self.assertEqual(classify([path], tcb_globs=globs)["is_tcb_delta"], want, (path, globs))
 
     def test_cli(self):
         p = classify(["crates/turbo-lean/src/cli.rs"])
@@ -256,6 +287,7 @@ class Tests(unittest.TestCase):
             command("git", "init", "-q")
             (root / "README.md").write_text("original docs\n")
             (root / "Cargo.lock").write_text("original lock\n")
+            (root / "turbo-lean.toml").write_text('[verify]\nprotected_paths = ["vault.rs"]\n')
             base = commit()
             original = plan(base)
             (root / "README.md").write_text("revised docs\n")
@@ -285,6 +317,11 @@ class Tests(unittest.TestCase):
             renamed = plan(before_rename)
             self.assertEqual(renamed["changed_files"], ["README.md", "policy.txt"])
             self.assertTrue(renamed["run_conformance_full"])
+            (root / "vault.rs").write_text("tcb\n")
+            vault = commit()
+            self.assertTrue(plan(before_rename, vault)["is_tcb_delta"])
+            (root / "plain.rs").write_text("mech\n")
+            self.assertFalse(plan(vault, commit())["is_tcb_delta"])
             for event in ("workflow_dispatch", "schedule"):
                 forced = plan(base, docs, "--event", event)
                 self.assertTrue(forced["force_full"])
@@ -307,6 +344,8 @@ def verify_plan_invariants(plan):
         raise AssertionError(f"run_lean_build mismatch: {plan}")
     if plan["force_full"] and not (plan["run_lean_build"] and plan["run_conformance_full"]):
         raise AssertionError(f"force_full invariant failed: {plan}")
+    if not isinstance(plan.get("is_tcb_delta"), bool):
+        raise AssertionError(f"missing is_tcb_delta decision: {plan}")
 
 
 def resolve_default_base():
