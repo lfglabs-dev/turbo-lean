@@ -14,8 +14,8 @@ permissions:
 # each other (GitHub also drops a pending run when a newer one queues in the same
 # group, even with `cancel-in-progress: false`). Job-level release groups below are unaffected.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('release-{0}-{1}', github.workflow, github.sha) || format('verify-{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) }}
 
 env:
   # Some lean.ci images put Nix cc first in PATH. Its ELF loader is not
