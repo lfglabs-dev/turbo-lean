@@ -4391,6 +4391,46 @@ pub(super) fn parse_lean_ident_array_expr(expr: &str) -> Result<Vec<String>> {
 
 /// `defaultFacets := #[...]` / `needs := #[...]`: names written bare (`LeanLib.staticFacet`) or
 /// as name literals; callers check them (facet allowlist, `needs` against the package inputs).
+/// The one closed form a dependency's package-qualified `needs` reference may take:
+/// `@pkg/t`, `@pkg/t:facet`, `@pkg/«t»` or `@pkg/+Mod:facet`. Anything else — a bare name, a
+/// second `/`, a `+Mod` without its facet, a trailing `:` — is refused.
+pub(super) fn package_qualified_need_ref(raw: &str) -> bool {
+    let part = |s: &str| -> Option<usize> {
+        if let Some(inner) = s.strip_prefix('«') {
+            let end = inner.find('»')?;
+            return (!inner[..end].is_empty()
+                && !inner[..end].contains("--")
+                && inner[..end].chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '\'' | '!' | '?')
+                }))
+            .then(|| end + 4);
+        }
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'' | '!' | '?')))
+            .unwrap_or(s.len());
+        (end > 0 && !s.starts_with(|c: char| c.is_ascii_digit())).then_some(end)
+    };
+    let dotted = |s: &str| -> Option<usize> {
+        let mut i = part(s)?;
+        while s[i..].starts_with('.') {
+            i += 1 + part(&s[i + 1..])?;
+        }
+        Some(i)
+    };
+    let Some(rest) = raw.strip_prefix('@') else { return false };
+    let Some(p) = part(rest) else { return false };
+    let Some(rest) = rest[p..].strip_prefix('/') else { return false };
+    let (rest, module_form) = match rest.strip_prefix('+') {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let Some(t) = dotted(rest) else { return false };
+    match rest[t..].strip_prefix(':') {
+        Some(facet) => dotted(facet).is_some_and(|n| n == facet.len()),
+        None => rest[t..].is_empty() && !module_form,
+    }
+}
+
 pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result<Vec<String>> {
     let s = expr.trim();
     let s = s.strip_prefix('#').map_or(s, str::trim_start);
@@ -4408,6 +4448,19 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     for item in split_top_level_comma(&s[1..s.len() - 1])? {
         if field == "needs" {
             let t = item.trim();
+            // A backtick-`@` reference names another package's target; the caller decides whether
+            // this package may record it. Every other spelling fails closed below.
+            if let Some(reference) = t.strip_prefix('`').filter(|r| r.starts_with('@')) {
+                anyhow::ensure!(
+                    package_qualified_need_ref(reference),
+                    "Unsupported `{}` entry `{}` in `{}`: fail-closed static Lake config gate",
+                    field,
+                    item,
+                    expr
+                );
+                out.push(reference.to_string());
+                continue;
+            }
             let Ok(n) = lake_module_name(t.strip_prefix('`').unwrap_or(t)) else {
                 anyhow::bail!(
                     "Unsupported `{}` entry `{}` in `{}`: fail-closed static Lake config gate",
@@ -4892,7 +4945,7 @@ pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
-) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
+) -> std::result::Result<(String, String, BTreeSet<usize>, BTreeSet<usize>), String> {
     let forbidden_word = |word: &str| -> std::result::Result<(), String> {
         match word.split('.').find(|s| FORBIDDEN_IDENTS.contains(s)) {
             Some(bad) => Err(format!("`{bad}`")),
@@ -4917,6 +4970,8 @@ pub(super) fn lakefile_lexical_guard(
     let mut multiline_strings: Vec<(usize, usize)> = Vec::new();
     // 0-based lines a multi-line string starts, ends or runs through.
     let mut multiline_lines: BTreeSet<usize> = BTreeSet::new();
+    // 0-based lines holding a `«»` that sits inside a backtick-`@` package-qualified reference.
+    let mut pkg_ref_guillemet_lines: BTreeSet<usize> = BTreeSet::new();
     let mut docs: Vec<(char, usize, usize, usize)> = Vec::new();
     while let Some((i, c)) = chars.next() {
         let next = chars.peek().map(|&(_, d)| d);
@@ -5045,6 +5100,25 @@ pub(super) fn lakefile_lexical_guard(
                 return Err("attribute other than a Lake target attribute".into());
             }
         }
+        // A `«»` right after `@`, `/` or `+` is admitted only inside a backtick-`@` reference
+        // (`@pkg/«t»`, `@«pkg»/t`, `@pkg/+«Mod»:facet`); the caller refuses every line that is not
+        // a `lean_lib` / `lean_exe` `needs` value, and the entry grammar is closed there.
+        let at_pkg_ref = c == '«'
+            && matches!(prev, Some('@' | '/' | '+'))
+            && out[line_start..i].rfind('`').is_some_and(|b| {
+                let tail = &out[line_start + b + 1..i];
+                tail.starts_with('@')
+                    && tail.chars().all(|d| {
+                        d.is_ascii_alphanumeric()
+                            || matches!(
+                                d,
+                                '_' | '.' | '\'' | '!' | '?' | '-' | '@' | '/' | '+' | ':' | '«' | '»'
+                            )
+                    })
+            });
+        if at_pkg_ref {
+            pkg_ref_guillemet_lines.insert(out[..i].matches('\n').count());
+        }
         if c == '«' {
             let p_out = &out[line_start..];
             if prev == Some('`') && p_out.ends_with("```") { return Err("invalid backtick name literal".into()); }
@@ -5067,7 +5141,8 @@ pub(super) fn lakefile_lexical_guard(
                 head = rest.trim_start();
             }
             let in_name_literal = matches!(prev, Some('`' | '.'))
-                || (needs_depth > 0 && matches!(prev_non_ws, Some('[' | ',')));
+                || (needs_depth > 0 && matches!(prev_non_ws, Some('[' | ',')))
+                || at_pkg_ref;
             if !in_name_literal
                 && (!matches!(
                     head,
@@ -5202,7 +5277,7 @@ pub(super) fn lakefile_lexical_guard(
         }
     }
     let flat = String::from_utf8(flat).expect("only ASCII spaces were written over whole chars");
-    Ok((out, flat, multiline_lines))
+    Ok((out, flat, multiline_lines, pkg_ref_guillemet_lines))
 }
 
 fn take_lake_decl_name_token(rest: &str) -> &str {
@@ -5928,7 +6003,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
     let raw = blank_inert_cache_services(&raw);
     let raw = if is_root_pkg { blank_inert_root_commands(&raw, pkg_root, lean_path)? } else { raw };
-    let (guarded, flat, multiline_lines) = match lakefile_lexical_guard(&raw, is_root_pkg) {
+    let (guarded, flat, multiline_lines, pkg_ref_guillemet_lines) = match lakefile_lexical_guard(&raw, is_root_pkg) {
         Ok(g) => g,
         Err(e) => {
             let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
@@ -5987,6 +6062,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     // Lake keeps only the last assignment of a repeated field; fail closed instead.
     let mut block_keys: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<&str> = clean.lines().collect();
+    // 0-based lines of every `needs := ...` value of a `lean_lib` / `lean_exe`: the only place a
+    // package-qualified reference may carry a `«»`.
+    let mut needs_value_lines: BTreeSet<usize> = BTreeSet::new();
     let mut pending_hdr: Option<(u8, usize, String, bool)> = None;
     let apply_pending_hdr = |pkg: &mut PackageConfig, hdr: &mut Option<(u8, usize, String, bool)>| {
         if let Some((kind, idx, canon, was_def)) = hdr.take() {
@@ -6202,7 +6280,13 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     let needs = parse_lean_bare_name_array_expr(v, key)?;
                     let (mut in_needs, mut cust_needs) = (Vec::with_capacity(needs.len()), Vec::new());
                     for n in needs {
-                        if inputs.iter().any(|inp| inp.name == n) {
+                        if n.starts_with('@') {
+                            // A target of another package: recorded, never built, and never
+                            // trusted through the pinned checkout of this one.
+                            anyhow::ensure!(!is_root_pkg, "Unsupported package-qualified `needs` entry `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
+                            cust_needs.push(n.clone());
+                            unsupported_lake_field(u, is_root_pkg, format!("Unsupported package-qualified `needs` target `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
+                        } else if inputs.iter().any(|inp| inp.name == n) {
                             in_needs.push(n);
                         } else if !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
                             let kind = if custom_tgts.contains(&n) { "custom target" } else { "sibling target" };
@@ -6254,7 +6338,10 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "precompileLibrary" => { lake_precompile(key, &val_accum, &location)?; }
                             "libName" => set_checked_lib_name(lib, &plain_string_literal(val_accum.trim())?, val_accum.trim(), &location)?,
                             "leanOptions" => lib.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
-                            "needs" => (lib.needs, lib.custom_target_needs) = resolve_needs("library", &lib.name, &mut lib.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
+                            "needs" => {
+                                (lib.needs, lib.custom_target_needs) = resolve_needs("library", &lib.name, &mut lib.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?;
+                                needs_value_lines.extend(line_no - 1..i);
+                            }
                             "defaultFacets" => {
                                 let facets = parse_lean_bare_name_array_expr(&val_accum, key)?;
                                 for f in &facets {
@@ -6281,7 +6368,10 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "moreLeanArgs" => exe.more_lean_args = parse_lean_string_array_expr(&val_accum)?,
                             "weakLeanArgs" => exe.weak_lean_args = parse_lean_string_array_expr(&val_accum)?,
                             "leanOptions" => exe.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
-                            "needs" => (exe.needs, exe.custom_target_needs) = resolve_needs("executable", &exe.name, &mut exe.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
+                            "needs" => {
+                                (exe.needs, exe.custom_target_needs) = resolve_needs("executable", &exe.name, &mut exe.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?;
+                                needs_value_lines.extend(line_no - 1..i);
+                            }
                             other => check_other(&mut pkg.output_ownership_known, &mut exe.unsupported, &mut exe.native_unsupported, &mut exe.link_unsupported, LakeScope::Exe, other, &val_accum)?,
                         }
                     }
@@ -6307,6 +6397,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         }
     }
     apply_pending_hdr(&mut pkg, &mut pending_hdr);
+    if let Some(&l) = pkg_ref_guillemet_lines.iter().find(|l| !needs_value_lines.contains(l)) {
+        anyhow::bail!("Unsupported package-qualified `«»` reference in {} at line {} (only a `needs` value of a `lean_lib` / `lean_exe` may name another package's target): fail-closed static Lake config gate", lean_path.display(), l + 1);
+    }
     if matches!(
         current_block,
         DeclBlock::Package { braced: true }
@@ -9189,7 +9282,9 @@ fn resolve_project_config_impl(
             );
         }
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
-            let mut dep_cfg = match resolve_package_config_file(&dep_dir, false, config_file) {
+            // A manifest entry that canonicalizes to the workspace root is the root package: it
+            // must be read with the root's gates (a package-qualified `needs` fails closed there).
+            let mut dep_cfg = match resolve_package_config_file(&dep_dir, dep_dir == canon_dir, config_file) {
                 Ok(c) => c,
                 Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
                 Err(e) => return Err(e),

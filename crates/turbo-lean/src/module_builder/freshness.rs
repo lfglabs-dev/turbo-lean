@@ -1821,6 +1821,10 @@ pub(super) struct TraceTargetCandidate {
     pub(super) strong_args: Vec<String>,
     pub(super) needs_entries: Vec<serde_json::Value>,
     pub(super) has_custom_target_needs: bool,
+    /// A `needs` entry leaves this package: a package-qualified reference (`@pkg/...`) or a sibling
+    /// `lean_lib` / `lean_exe` rather than a `target` this package declares. Such a module's
+    /// `depHash`/trace cannot be vouched for by a clean pinned checkout alone.
+    pub(super) needs_leave_package: bool,
 }
 
 pub(super) fn needs_trace_entries_for_names(
@@ -1846,6 +1850,11 @@ pub(super) fn resolve_trace_target_candidates(
     strong_args: &[String],
     custom_target_needs: &[String],
 ) -> Option<Vec<TraceTargetCandidate>> {
+    let leaves_package = |needs: &[String], declared: &[String]| -> bool {
+        needs
+            .iter()
+            .any(|n| n.starts_with('@') || !declared.iter().any(|t| t == n))
+    };
     let Some(pkg) = package_by_root(cfg, pkg_root) else {
         return Some(vec![TraceTargetCandidate {
             target_name: target_name.to_string(),
@@ -1854,6 +1863,7 @@ pub(super) fn resolve_trace_target_candidates(
             strong_args: strong_args.to_vec(),
             needs_entries: Vec::new(),
             has_custom_target_needs: !custom_target_needs.is_empty(),
+            needs_leave_package: leaves_package(custom_target_needs, &[]),
         }]);
     };
     if is_exe_target {
@@ -1883,6 +1893,7 @@ pub(super) fn resolve_trace_target_candidates(
             strong_args: strong_args.to_vec(),
             needs_entries,
             has_custom_target_needs: !custom_target_needs.is_empty(),
+            needs_leave_package: leaves_package(custom_target_needs, &pkg.custom_targets),
         }]);
     }
     let libs = sound_extra_dep_candidate_libs(pkg, module_name)?;
@@ -1894,6 +1905,7 @@ pub(super) fn resolve_trace_target_candidates(
             strong_args: strong_args.to_vec(),
             needs_entries: Vec::new(),
             has_custom_target_needs: !custom_target_needs.is_empty(),
+            needs_leave_package: leaves_package(custom_target_needs, &pkg.custom_targets),
         }]);
     }
     let mut out = Vec::with_capacity(libs.len());
@@ -1911,6 +1923,7 @@ pub(super) fn resolve_trace_target_candidates(
             strong_args: eff_strong,
             needs_entries: needs_trace_entries_for_names(pkg, &lib.needs),
             has_custom_target_needs: !lib.custom_target_needs.is_empty(),
+            needs_leave_package: leaves_package(&lib.custom_target_needs, &pkg.custom_targets),
         });
     }
     Some(out)
@@ -2300,6 +2313,13 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
             .collect()
     };
     let rel = norm(rel);
+    // A `needs` entry that leaves the package (`@pkg/...` or a sibling `lean_lib` / `lean_exe`)
+    // makes every gitlink Lean-relevant: the pinned checkout alone cannot vouch for the module.
+    let leaves_package = |needs: &[String]| -> bool {
+        needs
+            .iter()
+            .any(|n| n.starts_with('@') || !pkg.custom_targets.iter().any(|t| t == n))
+    };
     let has_lean_custom_target = pkg.precompile_modules
         || pkg.libs.iter().any(|l| {
             !l.custom_target_needs.is_empty()
@@ -2316,6 +2336,14 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
     if rel.as_os_str().is_empty()
         || pkg.unsupported.is_some()
         || (!pkg.custom_targets.is_empty() && has_lean_custom_target)
+        || pkg
+            .libs
+            .iter()
+            .any(|l| leaves_package(&l.custom_target_needs))
+        || pkg
+            .exes
+            .iter()
+            .any(|e| leaves_package(&e.custom_target_needs))
         || rel.extension().is_some_and(|e| e == "lean")
     {
         return true;
@@ -3313,7 +3341,9 @@ pub(super) fn lake_closure_export_info_inner(
                 let mut dep_matched = false;
                 for cand in &candidates {
                     if cand.has_custom_target_needs {
-                        if spec_in_clean_git_pinned_manifest_package(cfg, spec, cache) {
+                        if !cand.needs_leave_package
+                            && spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
+                        {
                             dep_matched = true;
                             break;
                         }
@@ -3410,7 +3440,8 @@ pub(super) fn lake_closure_export_info_inner(
                     if !libs_ok {
                         continue;
                     }
-                    let extra_dep_ok = if cand.has_custom_target_needs {
+                    let extra_dep_ok = if cand.has_custom_target_needs && !cand.needs_leave_package
+                    {
                         spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
                     } else {
                         expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
@@ -4631,6 +4662,7 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 let dep_matched = actual_dep_h.is_some_and(|actual| {
                     candidates.iter().any(|cand| {
                         !cand.has_custom_target_needs
+                            && !cand.needs_leave_package
                             && compute_expected_lake_module_dep_hash_for_candidate(
                                 cfg,
                                 &node.pkg_name,
@@ -4701,7 +4733,7 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 ));
             };
             let cand_matched = candidates.iter().any(|cand| {
-                if cand.has_custom_target_needs {
+                if cand.has_custom_target_needs || cand.needs_leave_package {
                     return false;
                 }
                 let Some(base_idx) = verify_full_lake_trace_platform_entry(
@@ -9698,6 +9730,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
             .and_then(|s| u64::from_str_radix(s, 16).ok())?;
         let dep_matched = candidates.iter().any(|cand| {
             !cand.has_custom_target_needs
+                && !cand.needs_leave_package
                 && compute_expected_lake_module_dep_hash_for_candidate(
                     cfg,
                     &node.pkg_name,
@@ -9807,7 +9840,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     let expected_pkg_id = format!("{:016x}", lake_hash_pkg_id(&node.pkg_name));
 
     let trace_matched = candidates.iter().any(|cand| {
-        if cand.has_custom_target_needs {
+        if cand.has_custom_target_needs || cand.needs_leave_package {
             return false;
         }
         let Some(base_idx) =

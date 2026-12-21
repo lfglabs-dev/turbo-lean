@@ -2553,6 +2553,177 @@ lean_lib Later where
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// W0-LAKE-1 (#856/#857 fail-closed): one dependency package declaring a `target`, a sibling
+    /// library and a library whose `needs` field is `NEED`.
+    const PKGQ_LAKEFILE: &str = "import Lake\nopen Lake DSL\npackage deck\ninput_file slides where\n  path := \"Slides.md\"\ntarget gen pkg : Unit :=\n  pure ()\nlean_lib Deck where\n  globs := #[.one `Deck]\nlean_lib Slides where\n  globs := #[.one `Slides]\n  needs := #[slides, NEED]\n";
+
+    fn pkgq_fixture(tag: &str, needs: &str) -> (PathBuf, PathBuf, PackageConfig) {
+        let dir = make_temp_test_dir(tag);
+        let lf = dir.join("lakefile.lean");
+        fs::write(dir.join("Slides.md"), "s").unwrap();
+        fs::write(&lf, PKGQ_LAKEFILE.replace("NEED", needs)).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        (dir, lf, pkg)
+    }
+
+    /// The candidates `resolve_trace_target_candidates` builds for `Slides` in `pkg`.
+    fn pkgq_candidates(pkg: &PackageConfig) -> Vec<freshness::TraceTargetCandidate> {
+        let cfg = ProjectConfig {
+            toolchain: String::new(),
+            lean_bin: PathBuf::new(),
+            lean_githash: String::new(),
+            toolchain_lib_lean: PathBuf::new(),
+            toolchain_lib: PathBuf::new(),
+            root_pkg: pkg.clone(),
+            manifest_packages: Vec::new(),
+            dep_pkgs: vec![pkg.clone()],
+            canonical_config_digest: String::new(),
+            is_untrusted: false,
+        };
+        freshness::resolve_trace_target_candidates(
+            &cfg,
+            &pkg.pkg_root,
+            "Slides",
+            false,
+            "Slides",
+            None,
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_dependency_needs_may_name_package_qualified_targets() {
+        let (dir, lf, pkg) = pkgq_fixture(
+            "pkgq_needs",
+            "`@other/\u{ab}t\u{bb}, `@other/Gen:static, `@other/+Deck.Mod:olean",
+        );
+        let lib = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
+        assert_eq!(lib.needs, vec!["slides"]);
+        assert_eq!(
+            lib.custom_target_needs,
+            vec!["@other/\u{ab}t\u{bb}", "@other/Gen:static", "@other/+Deck.Mod:olean"]
+        );
+        assert!(lib
+            .unsupported
+            .as_deref()
+            .unwrap()
+            .contains("package-qualified `needs` target `@other/\u{ab}t\u{bb}`"));
+        assert!(pkg.unsupported.is_none());
+        // The root package still fails closed on a package-qualified `needs`.
+        assert!(parse_lakefile_lean(&dir, &lf, true).is_err());
+        // Everything outside the closed grammar, and every reference outside a `needs` value.
+        let globs = "  globs := #[.one `Slides]\n";
+        for bad in [
+            PKGQ_LAKEFILE.replace("NEED", "\"@other/\u{ab}t\u{bb}\""),
+            PKGQ_LAKEFILE.replace("NEED", "@other/t"),
+            PKGQ_LAKEFILE.replace("NEED", "`@other/t:facet:more"),
+            PKGQ_LAKEFILE.replace("NEED", "`@other/+Deck.Mod"),
+            PKGQ_LAKEFILE.replace("NEED", "`@other/Gen/extra"),
+            PKGQ_LAKEFILE.replace("NEED", "`@other/"),
+            PKGQ_LAKEFILE.replace("NEED", "slides]; "),
+            format!("{}lean_lib Later where\n  globs := #[.one `Later]\n", PKGQ_LAKEFILE.replace("NEED", "Later")),
+            PKGQ_LAKEFILE.replace(globs, &format!("{globs}  roots := #[`@other/\u{ab}t\u{bb}]\n")),
+            PKGQ_LAKEFILE.replace(globs, &format!("{globs}  defaultFacets := #[`@other/\u{ab}t\u{bb}]\n")),
+            PKGQ_LAKEFILE.replace("package deck\n", "package deck\ndef ref : Lean.Name := `@other/\u{ab}t\u{bb}\n"),
+        ] {
+            fs::write(&lf, &bad).unwrap();
+            let refused = parse_lakefile_lean(&dir, &lf, false)
+                .map_or(true, |p| p.unsupported.is_some());
+            assert!(refused, "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_package_qualified_needs_guillemet_positions() {
+        // `@`, `/` and `+` admit a `\u{ab}\u{bb}` only inside a backtick-`@` reference.
+        let ok = "import Lake\nopen Lake DSL\npackage deck\nlean_lib Slides where\n  needs := #[`@other/\u{ab}t\u{bb}, `@\u{ab}other\u{bb}/Gen:static, `@other/+\u{ab}Deck.Mod\u{bb}:olean]\n";
+        let (guarded, _, _, refs) = lakefile_lexical_guard(ok, false).unwrap();
+        assert_eq!(guarded, splitter::strip_lean_comments(ok));
+        assert_eq!(refs, BTreeSet::from([4usize]));
+        for bad in [
+            "def x := a/\u{ab}b\u{bb}\n",
+            "def x := a@\u{ab}b\u{bb}\n",
+            "def x := a+\u{ab}b\u{bb}\n",
+            "def x := `a/\u{ab}b\u{bb}\n",
+        ] {
+            assert!(lakefile_lexical_guard(bad, false).is_err(), "{bad}");
+        }
+        // A string that only looks like a reference is never recorded.
+        let s = "import Lake\nopen Lake DSL\npackage deck\nlean_lib Slides where\n  needs := #[\"`@other/\u{ab}t\u{bb}\"]\n";
+        assert!(lakefile_lexical_guard(s, false).unwrap().3.is_empty());
+    }
+
+    #[test]
+    fn test_package_qualified_needs_never_take_the_pinned_package_trust() {
+        // The four package-qualified rows plus the sibling-library row: none of them may take the
+        // pinned-package trust, and none of them may have a gitlink vouched as non-Lean.
+        for (row, needs) in [
+            ("Slides", "`@other/Slides"),
+            ("Gen", "`@other/Gen:static"),
+            ("Deck", "`@other/+Deck.Mod:olean"),
+            ("Chain2", "`@other/\u{ab}Chain2\u{bb}"),
+            ("sibling", "Deck"),
+        ] {
+            let (dir, _lf, pkg) = pkgq_fixture("pkgq_trust", needs);
+            let lib = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
+            assert_eq!(lib.custom_target_needs.len(), 1, "{row}");
+            let cands = pkgq_candidates(&pkg);
+            assert!(!cands.is_empty(), "{row}");
+            assert!(
+                cands
+                    .iter()
+                    .all(|c| c.has_custom_target_needs && c.needs_leave_package),
+                "{row}"
+            );
+            assert!(
+                package_gitlink_touches_lean(Path::new("vendor/nonlean"), &pkg),
+                "{row}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Control: a `needs` on a `target` this package declares stays inside it.
+        let (dir, _lf, pkg) = pkgq_fixture("pkgq_trust_ctl", "gen");
+        assert!(pkgq_candidates(&pkg)
+            .iter()
+            .all(|c| c.has_custom_target_needs && !c.needs_leave_package));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pinned_trust_cell_sf2c_refuses_a_package_qualified_need() {
+        // Cell sf2c: a pinned dependency whose library names `@pkg/t`, declaring no `target` of its
+        // own, with a gitlink that carries no Lean. `spec_in_clean_git_pinned_manifest_package`
+        // vouches such a checkout through `package_gitlink_touches_lean` alone, so a reference that
+        // leaves the package must make every path count as Lean.
+        let no_target = PKGQ_LAKEFILE.replace("target gen pkg : Unit :=\n  pure ()\n", "");
+        let dir = make_temp_test_dir("pkgq_sf2c");
+        let lf = dir.join("lakefile.lean");
+        fs::write(dir.join("Slides.md"), "s").unwrap();
+        // Control: without a `needs` field a non-Lean gitlink stays non-Lean.
+        fs::write(&lf, no_target.replace("  needs := #[slides, NEED]\n", "")).unwrap();
+        let plain = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        assert!(!package_gitlink_touches_lean(
+            Path::new("vendor/nonlean"),
+            &plain
+        ));
+        fs::write(&lf, no_target.replace("NEED", "`@other/Gen:static")).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        for rel in ["vendor/nonlean", "docs", ".gitmodules", "vendor/nonlean/deep"] {
+            assert!(
+                package_gitlink_touches_lean(Path::new(rel), &pkg),
+                "{rel}"
+            );
+        }
+        assert!(pkgq_candidates(&pkg)
+            .iter()
+            .all(|c| c.has_custom_target_needs && c.needs_leave_package));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_issue355_dependency_configuration_syntax_and_security() {
         let dir = make_temp_test_dir("issue355_config");
