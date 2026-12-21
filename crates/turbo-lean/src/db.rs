@@ -1141,7 +1141,8 @@ impl TurboStore {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         anyhow::ensure!(version >= STATE_DB_SCHEMA_VERSION, "store not initialized; run non-ephemeral once (user_version {version})");
         Ok(Self { root, conn, ephemeral: true, inflight_staged_shards: std::cell::RefCell::new(None),
-                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), epoch: std::cell::RefCell::new(None),
+                  authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
                   recorded_worktree: std::cell::RefCell::new(None) })
     }
 
