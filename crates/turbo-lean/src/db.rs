@@ -943,6 +943,10 @@ pub struct TurboStore {
     /// True for [`TurboStore::open_ephemeral`]: every write path fails closed and the
     /// speculative check path must stay zero-lock and zero-publish.
     pub ephemeral: bool,
+    /// Worktree root recorded by [`Self::ephemeral_staging_dir`]: nested zygote helpers that
+    /// only see `&TurboStore` (prefix-outline emission, audited-shard fallbacks) must stage
+    /// into the same private per-agent dir via [`Self::fast_staging_dir`], never the shared one.
+    recorded_worktree: std::cell::RefCell<Option<PathBuf>>,
 }
 
 /// Per-batch snapshot of the replay / audit authority rows for one `(toolchain_hash,
@@ -1088,6 +1092,7 @@ impl TurboStore {
             cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
             authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
             ephemeral: false,
+            recorded_worktree: std::cell::RefCell::new(None),
         };
         crate::pack::replay_pending_deferred_packs(&mut store)?;
 
@@ -1110,7 +1115,8 @@ impl TurboStore {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         anyhow::ensure!(version >= STATE_DB_SCHEMA_VERSION, "store not initialized; run non-ephemeral once (user_version {version})");
         Ok(Self { root, conn, ephemeral: true, inflight_staged_shards: std::cell::RefCell::new(None),
-                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()) })
+                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+                  recorded_worktree: std::cell::RefCell::new(None) })
     }
 
     fn open_db(root: &Path) -> Result<Connection> {
@@ -1710,6 +1716,12 @@ impl TurboStore {
     /// Return a RAM-backed `tmpfs` staging directory (`/dev/shm/turbo-lean-staging-<uid>`) when available,
     /// falling back to `self.root.join("staging")` so temporary `.lean` shard files never touch disk.
     pub fn fast_staging_dir(&self) -> PathBuf {
+        // An ephemeral check that already pinned its private per-agent staging (via
+        // `ephemeral_staging_dir`) keeps every nested zygote helper in that same private dir.
+        let recorded = if self.ephemeral { self.recorded_worktree.borrow().clone() } else { None };
+        if let Some(wt) = recorded {
+            return self.ephemeral_staging_dir(&wt);
+        }
         crate::shm_cache::register_store_root(&self.root);
         if Path::new("/dev/shm").is_dir() || std::env::var("TURBO_LEAN_STAGING_DIR").is_ok() {
             if let Some(dir) = crate::shm_cache::ensure_verified_private_staging_dir(None) {
@@ -1737,6 +1749,7 @@ impl TurboStore {
     /// shm staging area (never inside the shared store), keyed by agent id + worktree BLAKE3.
     pub fn ephemeral_staging_dir(&self, worktree_root: &Path) -> PathBuf {
         crate::shm_cache::register_store_root(&self.root);
+        *self.recorded_worktree.borrow_mut() = Some(worktree_root.to_path_buf());
         let base = crate::shm_cache::ensure_verified_private_staging_dir(Some("eph")).unwrap_or_else(|| std::env::temp_dir().join(format!("turbo-lean-eph-{}", unsafe { libc::geteuid() })));
         let agent = std::env::var("TURBO_LEAN_AGENT_ID").ok().map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty() && v != "." && v != ".." && !v.contains(['/', '\\', '\0']))

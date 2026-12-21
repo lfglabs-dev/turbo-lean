@@ -5467,6 +5467,10 @@ pub(super) fn check_single_decl(
     ephemeral: bool,
 ) -> Result<serde_json::Value> {
     let decl_prep_started = Instant::now();
+    // Pinned up front so every ephemeral fallback (allow-sorry, clean miss, prefix outline)
+    // stages into the private per-agent dir via `fast_staging_dir`'s recorded-worktree redirect.
+    let staging_dir =
+        if ephemeral { store.ephemeral_staging_dir(canon_dir) } else { store.fast_staging_dir() };
     let active_file = resolved_file.to_path_buf();
     let mut active_src = recover_decl_source(src, &active_file)?;
     // `--ephemeral` is strictly read-only speculative: all write sites below are skipped.
@@ -5630,8 +5634,6 @@ pub(super) fn check_single_decl(
         let elab_started = Instant::now();
         let (env_vars, _) = resolve_lake_env(store, canon_dir)?;
         let lean_bin = resolve_lean_bin(canon_dir)?;
-        let staging_dir =
-            if ephemeral { store.ephemeral_staging_dir(canon_dir) } else { store.fast_staging_dir() };
         let (output, report) = crate::zygote::run_audited_lean_shard_at_with_full_report(
             &store.root,
             &staging_dir,
@@ -5874,17 +5876,20 @@ pub(super) fn check_single_decl(
                 .unwrap_or_else(|| "262144".to_string());
             let mut fallback_env = env_vars.clone();
             fallback_env.insert("LEAN_STACK_SIZE_KB".to_string(), default_stack);
-            let (out, audit_rep) = crate::zygote::run_audited_lean_shard_with_sorry_report(
-                store,
+            let (out, audit_rep) = crate::zygote::run_audited_lean_shard_at_with_full_report(
+                &store.root,
+                &staging_dir,
                 Path::new(&lean_bin),
                 &fallback_env,
                 Some(canon_dir),
+                None,
                 &full_shard_src,
                 &single_set,
+                true,
+                true,
                 &expected_type_pair,
                 &file_lean_args,
                 Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                true,
             )
             .with_context(|| {
                 format!(
@@ -7172,17 +7177,21 @@ pub(super) fn check_single_decl(
                         .unwrap_or_else(|| "262144".to_string());
                     let mut fallback_env = env_vars.clone();
                     fallback_env.insert("LEAN_STACK_SIZE_KB".to_string(), default_stack);
-                    let out = crate::zygote::run_audited_lean_shard_with_types(
-                        store,
+                    let out = crate::zygote::run_audited_lean_shard_at_with_types_report(
+                        &store.root,
+                        &staging_dir,
                         Path::new(&lean_bin),
                         &fallback_env,
                         Some(canon_dir),
+                        None,
                         &full_shard_src,
                         &single_set,
+                        true,
                         &expected_type_pair,
                         &file_lean_args,
                         Some(crate::zygote::remaining_timeout_ms(None, *t0)),
                     )
+                    .map(|(out, _)| out)
                     .with_context(|| {
                         format!(
                             "Shard check failed for `{}` in {} (lines {}..={})",

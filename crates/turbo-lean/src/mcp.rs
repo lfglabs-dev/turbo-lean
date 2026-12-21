@@ -2038,20 +2038,63 @@ fn agent_step_in_process(
 
 /// Zero-lock speculative `turbo_check_decl { ephemeral: true }`: the store is opened strictly
 /// read-only (`TurboStore::open_ephemeral`) and the `--decl` check runs on the ephemeral path:
-/// no SQLite write txn, `hit_count` bump, flock or CAS/receipt publish can happen.
+/// no SQLite write txn, `hit_count` bump, flock or CAS/receipt publish can happen. Inbound MCP
+/// caller policy or a differing target `turbo-lean.toml` always routes through an isolated
+/// `turbo-lean check --decl --ephemeral` child, so project hygiene/kernel policy is never bypassed.
 fn execute_mcp_ephemeral_check_decl(
     file: &Path, decl: Option<&str>, project_dir: Option<&Path>, cache_dir: Option<&Path>,
 ) -> serde_json::Value {
     let run = || -> Result<serde_json::Value> {
         let decl = decl.map(str::to_string)
             .with_context(|| format!("`ephemeral` requires `decl` for `{}`", file.display()))?;
+        let resolved_file = resolve_mcp_target_file(file, project_dir);
+        let needs_isolated = agent_step_needs_isolated_policy(&resolved_file, project_dir)?;
+        if needs_isolated {
+            return ephemeral_check_decl_subprocess(&resolved_file, &decl, project_dir, cache_dir);
+        }
         let mut store = crate::db::TurboStore::open_ephemeral(cache_dir)?;
         crate::check::run_check_command_inner(
-            &mut store, true, true, false, false, file.to_path_buf(), Some(decl),
-            project_dir.map(Path::to_path_buf).unwrap_or_default(), None, false, None, false,
+            &mut store, true, true, false, false, resolved_file, Some(decl),
+            project_dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")), None, false,
+            None, false,
         )
     };
     run().unwrap_or_else(|e| agent_step_error(decl, format!("{e:#}")))
+}
+
+/// Isolated zero-lock child for `turbo_check_decl { ephemeral: true }` under an inbound caller
+/// policy: spawns `turbo-lean --json check --decl <decl> --ephemeral` so the child re-resolves
+/// the target project's `turbo-lean.toml` `[hygiene]`/`[kernel]` policy (still write-free).
+fn ephemeral_check_decl_subprocess(
+    file: &Path, decl: &str, project_dir: Option<&Path>, cache_dir: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let cli_bin = resolve_cli_bin();
+    anyhow::ensure!(cli_bin.exists(), "Failed to invoke ephemeral check on {}: `{}` not found",
+        file.display(), cli_bin.display());
+    let mut cmd = Command::new(&cli_bin);
+    cmd.env_remove("TURBO_LEAN_DAEMON").arg("--json");
+    if crate::zygote::daemon_disabled() { cmd.arg("--no-daemon"); }
+    if let Some(cd) = cache_dir { cmd.arg("--cache-dir").arg(cd); }
+    cmd.arg("check").arg(file).arg("--decl").arg(decl).arg("--ephemeral");
+    if let Some(pd) = project_dir { cmd.arg("--project-dir").arg(pd); }
+    strip_config_derived_child_env(&mut cmd);
+    crate::zygote::configure_mcp_child_policy(&mut cmd);
+    crate::module_builder::apply_scoped_caller_lean_path(&mut cmd)?;
+    let out = cmd.output()
+        .with_context(|| format!("Failed to invoke ephemeral check on {}", file.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut val: serde_json::Value = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("{}\n{}", stdout.trim(), String::from_utf8_lossy(&out.stderr).trim()))?;
+    if !out.status.success() {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), serde_json::json!(false));
+            obj.insert("verified".into(), serde_json::json!(false));
+            if obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                obj.insert("status".into(), serde_json::json!("error"));
+            }
+        }
+    }
+    Ok(val)
 }
 
 /// Isolated `turbo-lean agent-step` child, used when a per-request caller policy is in force or

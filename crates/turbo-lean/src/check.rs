@@ -903,6 +903,12 @@ pub(crate) fn run_check_command_inner(
     phase_timer.record_span_since("split_and_hygiene", split_started);
 
     let decl_mode = decl.is_some();
+    // Fail closed: a speculative `--ephemeral` check must never fall back to the durable
+    // `check_single_file` path, which takes write locks / publishes CAS the ephemeral contract forbids.
+    anyhow::ensure!(
+        !(store.ephemeral && split.has_ambiguous_scope),
+        "`--ephemeral` requires an unambiguous single-declaration scope (cannot fall back to durable check_single_file)"
+    );
     let res_or_err: Result<serde_json::Value> = (|| {
         if let Some(target_decl) = decl.as_deref().filter(|_| !split.has_ambiguous_scope) {
             check_single_decl(
