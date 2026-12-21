@@ -88,11 +88,11 @@ def classify(paths, event="pull_request", ref="", tcb_globs=None):
     )
 
 
-def protected_path_globs(head):
-    """Implicit protected paths + `[verify] protected_paths` from the head tree (git show)."""
+def protected_path_globs(base):
+    """Implicit protected paths + trusted base-tree `[verify] protected_paths` (git show)."""
     globs = list(IMPLICIT_PROTECTED_PATHS)
     try:
-        extra = tomllib.loads(git("show", f"{head}:turbo-lean.toml").decode("utf-8"))["verify"]["protected_paths"]
+        extra = tomllib.loads(git("show", f"{base}:turbo-lean.toml").decode("utf-8"))["verify"]["protected_paths"]
         if isinstance(extra, list) and all(isinstance(v, str) for v in extra):
             globs.extend(extra)
     except Exception:
@@ -126,7 +126,7 @@ def plan_trees(base, head, event, ref):
         for p in git("diff", "--name-only", "--no-renames", "-z", base, head).split(b"\0")
         if p
     ]
-    plan = classify(paths, event, ref, tcb_globs=protected_path_globs(head))
+    plan = classify(paths, event, ref, tcb_globs=protected_path_globs(base))
     plan["impact_digest"] = tree_digest(head)
     plan["base_impact_digest"] = tree_digest(base)
     plan["inputs_unchanged"] = plan["impact_digest"] == plan["base_impact_digest"]
@@ -322,6 +322,10 @@ class Tests(unittest.TestCase):
             self.assertTrue(plan(before_rename, vault)["is_tcb_delta"])
             (root / "plain.rs").write_text("mech\n")
             self.assertFalse(plan(vault, commit())["is_tcb_delta"])
+            # Security: base policy is trusted; a head that strips it cannot un-protect.
+            (root / "turbo-lean.toml").write_text("[verify]\nprotected_paths = []\n")
+            stripped = commit()
+            self.assertTrue(plan(before_rename, stripped)["is_tcb_delta"])
             for event in ("workflow_dispatch", "schedule"):
                 forced = plan(base, docs, "--event", event)
                 self.assertTrue(forced["force_full"])
