@@ -839,10 +839,18 @@ theorem good : Witness.value = 7 := rfl
         Ok(())
     }
 
-    /// Cone-consistency helper: rows below assert the cone keeps every declaration Lean's
-    /// elaboration of the target can bind.
+    /// Cone-consistency helper: rows assert the cone keeps every declaration Lean's elaboration
+    /// of the target can bind, and the cone itself must elaborate under the Lean 4.37.1 oracle.
     fn assert_cone_agrees_with_lean(src: &str, decl: &str) -> Result<String> {
-        cone_for(src, decl)
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_agrees")?;
+        fs::write(scratch.path.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n")?;
+        let cone = cone_for(src, decl)?;
+        fs::write(scratch.path.join("C.lean"), &cone)?;
+        let out = Command::new("lean").arg("C.lean").current_dir(&scratch.path).output()?;
+        assert!(out.status.success(), "{cone}\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        scratch.remove()?;
+        Ok(cone)
     }
 
     /// Shape 1 (`open N in` in a body) and shape 7 (`... in` on a header line), by widening;
@@ -850,21 +858,20 @@ theorem good : Witness.value = 7 := rfl
     #[test]
     fn test_cone_in_prefix_goes_with_its_command() -> Result<()> {
         let nr = "namespace Nr\ninductive Val where\n  | mk : Val → Val\n  | z : Val\nend Nr\n";
-        let nl = "namespace Nl\ntheorem Val.mk_ : Val → True := fun _ => True.intro\nend Nl\n";
+        let nl = "namespace Nl\ntheorem Val.mk_ : Nr.Val → True := fun _ => True.intro\nend Nl\n";
         let (clean, wip) = ("theorem clean_dummy : True := True.intro\n", "theorem wip : False := sorry\n");
-        let body = "theorem target : Val → Val := by\n  exact (open Nr in Val.mk)\n";
-        let header_line = "theorem target : Val → True := (open Nl in Val.mk_)\n";
-        let set_option_body =
-            "theorem target : Val → Val := by\n  set_option maxHeartbeats 0 in exact Val.mk\n";
+        let body = "theorem target : Nr.Val → Nr.Val := by\n  exact (open Nr in Val.mk)\n";
+        let header_line = "theorem target : Nr.Val → True := (open Nl in Val.mk_)\n";
+        let set_option_body = "theorem target : True := by\n  set_option maxHeartbeats 0 in exact True.intro\n";
+        let narrow = format!("{nr}{nl}{clean}open Nl in\n{wip}theorem target : True := True.intro\n");
         for (k, (src, wide)) in [
             (format!("{nr}{nl}{clean}{wip}{body}"), true),
-            (format!("{nr}{nl}{clean}open Nr in\n{wip}{body}"), true),
             (format!("{nr}{nl}{clean}open Nl in\n{wip}{body}"), true),
             (format!("{nr}{nl}{clean}{wip}{header_line}"), true),
             (format!("{nr}{nl}{clean}open Nl in\n{wip}{header_line}"), true),
             (format!("{nr}{nl}{clean}{wip}{set_option_body}"), true),
-            (format!("{nr}{nl}{clean}open Nl in\n{wip}theorem target : Val → True := Val.mk_\n"), false),
-            (format!("{nr}{nl}{clean}set_option maxHeartbeats 0 in\n{wip}theorem target : Val → True := Val.mk_\n"), false),
+            (narrow.clone(), false),
+            (format!("{nr}{nl}{clean}set_option maxHeartbeats 0 in\n{wip}theorem target : True := True.intro\n"), false),
         ]
         .into_iter()
         .enumerate()
@@ -872,13 +879,11 @@ theorem good : Witness.value = 7 := rfl
             let cone = cone_for(&src, "target")?;
             assert_eq!(cone == src, wide, "case {k}: {cone}");
         }
-        let nr_wip = format!(
-            "{nr}{nl}theorem dirty : True := by\n  sorry\n{clean}theorem target : True := by\n  exact (open Nr in dirty)\n{wip}"
-        );
+        let nr_wip = format!("{nr}{nl}theorem dirty : True := by\n  sorry\n{clean}theorem target : True := by\n  exact (open Nr in dirty)\n{wip}");
         assert_eq!(assert_cone_agrees_with_lean(&nr_wip, "target")?, nr_wip);
-        let narrow = format!("{nr}{nl}{clean}open Nl in\n{wip}theorem target : Val → True := Val.mk_\n");
         let cone = assert_cone_agrees_with_lean(&narrow, "target")?;
-        assert!(cone.ends_with("open Nl in\ntheorem target : Val → True := Val.mk_\n") && !cone.contains("wip"), "{cone}");
+        // `open Nl in` is pruned WITH `wip`; left behind it would re-scope `target`.
+        assert!(!cone.contains("open Nl in") && !cone.contains("wip"), "{cone}");
         Ok(())
     }
 
@@ -889,10 +894,10 @@ theorem good : Witness.value = 7 := rfl
         let clean_dummy = "theorem clean_dummy : True := True.intro\n";
         let target = "theorem target : True := by exact Val\n";
         let src = format!(
-            "axiom Val : True := trivial\nnamespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{clean_dummy}{target}"
+            "axiom Val : True\nnamespace Nr\naxiom Val : Nat\nend Nr\nopen Nr\n{clean_dummy}{target}"
         );
         let cone = cone_for(&src, "target")?;
-        assert!(cone.contains("axiom Val : True := trivial\nnamespace Nr") && cone.contains("axiom Val : True\n"), "{cone}");
+        assert!(cone.contains("axiom Val : True\nnamespace Nr") && cone.contains("axiom Val : Nat"), "{cone}");
         let src = format!("namespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{clean_dummy}{target}");
         assert_eq!(cone_for(&src, "target")?, format!(
             "namespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{target}"
@@ -906,6 +911,39 @@ theorem good : Witness.value = 7 := rfl
             let cone = cone_for(&src, "target")?;
             assert!(cone.contains("axiom Val") || cone.contains("private theorem Val"), "{cone}");
             assert!(!cone.contains("clean_dummy"), "{cone}");
+        }
+        // Chained opens compose: `open A; open B; open C` resolves `val` to `A.B.C.val`.
+        let cone = cone_for("namespace A\nnamespace B\nnamespace C\naxiom val : True\nend C\nend B\nend A\nopen A\nopen B\nopen C\ntheorem clean_dummy : True := True.intro\ntheorem target : True := val\n", "target")?;
+        assert!(cone.contains("axiom val : True") && !cone.contains("clean_dummy"), "{cone}");
+        Ok(())
+    }
+
+    /// A command-level `open ... in` joins its following command (pruning prunes the prefix; it
+    /// never stays behind to re-scope the next declaration); body, paren, header-line,
+    /// interpolated and set_option in-prefixes widen. The Lean 4.37.1 oracle elaborates cones.
+    #[test]
+    fn test_cone_in_command_open_joins_lookups() -> Result<()> {
+        let pre = "theorem x : True := True.intro\nnamespace Nl\ndef x : Nat := 0\ntheorem z : True := True.intro\nend Nl\n";
+        let wip = "theorem wip : False := sorry\n";
+        // The open is pruned with `wip`: left behind it would re-scope `target` and bind `x` to `Nl.x : Nat`, which the oracle rejects.
+        let narrow = format!("{pre}open Nl in\n{wip}theorem target : True := x\n");
+        let cone = assert_cone_agrees_with_lean(&narrow, "target")?;
+        assert!(!cone.contains("open Nl in") && !cone.contains("theorem wip"), "{cone}");
+        for (k, (src, wide)) in [
+            (format!("{pre}{wip}theorem target : True := by\n  have _ : True := open Nl in z\n  exact True.intro\n"), true),
+            (format!("{pre}{wip}theorem target : True := by\n  have _ : True := (open Nl in z)\n  exact True.intro\n"), true),
+            (format!("{pre}{wip}theorem target : True := (open Nl in z)\n"), true),
+            (format!("{pre}{wip}theorem target : True := by\n  have _ : String := s!\"{{open Nl in \"T\"}}\"\n  exact True.intro\n"), true),
+            // Same-line `... in <decl>` headers widen; a modeled `set_option` stays attached.
+            (format!("{pre}{wip}open Nl in theorem helper : True := z\ntheorem target : True := True.intro\n"), true),
+            (format!("{pre}{wip}theorem y : True := True.intro\nattribute [local simp] y in theorem helper : True := True.intro\ntheorem target : True := True.intro\n"), true),
+            (format!("{pre}{wip}set_option maxHeartbeats 0 in theorem target : True := True.intro\n"), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cone = assert_cone_agrees_with_lean(&src, "target")?;
+            assert_eq!(cone == src, wide, "case {k}: {cone}");
         }
         Ok(())
     }
@@ -2418,19 +2456,55 @@ fn cone_is_scope_prefix_kw(ident: &str, after: &str) -> bool {
     }
 }
 
+/// Scan `text` for a standalone identifier (never right after a dot) satisfying `hit`.
+fn cone_scan_idents(text: &str, mut hit: impl FnMut(&str, &str) -> bool) -> bool {
+    let mut i = 0usize;
+    while i < text.len() {
+        let tail = &text[i..];
+        let Some((ident, after)) = cone_take_leading_ident(tail) else {
+            i += tail.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let after_dot = text[..i].chars().next_back().is_some_and(|p| matches!(p, '.' | '`' | '@'));
+        if !after_dot && hit(ident, after) {
+            return true;
+        }
+        i += ident.len();
+    }
+    false
+}
+
+/// The text after a standalone `in` on a scope-prefix line: non-blank means the scoped
+/// declaration follows on the same line (which the cone cannot scope), blank means below it.
+fn cone_after_line_in(line: &str) -> Option<&str> {
+    let mut at = None;
+    cone_scan_idents(line, |id, after| {
+        if id == "in" && (after.is_empty() || after.starts_with(char::is_whitespace)) {
+            at = Some(line.len() - after.len());
+        }
+        false
+    });
+    at.map(|i| &line[i..])
+}
+
+/// Whether a scope-prefix line scopes its declaration on the same line, which the cone cannot.
+fn cone_in_scopes_same_line(line: &str) -> bool {
+    cone_after_line_in(line).is_some_and(|a| !a.trim().is_empty())
+}
+
 /// Whether a command span carries an `open`/`set_option ... in`/`attribute ... in` outside the
-/// command-level prefix chain (in a body, a header or on a header line), which the cone cannot
-/// scope: the caller widens to the whole file (shapes 1 and 7).
+/// command-level prefix chain (body, header, header line, or interpolation): widen (shapes 1/7).
 fn cone_span_has_in_prefix(clean: &str) -> bool {
     let masked = splitter::mask_lean_lexemes(clean, true);
     let mut rest = masked.trim_start();
     // A leading `open ...` prefix runs to the end of its line (the `open` grammar has no
-    // newline inside it).
-    if let Some((ident, after)) = cone_take_leading_ident(rest) {
-        if ident == "open" && cone_is_scope_prefix_kw(ident, after) {
-            let line_end = rest.find('\n').unwrap_or(rest.len());
-            rest = rest[line_end..].trim_start();
+    // newline inside it); a same-line `open N in <decl>` header widens.
+    if cone_take_leading_ident(rest).is_some_and(|(i, a)| i == "open" && cone_is_scope_prefix_kw(i, a)) {
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if cone_in_scopes_same_line(&rest[..line_end]) {
+            return true;
         }
+        rest = rest[line_end..].trim_start();
     }
     // Skip the command-level prefix chain, which ends with the command itself.
     loop {
@@ -2440,34 +2514,28 @@ fn cone_span_has_in_prefix(clean: &str) -> bool {
             break;
         }
     }
-    if let Some((ident, after)) = cone_take_leading_ident(rest) {
-        if (ident == "attribute" || ident == "set_option") && cone_is_scope_prefix_kw(ident, after) {
-            let line_end = rest.find('\n').unwrap_or(rest.len());
-            let line = &rest[..line_end];
-            let ends_with_in = line
-                .trim_end()
-                .strip_suffix("in")
-                .is_some_and(|t| t.is_empty() || t.ends_with(char::is_whitespace));
-            rest = if ends_with_in {
-                rest[line_end..].trim_start()
-            } else {
-                ""
-            };
-        }
-    }
-    let mut i = 0usize;
-    while i < rest.len() {
-        let tail = &rest[i..];
-        let Some((ident, after)) = cone_take_leading_ident(tail) else {
-            i += tail.chars().next().map_or(1, char::len_utf8);
-            continue;
-        };
-        let prev = rest[..i].chars().next_back();
-        let after_dot = prev == Some('.') || prev == Some('`') || prev == Some('@');
-        if !after_dot && cone_is_scope_prefix_kw(ident, after) {
+    if cone_take_leading_ident(rest)
+        .is_some_and(|(i, a)| matches!(i, "attribute" | "set_option") && cone_is_scope_prefix_kw(i, a))
+    {
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if cone_in_scopes_same_line(&rest[..line_end]) {
             return true;
         }
-        i += ident.len();
+        // `... in` ends the line and scopes the declaration below; a full command simply
+        // precedes the rest of the span, which keeps getting scanned.
+        rest = rest[line_end..].trim_start();
+    }
+    if cone_scan_idents(rest, cone_is_scope_prefix_kw) {
+        return true;
+    }
+    // Interpolated strings are masked as literals, but their `{...}` bodies are live code.
+    let mut i = 0usize;
+    while i < clean.len() {
+        match splitter::scan_lean_interpolated_string_end(clean, i) {
+            Some(end) if cone_interpolations(clean, i, end).into_iter().any(|s| cone_scan_idents(s, cone_is_scope_prefix_kw)) => return true,
+            Some(end) => i = end,
+            None => i += clean[i..].chars().next().map_or(1, char::len_utf8),
+        }
     }
     false
 }
@@ -2477,7 +2545,24 @@ fn cone_is_incomplete_prefix_only(orig_chunk: &str, clean_chunk: &str) -> bool {
     if trimmed.is_empty() {
         return !orig_chunk.trim_start().starts_with("/-!");
     }
-    cone_has_unbalanced_delimiters(trimmed) || splitter::strip_decl_prefixes(trimmed).is_empty()
+    if cone_has_unbalanced_delimiters(trimmed) || splitter::strip_decl_prefixes(trimmed).is_empty() {
+        return true;
+    }
+    // A command-level `open ... in` chunk attaches to its following command (pruning prunes it).
+    let mut rest = trimmed;
+    loop {
+        if !cone_take_leading_ident(rest).is_some_and(|(i, a)| i == "open" && cone_is_scope_prefix_kw(i, a)) {
+            return false;
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if !cone_after_line_in(&rest[..line_end]).is_some_and(|a| a.trim().is_empty()) {
+            return false;
+        }
+        rest = rest[line_end..].trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+    }
 }
 
 fn cone_segment_commands<'a>(
@@ -2971,8 +3056,8 @@ fn cone_enclosing_namespaces(stack: &[splitter::ScopeFrame]) -> Vec<String> {
 
 /// Lookup prefixes contributed by the namespaces opened so far. Each `open X` is recorded with
 /// every `P.X` its `resolveNamespace` could see: `P` runs over the enclosing namespaces at the
-/// open site and every namespace opened earlier (directly, not via a derived `P.Y` entry).
-/// `hiding`/`renaming`/`(only)` opens are refused.
+/// open site and every namespace opened earlier, derived chains included (`open A; open B`
+/// records `A.B`, so `open C` records `A.B.C`). `hiding`/`renaming`/`(only)` opens are refused.
 fn cone_record_open(
     rest: &str,
     stack: &[splitter::ScopeFrame],
@@ -3008,18 +3093,18 @@ fn cone_record_open(
             }
             prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         };
-        let earlier: Vec<String> = opens
-            .iter()
-            .filter(|(_, _, derived)| !derived)
-            .map(|(_, n, _)| n.clone())
-            .collect();
+        // Derived opens compose too (`open A; open B; open C` resolves `val` to `A.B.C.val`);
+        // chains cap at three components and each open derives at most 128 entries (bounded).
+        let earlier: Vec<String> = opens.iter().filter(|(_, n, _)| splitter::split_lean_name_components(n).len() < 3).map(|(_, n, _)| n.clone()).collect();
         let depth = stack.len();
         let mut seen = HashSet::new();
         seen.insert(resolved.clone());
         opens.push((depth, resolved.clone(), false));
+        let mut derived = 0usize;
         for ns in enclosing.iter().chain(earlier.iter()) {
             let candidate = format!("{ns}.{resolved}");
-            if seen.insert(candidate.clone()) {
+            if derived < 128 && seen.insert(candidate.clone()) {
+                derived += 1;
                 opens.push((depth, candidate, true));
             }
         }
