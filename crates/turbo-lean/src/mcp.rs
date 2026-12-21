@@ -3352,6 +3352,29 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
 
     let strict_env = build_strict_soundness_env(&exec_env.env_vars);
 
+    // W1-FUNNEL0: consult the shared burned-path cache ahead of the candidate fork so agents
+    // skip attempts any agent already burned (<1ms lookups, 0 Lean/zygote spawns, 0 tokens).
+    let burned_key = |cand: &str| {
+        crate::funnel::burned_key_for_attempt(&exec_env.toolchain, &shard.prefix_env_hash, &shard.stmt_hash, &prefix_source, cand)
+    };
+    let (raced, burned_skipped) = {
+        let mut raced = Vec::with_capacity(candidates.len());
+        let mut skipped = 0usize;
+        for (idx, cand) in candidates.iter().enumerate() {
+            if crate::funnel::burned_lookup(&burned_key(cand)).is_some() { skipped += 1; } else { raced.push(idx); }
+        }
+        (raced, skipped)
+    };
+    if raced.is_empty() {
+        return serde_json::json!({
+            "ok": true, "decl": shard.decl_name(), "file": resolved_file.display().to_string(),
+            "winning_candidate_idx": serde_json::Value::Null, "applied": false,
+            "status": "all_candidates_burned", "burned_skipped": burned_skipped,
+            "candidates_tried": 0, "ms": elapsed(),
+        });
+    }
+    let raced_sources: Vec<String> = raced.iter().map(|idx| candidate_decl_sources[*idx].clone()).collect();
+
     let reply = match crate::zygote::eval_candidates_race_via_zygote_with_timeout(
         &exec_env.store,
         &exec_env.toolchain,
@@ -3359,18 +3382,27 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
         &strict_env,
         Path::new(&exec_env.lean_bin),
         &prefix_source,
-        &candidate_decl_sources,
+        &raced_sources,
         timeout_ms,
         &exec_env.lean_args,
     ) {
         Ok(r) => r,
         Err(e) => return err_reply(format!("{e:#}")),
     };
+    let win_orig_idx = reply.winning_candidate_idx.and_then(|w| raced.get(w).copied());
+    // Record definite per-candidate failures (never timeout/crash/import failures) so the
+    // next agent skips them instantly.
+    if !reply.ok && reply.import_ok && !reply.timed_out && !reply.crashed {
+        for failure in &reply.candidate_failures {
+            if let Some(orig) = raced.get(failure.candidate_idx) {
+                let _ = crate::funnel::burned_record(&burned_key(&candidates[*orig]), &failure.error, crate::funnel::FailClass::Elab);
+            }
+        }
+    }
 
     let elapsed_ms = elapsed();
     if reply.ok {
-        if let Some(win_idx) = reply.winning_candidate_idx {
-            if win_idx < candidates.len() {
+        if let Some(win_idx) = win_orig_idx {
                 if let Err(gate_err) = check_winner_soundness_gate(&reply, &candidates[win_idx]) {
                     return err_reply(format!(
                         "Winning candidate {} rejected by soundness gate: {gate_err:#}",
@@ -3492,7 +3524,8 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
                     "winning_candidate_idx": win_idx,
                     "winning_candidate": candidates[win_idx],
                     "applied": applied,
-                    "candidates_tried": candidates.len(),
+                    "candidates_tried": raced.len(),
+                    "burned_skipped": burned_skipped,
                     "proof_term_nodes": reply.proof_term_nodes,
                     "heartbeats": reply.heartbeats,
                     "ms": elapsed(),
@@ -3507,12 +3540,11 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
                     stage2_zygote_ms: elapsed(),
                     heartbeats: reply.heartbeats,
                     proof_term_nodes: reply.proof_term_nodes,
-                    raw_output_bytes: 2400 * candidates.len() as u64,
+                    raw_output_bytes: 2400 * raced.len() as u64,
                     compact_output_bytes: compact_bytes,
                     ..Default::default()
                 });
                 return out;
-            }
         }
     }
 
@@ -3531,7 +3563,10 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
     if !reply.candidate_failures.is_empty() {
         for cf in &reply.candidate_failures {
             push_nm(&cf.near_miss_lemmas);
-            let cand_src = candidates.get(cf.candidate_idx).map(String::as_str);
+            let cand_src = raced
+                .get(cf.candidate_idx)
+                .and_then(|orig| candidates.get(*orig))
+                .map(String::as_str);
             digests.push(format_compact_candidate_failure_digest_with_prior_goals(
                 cf,
                 cand_src,
@@ -3578,7 +3613,11 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
     out.insert("applied".to_string(), serde_json::json!(false));
     out.insert(
         "candidates_tried".to_string(),
-        serde_json::json!(candidates.len()),
+        serde_json::json!(raced.len()),
+    );
+    out.insert(
+        "burned_skipped".to_string(),
+        serde_json::json!(burned_skipped),
     );
     out.insert(
         "candidate_failures".to_string(),
@@ -4557,7 +4596,7 @@ fn mcp_tool_schema(
     serde_json::json!({ "name": name, "description": desc, "inputSchema": schema })
 }
 
-/// Return the MCP `"tools/list"` definitions for the 13 universal `turbo-lean` tools.
+/// Return the MCP `"tools/list"` definitions for the 15 universal `turbo-lean` tools.
 pub fn mcp_tools_list_value() -> serde_json::Value {
     use serde_json::json;
     json!({
@@ -4568,6 +4607,8 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
             mcp_tool_schema("turbo_fast_check", "Local multi-core CPU single-theorem or batch counterexample search with typed generator synthesis, <50ms minimal counterexample trace shrinking, and Lean-kernel witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"cpu"},"compact":{"type":"boolean","default":true},"n_states":{"type":"integer"},"shrink_budget_ms":{"type":"integer"}}), &[]),
+            mcp_tool_schema("turbo_falsify", "Fast <50ms counterexample refuter (W1-FUNNEL0): Stage 1 CPU fastcheck with Lean-kernel witness re-certification, Stage 2 bounded ¬(stmt) decide under `budget_ms`; strictly read-only and fail-closed (`Falsified` only with a kernel-certified witness; timeout/OOM/infra give `Unknown`, never a false refutation).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"budget_ms":{"type":"integer","default":4000}}), &[]),
+            mcp_tool_schema("turbo_burned_path", "Shared cross-agent negative-witness cache (W1-FUNNEL0, <1ms): lookup or record a burned proof-attempt signature keyed by (decl_key, tactic hash, failure signature) so agents immediately skip repeated dead-end proof attempts with 0 LLM tokens; strictly negative-only (timeout/oom/infra classes refused, corrupt entries fail closed, bounded shard size).", json!({"op":{"type":"string","enum":["lookup","record"],"default":"lookup"},"decl_key":{"type":"string"},"tactic":{"type":"string"},"compiler_id":{"type":"string"},"cone_hash":{"type":"string"},"ctx_hash":{"type":"string"},"diag":{"type":"string"},"class":{"type":"string","enum":["elab","unprovable"]}}), &["op", "decl_key", "tactic"]),
             mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing), Tier 2 (unused private decls, horizontal packing), and optional `--kernel --proved-runs` executable reachability + `twins` lint + line-locked `TRUSTED.md` specification audit.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false},"kernel":{"type":"boolean","default":false},"proved_runs":{"type":"boolean","default":false},"trusted_manifest":{"type":"string"}}), &["file"]),
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
@@ -4614,7 +4655,7 @@ pub fn handle_mcp_jsonrpc_request(
         && std::env::var_os("TURBO_LEAN_DAEMON").is_none()
         && !crate::zygote::daemon_disabled()
         && matches!(req.pointer("/params/name").and_then(|v| v.as_str()),
-            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_try_candidates" | "turbo_auto_close" | "turbo_diagnose_file" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_pr_verify" | "pool.attach" | "pool.check" | "pool.stats" | "pool.evict"))
+            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_try_candidates" | "turbo_auto_close" | "turbo_diagnose_file" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_falsify" | "turbo_burned_path" | "turbo_pr_verify" | "pool.attach" | "pool.check" | "pool.stats" | "pool.evict"))
     {
         let result = crate::zygote::forward_mcp_request(req, default_project_dir, cache_dir);
         return Some(result.unwrap_or_else(|error| serde_json::json!({
@@ -4883,6 +4924,48 @@ pub fn handle_mcp_jsonrpc_request(
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
                         && (res.get("kind").and_then(|v| v.as_str()) == Some("error")
                             || res.get("status").and_then(|v| v.as_str()) == Some("error"));
+                    (res, err)
+                }
+                "turbo_falsify" => {
+                    let file = args.get("file").and_then(|v| v.as_str());
+                    let decl = args.get("decl").and_then(|v| v.as_str());
+                    let stmt_src = args.get("stmt_src").and_then(|v| v.as_str());
+                    let budget_ms = args.get("budget_ms").and_then(|v| v.as_u64()).unwrap_or(4000);
+                    let needs_isolated_policy = (file.is_some_and(|f| !f.trim().is_empty()) || project_dir.is_some())
+                        && std::env::var_os("TURBO_LEAN_MCP_ISOLATED").is_none();
+                    let res = if needs_isolated_policy {
+                        invoke_mcp_fast_check_isolated(req, file, project_dir, cache_dir)
+                            .unwrap_or_else(|| crate::funnel::falsify_json(file, decl, stmt_src, budget_ms))
+                    } else {
+                        crate::funnel::falsify_json(file, decl, stmt_src, budget_ms)
+                    };
+                    let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false);
+                    (res, err)
+                }
+                "turbo_burned_path" => {
+                    let str_arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let key = crate::funnel::BurnedKey {
+                        compiler_id: str_arg("compiler_id"), cone_hash: str_arg("cone_hash"),
+                        goal_hash: str_arg("decl_key"), ctx_hash: str_arg("ctx_hash"),
+                        tactic_hash: crate::funnel::BurnedKey::tactic_digest(&str_arg("tactic")),
+                    };
+                    let (res, err) = if key.goal_hash.is_empty() || key.tactic_hash.is_empty() {
+                        (serde_json::json!({"ok": false, "status": "error",
+                            "error": "turbo_burned_path requires `decl_key` and `tactic`"}), true)
+                    } else if str_arg("op") == "record" {
+                        let recorded = crate::funnel::FailClass::parse(&str_arg("class"))
+                            .ok_or_else(|| anyhow::anyhow!("`class` must be elab or unprovable"))
+                            .and_then(|c| crate::funnel::burned_record(&key, &str_arg("diag"), c));
+                        match recorded {
+                            Ok(()) => (serde_json::json!({"ok": true, "recorded": true, "digest": key.digest_hex()}), false),
+                            Err(e) => (serde_json::json!({"ok": false, "status": "error", "error": format!("{e:#}")}), true),
+                        }
+                    } else {
+                        match crate::funnel::burned_lookup(&key) {
+                            Some(entry) => (serde_json::json!({"ok": true, "burned": true, "entry": entry, "digest": key.digest_hex()}), false),
+                            None => (serde_json::json!({"ok": true, "burned": false, "digest": key.digest_hex()}), false),
+                        }
+                    };
                     (res, err)
                 }
                 "turbo_audit_spec" => {
@@ -5276,7 +5359,8 @@ pub fn read_next_mcp_message<R: BufRead>(
     }
 }
 
-/// Tools whose calls run on the proof worker.
+/// Tools whose calls run on the proof worker. `turbo_burned_path` is deliberately absent: it
+/// is a <1ms local negative-cache operation and must never wait for a worker build.
 const WORKER_TOOLS: &[&str] = &[
     "pool.attach",
     "pool.check",
@@ -5287,6 +5371,7 @@ const WORKER_TOOLS: &[&str] = &[
     "turbo_diagnose_file",
     "turbo_audit_spec",
     "turbo_fast_check",
+    "turbo_falsify",
     "turbo_pr_verify",
 ];
 
@@ -5465,9 +5550,9 @@ mod tests {
                 "SANDBOXED_MISSION_ID",
                 "TURBO_LEAN_AUTONOMOUS_AGENT",
                 "TURBO_LEAN_GOVERNOR_TOKEN",
+                "TURBO_LEAN_HOME",
                 "TELEMETRY_API_KEY",
-                "CI",
-                "GITHUB_ACTIONS",
+                "CI", "GITHUB_ACTIONS",
             ];
             let saved = keys
                 .iter()
@@ -5480,6 +5565,7 @@ mod tests {
             std::env::set_var("TURBO_LEAN_TELEMETRY_DIR", root.join("spool"));
             std::env::set_var("SANDBOXED_TELEMETRY_TMP_DIR", root.join("remote_batch"));
             std::env::set_var("TURBO_LEAN_USER_CONFIG", root.join("user_config.toml"));
+            std::env::set_var("TURBO_LEAN_HOME", root.join("home"));
             std::env::set_var(
                 "SANDBOXED_TELEMETRY_CONFIG",
                 root.join("nonexistent_sandboxed_telemetry.json"),
@@ -5610,7 +5696,7 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let response = handle_mcp_jsonrpc_request(&list, None, None).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 15);
     }
 
     #[test]
@@ -5633,7 +5719,7 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
 
-        // 2. Test `tools/list` returns the 13 universal MCP tools
+        // 2. Test `tools/list` returns the 15 universal MCP tools
         let list_req =
             serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
         let list_resp = handle_mcp_jsonrpc_request(&list_req, None, None)
@@ -5641,7 +5727,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 15);
         let tool_names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -5655,6 +5741,8 @@ mod tests {
                 "turbo_auto_close",
                 "turbo_diagnose_file",
                 "turbo_fast_check",
+                "turbo_falsify",
+                "turbo_burned_path",
                 "turbo_audit_spec",
                 "turbo_pr_verify",
                 "turbo_agent_analytics",
@@ -5665,11 +5753,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            tools[8]["inputSchema"]["properties"]["reset"]["type"],
+            tools[10]["inputSchema"]["properties"]["reset"]["type"],
             "boolean"
         );
         assert_eq!(
-            tools[8]["inputSchema"]["properties"]["reset"]["default"],
+            tools[10]["inputSchema"]["properties"]["reset"]["default"],
             false
         );
 

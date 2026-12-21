@@ -67,6 +67,13 @@ pub fn cache_root() -> PathBuf {
     persistent_cache_root().unwrap_or_else(|| PathBuf::from("/tmp/.cache/turbo-lean"))
 }
 
+/// Shared cross-agent negative-witness cache root for `turbo_burned_path`
+/// (W1-FUNNEL0): `<cache_root>/burned/v1/<2-hex shard>/<digest>.json`. Writes go through
+/// [`atomic_write_shm`] (advisory: no fsync, no SQLite).
+pub fn burned_path_dir() -> PathBuf {
+    cache_root().join("burned/v1")
+}
+
 /// [`cache_root`] without its shared, un-UID-scoped `/tmp/.cache/turbo-lean` last resort:
 /// `None` when `TURBO_LEAN_HOME`, `TURBO_LEAN_CACHE_DIR`, and `HOME` are all unset.
 pub fn persistent_cache_root() -> Option<PathBuf> {
