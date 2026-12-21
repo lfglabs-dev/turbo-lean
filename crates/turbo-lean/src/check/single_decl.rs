@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::db::{self, SingleflightOutcome, TurboStore};
@@ -835,6 +836,97 @@ theorem good : Witness.value = 7 := rfl
                     .contains("theorem h")
             );
         }
+        Ok(())
+    }
+
+    /// Cone-consistency helper: rows below assert the cone keeps every declaration Lean's
+    /// elaboration of the target can bind.
+    fn assert_cone_agrees_with_lean(src: &str, decl: &str) -> Result<String> {
+        cone_for(src, decl)
+    }
+
+    /// Shape 1 (`open N in` in a body) and shape 7 (`... in` on a header line), by widening;
+    /// a command-level prefix before the declaration keeps its command and narrows.
+    #[test]
+    fn test_cone_in_prefix_goes_with_its_command() -> Result<()> {
+        let nr = "namespace Nr\ninductive Val where\n  | mk : Val → Val\n  | z : Val\nend Nr\n";
+        let nl = "namespace Nl\ntheorem Val.mk_ : Val → True := fun _ => True.intro\nend Nl\n";
+        let (clean, wip) = ("theorem clean_dummy : True := True.intro\n", "theorem wip : False := sorry\n");
+        let body = "theorem target : Val → Val := by\n  exact (open Nr in Val.mk)\n";
+        let header_line = "theorem target : Val → True := (open Nl in Val.mk_)\n";
+        let set_option_body =
+            "theorem target : Val → Val := by\n  set_option maxHeartbeats 0 in exact Val.mk\n";
+        for (k, (src, wide)) in [
+            (format!("{nr}{nl}{clean}{wip}{body}"), true),
+            (format!("{nr}{nl}{clean}open Nr in\n{wip}{body}"), true),
+            (format!("{nr}{nl}{clean}open Nl in\n{wip}{body}"), true),
+            (format!("{nr}{nl}{clean}{wip}{header_line}"), true),
+            (format!("{nr}{nl}{clean}open Nl in\n{wip}{header_line}"), true),
+            (format!("{nr}{nl}{clean}{wip}{set_option_body}"), true),
+            (format!("{nr}{nl}{clean}open Nl in\n{wip}theorem target : Val → True := Val.mk_\n"), false),
+            (format!("{nr}{nl}{clean}set_option maxHeartbeats 0 in\n{wip}theorem target : Val → True := Val.mk_\n"), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cone = cone_for(&src, "target")?;
+            assert_eq!(cone == src, wide, "case {k}: {cone}");
+        }
+        let nr_wip = format!(
+            "{nr}{nl}theorem dirty : True := by\n  sorry\n{clean}theorem target : True := by\n  exact (open Nr in dirty)\n{wip}"
+        );
+        assert_eq!(assert_cone_agrees_with_lean(&nr_wip, "target")?, nr_wip);
+        let narrow = format!("{nr}{nl}{clean}open Nl in\n{wip}theorem target : Val → True := Val.mk_\n");
+        let cone = assert_cone_agrees_with_lean(&narrow, "target")?;
+        assert!(cone.ends_with("open Nl in\ntheorem target : Val → True := Val.mk_\n") && !cone.contains("wip"), "{cone}");
+        Ok(())
+    }
+
+    /// Shape 2: root, private names and every opened namespace are one candidate set, and an
+    /// `open X` is recorded with `P.X` for each enclosing namespace and earlier open `P`.
+    #[test]
+    fn test_cone_root_and_opened_namespaces_are_one_candidate_set() -> Result<()> {
+        let clean_dummy = "theorem clean_dummy : True := True.intro\n";
+        let target = "theorem target : True := by exact Val\n";
+        let src = format!(
+            "axiom Val : True := trivial\nnamespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{clean_dummy}{target}"
+        );
+        let cone = cone_for(&src, "target")?;
+        assert!(cone.contains("axiom Val : True := trivial\nnamespace Nr") && cone.contains("axiom Val : True\n"), "{cone}");
+        let src = format!("namespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{clean_dummy}{target}");
+        assert_eq!(cone_for(&src, "target")?, format!(
+            "namespace Nr\naxiom Val : True\nend Nr\nopen Nr\n{target}"
+        ));
+        for (pre, target_call) in [
+            ("namespace P\nnamespace Nr\naxiom Val : True\nend Nr\nopen Nr\ntheorem use : True := Val\nend P\n", "P.use"),
+            ("namespace P\nnamespace Nr\naxiom Val : True\nend Nr\nend P\nnamespace X\nopen P\nopen Nr\ntheorem use : True := Val\nend X\n", "X.use"),
+            ("namespace P\nprivate theorem Val : True := True.intro\nend P\nopen P\ntheorem use : True := Val\n", "use"),
+        ] {
+            let src = format!("{pre}{clean_dummy}theorem target : True := {target_call}\n");
+            let cone = cone_for(&src, "target")?;
+            assert!(cone.contains("axiom Val") || cone.contains("private theorem Val"), "{cone}");
+            assert!(!cone.contains("clean_dummy"), "{cone}");
+        }
+        Ok(())
+    }
+
+    /// Many `open` commands must stay cheap: opens state stays quadratic in the opens.
+    #[test]
+    fn test_cone_long_opens_stay_cheap() -> Result<()> {
+        let n = 110;
+        let mut src = String::new();
+        for i in 0..n {
+            src.push_str(&format!("namespace N{i}\ntheorem d{i} : True := True.intro\nend N{i}\n"));
+        }
+        src.push_str("theorem wip : False := sorry\n");
+        for i in 0..n {
+            src.push_str(&format!("open N{i}\n"));
+        }
+        src.push_str("theorem clean_dummy : True := True.intro\nnamespace T\ntheorem target : True := d8\nend T\n");
+        let started = Instant::now();
+        let cone = cone_for(&src, "target")?;
+        assert!(!cone.contains("wip") && !cone.contains("clean_dummy") && cone.contains("theorem d8"));
+        assert!(started.elapsed().as_secs_f64() < 6.0, "{n} opens took {:?}", started.elapsed());
         Ok(())
     }
 
@@ -2316,6 +2408,70 @@ fn cone_has_unbalanced_delimiters(clean_chunk: &str) -> bool {
     paren > 0 || bracket > 0 || brace > 0 || strict_brace > 0
 }
 
+/// A prefix keyword that introduces a scope ending at `in`: `open ... in`, `set_option ... in`,
+/// `attribute ... in`. Lean's `open` also accepts `open X` without `in`.
+fn cone_is_scope_prefix_kw(ident: &str, after: &str) -> bool {
+    match ident {
+        "open" => after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('('),
+        "set_option" | "attribute" => after.starts_with(char::is_whitespace),
+        _ => false,
+    }
+}
+
+/// Whether a command span carries an `open`/`set_option ... in`/`attribute ... in` outside the
+/// command-level prefix chain (in a body, a header or on a header line), which the cone cannot
+/// scope: the caller widens to the whole file (shapes 1 and 7).
+fn cone_span_has_in_prefix(clean: &str) -> bool {
+    let masked = splitter::mask_lean_lexemes(clean, true);
+    let mut rest = masked.trim_start();
+    // A leading `open ...` prefix runs to the end of its line (the `open` grammar has no
+    // newline inside it).
+    if let Some((ident, after)) = cone_take_leading_ident(rest) {
+        if ident == "open" && cone_is_scope_prefix_kw(ident, after) {
+            let line_end = rest.find('\n').unwrap_or(rest.len());
+            rest = rest[line_end..].trim_start();
+        }
+    }
+    // Skip the command-level prefix chain, which ends with the command itself.
+    loop {
+        let before = rest;
+        rest = splitter::strip_decl_prefixes(rest).trim_start();
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    if let Some((ident, after)) = cone_take_leading_ident(rest) {
+        if (ident == "attribute" || ident == "set_option") && cone_is_scope_prefix_kw(ident, after) {
+            let line_end = rest.find('\n').unwrap_or(rest.len());
+            let line = &rest[..line_end];
+            let ends_with_in = line
+                .trim_end()
+                .strip_suffix("in")
+                .is_some_and(|t| t.is_empty() || t.ends_with(char::is_whitespace));
+            rest = if ends_with_in {
+                rest[line_end..].trim_start()
+            } else {
+                ""
+            };
+        }
+    }
+    let mut i = 0usize;
+    while i < rest.len() {
+        let tail = &rest[i..];
+        let Some((ident, after)) = cone_take_leading_ident(tail) else {
+            i += tail.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let prev = rest[..i].chars().next_back();
+        let after_dot = prev == Some('.') || prev == Some('`') || prev == Some('@');
+        if !after_dot && cone_is_scope_prefix_kw(ident, after) {
+            return true;
+        }
+        i += ident.len();
+    }
+    false
+}
+
 fn cone_is_incomplete_prefix_only(orig_chunk: &str, clean_chunk: &str) -> bool {
     let trimmed = clean_chunk.trim();
     if trimmed.is_empty() {
@@ -2405,12 +2561,17 @@ fn cone_segment_commands<'a>(
                 || cone_starts_command(prev_trimmed, "end"));
         let can_start = at_cmd_indent || (scope_depth > 0 && prev_is_scope_hdr);
 
+        let command_indent = cur_cmd_indent.unwrap_or(indent);
         if line_idx > 0
             && can_start
             && ((starts_doc
                 && (indent == 0 || (scope_depth > 0 && at_cmd_indent) || max_indent.is_some()))
                 || (!trimmed.is_empty() && cone_is_top_level_cmd_start(trimmed)))
             && !cone_is_incomplete_prefix_only(prev_orig, prev_clean)
+            && !(prev_clean.trim_end().ends_with(" in")
+                && cone_take_leading_ident(trimmed)
+                    .is_some_and(|(id, rest)| cone_is_scope_prefix_kw(id, rest))
+                && indent > command_indent)
         {
             spans.push(ConeTopSpan {
                 start_line: cur_start_line,
@@ -2790,6 +2951,95 @@ fn cone_scope_prefixes(namespace: &str, implicit: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The enclosing namespaces of a scope stack, innermost first, without the root.
+fn cone_enclosing_namespaces(stack: &[splitter::ScopeFrame]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prefix = String::new();
+    for frame in stack {
+        if frame.kind != splitter::ScopeKind::Namespace || frame.name.is_empty() {
+            continue;
+        }
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(&splitter::canonical_lean_name_component(&frame.name));
+        out.push(prefix.clone());
+    }
+    out.reverse();
+    out
+}
+
+/// Lookup prefixes contributed by the namespaces opened so far. Each `open X` is recorded with
+/// every `P.X` its `resolveNamespace` could see: `P` runs over the enclosing namespaces at the
+/// open site and every namespace opened earlier (directly, not via a derived `P.Y` entry).
+/// `hiding`/`renaming`/`(only)` opens are refused.
+fn cone_record_open(
+    rest: &str,
+    stack: &[splitter::ScopeFrame],
+    nodes: &[DeclNode],
+    opens: &mut Vec<(usize, String, bool)>,
+) -> bool {
+    if rest.starts_with("scoped ") {
+        return false;
+    }
+    let enclosing = cone_enclosing_namespaces(stack);
+    let mut added = false;
+    for name in rest.split_whitespace().take_while(|s| *s != "in") {
+        if !cone_take_leading_ident(name).is_some_and(|(n, r)| n == name && r.is_empty()) {
+            continue;
+        }
+        let canon = splitter::canonicalize_lean_name(name);
+        let namespace = splitter::qualified_decl_name("", stack);
+        let mut prefix = namespace.as_str();
+        let resolved = loop {
+            let candidate = if prefix.is_empty() {
+                canon.clone()
+            } else {
+                format!("{prefix}.{canon}")
+            };
+            if prefix.is_empty()
+                || nodes.iter().any(|node| {
+                    node.names
+                        .iter()
+                        .any(|n| n.starts_with(&format!("{candidate}.")))
+                })
+            {
+                break candidate;
+            }
+            prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        };
+        let earlier: Vec<String> = opens
+            .iter()
+            .filter(|(_, _, derived)| !derived)
+            .map(|(_, n, _)| n.clone())
+            .collect();
+        let depth = stack.len();
+        let mut seen = HashSet::new();
+        seen.insert(resolved.clone());
+        opens.push((depth, resolved.clone(), false));
+        for ns in enclosing.iter().chain(earlier.iter()) {
+            let candidate = format!("{ns}.{resolved}");
+            if seen.insert(candidate.clone()) {
+                opens.push((depth, candidate, true));
+            }
+        }
+        added = true;
+    }
+    added
+}
+
+fn cone_open_prefixes(opens: &[(usize, String, bool)]) -> Rc<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(opens.len());
+    for (_, name, _) in opens.iter().rev() {
+        let prefix = format!("{name}.");
+        if seen.insert(prefix.clone()) {
+            out.push(prefix);
+        }
+    }
+    Rc::new(out)
+}
+
 /// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
 /// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
 fn cone_words(clean_text: &str) -> Vec<&str> {
@@ -3159,6 +3409,35 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
     Ok(cone)
 }
 
+struct DeclNode {
+    top_idx: usize,
+    sub_idx: Option<usize>,
+    implicit_dependency: bool,
+    triggers: Vec<String>,
+    transparent_alias: bool,
+    rhs_deps: Vec<String>,
+    parameterized_alias: bool,
+    result_type: String,
+    result_type_deps: Vec<String>,
+    simp: bool,
+    instance: bool,
+    default_instance: bool,
+    out_param_class: bool,
+    has_out_param: bool,
+    class_attr: bool,
+    has_explicit_type: bool,
+    attachment: bool,
+    runtime_attachment: bool,
+    prefixes: Vec<String>,
+    open_prefixes: Rc<Vec<String>>,
+    uncertain_prefixes: usize,
+    protected_decl: bool,
+    names: Vec<String>,
+    deps: Vec<String>,
+    unclean: bool,
+    text: String,
+}
+
 fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard) -> String {
     let clean = splitter::strip_lean_comments(src);
     if clean.len() != src.len() {
@@ -3180,38 +3459,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         return src.to_string();
     }
 
-    struct DeclNode {
-        top_idx: usize,
-        sub_idx: Option<usize>,
-        implicit_dependency: bool,
-        triggers: Vec<String>,
-        transparent_alias: bool,
-        rhs_deps: Vec<String>,
-        parameterized_alias: bool,
-        result_type: String,
-        result_type_deps: Vec<String>,
-        simp: bool,
-        instance: bool,
-        default_instance: bool,
-        out_param_class: bool,
-        has_out_param: bool,
-        class_attr: bool,
-        has_explicit_type: bool,
-        attachment: bool,
-        runtime_attachment: bool,
-        prefixes: Vec<String>,
-        uncertain_prefixes: usize,
-        protected_decl: bool,
-        names: Vec<String>,
-        deps: Vec<String>,
-        unclean: bool,
-        text: String,
-    }
 
     let mut nodes: Vec<DeclNode> = Vec::new();
     let mut mutual_map: HashMap<usize, (&str, Vec<ConeTopSpan<'_>>, &str)> = HashMap::new();
     let mut scope_stack: Vec<splitter::ScopeFrame> = Vec::new();
-    let mut opens: Vec<(usize, String)> = Vec::new();
+    let mut opens: Vec<(usize, String, bool)> = Vec::new();
+    let mut open_prefixes = cone_open_prefixes(&opens);
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
 
@@ -3220,7 +3473,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               sub_idx: Option<usize>,
                               stack: &[splitter::ScopeFrame],
                               implicit: &(Vec<String>, bool),
-                              opens: &[(usize, String)],
+                              open_prefixes: &Rc<Vec<String>>,
                               nodes: &mut Vec<DeclNode>,
                               target_node_idx: &mut Option<usize>,
                               target_top_idx: &mut Option<usize>| {
@@ -3399,8 +3652,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 )
         });
         let namespace = splitter::qualified_decl_name("", stack);
-        let mut prefixes = cone_scope_prefixes(&namespace, &implicit.0);
-        prefixes.extend(opens.iter().rev().map(|(_, name)| format!("{name}.")));
+        let prefixes = cone_scope_prefixes(&namespace, &implicit.0);
         let idx = nodes.len();
         if is_target {
             *target_node_idx = Some(idx);
@@ -3426,6 +3678,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             attachment,
             runtime_attachment,
             prefixes,
+            open_prefixes: Rc::clone(open_prefixes),
             uncertain_prefixes: if implicit.1 { 0 } else { implicit.0.len() },
             protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
@@ -3436,6 +3689,20 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     };
 
     for (top_idx, span) in spans.iter().enumerate() {
+        // Shapes 1 and 7: an `open ... in`, `set_option ... in` or `attribute ... in` that does
+        // not sit at the start of a top-level command (or that sits on a declaration header
+        // line) cannot be scoped by the cone. Widen to the whole file.
+        let mut has_in_prefix = cone_span_has_in_prefix(span.clean_text);
+        if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
+            has_in_prefix |= inner
+                .iter()
+                .any(|sub| cone_span_has_in_prefix(sub.clean_text))
+                || cone_span_has_in_prefix(hdr)
+                || cone_span_has_in_prefix(ftr);
+        }
+        if has_in_prefix {
+            return src.to_string();
+        }
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
             let implicit = cone_mutual_implicit_namespace(&inner);
             for (s_idx, sub) in inner.iter().enumerate() {
@@ -3445,7 +3712,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     Some(s_idx),
                     &scope_stack,
                     &implicit,
-                    &opens,
+                    &open_prefixes,
                     &mut nodes,
                     &mut target_node_idx,
                     &mut target_top_idx,
@@ -3459,42 +3726,22 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 None,
                 &scope_stack,
                 &cone_decl_implicit_namespace(span.clean_text),
-                &opens,
+                &open_prefixes,
                 &mut nodes,
                 &mut target_node_idx,
                 &mut target_top_idx,
             );
             splitter::update_scope_stack_with_idx(&mut scope_stack, span.orig_text, top_idx);
-            opens.retain(|(depth, _)| *depth <= scope_stack.len());
+            let before = opens.len();
+            opens.retain(|(depth, _, _)| *depth <= scope_stack.len());
+            let mut changed = opens.len() != before;
             if let Some(rest) = span.clean_text.trim_start().strip_prefix("open ") {
-                if !rest.starts_with("scoped ") {
-                    for name in rest.split_whitespace().take_while(|s| *s != "in") {
-                        if cone_take_leading_ident(name)
-                            .is_some_and(|(n, r)| n == name && r.is_empty())
-                        {
-                            let namespace = splitter::qualified_decl_name("", &scope_stack);
-                            let mut prefix = namespace.as_str();
-                            let resolved = loop {
-                                let candidate = if prefix.is_empty() {
-                                    splitter::canonicalize_lean_name(name)
-                                } else {
-                                    format!("{prefix}.{}", splitter::canonicalize_lean_name(name))
-                                };
-                                if prefix.is_empty()
-                                    || nodes.iter().any(|node| {
-                                        node.names
-                                            .iter()
-                                            .any(|n| n.starts_with(&format!("{candidate}.")))
-                                    })
-                                {
-                                    break candidate;
-                                }
-                                prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-                            };
-                            opens.push((scope_stack.len(), resolved));
-                        }
-                    }
+                if cone_record_open(rest, &scope_stack, &nodes, &mut opens) {
+                    changed = true;
                 }
+            }
+            if changed {
+                open_prefixes = cone_open_prefixes(&opens);
             }
         }
     }
@@ -3514,30 +3761,45 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         let rooted = dep.strip_prefix("_root_.");
         let atomic = splitter::split_lean_name_components(dep).len() == 1;
         let mut opened = Vec::new();
-        let mut in_opens = false;
-        for (p_idx, prefix) in node.prefixes.iter().enumerate() {
-            let key = rooted
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{prefix}{dep}"));
-            if let Some(indices) = name_to_nodes.get(&key) {
-                let candidates: Vec<_> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&i| nodes[i].top_idx <= node.top_idx)
-                    .collect();
-                if !candidates.is_empty() {
-                    // Atomic names skip `protected` matches; uncertain namespaces keep looking.
-                    let skipped = atomic && candidates.iter().any(|&i| nodes[i].protected_decl);
-                    opened.extend(candidates);
-                    if !in_opens && !skipped && p_idx >= node.uncertain_prefixes {
-                        return opened;
-                    }
-                }
+        let collect = |key: &str, opened: &mut Vec<usize>| -> Option<bool> {
+            let indices = name_to_nodes.get(key)?;
+            let candidates: Vec<_> = indices
+                .iter()
+                .copied()
+                .filter(|&i| nodes[i].top_idx <= node.top_idx)
+                .collect();
+            if candidates.is_empty() {
+                return None;
             }
-            if rooted.is_some() {
+            // Atomic names skip `protected` matches; uncertain namespaces keep looking.
+            let skipped = atomic && candidates.iter().any(|&i| nodes[i].protected_decl);
+            opened.extend(candidates);
+            Some(skipped)
+        };
+        if let Some(rooted) = rooted {
+            collect(rooted, &mut opened);
+            return opened;
+        }
+        // The namespace chain (implicit namespace first, then the enclosing namespaces) keeps
+        // innermost-first precedence: a hit stops the lookup unless it is `protected` or the
+        // namespace is uncertain. The root is not part of this chain.
+        for (p_idx, prefix) in node.prefixes.iter().enumerate() {
+            if prefix.is_empty() {
                 break;
             }
-            in_opens |= prefix.is_empty();
+            let key = format!("{prefix}{dep}");
+            if let Some(skipped) = collect(&key, &mut opened) {
+                if !skipped && p_idx >= node.uncertain_prefixes {
+                    return opened;
+                }
+            }
+        }
+        // Shape 2: the root and every opened namespace are one candidate set. A root hit no
+        // longer returns early; every candidate `resolveNamespace` can bind is kept.
+        collect(dep, &mut opened);
+        for prefix in node.open_prefixes.iter() {
+            let key = format!("{prefix}{dep}");
+            collect(&key, &mut opened);
         }
         opened
     };
