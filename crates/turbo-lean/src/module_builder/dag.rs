@@ -1574,6 +1574,7 @@ pub(crate) fn olean_root_ptr_offset(bytes: &[u8]) -> Option<usize> {
     match (hdr[5], hdr[6], minor.parse::<u32>().ok()?) {
         (2, 1, 0..=36) => Some(88),
         (4, 1, 37) => Some(96),
+        (5, 0, 38) => Some(96),
         _ => None,
     }
 }
@@ -15613,21 +15614,24 @@ mod tests {
         let mut h = vec![0u8; 104];
         h[..5].copy_from_slice(b"olean");
         h[5] = version;
-        h[6] = 1;
+        h[6] = u8::from(version < 5);
         h[7..7 + lean_ver.len()].copy_from_slice(lean_ver.as_bytes());
         h[40..80].copy_from_slice(githash.as_bytes());
         h
     }
 
-    /// Lean 4.37 `.olean` v4 moves the root pointer from 88 to 96; v2 keeps 88; every other
-    /// format version and a wrong magic fail closed.
+    /// Lean 4.37/4.38 `.olean` v4/v5 move the root pointer from 88 to 96; v2 keeps 88; every other
+    /// format version, mismatched flags/minor version, and a wrong magic fail closed.
     #[test]
-    fn olean_header_v2_v4_layouts_and_unknown_versions_fail_closed() {
+    fn olean_header_v2_v4_v5_layouts_and_unknown_versions_fail_closed() {
         let gh = "97c12b4b3a30da846df0acb6ea9bedffa21428ea";
+        let gh_v5 = "f0762daa887268d43a6198ba4c4eed7f8e3ad59b";
         let v2 = olean_header(2, "4.36.0", gh);
         let v4 = olean_header(4, "4.37.0-rc2", gh);
+        let v5 = olean_header(5, "4.38.0-rc2", gh_v5);
         assert_eq!(olean_root_ptr_offset(&v2), Some(88));
         assert_eq!(olean_root_ptr_offset(&v4), Some(96));
+        assert_eq!(olean_root_ptr_offset(&v5), Some(96));
         assert_eq!(
             parse_olean_header_version_and_githash(&v2[..80]),
             Some(("4.36.0".to_string(), gh.to_string()))
@@ -15636,7 +15640,18 @@ mod tests {
             parse_olean_header_version_and_githash(&v4[..80]),
             Some(("4.37.0-rc2".to_string(), gh.to_string()))
         );
-        for bad_version in [0u8, 1, 3, 5, 255] {
+        assert_eq!(
+            parse_olean_header_version_and_githash(&v5[..80]),
+            Some(("4.38.0-rc2".to_string(), gh_v5.to_string()))
+        );
+        // v5 requires flags == 0 and minor == 38; cross-version combinations fail closed.
+        let mut v5_bad_flags = v5.clone();
+        v5_bad_flags[6] = 1;
+        assert_eq!(olean_root_ptr_offset(&v5_bad_flags), None);
+        assert_eq!(parse_olean_header_version_and_githash(&v5_bad_flags), None);
+        assert_eq!(olean_root_ptr_offset(&olean_header(5, "4.37.1", gh)), None);
+        assert_eq!(olean_root_ptr_offset(&olean_header(4, "4.38.0-rc2", gh_v5)), None);
+        for bad_version in [0u8, 1, 3, 6, 255] {
             let h = olean_header(bad_version, "4.99.0", gh);
             assert_eq!(olean_root_ptr_offset(&h), None, "version {bad_version}");
             assert_eq!(parse_olean_header_version_and_githash(&h), None);
@@ -15646,8 +15661,9 @@ mod tests {
         bad_magic[0] = b'O';
         assert_eq!(olean_root_ptr_offset(&bad_magic), None);
         assert_eq!(olean_root_ptr_offset(b"olean"), None);
-        // A v4 header truncated before its root pointer cannot be decoded.
+        // A v4/v5 header truncated before its root pointer cannot be decoded.
         assert_eq!(parse_olean_binary_imports(&v4[..100]), None);
+        assert_eq!(parse_olean_binary_imports(&v5[..103]), None);
     }
 
     /// The toolchain skew gate fails closed on a full `olean` header whose format version this
@@ -15689,7 +15705,7 @@ mod tests {
     /// Decode the import list from `.olean` files produced by real Lean compilers and compare it
     /// with Lean's own `readModuleData`: the `lean` on `PATH`, plus any binaries listed in
     /// `TURBO_LEAN_TEST_EXTRA_LEAN` (`:`-separated), so the same check covers a v2 (Lean <= 4.36)
-    /// and a v4 (Lean 4.37+) header on a canary run.
+    /// and a v4/v5 (Lean 4.37/4.38) header on a canary run.
     #[test]
     fn olean_binary_imports_decode_real_compiler_output() -> Result<()> {
         let mut leans: Vec<PathBuf> = vec![PathBuf::from("lean")];
