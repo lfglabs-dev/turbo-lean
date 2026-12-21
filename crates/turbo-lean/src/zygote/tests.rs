@@ -3357,7 +3357,7 @@ use super::*;
     fn test_pinned_ffi_allow_args_admits_exact_pinned_lean_sys() {
         let Some(cfg) = repo_lean_cfg() else { return };
         let args = pinned_ffi_allow_args(&cfg, &["LeanSys.Posix".to_string()]);
-        assert_eq!(args.len(), 8, "{args:?}");
+        assert_eq!(args.len(), 18, "{args:?}");
         assert!(args.contains(
             &"--ffi-allow=LeanSys.Posix=LeanSys.Posix.rawWriteAll=leansys_write_all".to_string()
         ));
