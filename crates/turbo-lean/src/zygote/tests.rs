@@ -8048,11 +8048,19 @@ for raw in sys.stdin:
         );
         let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
         let calls = tmp_dir.join("calls.txt");
+        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let write_stub = |ok_singles: bool| {
+            // A passing single-module reply must carry the `csimp_admission` binding digest
+            // over its own audited list (W1.5-CSIMP-B), exactly as the real worker does.
             let single_arm = if ok_singles {
-                "if [ \"$mods\" = 1 ]; then printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"; exit 0; fi\n"
+                let dig = |m: &String| csimp_admission_binding_digest(std::slice::from_ref(m), &Default::default(), &[]);
+                let table: String = mods.iter().map(|m| format!("    {m}) printf '{{\"ok\":true,\"audited\":[\"{m}\"],\"violations\":[],\"csimp_admission\":\"{}\"}}\\n' ;;\n", dig(m))).collect();
+                format!("if [ \"$mods\" = 1 ]; then\ncase \"$last\" in\n{table}esac\nexit 0\nfi\n")
             } else {
-                ""
+                String::new()
             };
             let script = format!(
                 "#!/bin/sh\necho run >> '{calls}'\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\n{single_arm}echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n",
@@ -8061,10 +8069,6 @@ for raw in sys.stdin:
             );
             install_test_worker(&stub_path, &script);
         };
-        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
 
         // Recovery: the whole batch and each half die under the cap, but the nested
         // bisection reaches singles, which pass — where a flat no-bisect refusal would

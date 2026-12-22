@@ -1282,7 +1282,16 @@ def auditNewKernelDecls
          (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
-    if csimpSt.thmNames.contains name || csimpSt.map.contains name then
+    -- W1.5-CSIMP-B: a `@[csimp]` bypass is forbidden on every route lacking equivalent
+    -- evidence — global and `scoped [ns]` registrations alike, over the theorem and both
+    -- replacement endpoints.
+    let scopedSt := (Lean.Compiler.CSimp.ext.ext.getState afterEnv).scopedEntries.map
+    let csimpTouch :=
+      (csimpSt.map.toList.any fun (_, e) =>
+        e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+      || (scopedSt.toList.any fun (_, es) =>
+        es.toArray.any fun e => e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+    if csimpSt.thmNames.contains name || csimpTouch then
       violations := violations ++ [s!"[TurboLean.KernelGate] csimp replacement bypass on `{name}` is forbidden"]
     let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef?
     for ax in axs do

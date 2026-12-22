@@ -29,6 +29,11 @@ pub(crate) struct ZygoteAuditModulesReply {
     pub used_sorry: bool,
     #[serde(default)]
     pub sorry_decls: Vec<String>,
+    /// W1.5-CSIMP-B: worker-reply binding digest over the audited modules and the full
+    /// registration set (`module_csimp` tokens + `csimp_entries` triples). ALWAYS required
+    /// (also on empty replies); verified against a host-side recomputation.
+    #[serde(default)]
+    pub csimp_admission: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +49,9 @@ pub(crate) struct DumpModuleCsimpReply {
     pub module_csimp: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub module_imports: std::collections::BTreeMap<String, Vec<String>>,
+    /// W1.5-CSIMP-B: worker-reply binding digest (see `csimp_admission_binding_digest`).
+    #[serde(default)]
+    pub csimp_admission: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -783,6 +791,7 @@ pub(crate) fn parse_module_kernel_audit_reply(
             reply.violations.len()
         );
     }
+    verify_csimp_admission_binding(&expected, &reply.module_csimp, &reply.csimp_entries, &reply.csimp_admission)?;
     if reply.ok {
         check_module_diagnostics(&stdout_str, &stderr_str, Some(json_line), &expected)?;
     }
@@ -2669,10 +2678,11 @@ pub(crate) fn read_compiled_module_csimp_observation(
 }
 
 /// Canonical CAS action key for a module's compiled `csimp` observation metadata, keyed strictly
-/// by its `.olean` artifact-set BLAKE3 digest.
+/// by its `.olean` artifact-set BLAKE3 digest. v2 (W1.5-CSIMP-B): semantic admission activated —
+/// pre-enforcement (name-only positive, empty) observations are invalidated, never reused.
 pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-csimp-obs-v1\n");
+    h.update(b"turbo-lean-csimp-obs-v2\n");
     h.update(&(olean_digest.len() as u64).to_le_bytes());
     h.update(olean_digest.as_bytes());
     format!("csimp_obs:{}", h.finalize().to_hex())
@@ -2809,6 +2819,9 @@ fn merge_dump_module_csimp_replies(
         slot.sort();
         slot.dedup();
     }
+    // W1.5-CSIMP-B: a merged reply's binding covers the merged content itself — the halves'
+    // digests were verified when each half was parsed.
+    left.csimp_admission = Some(csimp_admission_binding_digest(&left.modules, &left.module_csimp, &[]));
     left
 }
 
@@ -2899,6 +2912,12 @@ pub(crate) fn dump_module_csimp_with_zygote(
             err_detail
         );
     }
+    // W1.5-CSIMP-B: the reply must bind to this exact request (the worker echoes the parsed
+    // module list) and carry a digest over its own full registration set.
+    let norm = |v: &[String]| -> Vec<String> { let mut v = v.to_vec(); v.sort(); v.dedup(); v };
+    let want = norm(mod_names);
+    anyhow::ensure!(want == norm(&parsed.modules), "`--dump-module-csimp` reply listed {:?} but was requested {:?}: fail-closed", parsed.modules, mod_names);
+    verify_csimp_admission_binding(&want, &parsed.module_csimp, &[], &parsed.csimp_admission)?;
     Ok(parsed)
 }
 
@@ -3541,6 +3560,46 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
     finalize_workspace_csimp_posture_digest(&all_roots, &observations)
 }
 
+/// Canonical host-side recomputation of the worker's reply-binding digest (W1.5-CSIMP-B):
+/// BLAKE3 over `turbo-lean-csimp-admission-v2\n`, the sorted de-duplicated audited-module list,
+/// a `\0` separator, and the sorted de-duplicated registration tokens (`module|token` from
+/// `module_csimp`, `thm|from|to` from `csimp_entries`). Mirrors `csimpAdmissionDigest` in
+/// `ZygoteWorker.lean` byte-for-byte, so a reply truncated, reordered, spliced from another
+/// request or stale against its registration set fails the comparison.
+pub(crate) fn csimp_admission_binding_digest(
+    mods: &[String],
+    module_csimp: &std::collections::BTreeMap<String, Vec<String>>,
+    entries: &[(String, String, String)],
+) -> String {
+    let norm = |mut v: Vec<String>| -> Vec<String> { v.sort(); v.dedup(); v };
+    let toks: Vec<String> = module_csimp.iter().flat_map(|(m, ts)| ts.iter().map(move |t| format!("{m}|{t}"))).chain(entries.iter().map(|(t, f, r)| format!("{t}|{f}|{r}"))).collect();
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-csimp-admission-v2\n");
+    h.update(norm(mods.to_vec()).join("\n").as_bytes());
+    h.update(b"\n\x00");
+    h.update(norm(toks).join("\n").as_bytes());
+    h.update(b"\n");
+    h.finalize().to_hex().to_string()
+}
+
+/// Fail-closed reply-binding check (W1.5-CSIMP-B): every reply MUST carry a `csimp_admission`
+/// digest matching the host recomputation over the reply's own audited modules and registration
+/// set — including empty replies (whose canonical empty digest still pins the v2 version tag), so
+/// legacy stub workers, truncated replies and spliced empty replies all fail closed.
+pub(crate) fn verify_csimp_admission_binding(
+    mods: &[String],
+    module_csimp: &std::collections::BTreeMap<String, Vec<String>>,
+    entries: &[(String, String, String)],
+    provided: &Option<String>,
+) -> Result<()> {
+    let expected = csimp_admission_binding_digest(mods, module_csimp, entries);
+    match provided {
+        Some(h) if h == &expected => Ok(()),
+        Some(_) => anyhow::bail!("Worker reply `csimp_admission` binding mismatch (expected {expected}): truncated, stale or spliced: fail-closed"),
+        None => anyhow::bail!("Worker reply omitted `csimp_admission`: fail-closed"),
+    }
+}
+
 /// The auditor's verdict on `mod_names`: its JSON reply when every module passed, else an error.
 pub(crate) fn parse_audit_modules_reply(
     out: &std::process::Output,
@@ -3564,6 +3623,7 @@ pub(crate) fn parse_audit_modules_reply(
                 && reply.audited.as_deref() == Some(mod_names) =>
         {
             check_module_diagnostics(&stdout_str, &stderr_str, Some(json_line), mod_names)?;
+            verify_csimp_admission_binding(reply.audited.as_deref().unwrap_or(mod_names), &reply.module_csimp, &reply.csimp_entries, &reply.csimp_admission)?;
             Ok(reply)
         }
         Some(reply) => {
@@ -4323,8 +4383,10 @@ mod module_kernel_audit_reply_tests {
         }
     }
 
+    // Clean replies always bind themselves (W1.5-CSIMP-B): the digest equals
+    // `csimp_admission_binding_digest(&["<audited>"], &{}, &[])`, recomputed by the host on parse.
     #[cfg(unix)]
-    const PASS: &str = r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[]}"#;
+    const PASS: &str = r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[],"csimp_admission":"65a3693cbc600ef402878ecc79f739e3108d40c29b7d0af54944ac0dd9cd7100"}"#;
     #[cfg(unix)]
     const PANIC: &str = "PANIC at _private.Lean.Environment.0.Lean.EnvExtension.panicUnloggedWrite Lean.Environment:1692:2: environment extension `Lean.classExtension` logs writes";
 
@@ -4358,7 +4420,7 @@ mod module_kernel_audit_reply_tests {
         let modules = ["App.Main".to_string()];
         let mut out = make_output(
             1,
-            r#"{"ok":false,"audited":["App.Main"],"violations":["custom axiom"]}"#,
+            r#"{"ok":false,"audited":["App.Main"],"violations":["custom axiom"],"csimp_admission":"769a988f0759457581e4521c1fd908c7e62f27f08b07f9fb95728f91d189a416"}"#,
         );
         out.stderr = PANIC.as_bytes().to_vec();
         let reply = parse_module_kernel_audit_reply(&out, &modules[0]).unwrap();
@@ -4385,7 +4447,7 @@ mod module_kernel_audit_reply_tests {
         let modules = ["TurboLean.Reflection".to_string()];
         let mut benign = make_output(
             0,
-            r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[],"decls":["PANIC at example","invalid environment extension"]}"#,
+            r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[],"decls":["PANIC at example","invalid environment extension"],"csimp_admission":"65a3693cbc600ef402878ecc79f739e3108d40c29b7d0af54944ac0dd9cd7100"}"#,
         );
         benign.stderr = b"info: PANIC button pressed".to_vec();
         for out in [make_output(0, PASS), benign] {
@@ -4399,7 +4461,7 @@ mod module_kernel_audit_reply_tests {
     fn parse_module_kernel_audit_reply_accepts_clean_pass_and_normal_rejection() {
         let ok_out = make_output(
             0,
-            r#"{"ok":true,"audited":["App.Main"],"violations":[]}"#,
+            r#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_admission":"769a988f0759457581e4521c1fd908c7e62f27f08b07f9fb95728f91d189a416"}"#,
         );
         let reply = parse_module_kernel_audit_reply(&ok_out, "App.Main").unwrap();
         assert!(reply.ok);
@@ -4408,7 +4470,7 @@ mod module_kernel_audit_reply_tests {
 
         let rej_out = make_output(
             1,
-            r#"{"ok":false,"audited":["App.Sneaky"],"violations":["[TurboLean.KernelGate] custom axiom `a`"]}"#,
+            r#"{"ok":false,"audited":["App.Sneaky"],"violations":["[TurboLean.KernelGate] custom axiom `a`"],"csimp_admission":"ed336f48271ddfe0c1091ccd8dc7ca6f6bcb74510dca13a3968bc0b72cd4f4fa"}"#,
         );
         let rej = parse_module_kernel_audit_reply(&rej_out, "App.Sneaky").unwrap();
         assert!(!rej.ok);
@@ -4489,6 +4551,29 @@ mod module_kernel_audit_reply_tests {
                 "expected fail-closed Err for `{label}`, got {res:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_module_kernel_audit_reply_enforces_csimp_admission_binding() {
+        let mods = ["App.Main".to_string()];
+        let mut module_csimp = std::collections::BTreeMap::new();
+        module_csimp.insert("App.Main".to_string(), vec!["f_eq_g|App.f|App.g".to_string()]);
+        let entries = vec![("App.Main.f_eq_g".to_string(), "App.f".to_string(), "App.g".to_string())];
+        let digest = csimp_admission_binding_digest(&mods, &module_csimp, &entries);
+        let bound = format!(r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_entries":[["App.Main.f_eq_g","App.f","App.g"]],"csimp_admission":"{digest}"}}"#);
+        assert!(parse_module_kernel_audit_reply(&make_output(0, &bound), "App.Main").unwrap().ok);
+        // Missing digest with registration data -> fail closed (no silent admission).
+        let missing = r#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["App.Main.f_eq_g","App.f","App.g"]]}"#;
+        assert!(parse_module_kernel_audit_reply(&make_output(0, missing), "App.Main").is_err());
+        // Stale/truncated registration set under a stale digest -> fail closed.
+        let stale = format!(r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_admission":"{}"}}"#, csimp_admission_binding_digest(&mods, &std::collections::BTreeMap::new(), &entries));
+        assert!(parse_module_kernel_audit_reply(&make_output(0, &stale), "App.Main").is_err());
+        // No registration data: the binding is still required — `PASS` carries the valid
+        // empty-registration digest, while a legacy stub reply omitting the field fails closed.
+        assert!(parse_module_kernel_audit_reply(&make_output(0, PASS), "TurboLean.Reflection").unwrap().ok);
+        let legacy = r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[]}"#;
+        assert!(parse_module_kernel_audit_reply(&make_output(0, legacy), "TurboLean.Reflection").is_err());
     }
 }
 

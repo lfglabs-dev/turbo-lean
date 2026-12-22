@@ -2434,9 +2434,12 @@ end List.Pairwise
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"Policy\"\n",
         )?;
+        // W1.5-CSIMP-B: the `@[csimp]` replacement edge must stay semantically clean (a plain
+        // same-owner pair), so its closure never reaches the `@[implemented_by]` pair above —
+        // the semantic admission fail-closes on hand-written `implemented_by` closure members.
         fs::write(
             dir.join("Policy.lean"),
-            "unsafe def fast : Nat := 1\n@[implemented_by fast] def slow : Nat := 1\ndef csimpFast : Nat := 1\n@[csimp] theorem replacement : slow = csimpFast := rfl\nnamespace N\ntheorem good : True := by trivial\nend N\n",
+            "unsafe def fast : Nat := 1\n@[implemented_by fast] def slow : Nat := 1\ndef csimpSlow : Nat := 1\ndef csimpFast : Nat := 1\n@[csimp] theorem replacement : csimpSlow = csimpFast := rfl\nnamespace N\ntheorem good : True := by trivial\nend N\n",
         )?;
         let policies = [
             ("TURBO_LEAN_ALLOWED_UNSAFE", "fast"),

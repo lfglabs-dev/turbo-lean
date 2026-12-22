@@ -8883,14 +8883,12 @@ fn build_project_modules_native_inner(
                                         (obs.imports.clone(), raw_entries.clone()),
                                     );
                                     if kernel_audit && !is_untrusted {
-                                        let _ = crate::zygote::store_compiled_module_csimp_observation(
-                                            store,
-                                            &cfg.toolchain,
-                                            &accepted_dig,
-                                            &obs.imports,
-                                            raw_entries,
-                                            trust_domain,
-                                        );
+                                        // W1.5-CSIMP-B (fail-closed): in audited modes the compiled
+                                        // `@[csimp]` posture observation must be persisted before the
+                                        // module stands admitted — a failed store is a build error,
+                                        // never a silent downgrade to unobserved/local posture.
+                                        crate::zygote::store_compiled_module_csimp_observation(store, &cfg.toolchain, &accepted_dig, &obs.imports, raw_entries, trust_domain)
+                                            .map_err(|e| anyhow::anyhow!("[TurboLean.KernelGate] failed to persist compiled `@[csimp]` posture observation for `{mod_name}`: {e:#}: fail-closed"))?;
                                     }
                                 }
                                 let mut precomputed_tiers: Option<ModuleArtifactTierDigests> = None;

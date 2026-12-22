@@ -110,10 +110,12 @@ def checkAuditChildPanicGuards : CoreM Unit := do
 
   -- 3. `auditModuleSlice` / `runSubSlice` production child-output path (`evalAuditSubSliceChildOutput`).
   let mods : Array String := #["FxMainA"]
+  -- W1.5-CSIMP-B: a passing sub-batch reply must carry its own valid `csimp_admission` digest.
   let validJson : String :=
     "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[]," ++
     "\"csimp_entries\":[[\"slow_eq\",\"slow\",\"fast\"]]," ++
-    "\"module_csimp\":{\"FxMainA\":[\"global:slow->fast:slow_eq\"]}}\n"
+    "\"module_csimp\":{\"FxMainA\":[\"global:slow->fast:slow_eq\"]},\"csimp_admission\":\"" ++
+    csimpAdmissionDigest ["FxMainA"] [("FxMainA", ["global:slow->fast:slow_eq"])] [("slow_eq", "slow", "fast")] ++ "\"}\n"
   let expectedCSimp : List (String × String × String) := [("slow_eq", "slow", "fast")]
   let expectedModCSimp : List (String × List String) := [("FxMainA", ["global:slow->fast:slow_eq"])]
 
@@ -129,7 +131,8 @@ def checkAuditChildPanicGuards : CoreM Unit := do
   let panicNamedJson : String :=
     "{\"ok\":true,\"audited\":[\"PANIC at Mod\"],\"violations\":[]," ++
     "\"csimp_entries\":[[\"INTERNAL PANIC\",\"PANIC at lhs\",\"invalid environment extension\"]]," ++
-    "\"module_csimp\":{\"PANIC at Mod\":[\"global:PANIC at lhs->invalid environment extension:INTERNAL PANIC\"]}}\n"
+    "\"module_csimp\":{\"PANIC at Mod\":[\"global:PANIC at lhs->invalid environment extension:INTERNAL PANIC\"]},\"csimp_admission\":\"" ++
+    csimpAdmissionDigest ["PANIC at Mod"] [("PANIC at Mod", ["global:PANIC at lhs->invalid environment extension:INTERNAL PANIC"])] [("INTERNAL PANIC", "PANIC at lhs", "invalid environment extension")] ++ "\"}\n"
   let (vsJsonNames, csJsonNames, mcsJsonNames) :=
     evalAuditSubSliceChildOutput panicNamedMods false (mkOut 0 panicNamedJson "warning: benign\n")
   check "sub-slice JSON names containing panic substrings stay out of panic classification"
@@ -167,7 +170,9 @@ def checkAuditChildPanicGuards : CoreM Unit := do
     ("disallowed used_sorry", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"used_sorry\":true}\n", "used_sorry=true"),
     ("disallowed sorry_decls", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"sorry_decls\":[\"t\"]}\n", "non-empty sorry_decls"),
     ("malformed csimp_entries", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"csimp_entries\":[[\"only2\",\"x\"]]}\n", "malformed `csimp_entries`"),
-    ("malformed module_csimp", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"module_csimp\":42}\n", "malformed `module_csimp`")
+    ("malformed module_csimp", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"module_csimp\":42}\n", "malformed `module_csimp`"),
+    ("missing csimp_admission", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[]}\n", "csimp_admission"),
+    ("spliced csimp_admission", "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"csimp_entries\":[[\"slow_eq\",\"slow\",\"fast\"]],\"csimp_admission\":\"" ++ csimpAdmissionDigest ["FxMainA"] [] [] ++ "\"}\n", "csimp_admission")
   ]
   for (label, out, expectedReason) in badJsonCases do
     let (vs, cs, mcs) := evalAuditSubSliceChildOutput mods false (mkOut 0 out "warning: benign\n")
@@ -178,7 +183,7 @@ def checkAuditChildPanicGuards : CoreM Unit := do
 
   -- `allowSorry = true` still accepts clean sorry reply, and still rejects panicked stderr.
   let sorryJson :=
-    "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"used_sorry\":true,\"sorry_decls\":[\"t\"]}\n"
+    "{\"ok\":true,\"audited\":[\"FxMainA\"],\"violations\":[],\"used_sorry\":true,\"sorry_decls\":[\"t\"],\"csimp_admission\":\"" ++ csimpAdmissionDigest ["FxMainA"] [] [] ++ "\"}\n"
   let (vsSorryOk, csSorryOk, mcsSorryOk) :=
     evalAuditSubSliceChildOutput mods true (mkOut 0 sorryJson "warning: declaration uses sorry\n")
   check "sub-slice allowSorry clean accepted"
@@ -211,6 +216,15 @@ def checkAuditChildPanicGuards : CoreM Unit := do
   check "sub-slice exit-1 stdout-only format"
     (vsNzOutOnly == [s!"[TurboLean.KernelGate] sub-batch audit failed (exit 1) on [FxMainA]: {failJson.trimAscii.toString}"])
     s!"vs={vsNzOutOnly}"
+
+  -- 4. Reply-binding digest (`csimpAdmissionDigest`, W1.5-CSIMP-B): `csimp_entries` tokens must
+  --    survive an EMPTY `module_csimp` (the `flatMap` closes before `++`), and the canonical
+  --    vector is pinned byte-for-byte against the host recomputation
+  --    (`csimp_admission_binding_digest` in `crates/turbo-lean/src/zygote/audit.rs`).
+  check "csimpAdmissionDigest keeps entries tokens with empty module_csimp"
+    (csimpAdmissionDigest ["M"] [] [("t", "f", "r")] != csimpAdmissionDigest ["M"] [] [])
+  check "csimpAdmissionDigest pins the host-shared canonical vector"
+    (csimpAdmissionDigest ["M"] [] [("t", "f", "r")] == "5e9bda1c04d8f5ba7280d2a88bbaaa4560745886393afe099fe61ef1fdcaf980")
 
   let failures ← failuresRef.get
   unless failures.isEmpty do
