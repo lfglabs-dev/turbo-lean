@@ -3484,6 +3484,16 @@ pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, ke
     elig
 }
 
+/// W1.5-WARM-C: the `LR_*` reason mask of the one reuse-eligible `LocalOnly` verdict for
+/// `mod_name`, or `None` when the module is `Normal`/absent or `Never` — only `LocalOnly` modules
+/// may take the `local-policy-v1` lookup/publication path, never `Normal` (raw v8 keys) or `Never`.
+pub(crate) fn local_reuse_mask(eligibility: &HashMap<String, CacheEligibility>, mod_name: &str) -> Option<u64> {
+    match eligibility.get(mod_name) {
+        Some(CacheEligibility::LocalOnly(mask)) => Some(*mask),
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct WorkerZygoteAuditReply {
     pub(super) ok: bool,

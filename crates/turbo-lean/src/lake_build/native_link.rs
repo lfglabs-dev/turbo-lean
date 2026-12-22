@@ -14,7 +14,7 @@
 //!    `ARG_MAX` is never exceeded even for thousands of objects — without spawning `lake` once.
 
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -575,31 +575,53 @@ fn build_dep_cone_archive(
     Ok(archive)
 }
 
-/// Collect declared `extern_lib` static archives; a missing archive fails with a clear message
-/// (native linking never runs Lake recipes).
-fn collect_extern_lib_archives(cfg: &ProjectConfig) -> Result<Vec<PathBuf>> {
+/// Collect declared `extern_lib` static archives of the packages actually in this executable's
+/// import closure (`closure_pkg_roots`), never of unrelated dependency packages. A prebuilt `.a`
+/// is accepted even when its Lake recipe is dynamic (native linking never runs Lake recipes; the
+/// archive must simply exist on disk), and its declared BLAKE3 is still verified when present.
+/// Only when no prebuilt `.a` exists does the link fail — with the dynamic-recipe error for a
+/// dynamic `extern_lib`, else the missing-archive error.
+fn collect_extern_lib_archives(
+    cfg: &ProjectConfig,
+    closure_pkg_roots: &BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if !closure_pkg_roots.contains(&pkg.pkg_root) {
+            continue;
+        }
         for el in &pkg.extern_libs {
-            anyhow::ensure!(
-                !el.is_dynamic_recipe,
-                "native link: extern_lib `{}` of `{}` uses a dynamic recipe, which native linking cannot build",
-                el.name,
-                pkg.name
-            );
-            let path = el.static_artifact_path.clone().unwrap_or_else(|| {
-                pkg.build_root()
-                    .join("lib")
-                    .join(format!("lib{}.a", el.name))
-            });
-            anyhow::ensure!(
-                path.is_file(),
-                "native link: extern_lib `{}` of `{}` is not built (expected `{}`); build it once with `lake build {name}.static` or drop the target",
-                el.name,
-                pkg.name,
-                path.display(),
-                name = el.name
-            );
+            // Lake names a static `extern_lib` artifact `lib<base>.a`, with `<base>` the target
+            // name stripped of any `lib` prefix, so `extern_lib libleanffi` builds
+            // `<nativeLibDir>/libleanffi.a` — never `liblibleanffi.a`.
+            let mut name_variants = vec![format!("lib{}.a", el.name)];
+            if el.name.starts_with("lib") {
+                name_variants.push(format!("{}.a", el.name));
+            }
+            let mut candidates: Vec<PathBuf> = el.static_artifact_path.clone().into_iter().collect();
+            for nv in &name_variants {
+                candidates.push(pkg.build_root().join(&pkg.native_lib_dir).join(nv));
+            }
+            if pkg.native_lib_dir != Path::new("lib") {
+                for nv in &name_variants {
+                    candidates.push(pkg.build_root().join("lib").join(nv));
+                }
+            }
+            let Some(path) = candidates.iter().find(|p| p.is_file()).cloned() else {
+                anyhow::ensure!(
+                    !el.is_dynamic_recipe,
+                    "native link: extern_lib `{}` of `{}` uses a dynamic recipe, which native linking cannot build",
+                    el.name,
+                    pkg.name
+                );
+                anyhow::bail!(
+                    "native link: extern_lib `{}` of `{}` is not built (expected `{}`); build it once with `lake build {name}.static` or drop the target",
+                    el.name,
+                    pkg.name,
+                    candidates[0].display(),
+                    name = el.name
+                );
+            };
             if let Some(expected) = &el.static_artifact_blake3 {
                 if !expected.is_empty() {
                     let bytes = fs::read(&path)?;
@@ -777,6 +799,14 @@ pub(super) fn link_executables_native(
                 dep_mods.entry(m.pkg.pkg_root.clone()).or_default().push(m);
             }
         }
+        // Packages of this link's import closure (root modules' packages + every dep package that
+        // contributed modules): `extern_lib`s of any other dependency package are not this
+        // executable's concern.
+        let closure_pkg_roots: BTreeSet<PathBuf> = root_mods
+            .iter()
+            .map(|m| m.pkg.pkg_root.clone())
+            .chain(dep_mods.keys().cloned())
+            .collect();
         // (d) Optional `lean-native` hybrid lowering: fail-open to the stock `.c.o` link.
         if let Some(bin) = lean_native_bin().filter(|_| !exe.support_interpreter) {
             if let Some(note) = try_lean_native_lowering(&bin, &exe.name, &work_root) {
@@ -821,9 +851,12 @@ pub(super) fn link_executables_native(
         }
         // (d) Root package objects under `<root_build>/ir/`.
         let root_objs = compile_root_objects(cfg, &tools, &root_mods, &exe.root, export_symbols)?;
-        // (e) extern_lib static archives.
-        let extern_archives = collect_extern_lib_archives(cfg)?;
-        // (f) Link via a `@link.rsp` response file (never exceeds `ARG_MAX`).
+        // (e) extern_lib static archives, scoped to the packages of this link's import closure.
+        let extern_archives = collect_extern_lib_archives(cfg, &closure_pkg_roots)?;
+        // (f) Link via a `@link.rsp` response file (never exceeds `ARG_MAX`). Objects come first,
+        // then every archive (dep-cone archives, then `extern_lib` archives) wrapped in one
+        // `--start-group`/`--end-group` re-scan group, so `lld` resolves exe-object symbols from
+        // `libleanffi.a` regardless of archive order.
         let bin_path = clean_abs(&target.binary_path);
         if let Some(parent) = bin_path.parent() {
             fs::create_dir_all(parent)?;
@@ -1103,6 +1136,156 @@ mod tests {
         assert!(work.join(format!("{module}.ir.sig")).is_file());
         assert!(!lib_dir.join(format!("{module}.ir.sig")).exists());
         drop(ro_guard);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    fn extern_lib_fixture_pkg(name: &str, pkg_root: PathBuf) -> PackageConfig {
+        PackageConfig {
+            name: name.to_string(),
+            base_name: name.to_string(),
+            pkg_root,
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+            recipes_deferred: None,
+        }
+    }
+
+    fn extern_lib_fixture_cfg(root_pkg: PackageConfig, dep_pkgs: Vec<PackageConfig>) -> ProjectConfig {
+        ProjectConfig {
+            toolchain: "leanprover/lean4:v4.37.1".to_string(),
+            lean_bin: PathBuf::from("/usr/bin/lean"),
+            lean_githash: "fixture".to_string(),
+            toolchain_lib_lean: PathBuf::new(),
+            toolchain_lib: PathBuf::new(),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs,
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        }
+    }
+
+    fn extern_lib_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_extern_lib_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// (a) A Lake `extern_lib libleanffi` with a dynamic recipe whose prebuilt
+    /// `<build>/lib/libleanffi.a` exists on disk is accepted (never `liblibleanffi.a`), and a
+    /// declared BLAKE3 that matches is still verified.
+    #[test]
+    fn collect_extern_lib_archives_accepts_prebuilt_lib_prefixed_archive_despite_dynamic_recipe() {
+        use crate::module_builder::ExternLibConfig;
+
+        let work = extern_lib_test_dir("accept");
+        let dep_root = work.join("dep");
+        let app_root = work.join("app");
+        let mut dep = extern_lib_fixture_pkg("dep_pkg", dep_root.clone());
+        let archive = dep
+            .build_root()
+            .join(&dep.native_lib_dir)
+            .join("libleanffi.a");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"fake-libleanffi-archive").unwrap();
+        dep.extern_libs.push(ExternLibConfig {
+            name: "libleanffi".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: Some(blake3::hash(b"fake-libleanffi-archive").to_hex().to_string()),
+        });
+        let root = extern_lib_fixture_pkg("app_pkg", app_root.clone());
+        let cfg = extern_lib_fixture_cfg(root, vec![dep]);
+        let closure: BTreeSet<PathBuf> = [app_root, dep_root].into_iter().collect();
+        let out = collect_extern_lib_archives(&cfg, &closure)
+            .unwrap_or_else(|e| panic!("prebuilt extern archive must be accepted: {e:#}"));
+        assert_eq!(out, vec![archive]);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// (b) A dynamic-recipe `extern_lib` with no prebuilt `.a` on disk still fails closed.
+    #[test]
+    fn collect_extern_lib_archives_fails_closed_for_missing_dynamic_recipe_archive() {
+        use crate::module_builder::ExternLibConfig;
+
+        let work = extern_lib_test_dir("missing");
+        let dep_root = work.join("dep");
+        let app_root = work.join("app");
+        let mut dep = extern_lib_fixture_pkg("dep_pkg", dep_root.clone());
+        dep.extern_libs.push(ExternLibConfig {
+            name: "libleanffi".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        });
+        let root = extern_lib_fixture_pkg("app_pkg", app_root.clone());
+        let cfg = extern_lib_fixture_cfg(root, vec![dep]);
+        let closure: BTreeSet<PathBuf> = [app_root, dep_root].into_iter().collect();
+        let err = collect_extern_lib_archives(&cfg, &closure).expect_err("must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("dynamic recipe") && msg.contains("libleanffi"),
+            "unexpected error: {msg}"
+        );
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// (c) An `extern_lib` of a dependency package outside the executable's import closure is
+    /// ignored (its missing archive must not fail the link).
+    #[test]
+    fn collect_extern_lib_archives_ignores_extern_lib_outside_closure() {
+        use crate::module_builder::ExternLibConfig;
+
+        let work = extern_lib_test_dir("closure");
+        let dep_in_root = work.join("dep_in");
+        let dep_out_root = work.join("dep_out");
+        let app_root = work.join("app");
+        let dep_in = extern_lib_fixture_pkg("dep_in", dep_in_root.clone());
+        let mut dep_out = extern_lib_fixture_pkg("dep_out", dep_out_root.clone());
+        dep_out.extern_libs.push(ExternLibConfig {
+            name: "libleanffi".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        });
+        let root = extern_lib_fixture_pkg("app_pkg", app_root.clone());
+        let cfg = extern_lib_fixture_cfg(root, vec![dep_in, dep_out]);
+        let closure: BTreeSet<PathBuf> = [app_root, dep_in_root].into_iter().collect();
+        let out = collect_extern_lib_archives(&cfg, &closure)
+            .unwrap_or_else(|e| panic!("out-of-closure extern_lib must be ignored: {e:#}"));
+        assert!(out.is_empty());
         let _ = fs::remove_dir_all(&work);
     }
 }
