@@ -16585,8 +16585,13 @@ globs = ["Down.+"]
                     bg_counter.fetch_sub(1, Ordering::SeqCst);
                 }
                 "compile_subprocess_start" => {
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    // The first compile wave (M1, M2) can never observe background work — no
+                    // compile has finished yet, so no audit / CAS job can exist; only later
+                    // starts can witness the overlap. Their wait must cover the first
+                    // audit's dispatch latency (zygote prewarm + first audit-closure
+                    // materialization + spawn): 120 ms missed it on loaded 4-core CI
+                    // runners even though the audit genuinely ran mid-compile there.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if _mods.iter().any(|m| m == "Batch.M3" || m == "Batch.M4") { 2000 } else { 0 });
                     while std::time::Instant::now() < deadline {
                         if bg_counter.load(Ordering::SeqCst) > 0 {
                             overlap_flag.store(true, Ordering::SeqCst);
