@@ -892,8 +892,8 @@ pub(crate) fn audited_pinned_modules_policy() -> String {
 }
 
 /// Policy identity of every persistent record whose validity depends on host-effect eligibility
-/// (review B04-2B-01): the kernel policy digest (user allowlists and trust lists, empty by default and
-/// kept byte-compatible) together with the built-in audited-module table. Never empty.
+/// (review B04-2B-01): the kernel policy digest (user allowlists and trust lists, versioned and
+/// never empty since W1.5-CSIMP-B) together with the built-in audited-module table. Never empty.
 pub(crate) fn current_policy_identity() -> String {
     policy_identity_of(&current_kernel_policy_digest())
 }
@@ -972,7 +972,8 @@ pub(crate) fn current_kernel_policy_digest() -> String {
 
 /// Canonical kernel-policy digest binding active allowlists plus an optional explicit
 /// `transitive_csimp_posture_digest` (`G1` Stage B). When `posture_override` is `None`,
-/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set.
+/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set. Never empty: the
+/// always-mixed v2 version tag invalidates every pre-W1.5-CSIMP-B (empty-policy `""`) entry.
 pub(crate) fn current_kernel_policy_digest_with_posture(
     posture_override: Option<&str>,
 ) -> String {
@@ -995,24 +996,11 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let neg_control_modules = normalized_policy_env_vec(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     let excludes = active_exclude_patterns();
     let allow_macro_cmd = allow_macro_cmd_enabled();
-    if axioms.is_empty()
-        && csimp.is_empty()
-        && transitive_csimp.is_none()
-        && unsafe_decls.is_empty()
-        && impl_by.is_empty()
-        && ffi.is_empty()
-        && host_effects.is_empty()
-        && trust_pure_elab.is_empty()
-        && test_modules.is_empty()
-        && neg_control_modules.is_empty()
-        && excludes.is_empty()
-        && !allow_macro_cmd
-    {
-        return String::new();
-    }
     let mut h = blake3::Hasher::new();
     // v2 (W1.5-CSIMP-B): semantic `@[csimp]` admission invalidates every pre-enforcement
-    // policy digest, cascading to module CAS keys, shard and module replay shortcuts.
+    // policy digest, cascading to module CAS keys, shard and module replay shortcuts. The
+    // version tag is ALWAYS mixed in — even for a fully default/empty policy — so legacy
+    // empty-policy entries (keyed by the old `""` digest) can never be reused.
     h.update(b"turbo-lean-kernel-policy-v2\n");
     for (tag, list) in [
         ("axioms", &axioms),
@@ -21211,7 +21199,9 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             h.finalize().to_hex().to_string()
         };
 
-        assert_eq!(current_kernel_policy_digest(), "");
+        // Fully default/empty policy: still a non-empty v2 digest (version tag always mixed in),
+        // cleanly invalidating every pre-W1.5-CSIMP-B empty-policy (`""`) CAS/shard/replay entry.
+        assert_eq!(current_kernel_policy_digest(), baseline_digest(&[], &[]));
 
         // Non-empty other policy (`axioms`) with empty `host_effects` (unset, empty, or blank)
         // must produce the exact pre-PR baseline digest.
@@ -21255,7 +21245,7 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         // Non-empty `host_effects` alone (all other policies empty) still produces a non-empty digest.
         std::env::remove_var(ALLOWED_AXIOMS_ENV);
         std::env::remove_var(EXCLUDE_ENV);
-        assert_eq!(current_kernel_policy_digest(), "");
+        assert_eq!(current_kernel_policy_digest(), baseline_digest(&[], &[]));
         std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says");
         let host_effects_only = current_kernel_policy_digest();
         assert!(!host_effects_only.is_empty());

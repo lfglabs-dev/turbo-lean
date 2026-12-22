@@ -2217,7 +2217,8 @@ def CsimpEvidence.complete (e : CsimpEvidence) : Bool :=
     * replacement-chain DFS over every possible active global/scoped edge (not just the first
       destination), rejecting cycles via the active DFS stack while allowing shared DAG nodes
       and ordinary recursion;
-    * ownership boundary: registering module, theorem and both endpoints authorized.
+    * ownership boundary: registering module, theorem and both endpoints in one authorized
+      owner module (the registering module must BE the theorem's owner).
     `replay n` answers (memoized by the caller) whether `n`'s non-sysroot owning closure
     kernel-replayed exactly against the pinned imports — for duplicate-registration extras the
     argument is the duplicate module's name; skipped replay rejects, fail-closed. -/
@@ -2238,13 +2239,14 @@ def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : Cs
   unless pairExact do
     reasons := reasons.push s!"`{entry.thmName}` is not exactly `@{entry.fromDecl} = @{entry.toDecl}`"
   -- `entry.ownerMod` is already a module `Name` — authorized directly; `ownerMod` only for decls.
-  -- W1.5-CSIMP-B: same-owner boundary — the equivalence theorem and BOTH endpoints must live in
-  -- ONE authorized (non-sysroot) module, so a registration claiming another module's LHS is an
-  -- external override (rejected even under a `*` name pattern); retroactivations of an
+  -- W1.5-CSIMP-B: same-owner boundary — the REGISTRATION, the equivalence theorem and BOTH
+  -- endpoints must live in ONE authorized (non-sysroot) module, so a downstream `Root` cannot
+  -- re-register (`attribute [csimp]`) an imported owner-module theorem to override another
+  -- module's declarations (rejected even under a `*` name pattern); retroactivations of an
   -- owner-module theorem stay admitted, and sysroot edges keep the legacy `verifiedCSimp` route.
   let ownOk := match ownerMod entry.thmName with
     | some tm =>
-      policy.authorizedMods.contains tm && policy.authorizedMods.contains entry.ownerMod &&
+      tm == entry.ownerMod && policy.authorizedMods.contains tm &&
         [entry.fromDecl, entry.toDecl].all fun n => (ownerMod n) == some tm
     | none => false
   unless ownOk do reasons := reasons.push s!"ownership boundary violated for `{entry.fromDecl}`"
@@ -2372,9 +2374,12 @@ def csimpAdmissionDigest (mods : List String)
     (moduleCSimp : List (String × List String))
     (entries : List (String × String × String)) : String :=
   let modArr := (mods.toArray.qsort (· < ·)).toList.eraseDups
-  let toks :=
-    ((moduleCSimp.flatMap fun (m, ts) => ts.map (fun t => s!"{m}|{t}") ++
-        (entries.map fun (t, f, r) => s!"{t}|{f}|{r}")).toArray.qsort (· < ·)).toList.eraseDups
+  -- NB: the `flatMap` must close before `++`: with the append inside the lambda, an EMPTY
+  -- `module_csimp` drops every `csimp_entries` token (the tokens would only be appended to
+  -- per-module lists) and non-empty ones splice them under a foreign module prefix.
+  let entryToks := entries.map fun (t, f, r) => s!"{t}|{f}|{r}"
+  let modToks := moduleCSimp.flatMap fun (m, ts) => ts.map (fun t => s!"{m}|{t}")
+  let toks := ((modToks ++ entryToks).toArray.qsort (· < ·)).toList.eraseDups
   TurboLean.Blake3.blake3Bytes
     ("turbo-lean-csimp-admission-v2\n" ++ String.intercalate "\n" modArr ++
       "\n\x00" ++ String.intercalate "\n" toks ++ "\n").toUTF8
@@ -2876,8 +2881,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     for m in env.header.moduleNames do
       if ← isSysrootMod m then sysroot := sysroot.insert m else authorized := authorized.insert m
     let p : CsimpEffectivePolicy :=
-      { authorizedMods := authorized, sysrootMods := sysroot
-        allowedAxiom := isAllowedStandardAxiom, ffiAllow := ffiAllow }
+      { authorizedMods := authorized, sysrootMods := sysroot, allowedAxiom := isAllowedStandardAxiom, ffiAllow := ffiAllow }
     csimpPolicyRef.set (some p)
     return p
   let csimpEvidenceMemo ←
@@ -2895,17 +2899,10 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     if let some ev := (← csimpEvidenceMemo.get)[key]? then return (ev.complete, ev.reasons)
     let ev ← match (snapshot.entries.filter fun v => csimpEntryKey v == key)[0]? with
       | none =>
-        let missing : CsimpEvidence :=
-          { entry := e
-            snapshotComplete := false
-            ownershipAuthorized := false
-            replayedExactEq := false
-            axiomClosureAllowed := false
-            orientedPairExact := false
-            verifiedChain := false
-            executablePolicyOk := false
-            reasons := #[s!"registration absent from the bound snapshot"] }
-        pure missing
+        pure { entry := e, snapshotComplete := false, ownershipAuthorized := false,
+               replayedExactEq := false, axiomClosureAllowed := false, orientedPairExact := false,
+               verifiedChain := false, executablePolicyOk := false,
+               reasons := #[s!"registration absent from the bound snapshot"] }
       | some v =>
         csimpEvidenceFor env snapshot policy (← getDupThmExtras) csimpImportedAxiomMemoRef
           csimpReplay v
@@ -2926,8 +2923,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         unless admitted do
           ok := false
           unless reasons.isEmpty do
-            let sep := "; "
-            IO.eprintln s!"[TurboLean.KernelGate] csimp admission refused `{name}`: {String.intercalate sep reasons.toList}"
+            IO.eprintln ("[TurboLean.KernelGate] csimp admission refused `" ++ name.toString ++ "`: " ++ String.intercalate "; " reasons.toList)
     return ok && (← verifiedCSimp name)
   let unsfTag := "un" ++ "safe"
   let mut violations : Array String := #[]
@@ -3431,8 +3427,7 @@ def dumpModuleCSimpJson (modNames : List String) : IO (Bool × String) := do
     let env ← Lean.importModules imports {} 0 #[] true false .private
     let (moduleCSimp, moduleImports, nonSysrootMods) ← collectEnvModuleCSimp env
     let reqList := parsed.toList.map (·.1)
-    let admission := csimpAdmissionDigest reqList moduleCSimp []
-    return (true, s!"\{\"ok\":true,\"modules\":[{jsonStrList reqList}],\"non_sysroot_modules\":[{jsonStrList nonSysrootMods}],\"module_csimp\":\{{jsonStrListMap moduleCSimp}},\"module_imports\":\{{jsonStrListMap moduleImports}},\"csimp_admission\":\"{admission}\"}")
+    return (true, s!"\{\"ok\":true,\"modules\":[{jsonStrList reqList}],\"non_sysroot_modules\":[{jsonStrList nonSysrootMods}],\"module_csimp\":\{{jsonStrListMap moduleCSimp}},\"module_imports\":\{{jsonStrListMap moduleImports}},\"csimp_admission\":\"{csimpAdmissionDigest reqList moduleCSimp []}\"}")
   catch e =>
     return (false, s!"\{\"ok\":false,\"error\":\"{jsonEscape (toString e)}\"}")
 
@@ -3555,6 +3550,9 @@ def evalAuditSubSliceChildOutput (modFlags : Array String) (allowSorry : Bool)
           pure acc.reverse
         | some _ =>
           return .error "malformed `module_csimp` field in sub-batch reply (expected JSON object)"
+      -- W1.5-CSIMP-B: every sub-slice child reply binds itself (fail closed) before merging.
+      unless rootKvs.toList.lookup "csimp_admission" == some (Json.str (csimpAdmissionDigest modFlags.toList subModCSimp subCSimp)) do
+        return .error "reply omitted or mismatched its `csimp_admission` binding digest"
       return .ok (subCSimp, subModCSimp)
     match parsedOk with
     | .ok (subCSimp, subModCSimp) => return ([], subCSimp, subModCSimp)
@@ -4571,8 +4569,7 @@ def main (args : List String) : IO Unit := do
       else s!",\"module_csimp\":\{{TurboLean.ZygoteWorker.jsonStrListMap moduleCSimp}}"
     -- W1.5-CSIMP-B: the reply binds itself to the request and its full registration set, so the
     -- host can reject missing, malformed, truncated or stale replies (fail closed).
-    let csimpAdmissionJson :=
-      s!",\"csimp_admission\":\"{TurboLean.ZygoteWorker.csimpAdmissionDigest audited moduleCSimp csimpEntries}\""
+    let csimpAdmissionJson := s!",\"csimp_admission\":\"{TurboLean.ZygoteWorker.csimpAdmissionDigest audited moduleCSimp csimpEntries}\""
     stdout.putStrLn s!"\{\"ok\":{ok},\"audited\":[{TurboLean.ZygoteWorker.jsonStrList audited}],\"violations\":[{TurboLean.ZygoteWorker.jsonStrList violations}]{declsJson}{declTypesJson}{sorryJson}{csimpJson}{moduleCSimpJson}{csimpAdmissionJson}{fanoutJson}}"
     stdout.flush
     if !ok then

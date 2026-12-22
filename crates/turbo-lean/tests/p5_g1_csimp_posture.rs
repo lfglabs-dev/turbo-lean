@@ -1086,21 +1086,12 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchA.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
-    let consumer_src = "\
-import BranchB
-
-theorem consumer_ok : slowId 2 = 2 := rfl
-";
+    // W1.5-CSIMP-B ownership boundary: each branch OWNS its theorem and both endpoints (the
+    // registering module must BE the theorem's declaring module), so the registrations stay
+    // per-branch with disjoint root names.
+    fs::write(proj.join("BranchA.lean"), "def slowIdA (n : Nat) : Nat := n\ndef fastIdA (n : Nat) : Nat := n\ntheorem slowIdA_eq_fastIdA : @slowIdA = @fastIdA := rfl\nattribute [csimp] slowIdA_eq_fastIdA\n").unwrap();
+    fs::write(proj.join("BranchB.lean"), "def slowIdB (n : Nat) : Nat := n\ndef fastIdB (n : Nat) : Nat := n\ntheorem slowIdB_eq_fastIdB : @slowIdB = @fastIdB := rfl\nattribute [csimp] slowIdB_eq_fastIdB\n").unwrap();
+    let consumer_src = "import BranchB\n\ntheorem consumer_ok : slowIdB 2 = 2 := rfl\n";
     fs::write(proj.join("ConsumerB.lean"), consumer_src).unwrap();
 
     // 1. Build sibling retroactive `attribute [csimp]` modules together (`BranchA`, `BranchB`, `ConsumerB`).
@@ -1137,32 +1128,29 @@ theorem consumer_ok : slowId 2 = 2 := rfl
 
     let a_blob = read_csimp_posture_blob_json(&cache, a_keys[0].1.as_ref().unwrap());
     let b_blob_global = read_csimp_posture_blob_json(&cache, b_keys_global[0].1.as_ref().unwrap());
-    let expected_global = "global:slowId->fastId:slowId_eq_fastId";
+    let expected_global_a = "global:slowIdA->fastIdA:slowIdA_eq_fastIdA";
+    let expected_global_b = "global:slowIdB->fastIdB:slowIdB_eq_fastIdB";
     assert!(
         a_blob["csimp_entries"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str() == Some(expected_global)),
-        "BranchA must record {expected_global}: {a_blob}"
+            .any(|v| v.as_str() == Some(expected_global_a)),
+        "BranchA must record {expected_global_a}: {a_blob}"
     );
     assert!(
         b_blob_global["csimp_entries"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str() == Some(expected_global)),
-        "BranchB MUST record {expected_global} without sibling masking by BranchA: {b_blob_global}"
+            .any(|v| v.as_str() == Some(expected_global_b)),
+        "BranchB MUST record {expected_global_b} without sibling masking by BranchA: {b_blob_global}"
     );
     let consumer_key_global = c_keys_global[0].0.clone();
 
     // 2. Change `BranchB` from global `attribute [csimp]` to `attribute [scoped csimp]` in namespace `S`
     //    while `BranchA` retains global `attribute [csimp]` and `ConsumerB.lean` stays byte-identical!
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nnamespace S\nattribute [scoped csimp] slowId_eq_fastId\nend S\n",
-    )
-    .unwrap();
+    fs::write(proj.join("BranchB.lean"), "def slowIdB (n : Nat) : Nat := n\ndef fastIdB (n : Nat) : Nat := n\ntheorem slowIdB_eq_fastIdB : @slowIdB = @fastIdB := rfl\nnamespace S\nattribute [scoped csimp] slowIdB_eq_fastIdB\nend S\n").unwrap();
     assert_eq!(fs::read_to_string(proj.join("ConsumerB.lean")).unwrap(), consumer_src);
 
     let build_scoped_out = run_turbo(
@@ -1199,7 +1187,7 @@ theorem consumer_ok : slowId 2 = 2 := rfl
         .find_map(|(k, b)| (k != &b_keys_global[0].0).then(|| b.clone()).flatten())
         .expect("BranchB scoped posture blob hash");
     let b_blob_scoped = read_csimp_posture_blob_json(&cache, &b_blob_scoped_hash);
-    let expected_scoped = "scoped:S:slowId->fastId:slowId_eq_fastId";
+    let expected_scoped = "scoped:S:slowIdB->fastIdB:slowIdB_eq_fastIdB";
     assert!(
         b_blob_scoped["csimp_entries"]
             .as_array()
@@ -1735,11 +1723,8 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
+    // Self-owned registration (W1.5-CSIMP-B ownership boundary: registering module == theorem owner).
+    fs::write(proj.join("BranchB.lean"), "def slowId (n : Nat) : Nat := n\ndef fastId (n : Nat) : Nat := n\ntheorem slowId_eq_fastId : @slowId = @fastId := rfl\nattribute [csimp] slowId_eq_fastId\n").unwrap();
     fs::write(
         proj.join("Mid.lean"),
         "import BranchB\n\ndef midVal : Nat := slowId 5\n",
@@ -2198,11 +2183,8 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
+    // Self-owned registration (W1.5-CSIMP-B ownership boundary: registering module == theorem owner).
+    fs::write(proj.join("BranchB.lean"), "def slowId (n : Nat) : Nat := n\ndef fastId (n : Nat) : Nat := n\ntheorem slowId_eq_fastId : @slowId = @fastId := rfl\nattribute [csimp] slowId_eq_fastId\n").unwrap();
     fs::write(
         proj.join("Mid.lean"),
         "import BranchB\n\ndef midVal : Nat := slowId 9\n",
@@ -2516,6 +2498,30 @@ def usesDep : Nat := slowD 3
     assert!(
         combined.contains("csimp replacement") && combined.contains("forbidden"),
         "rejection must be the KernelGate csimp admission verdict:\n{combined}"
+    );
+}
+
+/// W1.5-CSIMP-B (b2): a downstream module re-registering a DEP-owned equivalence theorem
+/// (`attribute [csimp] slowD_eq_fastD` in `Root`, where the theorem and both endpoints are
+/// declared in `Dep`) must fail the ownership conjunct of `Admit(e)` — the registering module
+/// must BE the theorem's owner — even under `allow = ["*"]`.
+#[test]
+fn g1_csimp_b_downstream_reregistration_of_dep_theorem_rejected() {
+    let (_tmp, proj, cache) = csimp_b_fixture(
+        "csimp_b_rereg",
+        "lean_lib Dep\nlean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        Some("def slowD (n : Nat) : Nat := n\ndef fastD (n : Nat) : Nat := slowD n\ntheorem slowD_eq_fastD : @slowD = @fastD := rfl\n"),
+        "import Dep\nattribute [csimp] slowD_eq_fastD\ndef usesDep : Nat := slowD 3\n",
+    );
+    let build_out = csimp_b_build(&cache, &proj);
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+    assert!(
+        !build_out.status.success()
+            && combined.contains("csimp replacement")
+            && combined.contains("forbidden"),
+        "W1.5-CSIMP-B must reject a downstream re-registration of a dep-owned theorem \
+         (ownership conjunct), not admit it under the `*` name pattern:\n{combined}"
     );
 }
 

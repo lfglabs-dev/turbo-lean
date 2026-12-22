@@ -8696,13 +8696,7 @@ fn build_project_modules_native_inner(
                                             raw_entries,
                                             trust_domain,
                                         )
-                                        .map_err(|e| {
-                                            anyhow::anyhow!(
-                                                "[TurboLean.KernelGate] failed to persist compiled \
-                                                 `@[csimp]` posture observation for `{mod_name}`: \
-                                                 {e:#}: fail-closed"
-                                            )
-                                        })?;
+                                        .map_err(|e| anyhow::anyhow!("[TurboLean.KernelGate] failed to persist compiled `@[csimp]` posture observation for `{mod_name}`: {e:#}: fail-closed"))?;
                                     }
                                 }
                                 let mut precomputed_tiers: Option<ModuleArtifactTierDigests> = None;
