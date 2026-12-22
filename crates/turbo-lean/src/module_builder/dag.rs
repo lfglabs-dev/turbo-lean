@@ -13833,15 +13833,36 @@ fn build_module_dag_inner_unchecked(
             let Some(node) = nodes.get(&pm) else {
                 continue;
             };
-            let has_precomp_ext = node.external_olean_deps.iter().any(|(m, _)| {
-                dep_closure_memo.resolve_dep_pkg_matches(cfg, m).first().is_some_and(|s| s.precompile_modules)
-            });
+            let native_link_allows_cone = crate::lake_build::native_link_enabled()
+                && !is_untrusted
+                && !node.precompile_modules
+                && !explicit_dynlib_mods.contains(&node.module_name)
+                && node.link_unsupported.is_none()
+                && node.native_unsupported.is_none();
+            let mut has_precomp_ext = false;
+            for (m, _) in &node.external_olean_deps {
+                if native_link_allows_cone && dep_cones.owner(m)?.is_some() {
+                    continue;
+                }
+                if dep_closure_memo
+                    .resolve_dep_pkg_matches(cfg, m)
+                    .first()
+                    .is_some_and(|s| s.precompile_modules)
+                {
+                    has_precomp_ext = true;
+                    break;
+                }
+            }
             if !has_precomp_ext {
                 continue;
             }
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
+                if native_link_allows_cone && dep_cones.owner(ext_m)?.is_some() {
+                    kept_external.push((ext_m.clone(), ext_p.clone()));
+                    continue;
+                }
                 if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if ds.precompile_modules {
                         if !ds.is_exe_target
