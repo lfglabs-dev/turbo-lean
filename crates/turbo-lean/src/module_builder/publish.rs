@@ -661,8 +661,9 @@ fn compile_overlay_module(
     ld: &str,
     root: &Path,
 ) -> Result<()> {
+    // Overlay (posture) recompiles hash no `local-policy-v1` identity: narrow parent-env scrub.
     let staged = compile_single_module_staged_with_priority(
-        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+        cfg, dag, node, root, lp, ld, false, None, true, 1, false, false,
     )?;
     // Publication and rollback both constrain filesystem operations to
     // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
@@ -6550,6 +6551,7 @@ fn build_project_modules_native_inner(
     // publish the `local_unaudited` CAS under its wrapped key (never in audit/untrusted modes).
     let cache_eligibility = compute_cache_eligibility(&cfg, &dag, kernel_audit);
     let local_reuse = super::freshness::local_reuse_active(kernel_audit, trust_domain);
+    let cache_eligibility_ref = &cache_eligibility;
     let cache_excluded_mods: HashSet<String> = cache_eligibility.iter()
         .filter(|(_, e)| !matches!(e, CacheEligibility::Normal)).map(|(m, _)| m.clone()).collect();
     let priorities = compute_module_priorities(
@@ -6923,6 +6925,12 @@ fn build_project_modules_native_inner(
                             preserve_lake,
                             eff_workers,
                             is_critical_path,
+                            // W2-WARM-LOCAL-REUSE (Astra v1): the extended ambient env scrubber
+                            // applies strictly to `CacheEligibility::LocalOnly` compiles — the
+                            // only class whose `local-policy-v1` identity hashes
+                            // `local_policy_child_env` and the only class proven
+                            // `mask_is_policy_only` (zero host-read/elab-effect bits).
+                            local_reuse_mask(cache_eligibility_ref, &mod_name).is_some(),
                         )
                     }
                 };
