@@ -97,6 +97,8 @@ fn run_turbo(cache_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Out
         .arg(cache_dir)
         .args(args)
         .env_remove("TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST")
+        .env_remove("TURBO_LEAN_ALLOWED_CSIMP")
+        .env_remove("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG")
         .env("TURBO_LEAN_NO_DAEMON", "1")
         .env("TURBO_LEAN_NO_TELEMETRY", "1")
         .env("TURBO_LEAN_JOBS", "2")
@@ -2556,5 +2558,147 @@ def usesSlow : Nat := slowA 3
     assert!(
         combined.contains("sorry"),
         "rejection must name the mutated proof's sorryAx closure:\n{combined}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1.5-CSIMP-D — `PendingSemantic` preflight, the `--allow-csimp <GLOB>` trusted
+// interactive override, and the explicit local-unaudited vs fail-closed audited
+// contract for project-owned `@[csimp]` rules.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g1_csimp_d_pending_semantic_routing_and_allow_csimp_cli_contract() {
+    let tmp = TempDir::new("csimp_d");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+
+    // Part 1 — flag validation and mode routing fail closed at startup, before any project
+    // IO: empty and comma-bearing globs are malformed, and untrusted runs plus
+    // `pr-verify`/`ci-verify` take their csimp policy from the pinned revision config only.
+    let expect_flag_rejection = |args: &[&str], label: &str| {
+        let out = run_turbo(&cache, args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("--allow-csimp"),
+            "{label} must fail closed with an actionable `--allow-csimp` error:\n{stderr}"
+        );
+    };
+    expect_flag_rejection(&["check", "Absent.lean", "--allow-csimp", ""], "empty glob");
+    expect_flag_rejection(&["check", "Absent.lean", "--allow-csimp", "a,b"], "comma glob");
+    expect_flag_rejection(&["check", "Absent.lean", "--untrusted", "--allow-csimp", "A.*"], "untrusted check override");
+    expect_flag_rejection(&["check", "Absent.lean", "--mode", "untrusted", "--allow-csimp", "A.*"], "--mode untrusted check override");
+    expect_flag_rejection(&["build", "--trust-domain", "untrusted:agent", "--allow-csimp", "A.*"], "untrusted build override");
+    expect_flag_rejection(&["pr-verify", "--base", "HEAD", "--allow-csimp", "A.*"], "pr-verify override");
+    expect_flag_rejection(&["ci-verify", "--base", "HEAD", "--allow-csimp", "A.*"], "ci-verify override");
+
+    // Part 2 — a plain project-owned `@[csimp]` rule with no configured allowlist stays
+    // `PendingSemantic`: the default fast-local build compiles it unaudited under
+    // `local_unaudited` (no early preflight error, no verified seed), while the non-audit
+    // `check` route still refuses it fail-closed until it is allowlisted.
+    let proj = tmp.0.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("lean-toolchain"),
+        format!("{}\n", repo_toolchain()),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"csimdd\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("Root.lean"),
+        "\
+def slowD (n : Nat) : Nat := n + 1
+def fastD (n : Nat) : Nat := n.succ
+@[csimp] theorem slowD_eq_fastD : @slowD = @fastD := rfl
+theorem proofUser : slowD 3 = 4 := rfl
+",
+    )
+    .unwrap();
+    let proj_arg = proj.to_str().unwrap();
+
+    let local = run_turbo(&cache, &["build", "--json", "--project-dir", proj_arg], &[]);
+    let local_json = parse_last_json(&local, "csimp-d fast-local build");
+    assert_eq!(local_json["audited"].as_bool(), Some(false));
+    assert_eq!(local_json["audit_mode"].as_str(), Some("fast_local"));
+    assert_eq!(local_json["trust_domain"].as_str(), Some("local_unaudited"));
+    assert_eq!(local_json["shards_seeded"].as_u64(), Some(0));
+
+    // W1.5-CSIMP-B semantic admission (in main): the audited build verifies the clean
+    // universal-equality `@[csimp]` rule in-kernel with ZERO `[csimp] allow` config, zero
+    // `TURBO_LEAN_ALLOWED_CSIMP`, and zero `--allow-csimp`.
+    let audit_ok = run_turbo(&cache, &["build", "--audit", "--json", "--project-dir", proj_arg], &[]);
+    let audit_json = parse_last_json(&audit_ok, "csimp-d zero-config audited build");
+    assert_eq!(audit_json["audited"].as_bool(), Some(true), "{audit_json}");
+    assert_eq!(audit_json["audit_mode"].as_str(), Some("kernel_replay"));
+    assert_eq!(audit_json["trust_domain"].as_str(), Some("trusted"));
+    assert!(
+        audit_json["transitive_csimp_posture_digest"].as_str().map(is_hex64).unwrap_or(false),
+        "zero-config audited build must record the transitive csimp posture digest: {audit_json}"
+    );
+
+    let check_refused = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser"],
+        &[],
+    );
+    let check_stderr = String::from_utf8_lossy(&check_refused.stderr);
+    assert!(
+        !check_refused.status.success() && check_stderr.contains("L3: csimp"),
+        "non-audit check route must refuse pending rules fail-closed:\n{check_stderr}"
+    );
+
+    // Part 3 — trusted interactive overrides: `--allow-csimp` merges onto the configured
+    // base and reaches the kernel gate, and an explicit `TURBO_LEAN_ALLOWED_CSIMP` governs
+    // in its place (the zero-config audited admission above already covers `--audit`).
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"Cfg.*\"]\n").unwrap();
+    let via_cli = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser", "--allow-csimp", "slowD_eq_fastD"],
+        &[],
+    );
+    let cli_stdout = String::from_utf8_lossy(&via_cli.stdout);
+    assert!(
+        via_cli.status.success() && cli_stdout.contains("VERIFIED `proofUser`"),
+        "`--allow-csimp` must merge onto the config base and reach the kernel gate:\n{cli_stdout}"
+    );
+
+    let via_env = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser"],
+        &[("TURBO_LEAN_ALLOWED_CSIMP", "slowD_eq_fastD")],
+    );
+    let env_stdout = String::from_utf8_lossy(&via_env.stdout);
+    assert!(
+        via_env.status.success() && env_stdout.contains("VERIFIED `proofUser`"),
+        "explicit ambient env must govern over the config base and reach the kernel gate:\n{env_stdout}"
+    );
+
+    // Part 4 — fail-closed negative fixture: an INVALID (cross-module, non-universal) `@[csimp]`
+    // replacement is refused by the audited build even when `--allow-csimp` matches its name —
+    // a matching allowlist pattern records requested intent, never authorization for an
+    // unverified edge.
+    let (neg_tmp, neg, neg_cache) = csimp_b_fixture(
+        "csimp_d_neg",
+        "lean_lib Dep\nlean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        Some("def slowD (n : Nat) : Nat := n + 1\ndef fastD (n : Nat) : Nat := n.succ\n"),
+        "import Dep\n\n@[csimp] theorem dep_eq : @slowD = @fastD := rfl\ndef usesDep : Nat := slowD 3\n",
+    );
+    let neg_out = run_turbo(
+        &neg_cache,
+        &["build", "--audit", "--json", "--project-dir", neg.to_str().unwrap(), "Root", "--allow-csimp", "dep_eq"],
+        &[],
+    );
+    let neg_stderr = String::from_utf8_lossy(&neg_out.stderr);
+    assert!(
+        !neg_out.status.success()
+            && neg_stderr.contains("csimp replacement")
+            && neg_stderr.contains("forbidden"),
+        "audited build must refuse an invalid `@[csimp]` replacement even with a matching \
+         `--allow-csimp`:\n{neg_stderr}"
     );
 }

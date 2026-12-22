@@ -113,6 +113,13 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     allow_macro_cmd: bool,
 
+    /// Admit project-owned `@[csimp]` replacements matching this case-sensitive glob (`*`
+    /// wildcard, `?` literal) for this run; repeatable, one pattern per flag. Merged on top of
+    /// the base policy (explicit `TURBO_LEAN_ALLOWED_CSIMP`, else `[csimp] allow` in
+    /// `turbo-lean.toml`); never accepted for untrusted, `pr-verify`, or `ci-verify` runs.
+    #[arg(long = "allow-csimp", value_name = "GLOB", global = true)]
+    allow_csimp: Vec<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -704,6 +711,62 @@ enum DaemonCommands {
     Stop,
 }
 
+/// Whether this command may take a `--allow-csimp` CLI override: trusted interactive `check`
+/// and `build` (including `build --audit`). Untrusted runs and `pr-verify`/`ci-verify` keep
+/// their pinned-revision `[csimp] allow` policy and ignore ambient overrides.
+fn csimp_cli_override_allowed(command: &Commands) -> bool {
+    match command {
+        Commands::Check { mode, untrusted, .. } => !*untrusted && mode != "untrusted",
+        Commands::Build { trust_domain, .. } => !trust_domain.starts_with("untrusted"),
+        _ => false,
+    }
+}
+
+/// Validate and normalize repeatable `--allow-csimp <GLOB>` CLI values (W1.5-CSIMP-D): trim each
+/// value, reject empty and comma-containing ones (pass the flag once per pattern), then sort and
+/// de-duplicate. Matching keeps the existing case-sensitive `*` glob with a literal `?`.
+fn normalize_cli_csimp_allowlist(values: &[String]) -> Result<Vec<String>> {
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("`--allow-csimp` pattern must not be empty");
+        }
+        if trimmed.contains(',') {
+            anyhow::bail!(
+                "`--allow-csimp` takes one glob pattern; repeat the flag instead of passing \
+                 `{trimmed}`"
+            );
+        }
+    }
+    let mut out: Vec<String> = values.iter().map(|v| v.trim().to_string()).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Layered `[csimp] allow` resolution (W1.5-CSIMP-D): an explicitly supplied
+/// `TURBO_LEAN_ALLOWED_CSIMP` REPLACES the config base, and the trusted-interactive
+/// `--allow-csimp` override (already validated + normalized) merges on top of the resolved
+/// base. Returns the exact normalized effective allowlist the run exports and the gate consumes.
+fn merge_csimp_policy_layers(
+    config_allow: &[String],
+    inherited_env: Option<&str>,
+    cli_allow: &[String],
+) -> Vec<String> {
+    let mut effective: Vec<String> = match inherited_env {
+        Some(env) => env.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+        None => config_allow.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+    };
+    effective.sort();
+    effective.dedup();
+    if !cli_allow.is_empty() {
+        effective.extend(cli_allow.iter().cloned());
+        effective.sort();
+        effective.dedup();
+    }
+    effective
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -713,7 +776,19 @@ fn main() -> Result<()> {
         }
     }
     let process_t0 = std::time::Instant::now();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // W1.5-CSIMP-D: the repeatable global `--allow-csimp` override is a trusted interactive
+    // `check`/`build` flag. Normalize it (and check its routing) exactly once, before any
+    // project IO, storing the normalized values back on the parsed `Cli` — `run` reuses them
+    // instead of re-normalizing.
+    cli.allow_csimp = normalize_cli_csimp_allowlist(&cli.allow_csimp)?;
+    if !cli.allow_csimp.is_empty() && !csimp_cli_override_allowed(&cli.command) {
+        anyhow::bail!(
+            "`--allow-csimp` is a trusted interactive `check`/`build` override; untrusted runs \
+             and `pr-verify`/`ci-verify` take their `[csimp] allow` policy from the pinned \
+             revision config only"
+        );
+    }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
             std::env::remove_var(k);
@@ -1251,6 +1326,36 @@ mod global_cli_flag_tests {
         assert_eq!(under(Some(&dir), "/abs/X.lean"), Path::new("/abs/X.lean"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn csimp_policy_layers_precedence_and_cli_normalization() {
+        // Repeatable `--allow-csimp` flags: trimmed, sorted, de-duplicated; empty and
+        // comma-bearing values fail closed; `*` stays a wildcard, `?` literal.
+        assert_eq!(
+            normalize_cli_csimp_allowlist(&[" B.eq ".into(), "A.eq".into(), "B.eq".into()])
+                .unwrap(),
+            ["A.eq", "B.eq"]
+        );
+        assert!(normalize_cli_csimp_allowlist(&["   ".into()]).is_err());
+        assert!(normalize_cli_csimp_allowlist(&["a,b".into()]).is_err());
+        assert_eq!(
+            normalize_cli_csimp_allowlist(&["Proj.*".into(), "fast_?q".into()]).unwrap(),
+            ["Proj.*", "fast_?q"]
+        );
+
+        // Exact normalized effective policy for every layering (W1.5-CSIMP-D): an explicit
+        // `TURBO_LEAN_ALLOWED_CSIMP` replaces the config base, the `--allow-csimp` override
+        // merges on top of the resolved base, and repeated flags de-duplicate.
+        let cfg = ["Cfg.*".to_string()];
+        let cli = |p: &[&str]| -> Vec<String> { p.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(merge_csimp_policy_layers(&cfg, None, &cli(&["Cli.*"])), ["Cfg.*", "Cli.*"]);
+        assert_eq!(merge_csimp_policy_layers(&cfg, Some("Env.*"), &[]), ["Env.*"]);
+        assert_eq!(
+            merge_csimp_policy_layers(&cfg, Some("Env.*"), &cli(&["Cli.*"])),
+            ["Cli.*", "Env.*"]
+        );
+        assert_eq!(merge_csimp_policy_layers(&cfg, None, &cli(&["Cfg.*", "Cfg.*"])), ["Cfg.*"]);
+    }
 }
 
 fn exit_with_receipt(code: i32, explicit_status: Option<&std::process::ExitStatus>) -> ! {
@@ -1277,6 +1382,9 @@ fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
     apply_global_cli_env(&cli);
+    // W1.5-CSIMP-D: `--allow-csimp` was validated and normalized exactly once in `main`
+    // (stored back on the parsed `Cli`); reuse the stored values here.
+    let cli_csimp_allow = &cli.allow_csimp;
     if let Some((what, project_dir)) = match &cli.command {
         Commands::Build { project_dir, .. } => Some(("build", project_dir.as_path())),
         Commands::Check { project_dir, .. } => Some(("check", project_dir.as_path())),
@@ -1661,15 +1769,30 @@ fn run(cli: Cli) -> Result<()> {
         }
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
-        if rev.is_some()
-            || std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP").is_none()
-            || csimp_from_config
-        {
-            let allow = shm_cache::toml_string_array(&config, "csimp", "allow");
-            std::env::set_var(
-                "TURBO_LEAN_ALLOWED_CSIMP",
-                allow.unwrap_or_default().join(","),
-            );
+        // W1.5-CSIMP-D layered resolution: a pinned revision, config provenance, or an
+        // untrusted `check`/`build` route forces the checkout config as the base (ambient
+        // inherited overrides are ignored, like `pr-verify`); otherwise an explicitly supplied
+        // `TURBO_LEAN_ALLOWED_CSIMP` replaces the config; the trusted-interactive `--allow-csimp`
+        // override (normalized once in `main`) merges on top of the resolved base. The
+        // `_FROM_CONFIG` provenance stays attached to the config base, never to the CLI or
+        // scraped auto-allow overlay.
+        let csimp_ambient_untrusted = matches!(
+            &cli.command,
+            Commands::Check { .. } | Commands::Build { .. }
+        ) && !csimp_cli_override_allowed(&cli.command);
+        let csimp_use_config = rev.is_some() || csimp_from_config || csimp_ambient_untrusted;
+        let inherited_csimp = if csimp_use_config {
+            None
+        } else {
+            std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP").map(|v| v.to_string_lossy().into_owned())
+        };
+        let effective_csimp = merge_csimp_policy_layers(
+            &shm_cache::toml_string_array(&config, "csimp", "allow").unwrap_or_default(),
+            inherited_csimp.as_deref(),
+            cli_csimp_allow,
+        );
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", effective_csimp.join(","));
+        if inherited_csimp.is_none() {
             std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG", "1");
         }
         if rev.is_some()

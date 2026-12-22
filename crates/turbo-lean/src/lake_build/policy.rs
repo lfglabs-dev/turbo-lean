@@ -590,13 +590,17 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
 /// Resolve the zero-config `csimp` import policy for `scope` and, when `apply_env` is set,
 /// export the effective allowlist through `TURBO_LEAN_ALLOWED_CSIMP` for the rest of the run.
 ///
-/// Fails closed (before expensive work) when a project-owned `@[csimp]` theorem is not covered
-/// by the configured allowlist. Dependency-package entries are always auto-allowed.
+/// Returns the resolved [`crate::kernel::CsimpEffectivePolicy`]: the exported allowlist plus the
+/// `PendingSemantic` routing decision. Dependency-package entries are always auto-allowed. A
+/// project-owned `@[csimp]` theorem the configured allowlist does not cover stays
+/// `PendingSemantic` (W1.5-CSIMP-D): it routes to mandatory semantic verification at admission
+/// instead of erroring here, so this preflight never fails on it and never exports scraped
+/// project-owned names as user authority.
 pub(crate) fn preflight_zero_config_csimp_import_policy(
     canon_dir: &Path,
     scope: CsimpPreflightScope,
     apply_env: bool,
-) -> Result<()> {
+) -> Result<crate::kernel::CsimpEffectivePolicy> {
     let (current_env, configured) = configured_csimp_allowlist_from_env();
     let (owned_modules, entries) = match scope {
         CsimpPreflightScope::Targets(target_files) => {
@@ -606,7 +610,7 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
         CsimpPreflightScope::AllDependencyPackages => {
             let cfg = match crate::module_builder::resolve_project_config(canon_dir) {
                 Ok(cfg) => cfg,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Default::default()),
             };
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut entries = Vec::new();
@@ -626,18 +630,36 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
         }
     };
     if entries.is_empty() {
-        return Ok(());
+        // Empty scrape: the configured allowlist still resolves normalized, nothing pending.
+        return Ok(crate::kernel::effective_csimp_policy_posture(&owned_modules, &entries, &configured));
     }
-    let effective =
-        crate::kernel::effective_csimp_policy_allowlist(&owned_modules, &entries, &configured)?;
-    if apply_env && effective != current_env {
-        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", effective.join(","));
+    let posture =
+        crate::kernel::effective_csimp_policy_posture(&owned_modules, &entries, &configured);
+    note_pending_csimp_semantic(&posture.pending_semantic);
+    if apply_env && posture.allowlist != current_env {
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", posture.allowlist.join(","));
         let mut guard = auto_allow_csimp_overlay()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = Some((effective, configured));
+        *guard = Some((posture.allowlist.clone(), configured));
     }
-    Ok(())
+    Ok(posture)
+}
+
+/// One-line diagnostics for `PendingSemantic` routing (once per process): the pairs are hints
+/// only, so this never fails and never suggests waiving missing proof.
+fn note_pending_csimp_semantic(pending: &[(String, String)]) {
+    static NOTED: OnceLock<()> = OnceLock::new();
+    if pending.is_empty() || NOTED.get().is_some() {
+        return;
+    }
+    let _ = NOTED.set(());
+    let listed = pending.iter().map(|(m, t)| format!("`{t}` (module `{m}`)")).collect::<Vec<_>>().join(", ");
+    eprintln!(
+        "[turbo-lean] csimp: project-owned {listed} not covered by the configured allowlist \
+         stay pending mandatory semantic verification; fast-local builds compile them \
+         unaudited (`local_unaudited`), audited routes verify them in-kernel"
+    );
 }
 
 /// Every `.lean` source under a dependency package's source directory (stable order), skipping
@@ -863,11 +885,25 @@ attribute [csimp] late_priv
             entries.contains(&("Sub.Own".to_string(), "nested_own_eq".to_string())),
             "nested target csimp entry must be scraped under Sub.Own: {entries:?}"
         );
+        // W1.5-CSIMP-D: the nested project-owned rule stays `PendingSemantic` (routed to
+        // mandatory semantic verification) and the fail-closed allowlist still refuses it
+        // without evidence.
+        let posture = crate::kernel::effective_csimp_policy_posture(&owned, &entries, &[]);
+        assert_eq!(
+            posture.pending_semantic,
+            vec![("Sub.Own".to_string(), "nested_own_eq".to_string())],
+            "unmatched project-owned csimp must route to pending semantic verification"
+        );
         let err = crate::kernel::effective_csimp_policy_allowlist(&owned, &entries, &[])
-            .expect_err("nested target project-owned csimp must fail closed");
+            .expect_err("pending project-owned csimp must still refuse without evidence");
+        let msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("nested_own_eq"),
-            "error must name nested_own_eq: {err:#}"
+            msg.contains("nested_own_eq") && msg.contains("semantic verification evidence is absent"),
+            "refusal must name the theorem and the missing semantic evidence: {msg}"
+        );
+        assert!(
+            !msg.contains("[csimp] allow") && !msg.contains("TURBO_LEAN_ALLOWED_CSIMP"),
+            "refusal must not suggest a name waiver for missing evidence: {msg}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

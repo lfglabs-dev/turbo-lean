@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -5421,8 +5421,32 @@ public def api := by
         let _ = crate::lake_build::run_hydrate_traces_command as fn(bool, PathBuf) -> Result<()>;
     }
 
+    /// W1.5-CSIMP-D legacy-preflight migration helper: the scraped project-owned entry routes to
+    /// `PendingSemantic` (a hint for admission routing, never exported as user authority), and a
+    /// route that carries no semantic evidence still terminates in refusal naming the theorem.
+    fn assert_pending_semantic_and_refusal(
+        posture: &crate::kernel::CsimpEffectivePolicy, owner: &str, theorem: &str,
+    ) {
+        assert_eq!(
+            posture.pending_semantic,
+            vec![(owner.to_string(), theorem.to_string())],
+            "unmatched project-owned csimp must route to pending semantic verification"
+        );
+        let err = crate::kernel::effective_csimp_policy_allowlist(
+            &BTreeSet::from([owner.to_string()]),
+            &[(owner.to_string(), theorem.to_string())],
+            &[],
+        )
+        .expect_err("pending project-owned csimp must refuse without semantic evidence");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(theorem) && msg.contains("semantic verification evidence is absent"),
+            "refusal must name the theorem and the missing semantic evidence: {msg}"
+        );
+    }
+
     #[test]
-    fn test_p9_freshness_preflight_fails_closed_on_uncovered_project_owned_csimp(
+    fn test_p9_freshness_preflight_routes_uncovered_project_owned_csimp_to_pending(
     ) -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
@@ -5460,25 +5484,28 @@ public def api := by
         let target = canon.join("Main.lean");
         crate::module_builder::reset_lake_inputs_tag_memo();
 
-        // Empty policy: the project-owned `@[csimp]` theorem fails closed before expensive work
-        // (before any Lake invocation or olean manifest read), with the actionable fix named.
+        // Empty policy: the project-owned `@[csimp]` theorem stays `PendingSemantic`
+        // (W1.5-CSIMP-D) — routed to mandatory semantic verification instead of an early
+        // preflight error — so the no-import walk still short-circuits before any Lake work,
+        // while the fail-closed allowlist refuses the entry when a route carries no evidence.
         std::env::remove_var(key);
-        let err = ensure_project_imports_fresh(
+        ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
             Some("leanprover/lean4:v4.36.0"),
             true,
-        )
-        .expect_err("uncovered project-owned csimp entry must fail closed before expensive work");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("slow_eq_fast") && msg.contains("[csimp] allow"),
-            "actionable error must name the theorem and the fix: {msg}"
-        );
+        )?;
         assert!(
             !proj.join(".lake/build").exists(),
             "preflight must decide before any Lake build work"
         );
+        let posture = super::preflight_zero_config_csimp_import_policy(
+            &canon,
+            super::CsimpPreflightScope::Targets(vec![target.clone()]),
+            false,
+        )?;
+        assert_eq!(posture.allowlist, Vec::<String>::new());
+        assert_pending_semantic_and_refusal(&posture, "Main", "slow_eq_fast");
 
         // Covered policy: the same gate passes and the no-import gate short-circuits cleanly.
         std::env::set_var(key, "slow_eq_fast");
@@ -5707,32 +5734,35 @@ public def api := by
             "dep auto-allow must scope private theorems to their declaring module and skip .lake/lakefile.lean: {exported}"
         );
 
-        // 1) Project-owned public theorem colliding with dep's `List.scan_eq` MUST STILL FAIL CLOSED.
-        let err_pub = crate::lake_build::preflight_zero_config_csimp_import_policy(
+        // 1) A project-owned public theorem colliding with dep's `List.scan_eq` stays
+        //    `PendingSemantic`: the dep auto-allow overlay never authorizes it (W1.5-CSIMP-D).
+        let posture = super::preflight_zero_config_csimp_import_policy(
             &canon,
-            crate::lake_build::CsimpPreflightScope::Targets(vec![fs::canonicalize(&collide_pub)?]),
+            super::CsimpPreflightScope::Targets(vec![fs::canonicalize(&collide_pub)?]),
             false,
-        )
-        .expect_err("project-owned csimp colliding with dep theorem name must still fail closed");
-        assert!(format!("{err_pub:#}").contains("List.scan_eq"));
+        )?;
+        assert_pending_semantic_and_refusal(&posture, "MyProj.CollidePub", "List.scan_eq");
 
-        // 2) Project-owned private theorem colliding with dep's `List.helper_eq` MUST STILL FAIL CLOSED.
-        let err_priv = crate::lake_build::preflight_zero_config_csimp_import_policy(
+        // 2) A project-owned private theorem colliding with dep's `List.helper_eq` also stays
+        //    pending under its module-scoped private name.
+        let posture = super::preflight_zero_config_csimp_import_policy(
             &canon,
-            crate::lake_build::CsimpPreflightScope::Targets(vec![fs::canonicalize(&collide_priv)?]),
+            super::CsimpPreflightScope::Targets(vec![fs::canonicalize(&collide_priv)?]),
             false,
-        )
-        .expect_err("project-owned private csimp colliding with dep private theorem must fail closed");
-        assert!(format!("{err_priv:#}").contains("_private.MyProj.CollidePriv.0.List.helper_eq"));
+        )?;
+        assert_pending_semantic_and_refusal(
+            &posture,
+            "MyProj.CollidePriv",
+            "_private.MyProj.CollidePriv.0.List.helper_eq",
+        );
 
-        // 3) Nested project-owned Lean 4.36 `public theorem` MUST FAIL CLOSED.
-        let err_mod = crate::lake_build::preflight_zero_config_csimp_import_policy(
+        // 3) A nested project-owned Lean 4.36 `public theorem` stays pending as well.
+        let posture = super::preflight_zero_config_csimp_import_policy(
             &canon,
-            crate::lake_build::CsimpPreflightScope::Targets(vec![fs::canonicalize(&pub_mod)?]),
+            super::CsimpPreflightScope::Targets(vec![fs::canonicalize(&pub_mod)?]),
             false,
-        )
-        .expect_err("nested project-owned `public theorem` csimp must fail closed");
-        assert!(format!("{err_mod:#}").contains("pub_own_eq"));
+        )?;
+        assert_pending_semantic_and_refusal(&posture, "MyProj.PubMod", "pub_own_eq");
 
         // 4) Clean project file importing Batteries.Fast passes zero-config preflight.
         crate::lake_build::preflight_zero_config_csimp_import_policy(

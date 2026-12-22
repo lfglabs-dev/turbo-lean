@@ -1342,9 +1342,11 @@ pub(super) fn ensure_project_imports_fresh_inner(
 
     // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): dependency-package
     // `@[csimp]` theorems are auto-allowed, while a project-owned `@[csimp]` theorem the
-    // configured allowlist does not cover fails closed here — before any Lake rebuild, audit,
-    // or replay work — naming the `[csimp] allow` fix. Read-only: the effective allowlist is
-    // exported to the worker environment by the CLI preflight, never mutated mid-walk.
+    // configured allowlist does not cover stays `PendingSemantic` (W1.5-CSIMP-D) — routed to
+    // mandatory semantic verification at admission, not failed closed here — and every other
+    // hard hygiene finding below still rejects before the Lake rebuild. Read-only: the
+    // effective allowlist is exported to the worker environment by the CLI preflight, never
+    // mutated mid-walk, and scraped project-owned names are never exported as user authority.
     super::preflight_zero_config_csimp_import_policy(
         canon_dir,
         super::CsimpPreflightScope::Targets(target_files.to_vec()),
