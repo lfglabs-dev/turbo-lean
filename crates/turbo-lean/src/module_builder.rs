@@ -24808,4 +24808,133 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_warm_c_import_set_presence_bound_refusals() -> Result<()> {
+        let dir = make_temp_test_dir("warm_c_import_set");
+        let olean = dir.join("Dep.olean");
+        let comps = ["Dep.olean.server", "Dep.olean.private", "Dep.ilean", "Dep.ir", "Dep.ir.sig"];
+        let dig = |is_mod: Option<bool>| local_policy_import_set_digest_presence_bound(&olean, is_mod);
+        // Full set: the strict WARM-B digest wins (`full:`) for any provenance.
+        fs::write(&olean, b"dep-olean")?;
+        for c in comps { fs::write(dir.join(c), format!("bytes-{c}"))?; }
+        assert!(dig(Some(true)).unwrap().starts_with("full:") && dig(None).unwrap().starts_with("full:"));
+        // Fast-local partial set (`.olean` + `.ilean` only): bound for a non-module dep and for
+        // an external dep of unknown provenance; refused for a `module` dep, whose
+        // `.olean.server`/`.olean.private` companions are mandatory.
+        for c in ["Dep.olean.server", "Dep.olean.private", "Dep.ir", "Dep.ir.sig"] { fs::remove_file(dir.join(c))?; }
+        let part = dig(Some(false)).expect("non-module partial set must bind");
+        assert!(part.starts_with("part:") && dig(None).is_some() && dig(Some(true)).is_none(), "partial set binds unless module companions are mandatory");
+        // `.ilean` is ALWAYS required.
+        fs::remove_file(dir.join("Dep.ilean"))?;
+        assert!(dig(Some(false)).is_none() && dig(None).is_none() && dig(Some(true)).is_none());
+        fs::write(dir.join("Dep.ilean"), b"ilean-v1")?;
+        assert_ne!(part, dig(Some(false)).unwrap(), ".ilean byte changes must rotate the partial digest");
+        // Present-but-not-regular companions refuse (symlink or directory) — never read through.
+        let real = dir.join("real.bin"); fs::write(&real, b"ir-bytes")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, dir.join("Dep.ir"))?;
+            assert!(dig(Some(false)).is_none(), "symlinked companion must refuse");
+            let _ = fs::remove_file(dir.join("Dep.ir"));
+            // A symlinked `.olean` refuses too.
+            let _ = fs::remove_file(&olean);
+            std::os::unix::fs::symlink(&real, &olean)?;
+            assert!(dig(Some(false)).is_none(), "symlinked `.olean` must refuse");
+            let _ = fs::remove_file(&olean);
+            fs::write(&olean, b"dep-olean")?;
+        }
+        fs::create_dir_all(dir.join("Dep.ir"))?;
+        assert!(dig(Some(false)).is_none(), "directory companion must refuse");
+        fs::remove_dir(dir.join("Dep.ir"))?;
+        // A torn module set on an unknown-provenance dep (exactly one module companion) refuses;
+        // a known non-module dep ignores the module companions entirely.
+        fs::write(dir.join("Dep.olean.server"), b"srv")?;
+        assert!(dig(None).is_none() && dig(Some(false)).is_some(), "torn external module set must refuse; known non-module ignores module companions");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Store `bytes` as a real loose CAS blob so `read_blob_verified` accepts them.
+    fn warm_c_put_blob(store: &TurboStore, bytes: &[u8]) -> String {
+        let h = blake3::hash(bytes).to_hex().to_string();
+        let p = store.blob_path(&h);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+        h
+    }
+
+    fn warm_c_manifest(module: &str, key: &str, outs: &[BlobEntry]) -> LocalOnlyOutputManifest {
+        let rows: Vec<LocalOnlyManifestRow> = outs.iter().map(|e| (e.kind.clone(), e.rel_path.clone(), e.size_bytes, e.blob_hash.clone())).collect();
+        LocalOnlyOutputManifest { module: module.into(), key: key.into(), set_digest: local_only_output_set_digest(module, key, &rows), rows }
+    }
+
+    fn warm_c_with_manifest(mut outs: Vec<BlobEntry>, man: &LocalOnlyOutputManifest, store: &TurboStore) -> Vec<BlobEntry> {
+        let bytes = serde_json::to_vec(man).unwrap(); let sz = bytes.len() as u64;
+        outs.push(BlobEntry { blob_hash: warm_c_put_blob(store, &bytes), kind: "local_manifest".into(), size_bytes: sz, rel_path: "thm:local_manifest".into() });
+        outs
+    }
+
+    #[test]
+    fn test_warm_c_local_only_output_set_validation_refuses_forgery() -> Result<()> {
+        let dir = make_temp_test_dir("warm_c_output_set");
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let entry = |kind: &str, rel_path: &str| BlobEntry { blob_hash: blake3::hash(format!("{kind}:{rel_path}").as_bytes()).to_hex().to_string(), kind: kind.into(), size_bytes: 12, rel_path: rel_path.into() };
+        let valid = |needs_c: bool, outs: &[BlobEntry], key: &str, module: &str| validate_local_only_output_set(&warm_c_with_manifest(outs.to_vec(), &warm_c_manifest(module, key, outs), &store), module, key, needs_c, &store).is_some();
+        let base = vec![entry("olean", "FastLoc/A.olean"), entry("ilean", "FastLoc/A.ilean"), entry("trace_log", "thm:trace_log"), entry("csimp_posture", "thm:csimp_posture")];
+        assert!(valid(false, &base, "lp-key", "FastLoc.A"), "the honest set must validate");
+        // A `.olean` row labeled `c` is refused — never silently dropped — for needs_c false AND true.
+        let mut forged_kind = base.clone(); forged_kind[0].kind = "c".into();
+        assert!(!valid(false, &forged_kind, "lp-key", "FastLoc.A") && !valid(true, &forged_kind, "lp-key", "FastLoc.A"), "forged `.olean`-labeled-c row must refuse");
+        // A `c` row exists only for a `needs_c` module, and only on the `.c` path.
+        let mut with_c = base.clone(); with_c.insert(2, entry("c", "FastLoc/A.c"));
+        assert!(!valid(false, &with_c, "lp-key", "FastLoc.A"), "c row on a non-needs_c module must refuse");
+        assert!(valid(true, &with_c, "lp-key", "FastLoc.A"), "consistent c row validates under needs_c");
+        let mut c_off_path = with_c.clone(); c_off_path[2].rel_path = "FastLoc/A.olean".into();
+        assert!(!valid(true, &c_off_path, "lp-key", "FastLoc.A"), "c row on a `.olean` path must refuse");
+        // Only the three expected `thm:*` sidecars are allowed.
+        let mut evil = base.clone(); evil.push(entry("evil", "thm:evil"));
+        assert!(!valid(false, &evil, "lp-key", "FastLoc.A"), "unexpected thm:* sidecar must refuse");
+        let mut dup = warm_c_with_manifest(base.clone(), &warm_c_manifest("FastLoc.A", "lp-key", &base), &store);
+        let m1 = dup.pop().unwrap(); dup.push(m1.clone()); dup.push(m1);
+        assert!(validate_local_only_output_set(&dup, "FastLoc.A", "lp-key", false, &store).is_none(), "duplicate manifest sidecar must refuse");
+        // The manifest binds (module, key): the honest set looked up under a different action
+        // key or module name refuses.
+        let honest = warm_c_with_manifest(base.clone(), &warm_c_manifest("FastLoc.A", "lp-key", &base), &store);
+        assert!(validate_local_only_output_set(&honest, "FastLoc.A", "lp-key", false, &store).is_some());
+        assert!(validate_local_only_output_set(&honest, "FastLoc.A", "other-key", false, &store).is_none(), "key mismatch must refuse");
+        assert!(validate_local_only_output_set(&honest, "FastLoc.B", "lp-key", false, &store).is_none(), "module mismatch must refuse");
+        let mut tampered = warm_c_manifest("FastLoc.A", "lp-key", &base);
+        tampered.set_digest = blake3::hash(b"tampered").to_hex().to_string();
+        assert!(validate_local_only_output_set(&warm_c_with_manifest(base.clone(), &tampered, &store), "FastLoc.A", "lp-key", false, &store).is_none(), "tampered set digest must refuse");
+        let mut short = warm_c_manifest("FastLoc.A", "lp-key", &base);
+        short.rows.remove(0);
+        assert!(validate_local_only_output_set(&warm_c_with_manifest(base.clone(), &short, &store), "FastLoc.A", "lp-key", false, &store).is_none(), "manifest must cover the complete output set");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_restore_rehashes_mutated_on_disk_bytes() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_restore_rehash");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 2);
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "warm baseline must hit");
+        // Same-size, same-mtime in-place mutation of the restored `.olean`: a `LocalOnly` restore
+        // verifies true bytes on disk (no stat/shm memoization), so the next build refuses the
+        // no-op hit, re-materializes from the CAS, and heals the mutation with zero compiles.
+        let olean = proj.join(".lake/build/lib/lean/FastLoc/A.olean");
+        let original = fs::read(&olean)?; let mtime = fs::metadata(&olean)?.modified()?;
+        let mut bad = original.clone(); *bad.last_mut().unwrap() ^= 0xFF;
+        fs::write(&olean, &bad)?;
+        fs::File::options().write(true).open(&olean)?.set_modified(mtime)?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(fs::read(&olean)?, original, "mutated on-disk bytes must be truly rehashed and re-materialized from the CAS");
+        assert_eq!(rep.modules_compiled, 0, "CAS bytes are intact: restore must heal, not recompile: {rep:?}");
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "healed tree must hit again");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
