@@ -419,9 +419,7 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if !analysis.uses_include_str {
         // When the source contains no `include_str` / `include_bytes`, `module_includes_all_covered_by_lake_inputs`
         // returns `true` whenever `pkg_root` matches a package in `cfg`.
-        let in_cfg = std::iter::once(&cfg.root_pkg)
-            .chain(cfg.dep_pkgs.iter())
-            .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
+        let in_cfg = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
         if !in_cfg { census_cause(module_name, "unknown_input"); }
         return !in_cfg;
     }
@@ -442,8 +440,7 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
             module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
         });
     let embedded = covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw));
-    if !embedded { census_cause(module_name, "uncovered_include"); }
-    !embedded
+    if embedded { false } else { census_cause(module_name, "uncovered_include"); true }
 }
 
 /// H-B11a' Mechanism A (review B04-p2a): whether the single file a clean git-pinned dependency module
@@ -774,69 +771,68 @@ fn pure_elab_trust_refuses(
 }
 
 pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
-    cfg: &ProjectConfig,
-    pkg_root: &Path,
-    is_root_pkg: bool,
-    is_git_pinned: bool,
-    module_name: &str,
-    src_path: &Path,
-    analysis: &CachedSourceAnalysis,
+    cfg: &ProjectConfig, pkg_root: &Path, is_root_pkg: bool, is_git_pinned: bool,
+    module_name: &str, src_path: &Path, analysis: &CachedSourceAnalysis,
 ) -> bool {
-    let refused = (|| {
-        // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
-        // its importers are built but never cached.
-        if analysis.hygiene.waived_as_test_module(module_name)
-            || crate::splitter::hygiene_negative_control_module(module_name)
-        {
-            return true;
-        }
-        // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
-        // file rewritten after it was analysed fails closed instead of being judged on other text.
-        let analysed_src = || {
-            fs::read(src_path)
-                .ok()
-                .filter(|raw| *blake3::hash(raw).as_bytes() == analysis.blake3)
-                .and_then(|raw| String::from_utf8(raw).ok())
-        };
-        if source_ineligible_for_stamp_reuse_from_analysis(
+    let refused = source_has_disallowed_elab_host_effects_from_analysis_inner(cfg, pkg_root, is_root_pkg, is_git_pinned, module_name, src_path, analysis);
+    // W1.5-WARM-A: on refusal, retain all direct causes derivable from the frozen analysis.
+    if census_enabled() && refused { census_note_analysis_causes(module_name, analysis, is_git_pinned); }
+    refused
+}
+
+/// Body of [`source_has_disallowed_elab_host_effects_from_analysis`]; the census attribution wraps it.
+fn source_has_disallowed_elab_host_effects_from_analysis_inner(
+    cfg: &ProjectConfig, pkg_root: &Path, is_root_pkg: bool, is_git_pinned: bool,
+    module_name: &str, src_path: &Path, analysis: &CachedSourceAnalysis,
+) -> bool {
+    // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
+    // its importers are built but never cached.
+    if analysis.hygiene.waived_as_test_module(module_name)
+        || crate::splitter::hygiene_negative_control_module(module_name)
+    {
+        return true;
+    }
+    // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
+    // file rewritten after it was analysed fails closed instead of being judged on other text.
+    let analysed_src = || {
+        fs::read(src_path)
+            .ok()
+            .filter(|raw| *blake3::hash(raw).as_bytes() == analysis.blake3)
+            .and_then(|raw| String::from_utf8(raw).ok())
+    };
+    if source_ineligible_for_stamp_reuse_from_analysis(
+        cfg,
+        pkg_root,
+        module_name,
+        src_path,
+        analysis,
+    ) {
+        true
+    } else if is_root_pkg {
+        root_runtime_replacement_disallowed(
             cfg,
             pkg_root,
             module_name,
-            src_path,
-            analysis,
-        ) {
-            true
-        } else if is_root_pkg {
-            root_runtime_replacement_disallowed(
-                cfg,
-                pkg_root,
-                module_name,
-                analysis.root_runtime_flags,
-                analysed_src,
-            )
-        } else if is_git_pinned {
-            false
-        } else {
-            let allowed_ffi_only = || {
-                !cfg.is_untrusted
-                    && crate::splitter::module_has_allowed_ffi(module_name)
-                    && analysed_src().is_some_and(|src_raw| {
-                        !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
-                            module_name,
-                            &src_raw,
-                        )
-                    })
-            };
-            analysis.elab_host_effects_allow_pure_macros
-                && !allowed_ffi_only()
-                && pure_elab_trust_refuses(cfg, module_name, analysed_src)
-        }
-    })();
-    // W1.5-WARM-A: on refusal, retain all direct causes derivable from the frozen analysis.
-    if census_enabled() && refused {
-        census_note_analysis_causes(module_name, analysis);
+            analysis.root_runtime_flags,
+            analysed_src,
+        )
+    } else if is_git_pinned {
+        false
+    } else {
+        let allowed_ffi_only = || {
+            !cfg.is_untrusted
+                && crate::splitter::module_has_allowed_ffi(module_name)
+                && analysed_src().is_some_and(|src_raw| {
+                    !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        module_name,
+                        &src_raw,
+                    )
+                })
+        };
+        analysis.elab_host_effects_allow_pure_macros
+            && !allowed_ffi_only()
+            && pure_elab_trust_refuses(cfg, module_name, analysed_src)
     }
-    refused
 }
 
 pub(crate) fn spec_source_has_disallowed_elab_host_effects_from_analysis(
@@ -1438,7 +1434,8 @@ pub(crate) const CENSUS_PRECEDENCE: [&str; 20] = [
 pub(crate) struct CensusState {
     pub(crate) run: String, pub(crate) records: BTreeMap<String, CensusRecord>,
     pub(crate) ready: HashMap<String, Instant>, pub(crate) done: HashMap<String, Instant>,
-    pub(crate) summary: Option<CensusRecord>, pub(crate) whole_build_hit: bool, pub(crate) last_flush: Option<Vec<CensusRecord>>,
+    pub(crate) summary: Option<CensusRecord>, pub(crate) whole_build_hit: bool,
+    pub(crate) last_flush: Option<Vec<CensusRecord>>, pub(crate) last_summary: Option<CensusRecord>,
 }
 
 static CENSUS: OnceLock<Mutex<CensusState>> = OnceLock::new();
@@ -1457,8 +1454,9 @@ pub(crate) fn census_state() -> std::sync::MutexGuard<'static, CensusState> {
 pub(crate) fn census_begin_run() -> Option<String> {
     if !census_enabled() { return None; }
     let mut st = census_state();
-    *st = CensusState { run: format!("run-{}-{}", std::process::id(), crate::db::now_unix()), ..CensusState::default() };
-    Some(st.run.clone())
+    let run = format!("run-{}-{}", std::process::id(), crate::db::now_unix());
+    *st = CensusState { run: run.clone(), ..CensusState::default() };
+    Some(run)
 }
 
 /// Merge `fields` into a module's record. A `key` merge stamps ready-time (ready-queue lookup)
@@ -1469,8 +1467,7 @@ pub(crate) fn census_update(module: &str, fields: serde_json::Value) {
     let mut st = census_state();
     let name = module.to_string();
     let (is_lookup, is_terminal) = (fields.contains_key("key"), fields.contains_key("outcome"));
-    let rec = st.records.entry(name.clone()).or_default();
-    for (k, v) in fields { rec.insert(k, v); }
+    for (k, v) in fields { st.records.entry(name.clone()).or_default().insert(k, v); }
     if is_lookup { st.ready.entry(name.clone()).or_insert_with(Instant::now); }
     if is_terminal { st.done.entry(name).or_insert_with(Instant::now); }
 }
@@ -1480,9 +1477,7 @@ pub(crate) fn census_cause(module: &str, code: &'static str) {
     if !census_enabled() { return; }
     let mut st = census_state();
     let causes = st.records.entry(module.to_string()).or_default().entry("causes".to_string()).or_insert_with(|| serde_json::json!([]));
-    if let Some(arr) = causes.as_array_mut() {
-        if !arr.iter().any(|v| v.as_str() == Some(code)) { arr.push(serde_json::json!(code)); }
-    }
+    if let Some(arr) = causes.as_array_mut() { if !arr.iter().any(|v| v.as_str() == Some(code)) { arr.push(serde_json::json!(code)); } }
 }
 
 /// Record one µs timing measured since `started` (probe/restore/compile/finalize).
@@ -1495,21 +1490,34 @@ pub(crate) fn census_us(module: &str, field: &str, started: Instant) {
 /// module events.
 pub(crate) fn census_whole_build_hit(elapsed_ms: u128, linked: usize) {
     if !census_enabled() { return; }
-    let mut st = census_state();
-    st.whole_build_hit = true;
+    let mut st = census_state(); st.whole_build_hit = true;
     let rec = serde_json::json!({"v": 1, "run": st.run.clone(), "kind": "whole_build_hit", "outcome": "cas", "elapsed_ms": elapsed_ms as u64, "materialized_files": linked});
     if let Ok(line) = serde_json::to_string(&rec) { eprintln!("{line}"); }
 }
 
-/// Attribute the direct refusal causes derivable from the frozen source analysis.
-fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis) {
-    let (h, f) = (&analysis.hygiene, analysis.root_runtime_flags);
-    if h.waived_as_test_module(module_name) || crate::splitter::hygiene_negative_control_module(module_name) { census_cause(module_name, "test_or_waiver"); }
-    if analysis.reads_host_state || analysis.pinned_reads_host_state { census_cause(module_name, "host_read"); }
-    if analysis.elab_host_effects_allow_pure_macros { census_cause(module_name, "elab_effect"); }
+/// Attribute the direct refusal causes derivable from the frozen source analysis. `elab_effect` is
+/// recorded only for elaboration host effects *beyond* pure `@[csimp]`/`@[implemented_by]`/
+/// `@[extern]` (those carry their own policy/extern causes), and the pinned-read signal only for
+/// nodes not exempt from the pinned rules.
+fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis, is_git_pinned: bool) {
+    let f = analysis.root_runtime_flags;
+    if analysis.hygiene.waived_as_test_module(module_name) || crate::splitter::hygiene_negative_control_module(module_name) { census_cause(module_name, "test_or_waiver"); }
+    if analysis.reads_host_state || (analysis.pinned_reads_host_state && !is_git_pinned) { census_cause(module_name, "host_read"); }
+    if analysis.elab_host_effects_allow_pure_macros && !(f.has_csimp || f.has_implemented_by || f.has_extern_or_unsafe_io) { census_cause(module_name, "elab_effect"); }
     if f.has_extern_or_unsafe_io { census_cause(module_name, "extern_or_unsafe_io"); }
     if f.has_csimp && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { census_cause(module_name, "policy_csimp"); }
     if f.has_implemented_by && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") { census_cause(module_name, "policy_implemented_by"); }
+}
+
+/// True when `module` already recorded at least one cause and every one of them is policy-tier
+/// (unallowlisted `@[csimp]`/`@[implemented_by]`): its taint is a policy decision, not a hard
+/// host effect, so importers inherit `dep_policy` rather than `dep_hard`. Empty/absent causes
+/// (census off, or refusal decided on the non-analysis fallback path) classify hard.
+pub(crate) fn census_causes_all_policy(module: &str) -> bool {
+    if !census_enabled() { return false; }
+    let st = census_state();
+    st.records.get(module).and_then(|r| r.get("causes")).and_then(|c| c.as_array())
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|v| matches!(v.as_str(), Some("policy_csimp" | "policy_implemented_by"))))
 }
 
 #[cfg(test)]
@@ -3326,7 +3334,7 @@ pub(super) fn node_cache_excluded_for_mode(
     kernel_audit: bool,
 ) -> bool {
     node_source_has_disallowed_elab_host_effects_cached(cfg, node)
-        || (!kernel_audit && splitter::hygiene_test_module(&node.module_name))
+        || (!kernel_audit && splitter::hygiene_test_module(&node.module_name) && { census_cause(&node.module_name, "test_or_waiver"); true })
 }
 
 pub(super) fn compute_tainted_elab_host_effect_modules(
@@ -3338,28 +3346,35 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
 
 /// Modules whose artifacts must never be reused or published, with every importer: host-effect
 /// taint under `kernel_audit`, plus [`node_cache_excluded_for_mode`]'s fast-local exclusions.
+/// Census-only: an importer of policy-only taint (unallowlisted `@[csimp]`/`@[implemented_by]`,
+/// no hard cause anywhere upstream) records `dep_policy`; any hard-tainted upstream records
+/// `dep_hard`. The `tainted` set itself is census-independent.
 pub(crate) fn compute_cache_exclusions(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     kernel_audit: bool,
 ) -> HashSet<String> {
     let mut ext_tainted_memo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut ext_hard_memo: HashMap<PathBuf, bool> = HashMap::new();
     let mut tainted: HashSet<String> = HashSet::new();
+    let mut hard_tainted: HashSet<String> = HashSet::new();
     for mod_name in &dag.topological_order {
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
         let self_tainted = node_cache_excluded_for_mode(cfg, node, kernel_audit);
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
+        let dag_dep_hard = node.direct_dag_deps.iter().any(|d| hard_tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
                 .entry(olean_path.clone())
                 .or_insert_with(|| {
                     resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
                         if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) {
+                            ext_hard_memo.insert(olean_path.clone(), true);
                             return true;
                         }
-                        load_source_analysis_cached(&spec.src_path)
+                        let refused = load_source_analysis_cached(&spec.src_path)
                             .ok()
                             .map(|an| {
                                 spec_source_has_disallowed_elab_host_effects_from_analysis(
@@ -3372,12 +3387,20 @@ pub(crate) fn compute_cache_exclusions(
                                         spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s)
                                     })
                                     .unwrap_or(true)
-                            })
+                            });
+                        if refused && !census_causes_all_policy(&spec.module_name) { ext_hard_memo.insert(olean_path.clone(), true); }
+                        refused
                     })
                 })
         });
+        let ext_dep_hard = node.external_olean_deps.iter().any(|(_, p)| ext_hard_memo.get(p).copied().unwrap_or(false));
         if self_tainted || dag_dep_tainted || ext_dep_tainted {
-            if dag_dep_tainted || ext_dep_tainted { census_cause(mod_name, "dep_hard"); }
+            if dag_dep_tainted || ext_dep_tainted {
+                census_cause(mod_name, if dag_dep_hard || ext_dep_hard { "dep_hard" } else { "dep_policy" });
+            }
+            // Self-taint with only policy-tier causes stays out of the hard set, so its
+            // importers inherit `dep_policy`, not `dep_hard`.
+            if (self_tainted && !census_causes_all_policy(mod_name)) || dag_dep_hard || ext_dep_hard { hard_tainted.insert(mod_name.clone()); }
             tainted.insert(mod_name.clone());
         }
     }

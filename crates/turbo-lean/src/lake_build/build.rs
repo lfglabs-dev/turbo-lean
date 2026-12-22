@@ -2583,7 +2583,8 @@ fn run_build(
             } else {
                 println!("[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)", project_name, linked, &interface_hash[..12], dur_ms);
             }
-            crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, Some(link_ms as u64));
+            // `link_us` carries microseconds (1000× `link_ms`, which stays in the ms log line).
+            crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, Some(t_link.elapsed().as_micros() as u64));
         }
     }
     Ok(None)

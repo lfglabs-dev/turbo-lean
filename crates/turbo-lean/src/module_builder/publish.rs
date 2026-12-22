@@ -7015,16 +7015,6 @@ fn build_project_modules_native_inner(
                                     cas_hit_outputs = Some(outputs);
                                 }
                             }
-                            // Census-only read-only miss metadata: distinguish filtering from
-                            // absence after both key variants, without materializing any row.
-                            if cas_hit_outputs.is_none() && census_enabled() {
-                                let probe_t = Instant::now();
-                                if let Some(reason) = store.probe_action_miss_reason(&mod_key, trust_domain) { census_cause(&mod_name, reason); }
-                                if let Some(ref c_key) = fallback_c_key_opt {
-                                    if let Some(reason) = store.probe_action_miss_reason(c_key, trust_domain) { census_cause(&mod_name, reason); }
-                                }
-                                census_us(&mod_name, "probe_us", probe_t);
-                            }
                         }
                         if kernel_audit && !node_has_elab_host_effects && cas_hit_outputs.is_none() {
                             if let Some(ref rem_url) = remote_cache_url {
@@ -7063,8 +7053,11 @@ fn build_project_modules_native_inner(
                         } else {
                             &node.pkg_root
                         };
-                        let cas_hit_outputs = cas_hit_outputs
-                            .filter(|o| cas_outputs_bound_to_node(o, target_root, node));
+                        let had_cas_hit = cas_hit_outputs.is_some();
+                        // Census: a hit whose stored outputs do not bind to this node fell back to
+                        // compile — an artifact mismatch, not a plain miss.
+                        let cas_hit_outputs = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node));
+                        if had_cas_hit && cas_hit_outputs.is_none() { census_cause(&mod_name, "artifact_mismatch"); }
                         let census_restore_t = Instant::now();
                         if let Some(outputs) = cas_hit_outputs {
                             let cas_restored_dig_opt = {
@@ -7272,6 +7265,9 @@ fn build_project_modules_native_inner(
                             };
                             let (cas_restored_dig_opt, materialized_freshly) = cas_restored_dig_opt;
                             census_us(&mod_name, "restore_us", census_restore_t);
+                            // Census: the stored blobs refused to restore (corrupt/tampered) —
+                            // record it before falling back to compile.
+                            if cas_restored_dig_opt.is_none() { census_cause(&mod_name, "corrupt_blob"); }
                             if let Some((cas_tiers, trace_log, cas_csimp_obs)) =
                                 cas_restored_dig_opt
                             {
@@ -7467,6 +7463,16 @@ fn build_project_modules_native_inner(
                             wipe_node_locked(node, preserve_lake)?;
                             shared_exp_memo.remove(&(mod_name.clone(), false));
                             shared_exp_memo.remove(&(mod_name.clone(), true));
+                        }
+                        // Census-only read-only miss metadata, probed only once the module is
+                        // committed to compiling: remote pulls and warm-on-disk adoption above
+                        // may still resolve the miss, so a resolved `cas`/`up_to_date` module
+                        // keeps an empty cause list (primary = "hit") and no stale miss causes.
+                        if !had_cas_hit && !node_has_elab_host_effects && census_enabled() {
+                            let probe_t = Instant::now();
+                            if let Some(reason) = store.probe_action_miss_reason(&mod_key, trust_domain) { census_cause(&mod_name, reason); }
+                            if let Some(reason) = fallback_c_key_opt.as_deref().and_then(|c_key| store.probe_action_miss_reason(c_key, trust_domain)) { census_cause(&mod_name, reason); }
+                            census_us(&mod_name, "probe_us", probe_t);
                         }
                         let prio = priorities[&mod_name];
                         compile_keys.insert(mod_name.clone(), mod_key);
@@ -9481,5 +9487,6 @@ pub(crate) fn census_emit_summary(build_ms: u64, link_us: Option<u64>) {
     s.insert("kind".into(), serde_json::json!("build_summary")); s.insert("whole_build_hit".into(), serde_json::json!(st.whole_build_hit));
     s.insert("build_ms".into(), serde_json::json!(build_ms));
     if let Some(link) = link_us { s.insert("link_us".into(), serde_json::json!(link)); }
+    st.last_summary = Some(s.clone());
     if let Ok(line) = serde_json::to_string(&s) { eprintln!("{line}"); }
 }
