@@ -1481,6 +1481,169 @@ fn cas_dep_cones_publish_on_trusted_push_and_install_on_pinned_untrusted_pull() 
 
 #[test]
 #[cfg(unix)]
+fn cache_artifact_push_pull_multichunk_roundtrip_and_tamper_rejection() {
+    let tmp = TempDir::new("artifact");
+    let cas = MockCas::start();
+    // Artifact transfer only needs a CAS endpoint + explicit repo; any project dir works.
+    let project = tmp.path.join("proj");
+    write_file(&project.join("turbo-lean.toml"), "[cache]\nbranch = \"main\"\n");
+
+    // A deterministic multi-chunk payload: 16 MiB + 13 bytes => exactly 2 ordered chunks.
+    let payload_len = 16 * 1024 * 1024 + 13;
+    let mut payload = Vec::with_capacity(payload_len);
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    for i in 0..payload_len {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        payload.push((x >> 33) as u8);
+        let _ = i;
+    }
+    let source = tmp.path.join("artifact.bin");
+    fs::write(&source, &payload).unwrap();
+    let expected_blake3 = blake3::hash(&payload).to_hex().to_string();
+
+    // The raw key sanitizes identically on push and pull (`/` and `:` -> `_`).
+    let key = "demo/Multi:Chunk/v1";
+    let push_rep = run_ok(
+        &tmp.path,
+        &[
+            "--json",
+            "cache",
+            "artifact-push",
+            "--key",
+            key,
+            source.to_str().unwrap(),
+            "--project-dir",
+            project.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--keep",
+            "3",
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert_eq!(push_rep["ok"], true, "{push_rep}");
+    assert_eq!(push_rep["chunks"], 2, "{push_rep}");
+    assert_eq!(push_rep["bytes"], payload_len as u64, "{push_rep}");
+    assert_eq!(push_rep["blake3"].as_str(), Some(expected_blake3.as_str()));
+    assert_eq!(push_rep["branch"].as_str(), Some("artifacts/demo_Multi_Chunk_v1"));
+    // Every chunk blob and the manifest reached the mock CAS, and the manifest is a valid
+    // `ArtifactPack` module whose outputs are ordered `chunk/00000N`.
+    let state = cas.state.lock().unwrap();
+    let branch = "artifacts/demo_Multi_Chunk_v1".to_string();
+    let latest = state.latest.get(&branch).expect("artifact latest.json").clone();
+    let tree12 = latest["entries"][0]["tree12"].as_str().unwrap().to_string();
+    let doc: Value = serde_json::from_slice(
+        state
+            .manifests
+            .get(&(branch.clone(), tree12.clone()))
+            .expect("artifact manifest"),
+    )
+    .unwrap();
+    drop(state);
+    assert_eq!(doc["lean_toolchain"], "artifact-v1");
+    assert_eq!(doc["deps_complete"], true);
+    let modules = doc["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0]["module"], "ArtifactPack");
+    let outputs = modules[0]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["rel_path"], "chunk/000000");
+    assert_eq!(outputs[1]["rel_path"], "chunk/000001");
+
+    // Pull roundtrip: identical bytes, atomically materialized at `--out`.
+    let out = tmp.path.join("restored.bin");
+    let pull_rep = run_ok(
+        &tmp.path,
+        &[
+            "--json",
+            "cache",
+            "artifact-pull",
+            "--key",
+            key,
+            "--out",
+            out.to_str().unwrap(),
+            "--project-dir",
+            project.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert_eq!(pull_rep["ok"], true, "{pull_rep}");
+    assert_eq!(pull_rep["hit"], true, "{pull_rep}");
+    assert_eq!(pull_rep["bytes"], payload_len as u64, "{pull_rep}");
+    let restored = fs::read(&out).unwrap();
+    assert_eq!(restored, payload, "roundtrip must be byte-identical");
+
+    // A clean miss prints `{"ok": false, "hit": false}` and exits 1.
+    let miss = run_turbo(
+        &tmp.path,
+        &[
+            "--json",
+            "cache",
+            "artifact-pull",
+            "--key",
+            "never/pushed:key",
+            "--out",
+            tmp.path.join("miss.bin").to_str().unwrap(),
+            "--project-dir",
+            project.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert!(!miss.status.success(), "a miss must exit non-zero");
+    let miss_v: Value = serde_json::from_slice(&miss.stdout).expect("miss JSON");
+    assert_eq!(miss_v["ok"], false, "{miss_v}");
+    assert_eq!(miss_v["hit"], false, "{miss_v}");
+
+    // Tamper rejection: a corrupted chunk blob fails the pull closed.
+    let chunk_hash = outputs[1]["blob_hash"].as_str().unwrap().to_string();
+    cas.state.lock().unwrap().tamper_blob = Some(chunk_hash);
+    let tampered = run_turbo(
+        &tmp.path,
+        &[
+            "--json",
+            "cache",
+            "artifact-pull",
+            "--key",
+            key,
+            "--out",
+            tmp.path.join("tampered.bin").to_str().unwrap(),
+            "--project-dir",
+            project.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert!(
+        !tampered.status.success(),
+        "tampered chunk must fail the pull closed:\n{}",
+        String::from_utf8_lossy(&tampered.stdout)
+    );
+    assert!(
+        !tmp.path.join("tampered.bin").exists(),
+        "no tampered artifact may be materialized"
+    );
+    assert!(
+        String::from_utf8_lossy(&tampered.stderr).contains("BLAKE3"),
+        "expected a BLAKE3 integrity failure, got: {}",
+        String::from_utf8_lossy(&tampered.stderr)
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn cas_push_retries_transient_blob_upload_500() {
     let tmp = TempDir::new("retry_500");
     let repo = tmp.path.join("repo");
