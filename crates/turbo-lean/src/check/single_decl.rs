@@ -1532,6 +1532,8 @@ end List.Pairwise
         let mut cases = vec![
             (format!("import Lean\n{providers}{read}"), "good", false),
             (format!("import Lean\n{providers}{}", consumer("a b", "a :: b", "(h.isChain).isChain")), "good", false),
+            // Unparenthesized chains read left-associative like the parenthesized one.
+            (format!("import Lean\n{providers}{}", consumer("a b", "a :: b", "h.isChain.isChain")), "good", false),
             (format!("import Lean\n{providers}{}", consumer("a", "a", "h.«isChain»")), "good", false),
             (format!("import Lean\n{providers}{}", consumer("a", "a", ".isChain h")), "good", false),
             (format!("import Lean\n{providers}{}", consumer("a", "a", "(h).isChain")), "good", false),
@@ -1547,6 +1549,12 @@ end List.Pairwise
         // A clean same-component sibling in another namespace joins the candidates.
         let sibling = "namespace Q\ntheorem isChain {α : Type} {R : α → α → Prop} {a : α} {l : List α}\n    (h : List.Pairwise R (a :: l)) : List.Pairwise R l := rel_of_isChain_cons_cons h\nend Q\n";
         cases.push((format!("import Lean\n{providers}{sibling}{read}"), "good", false));
+        // A chained read with distinct components keeps every intermediate projection's provider
+        // (`n.add1.double` reads `add1` of `Nat` and then `double` of that): dropping `Nat.add1`
+        // would leave the render unable to name `n.add1`.
+        let chained = "def Nat.add1 (n : Nat) : Nat := n + 1\ndef Nat.double (n : Nat) : Nat := n * 2\ntheorem good (n : Nat) : n.add1.double = Nat.double (n + 1) := rfl\n";
+        cases.push((format!("import Lean\n{chained}"), "good", false));
+        cases.push((format!("import Lean\n{}", chained.replace(":= n + 1", ":= sorry")), "good", true));
         assert_cone_agrees_with_lean("cone_dot_projection", &cases)?;
         // Both names and original bodies survive, and an unreferenced WIP sibling outside the
         // narrow scope stays excluded.
@@ -2162,6 +2170,21 @@ end List.Pairwise
             "theorem replacement : good = 0 := sorry\nattribute [csimp] replacement\n",
         ] {
             let src = format!("theorem good : 0 = 0 := rfl\n{suffix}");
+            let split = split_lean_source(&src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "good")?.unwrap();
+            assert!(
+                audited_cone_source(&src, &split.shards[idx]).is_err(),
+                "{src}"
+            );
+        }
+        // The same attachments survive a tier-2 widening: a span ending in `mutual` that the
+        // modeler does not read as a block widens the render to the prefix through the target,
+        // which must be refused rather than drop the post-target attachment.
+        for suffix in [
+            "unsafe def fast : Nat := 0\nattribute [implemented_by fast] good\n",
+            "@[csimp] theorem replacement : good = 0 := sorry\n",
+        ] {
+            let src = format!("open Nat in mutual\ntheorem good : 0 = 0 := rfl\nend\n{suffix}");
             let split = split_lean_source(&src, &[]);
             let idx = splitter::find_decl_shard_index(&split.shards, "good")?.unwrap();
             assert!(
@@ -4549,6 +4572,24 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
     Ok(cone)
 }
 
+/// The widening-tier retry for a narrower render (`tier < 3`) whose elaboration failed — or whose
+/// target missed the attested kernel type — within the remaining budget: a policy or hygiene
+/// refusal never gets here (`audited_cone_source` refuses it at build time), so the only thing a
+/// wider render can fix is a modeled-render miss. The whole module is audited with the same gate
+/// (a sorry there refuses the retry, keeping the original error) and re-verified through the same
+/// attested request, which re-checks the original rooted name and kernel type identity against
+/// the reply; the phase records the widened render and the retry.
+fn cone_retry_source(src: &str, tier: u8, allow_sorry: bool, t0: Instant) -> Option<&str> {
+    if tier >= 3 || crate::zygote::remaining_timeout_ms(None, t0) == 0 { return None; }
+    if !allow_sorry && !splitter::audit_hygiene(&splitter::strip_lean_comments(src))
+        .is_clean_or_deferred_to_kernel_gate()
+    {
+        return None;
+    }
+    record_cone_phase(|p| { p.tier = 3; p.reason = "elab_retry"; p.retries += 1; });
+    Some(src)
+}
+
 fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard) -> String {
     let clean = splitter::strip_lean_comments(src);
     if clean.len() != src.len() {
@@ -4575,6 +4616,25 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     // its prefix, and it is offered only where every command of that prefix is clean, so the
     // audit can accept the render where the whole module's bytes were the only alternative.
     let prefix_through_target = |top: usize| -> Option<String> {
+        // A tier-2 render drops every post-target command, so a post-target `implemented_by` or
+        // `csimp` attachment naming anything the prefix spells — the target or a retained
+        // dependency — is live in the module and must not be dropped: refuse the render (the
+        // whole file is audited instead, whose own post-target check below refuses again when
+        // the attachment reaches the target). Names match by any component, as attribute targets
+        // spell them (`good`, `N.good`, `_root_.good`).
+        let prefix_words: HashSet<String> =
+            spans[..=top].iter().flat_map(|s| cone_extract_ident_tokens(s.clean_text)).collect();
+        if spans[top + 1..].iter().any(|span| {
+            let words = cone_extract_ident_tokens(span.clean_text);
+            let marker = |w: &String| matches!(w.as_str(), "implemented_by" | "csimp");
+            words.iter().any(&marker)
+                && words.iter().any(|w| {
+                    !marker(w)
+                        && splitter::split_lean_name_components(w).iter().any(|c| prefix_words.contains(*c))
+                })
+        }) {
+            return None;
+        }
         let mut out = String::with_capacity(src.len());
         let mut scopes: Vec<splitter::ScopeFrame> = Vec::new();
         for span in &spans[..=top] {
@@ -5385,8 +5445,11 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     continue;
                 }
                 deps.extend(found);
-                if let Some(last) = last.filter(|_| tail.len() >= 2) {
-                    let adds = component_candidates(&last, node.top_idx);
+                // Every segment past the root is a projection reading of a chained read
+                // (`h.foo.bar` reads `foo` and then `bar`), not only the last one.
+                for seg in tail.get(1..).into_iter().flatten().copied() {
+                    let comp = splitter::canonical_lean_name_component(seg);
+                    let adds = component_candidates(&comp, node.top_idx);
                     cone_candidates += adds.len();
                     deps.extend(adds);
                 }
@@ -5944,6 +6007,17 @@ pub(super) fn check_single_decl(
         &file_lean_args,
         kernel_prov.shard_cache_digest().as_deref(),
     );
+    // The cone-flow receipt domains (store rows + singleflight) bind the exact cone render and
+    // widening tier through the `:crnd:` prefix env (as the fission keys do), so a receipt minted
+    // under another render or widening tier — or before this binding, which cannot carry the
+    // `:crnd:` marker — is never served to an attested lookup here. The `client-attested-v1:`
+    // domain stays on the raw key: only the whole-file check publishes there, and a whole-file
+    // verification is render-independent evidence for the declaration's kernel identity.
+    let mut cone_keyed_shard = shard.clone();
+    cone_keyed_shard.prefix_env_hash = cone_prefix_env.clone();
+    let cone_shard_key = compute_shard_key_with_args(
+        toolchain, &cone_keyed_shard, &file_lean_args, kernel_prov.shard_cache_digest().as_deref(),
+    );
     let make_cache_hit_json = |coalesced: bool, elapsed_ms: u128| {
         let cached_consts =
             crate::shm_cache::lookup_distilled_constants(target_decl, &shard.signature_text);
@@ -5990,7 +6064,7 @@ pub(super) fn check_single_decl(
             && !shard_has_sorry
             && db_warm_on_open
             && (store.has_attested_decl_receipt(
-                &shard_key,
+                &cone_shard_key,
                 "trusted",
                 target_decl,
                 &attested.kernel_type_hash,
@@ -6140,7 +6214,7 @@ pub(super) fn check_single_decl(
             && allow_attested_cache_hit
             && db_warm_on_open
             && store.has_attested_decl_receipt(
-                &shard_key,
+                &cone_shard_key,
                 "trusted",
                 target_decl,
                 &attested.kernel_type_hash,
@@ -6343,7 +6417,7 @@ pub(super) fn check_single_decl(
                 toolchain,
                 "trusted",
                 &[(
-                    shard_key.clone(),
+                    cone_shard_key.clone(),
                     target_decl.to_string(),
                     receipt,
                     dur_ms.max(1),
@@ -6457,7 +6531,7 @@ pub(super) fn check_single_decl(
         if let Some(remote_url) = remote_http {
             let remote_local_hit = db_warm_on_open
                 && (store.has_attested_decl_receipt(
-                    &shard_key,
+                    &cone_shard_key,
                     "trusted",
                     target_decl,
                     &attested.kernel_type_hash,
@@ -6694,7 +6768,7 @@ pub(super) fn check_single_decl(
                 store.batch_publish_theorem_shards(
                     toolchain,
                     "trusted",
-                    &[(shard_key.clone(), target_decl.to_string(), receipt, (server_elapsed_ms as i64).max(dur_ms))],
+                    &[(cone_shard_key.clone(), target_decl.to_string(), receipt, (server_elapsed_ms as i64).max(dur_ms))],
                 )?;
             }
 
@@ -6755,15 +6829,15 @@ pub(super) fn check_single_decl(
         // Zero-lock speculative path: a pure attested-receipt read, then always the leader with
         // no lease: no `flock`, no `BEGIN IMMEDIATE`, no `hit_count` bump, nothing published.
         let kth = &attested.kernel_type_hash;
-        let eph_hit = store.has_attested_decl_receipt(&shard_key, "trusted", target_decl, kth)
+        let eph_hit = store.has_attested_decl_receipt(&cone_shard_key, "trusted", target_decl, kth)
             || store.has_attested_decl_receipt(&pack::client_attested_receipt_key(&shard_key), "trusted", target_decl, kth);
         if eph_hit {
             SingleflightOutcome::CacheHit { outputs: Vec::new(), coalesced: false }
         } else {
-            SingleflightOutcome::Leader(db::SingleflightLease::leader_without_lease(&shard_key, toolchain, "theorem_shard"))
+            SingleflightOutcome::Leader(db::SingleflightLease::leader_without_lease(&cone_shard_key, toolchain, "theorem_shard"))
         }
     } else {
-        match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
+        match store.acquire_singleflight(&cone_shard_key, toolchain, "theorem_shard", "trusted")? {
             SingleflightOutcome::CacheHit { outputs, coalesced } => {
                 if store.outputs_have_attested_decl_receipt(
                     &outputs,
@@ -6772,8 +6846,8 @@ pub(super) fn check_single_decl(
                 ) {
                     SingleflightOutcome::CacheHit { outputs, coalesced }
                 } else {
-                    store.invalidate_action_for_reattestation(&shard_key)?;
-                    store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
+                    store.invalidate_action_for_reattestation(&cone_shard_key)?;
+                    store.acquire_singleflight(&cone_shard_key, toolchain, "theorem_shard", "trusted")?
                 }
             }
             other => other,
@@ -7177,7 +7251,7 @@ pub(super) fn check_single_decl(
                                     Some(&attested.kernel_type_hash),
                                 ) {
                                     let single_pub = vec![(
-                                        shard_key.clone(),
+                                        cone_shard_key.clone(),
                                         target_decl.to_string(),
                                         r_bytes,
                                         1i64,
@@ -7214,7 +7288,7 @@ pub(super) fn check_single_decl(
                     }
                     if inflight_tx_open {
                         store.rollback_inflight_publish();
-                        store.remove_singleflight_done(&shard_key);
+                        store.remove_singleflight_done(&cone_shard_key);
                         inflight_tx_open = false;
                     }
                     return None;
@@ -7443,7 +7517,14 @@ pub(super) fn check_single_decl(
             if !verified_via_zygote && !verified_via_fast_olean {
                 let full_shard_src = cone_src.clone();
                 if !verified_via_zygote {
-                    if let Some(zjson) = try_zygote_src(&full_shard_src, &env_vars, true) {
+                    // A narrower render that fails to elaborate (or misses the attested kernel
+                    // type) retries the next widening tier before the error stands.
+                    if let Some(zjson) = try_zygote_src(&full_shard_src, &env_vars, true).or_else(
+                        || {
+                            cone_retry_source(&active_src, cone_phase_built.tier, allow_sorry, *t0)
+                                .and_then(|wider| try_zygote_src(wider, &env_vars, true))
+                        },
+                    ) {
                         apply_zygote_json!(&zjson);
                     }
                 }
