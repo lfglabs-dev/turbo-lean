@@ -9702,7 +9702,16 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
         // mask a hard `Never`-ineligible feature into the `LocalOnly` tier.
         let stripped = fs::read(&node.src_path).ok().filter(|raw| *blake3::hash(raw).as_bytes() == an.blake3)
             .and_then(|raw| String::from_utf8(raw).ok())
-            .map(|s| splitter::source_may_execute_elab_host_effects(&s.replace("@[csimp]", "").replace("@[implemented_by]", "").replace("@[extern]", ""), false));
+            .map(|s| {
+                let mut out = String::with_capacity(s.len()); let (bytes, mut i) = (s.as_bytes(), 0);
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let start = i; while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                        out.push_str(match &s[start..i] { "csimp" | "implemented_by" => "tl_pol_ok", tok => tok });
+                    } else { let ch = s[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); }
+                }
+                splitter::source_may_execute_elab_host_effects(&out, false)
+            });
         match stripped { Some(true) => m |= LR_ELAB_EFFECT, Some(false) => {}, None => return LR_INVALID_SOURCE }
     }
     // The stamp check is the only authority for include coverage (and re-derives host reads /

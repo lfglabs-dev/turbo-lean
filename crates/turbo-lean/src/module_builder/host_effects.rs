@@ -1997,7 +1997,7 @@ pub(super) fn build_module_compile_command_with_priority(
         // (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) are scrubbed here as well as at hash time, so
         // nothing reaches compilation unhashed and unscrubbed. The `LEAN_STACK_SIZE_KB` /
         // `LEAN_NUM_THREADS` overrides below are re-applied after the scrub.
-        for (k, _) in std::env::vars() { if super::freshness::local_policy_env_scrubbed(&k) { c.env_remove(&k); } }
+        for (k, _) in std::env::vars_os() { if super::freshness::local_policy_env_scrubbed(&k.to_string_lossy()) { c.env_remove(&k); } }
         c.env("PATH", verifier_path(&cfg.lean_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
@@ -3469,9 +3469,8 @@ pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, ke
     let mut ext_memo: HashMap<PathBuf, CacheEligibility> = HashMap::new(); let mut elig: HashMap<String, CacheEligibility> = HashMap::new();
     for mod_name in &dag.topological_order {
         let Some(node) = dag.nodes.get(mod_name) else { continue };
-        if !tainted.contains(mod_name) { continue; }
         let (mut mask, mut level) = (0u64, 0u8); // level: 2 = Never, 1 = LocalOnly, 0 = Normal.
-        if node_cache_excluded_for_mode(cfg, node, kernel_audit) {
+        if tainted.contains(mod_name) && node_cache_excluded_for_mode(cfg, node, kernel_audit) {
             mask = self_refusal_reason_mask(cfg, node); level = if !kernel_audit && !cfg.is_untrusted && node.is_root_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
         }
         for d in &node.direct_dag_deps { if let Some(&e) = elig.get(d) { merge_dep_eligibility(e, &mut mask, &mut level); } }

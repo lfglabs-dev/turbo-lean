@@ -24505,8 +24505,9 @@ lean_lib «Analysis» where
         let proj = census_two_module_project(dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
         let (pre, post) = ("namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n", "end FastLoc\n");
         fs::write(proj.join("FastLoc/G.lean"), format!("{pre}@[csimp] theorem g_eq : @slow = @fast := by funext n; rfl\ndef gp : Nat := ptrAddrUnsafe (1 : Nat)\n{post}"))?;
-        fs::write(proj.join("FastLoc/H.lean"), format!("{pre}@[implemented_by] theorem h_eq : @slow = @fast := by funext n; rfl\ndef u : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/H.lean"), format!("{pre}@[implemented_by fast] def h_impl (n : Nat) : Nat := n + 1\ndef u : Nat := unsafeCast (1 : Nat)\n{post}"))?;
         fs::write(proj.join("FastLoc/I.lean"), "import FastLoc.G\ntheorem thm_i : True := trivial\n")?; fs::write(proj.join("FastLoc/P.lean"), "theorem thm_p : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/Q.lean"), format!("{pre}@[implemented_by fast] def q_impl (n : Nat) : Nat := n + 1\n@[scoped csimp] theorem q_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
         fs::write(proj.join("FastLoc/N.lean"), format!("{pre}@[csimp] theorem n_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
         Ok(proj)
     }
@@ -24528,6 +24529,7 @@ lean_lib «Analysis» where
         // The stamp check runs unconditionally: a negative-control module gains
         // `LR_UNCOVERED_INCLUDE` on top of its waiver bit; a plain module stays `Normal`.
         assert_eq!(warm_b_mask(&elig, "FastLoc.N", "Never") & (LR_TEST_OR_WAIVER | LR_UNCOVERED_INCLUDE), LR_TEST_OR_WAIVER | LR_UNCOVERED_INCLUDE);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Q", "LocalOnly") & (LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY), LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY);
         assert!(!elig.contains_key("FastLoc.P"), "plain module must stay Normal");
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
@@ -24536,10 +24538,17 @@ lean_lib «Analysis» where
     fn test_ext_cache_eligibility_unresolved_provenance_is_never() -> Result<()> {
         let _guard = native_build_env_guard();
         let dir = make_temp_test_dir("warm_b_ext_provenance");
-        let (_, cfg, _) = warm_b_cfg(&dir)?;
+        let (_, cfg, mut dag) = warm_b_cfg(&dir)?;
         // An external `.olean` resolving to no known package source is an unknown input: fail
-        // closed to `Never`, never `Normal` (review 26582022).
-        assert_eq!(super::host_effects::ext_cache_eligibility(&cfg, false, Path::new("/nonexistent/path/Ext.olean")), CacheEligibility::Never(LR_UNKNOWN_INPUT));
+        // closed to `Never`, never `Normal`, even on a non-self-tainted module and its importers.
+        let bad = PathBuf::from("/nonexistent/path/Ext.olean");
+        assert_eq!(super::host_effects::ext_cache_eligibility(&cfg, false, &bad), CacheEligibility::Never(LR_UNKNOWN_INPUT));
+        let p = dag.nodes.get_mut("FastLoc.A").unwrap(); p.src_path = p.src_path.with_file_name("Plain.lean");
+        fs::write(&p.src_path, "def plain : Nat := 1\n")?; p.src_blake3 = blake3::hash(b"def plain : Nat := 1\n").to_hex().to_string();
+        p.external_olean_deps.push(("Ext.M".into(), bad));
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("FastLoc.A"), Some(CacheEligibility::Never(m)) if *m & LR_UNKNOWN_INPUT != 0));
+        assert!(matches!(elig.get("FastLoc.B"), Some(CacheEligibility::Never(m)) if *m & LR_DEP_HARD != 0));
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
 
@@ -24562,6 +24571,8 @@ lean_lib «Analysis» where
         let node = dag.nodes.get("FastLoc.B").unwrap();
         assert_eq!(compute_dep_csimp_posture_for_node(&dag, node, &obs), (None, false));
         assert!(try_collect_local_policy_identity(&cfg, &dag, node, "local_unaudited", LR_POLICY_CSIMP, "", "", &[], None, false).is_none());
+        // Partial observation (`Some(digest), false`) must also refuse, never promote to state 2.
+        assert!(try_collect_local_policy_identity(&cfg, &dag, node, "local_unaudited", LR_POLICY_CSIMP, "", "", &[], Some("partial"), false).is_none());
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
 

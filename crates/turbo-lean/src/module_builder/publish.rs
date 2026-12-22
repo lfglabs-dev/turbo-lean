@@ -5034,8 +5034,8 @@ pub(super) fn try_collect_local_policy_identity(
     // Observed empty ≠ unavailable, and coverage is per-dependency (DAG and external `.olean`
     // edges alike). Neither the closure nor a complete byte identity of the loaded
     // extension-bearing artifacts may be synthesized, so an unavailable posture refuses.
-    let posture_state = if dep_csimp_posture.is_some() { 2u8 } else if posture_observed { 1u8 } else { 0u8 };
-    if posture_state == 0 && (!node.direct_dag_deps.is_empty() || !node.external_olean_deps.is_empty()) { return None; }
+    if !posture_observed { return None; }
+    let posture_state = if dep_csimp_posture.is_some() { 2u8 } else { 1u8 };
     let mut resolved: Vec<(&'static [u8], Vec<u8>)> = lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
     match std::env::var_os("LEAN_SRC_PATH") { Some(v) => resolved.push((b"lean_src_path", v.to_string_lossy().into_owned().into_bytes())), None => resolved.push((b"lean_src_path_absent", Vec::new())) }
     resolved.push((b"sysroot", local_policy_path_bytes(&canonicalize_dir_cached(&cfg.toolchain_lib)?)));
