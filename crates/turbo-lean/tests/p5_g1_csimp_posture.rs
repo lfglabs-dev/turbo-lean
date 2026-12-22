@@ -2640,15 +2640,18 @@ theorem proofUser : slowD 3 = 4 := rfl
         "zero-config audited build must record the transitive csimp posture digest: {audit_json}"
     );
 
-    let check_refused = run_turbo(
+    // W1.5-CSIMP-C unstubbed declaration shard route: zero-config `check --decl` also verifies
+    // the clean universal-equality `@[csimp]` closure without manual allowlist waivers.
+    let check_ok = run_turbo(
         &cache,
         &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser"],
         &[],
     );
-    let check_stderr = String::from_utf8_lossy(&check_refused.stderr);
+    let check_stdout = String::from_utf8_lossy(&check_ok.stdout);
+    let check_stderr = String::from_utf8_lossy(&check_ok.stderr);
     assert!(
-        !check_refused.status.success() && check_stderr.contains("L3: csimp"),
-        "non-audit check route must refuse pending rules fail-closed:\n{check_stderr}"
+        check_ok.status.success() && check_stdout.contains("VERIFIED `proofUser`"),
+        "zero-config check --decl must verify clean universal-equality csimp closure:\nstdout={check_stdout}\nstderr={check_stderr}"
     );
 
     // Part 3 — trusted interactive overrides: `--allow-csimp` merges onto the configured
