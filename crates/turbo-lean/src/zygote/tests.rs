@@ -8056,14 +8056,8 @@ for raw in sys.stdin:
             // A passing single-module reply must carry the `csimp_admission` binding digest
             // over its own audited list (W1.5-CSIMP-B), exactly as the real worker does.
             let single_arm = if ok_singles {
-                let table: String = mods
-                    .iter()
-                    .map(|m| {
-                        let dig =
-                            csimp_admission_binding_digest(std::slice::from_ref(m), &Default::default(), &[]);
-                        format!("    {m}) printf '{{\"ok\":true,\"audited\":[\"{m}\"],\"violations\":[],\"csimp_admission\":\"{dig}\"}}\\n' ;;\n")
-                    })
-                    .collect();
+                let dig = |m: &String| csimp_admission_binding_digest(std::slice::from_ref(m), &Default::default(), &[]);
+                let table: String = mods.iter().map(|m| format!("    {m}) printf '{{\"ok\":true,\"audited\":[\"{m}\"],\"violations\":[],\"csimp_admission\":\"{}\"}}\\n' ;;\n", dig(m))).collect();
                 format!("if [ \"$mods\" = 1 ]; then\ncase \"$last\" in\n{table}esac\nexit 0\nfi\n")
             } else {
                 String::new()

@@ -24782,18 +24782,21 @@ lean_lib «Analysis» where
         warm_c_build(&mut store, &proj, false)?;
         assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "local warm must never mint trusted rows");
         // `build --audit` on the same store: the `LocalOnly` rows are the wrong domain and are
-        // never read as audited authority. Without the csimp allowlist the unattested artifacts
-        // are refused outright (fail closed); nothing trusted is minted from local authority.
-        let err = warm_c_build(&mut store, &proj, true).expect_err("unattested csimp must fail the kernel audit");
-        assert!(format!("{err:#}").contains("audit rejected"), "{err:#}");
-        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "no trusted rows may be minted from LocalOnly authority");
-        // Allowlisted audit: both modules recompile under full kernel audit (a miss — the local
-        // rows are never consumed) and publish their own trusted rows.
+        // never read as audited authority — the audit recompiles both modules from scratch and
+        // (W1.5-CSIMP-B) the compiled kernel audit admits the clean same-owner `@[csimp]`
+        // registration semantically. The policy-refused modules still stay outside the
+        // publication gate (`cache_excluded`), so nothing trusted is minted from local authority.
+        let rep = warm_c_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (2, 0, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "the semantically admitted audit still never mints trusted rows from LocalOnly authority");
+        // Allowlisted audit: the just-kernel-audited artifacts are up-to-date audited authority,
+        // reused with zero compiles (the local rows are still never consumed) and — with the
+        // policy taint lifted — published as the audit run's own trusted rows.
         {
             let _allow = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_CSIMP", "*");
             let rep = warm_c_build(&mut store, &proj, true)?;
-            assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (2, 0, 0), "{rep:?}");
-            assert_eq!(warm_c_unit_rows(&store, "trusted"), 2, "trusted rows come from the audit run's own compilation");
+            assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (0, 0, 2), "{rep:?}");
+            assert_eq!(warm_c_unit_rows(&store, "trusted"), 2, "trusted rows come from the audit's own kernel-audited compilation");
         }
         // Fast-local after: the `local_unaudited` rows are still the fast-local authority — both
         // restore with zero compiles, never reading the trusted rows as LocalOnly keys.

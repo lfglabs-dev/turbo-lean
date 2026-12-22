@@ -2915,13 +2915,9 @@ pub(crate) fn dump_module_csimp_with_zygote(
     // W1.5-CSIMP-B: the reply must bind to this exact request (the worker echoes the parsed
     // module list) and carry a digest over its own full registration set.
     let norm = |v: &[String]| -> Vec<String> { let mut v = v.to_vec(); v.sort(); v.dedup(); v };
-    anyhow::ensure!(
-        norm(mod_names) == norm(&parsed.modules),
-        "`--dump-module-csimp` reply listed {:?} but was requested {:?}: fail-closed",
-        parsed.modules,
-        mod_names
-    );
-    verify_csimp_admission_binding(&norm(mod_names), &parsed.module_csimp, &[], &parsed.csimp_admission)?;
+    let want = norm(mod_names);
+    anyhow::ensure!(want == norm(&parsed.modules), "`--dump-module-csimp` reply listed {:?} but was requested {:?}: fail-closed", parsed.modules, mod_names);
+    verify_csimp_admission_binding(&want, &parsed.module_csimp, &[], &parsed.csimp_admission)?;
     Ok(parsed)
 }
 
@@ -3576,11 +3572,10 @@ pub(crate) fn csimp_admission_binding_digest(
     entries: &[(String, String, String)],
 ) -> String {
     let norm = |mut v: Vec<String>| -> Vec<String> { v.sort(); v.dedup(); v };
-    let sorted_mods = norm(mods.to_vec());
-    let mut toks: Vec<String> = module_csimp.iter().flat_map(|(m, ts)| ts.iter().map(move |t| format!("{m}|{t}"))).chain(entries.iter().map(|(t, f, r)| format!("{t}|{f}|{r}"))).collect();
+    let toks: Vec<String> = module_csimp.iter().flat_map(|(m, ts)| ts.iter().map(move |t| format!("{m}|{t}"))).chain(entries.iter().map(|(t, f, r)| format!("{t}|{f}|{r}"))).collect();
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-csimp-admission-v2\n");
-    h.update(sorted_mods.join("\n").as_bytes());
+    h.update(norm(mods.to_vec()).join("\n").as_bytes());
     h.update(b"\n\x00");
     h.update(norm(toks).join("\n").as_bytes());
     h.update(b"\n");
@@ -4564,21 +4559,15 @@ mod module_kernel_audit_reply_tests {
         let mods = ["App.Main".to_string()];
         let mut module_csimp = std::collections::BTreeMap::new();
         module_csimp.insert("App.Main".to_string(), vec!["f_eq_g|App.f|App.g".to_string()]);
-        let entries =
-            vec![("App.Main.f_eq_g".to_string(), "App.f".to_string(), "App.g".to_string())];
+        let entries = vec![("App.Main.f_eq_g".to_string(), "App.f".to_string(), "App.g".to_string())];
         let digest = csimp_admission_binding_digest(&mods, &module_csimp, &entries);
-        let bound = format!(
-            r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_entries":[["App.Main.f_eq_g","App.f","App.g"]],"csimp_admission":"{digest}"}}"#
-        );
+        let bound = format!(r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_entries":[["App.Main.f_eq_g","App.f","App.g"]],"csimp_admission":"{digest}"}}"#);
         assert!(parse_module_kernel_audit_reply(&make_output(0, &bound), "App.Main").unwrap().ok);
         // Missing digest with registration data -> fail closed (no silent admission).
         let missing = r#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["App.Main.f_eq_g","App.f","App.g"]]}"#;
         assert!(parse_module_kernel_audit_reply(&make_output(0, missing), "App.Main").is_err());
         // Stale/truncated registration set under a stale digest -> fail closed.
-        let stale = format!(
-            r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_admission":"{}"}}"#,
-            csimp_admission_binding_digest(&mods, &std::collections::BTreeMap::new(), &entries)
-        );
+        let stale = format!(r#"{{"ok":true,"audited":["App.Main"],"violations":[],"module_csimp":{{"App.Main":["f_eq_g|App.f|App.g"]}},"csimp_admission":"{}"}}"#, csimp_admission_binding_digest(&mods, &std::collections::BTreeMap::new(), &entries));
         assert!(parse_module_kernel_audit_reply(&make_output(0, &stale), "App.Main").is_err());
         // No registration data: the binding is still required — `PASS` carries the valid
         // empty-registration digest, while a legacy stub reply omitting the field fails closed.
