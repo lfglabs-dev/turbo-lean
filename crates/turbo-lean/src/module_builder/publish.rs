@@ -5994,6 +5994,18 @@ fn build_project_modules_native_inner(
             .map(|n| (n.module_name.clone(), n.olean_path.clone()))
             .collect(),
     };
+    // W1.5-WARM-A census: one record per scheduled module from DAG classification onward, keeping
+    // sorted predecessor/root module IDs for DAG and external edges.
+    if let Some(census_run) = census_begin_run() {
+        for node in dag.nodes.values() {
+            census_update(&node.module_name, serde_json::json!({
+                "v": 1, "run": census_run, "package": node.pkg_name, "target": node.target_name, "module": node.module_name,
+                "mode": if kernel_audit { "kernel_replay" } else { "fast_local" }, "domain": trust_domain, "source_digest": node.src_blake3,
+                "parents": node.direct_dag_deps.iter().collect::<std::collections::BTreeSet<_>>(),
+                "roots": node.external_olean_deps.iter().map(|(m, _)| m).collect::<std::collections::BTreeSet<_>>(),
+            }));
+        }
+    }
     if dag.nodes.is_empty() {
         return Ok(report);
     }
@@ -6640,6 +6652,8 @@ fn build_project_modules_native_inner(
                     });
                     continue;
                 }
+                // W1.5-WARM-A census: compile spawn→exit (RBE attempt and local fallback incl.).
+                let census_compile_t = Instant::now();
                 let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
                 let preserve_lake =
                     preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
@@ -6714,6 +6728,7 @@ fn build_project_modules_native_inner(
                         )
                     }
                 };
+                census_us(&mod_name, "compile_us", census_compile_t);
                 let _ = tx.send(SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
@@ -6981,6 +6996,12 @@ fn build_project_modules_native_inner(
                             )?;
                         let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
                             || node_cache_excluded_for_mode(&cfg, node, kernel_audit);
+                        if census_enabled() {
+                            census_update(&mod_name, serde_json::json!({
+                                "key": &mod_key, "alt_c_key": &fallback_c_key_opt, "lookup_domain": trust_domain,
+                                "input_component_digests": dep_digests_vec.iter().collect::<std::collections::BTreeSet<_>>(),
+                            }));
+                        }
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -7032,8 +7053,12 @@ fn build_project_modules_native_inner(
                         } else {
                             &node.pkg_root
                         };
-                        let cas_hit_outputs = cas_hit_outputs
-                            .filter(|o| cas_outputs_bound_to_node(o, target_root, node));
+                        let had_cas_hit = cas_hit_outputs.is_some();
+                        // Census: a hit whose stored outputs do not bind to this node fell back to
+                        // compile — an artifact mismatch, not a plain miss.
+                        let cas_hit_outputs = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node));
+                        if had_cas_hit && cas_hit_outputs.is_none() { census_cause(&mod_name, "artifact_mismatch"); }
+                        let census_restore_t = Instant::now();
                         if let Some(outputs) = cas_hit_outputs {
                             let cas_restored_dig_opt = {
                                 let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
@@ -7239,6 +7264,10 @@ fn build_project_modules_native_inner(
                                 (restored, materialized_freshly)
                             };
                             let (cas_restored_dig_opt, materialized_freshly) = cas_restored_dig_opt;
+                            census_us(&mod_name, "restore_us", census_restore_t);
+                            // Census: the stored blobs refused to restore (corrupt/tampered) —
+                            // record it before falling back to compile.
+                            if cas_restored_dig_opt.is_none() { census_cause(&mod_name, "corrupt_blob"); }
                             if let Some((cas_tiers, trace_log, cas_csimp_obs)) =
                                 cas_restored_dig_opt
                             {
@@ -7434,6 +7463,16 @@ fn build_project_modules_native_inner(
                             wipe_node_locked(node, preserve_lake)?;
                             shared_exp_memo.remove(&(mod_name.clone(), false));
                             shared_exp_memo.remove(&(mod_name.clone(), true));
+                        }
+                        // Census-only read-only miss metadata, probed only once the module is
+                        // committed to compiling: remote pulls and warm-on-disk adoption above
+                        // may still resolve the miss, so a resolved `cas`/`up_to_date` module
+                        // keeps an empty cause list (primary = "hit") and no stale miss causes.
+                        if !had_cas_hit && !node_has_elab_host_effects && census_enabled() {
+                            let probe_t = Instant::now();
+                            if let Some(reason) = store.probe_action_miss_reason(&mod_key, trust_domain) { census_cause(&mod_name, reason); }
+                            if let Some(reason) = fallback_c_key_opt.as_deref().and_then(|c_key| store.probe_action_miss_reason(c_key, trust_domain)) { census_cause(&mod_name, reason); }
+                            census_us(&mod_name, "probe_us", probe_t);
                         }
                         let prio = priorities[&mod_name];
                         compile_keys.insert(mod_name.clone(), mod_key);
@@ -7893,6 +7932,7 @@ fn build_project_modules_native_inner(
                                     pending_audit_queue.push_back(mod_name);
                                 }
                                 Err(e) => {
+                                    census_update(&mod_name, serde_json::json!({"outcome": "failed"}));
                                     fatal_err = Some(e);
                                 }
                             }
@@ -7968,6 +8008,7 @@ fn build_project_modules_native_inner(
                         let Some(origin) = pending_audit_meta.remove(&mod_name) else {
                             continue;
                         };
+                        let census_finalize_t = Instant::now();
                         let node = dag.nodes.get(&mod_name).expect("audited module in dag");
                         let preserve_lake =
                             preserve_project || package_is_read_only(&canon_dir, &node.pkg_root);
@@ -8007,6 +8048,7 @@ fn build_project_modules_native_inner(
                                 csimp_posture_key,
                             } => (|| {
                                 if let Err(audit_err) = mod_audit_res {
+                                    census_cause(&mod_name, "artifact_mismatch"); census_update(&mod_name, serde_json::json!({"outcome": "failed"}));
                                     wipe_node_locked(node, cas_preserve)?;
                                     return Err(audit_err.context(format!(
                                             "In-kernel `.olean` audit rejected materialized CAS hit for module `{}`",
@@ -8211,6 +8253,9 @@ fn build_project_modules_native_inner(
                                 report.modules_cached += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
                                 report.cached_modules.push(mod_name.clone());
+                                census_update(&mod_name, serde_json::json!({
+                                    "outcome": "cas", "published": false, "publish_reason": "reused",
+                                    "finalize_us": census_finalize_t.elapsed().as_micros() as u64 }));
                                 Ok(Some((dig, None)))
                             })(),
                             PendingAuditOrigin::WarmAdopted { dig, mod_key } => (|| {
@@ -8331,6 +8376,7 @@ fn build_project_modules_native_inner(
                                         "warm_fallback_to_compile",
                                         std::slice::from_ref(&mod_name),
                                     );
+                                    census_cause(&mod_name, "artifact_mismatch");
                                     wipe_node_locked(node, preserve_lake)?;
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
@@ -8400,6 +8446,10 @@ fn build_project_modules_native_inner(
                                 let warm_cas_store_opt = (!cache_excluded_mods.contains(&mod_name)
                                     && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
                                 .then_some((mod_key, 0, existing_log));
+                                census_update(&mod_name, serde_json::json!({
+                                    "outcome": "up_to_date", "published": warm_cas_store_opt.is_some(),
+                                    "publish_reason": if warm_cas_store_opt.is_some() { "cas_store" } else { "cache_excluded" },
+                                    "finalize_us": census_finalize_t.elapsed().as_micros() as u64 }));
                                 Ok(Some((dig, warm_cas_store_opt)))
                             })(
                             ),
@@ -8440,6 +8490,7 @@ fn build_project_modules_native_inner(
                                         "[turbo-lean] test module `{mod_name}` is outside the publication gate (built, never cached): {verdict}"
                                     );
                                     report.modules_outside_publication_gate.push(mod_name.clone());
+                                    census_cause(&mod_name, "test_or_waiver");
                                 }
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
@@ -8491,6 +8542,11 @@ fn build_project_modules_native_inner(
                                     && !cache_excluded_mods.contains(&mod_name)
                                     && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
                                 .then_some((mod_key, dur_ms, trace_log));
+                                census_update(&mod_name, serde_json::json!({
+                                    "outcome": "compiled", "published": cas_store_opt.is_some(),
+                                    "publish_reason": if audit_exempt { "outside_publication_gate" }
+                                        else if cas_store_opt.is_some() { "cas_store" } else { "cache_excluded" },
+                                    "finalize_us": census_finalize_t.elapsed().as_micros() as u64 }));
                                 Ok(Some((dig, cas_store_opt)))
                             })(),
                         };
@@ -8907,6 +8963,7 @@ fn build_project_modules_native_inner(
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {
+        census_flush(&dag.topological_order);
         wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods)?;
         return Err(err);
     }
@@ -8932,6 +8989,8 @@ fn build_project_modules_native_inner(
     report
         .cached_modules
         .sort_by_key(|m| topo_rank.get(m.as_str()).copied().unwrap_or(usize::MAX));
+    // W1.5-WARM-A census: flush one record per scheduled module in topological/name order.
+    census_flush(&dag.topological_order);
     if !compiled_csimp_obs.is_empty() {
         let mut root_mods: Vec<String> = dag.nodes.keys().cloned().collect();
         root_mods.sort();
@@ -9356,4 +9415,78 @@ pub fn build_cone_export_filter_with(
         allowed_replay_modules: Some(allowed_replay_modules),
         allowed_replay_artifact_digests: Some(allowed_replay_artifact_digests),
     })
+}
+
+// ---- W1.5-WARM-A census flush: deterministic topological/name order, one JSON object per line.
+
+/// Finalize accumulated records: sort `causes` by the locked precedence, pick `primary`, stamp
+/// `elapsed_us` (ready→terminal), default unprocessed modules to `outcome: "blocked"`, order by
+/// `topo` (then name), and capture whole-build aggregates for the run summary.
+pub(crate) fn census_drain_ordered(topo: &[String]) -> Vec<crate::module_builder::CensusRecord> {
+    if !census_enabled() { return Vec::new(); }
+    let mut st = census_state();
+    let mut stats: BTreeMap<String, (usize, Vec<u64>, u64)> = BTreeMap::new();
+    let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut ordered, mut work_us) = (Vec::new(), 0u64);
+    for (name, mut rec) in std::mem::take(&mut st.records) {
+        // Cause-only stubs (external dependencies outside the DAG): no invented module events.
+        if !rec.contains_key("package") { continue; }
+        let causes: Vec<String> = rec.get("causes").and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let mut sorted = causes.clone();
+        sorted.sort_by_key(|c| CENSUS_PRECEDENCE.iter().position(|p| p == c).unwrap_or(usize::MAX));
+        let primary = census_primary(&causes.iter().map(String::as_str).collect::<Vec<_>>()).to_string();
+        rec.insert("causes".into(), serde_json::json!(sorted));
+        rec.insert("primary".into(), serde_json::json!(primary));
+        if let (Some(a), Some(b)) = (st.ready.get(&name).copied(), st.done.get(&name).copied()) {
+            rec.insert("elapsed_us".into(), serde_json::json!(b.duration_since(a).as_micros() as u64));
+        }
+        if !rec.contains_key("outcome") { rec.insert("outcome".into(), serde_json::json!("blocked")); }
+        let outcome = rec.get("outcome").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_default();
+        let compile_us = rec.get("compile_us").and_then(|v| v.as_u64()).unwrap_or(0);
+        let elapsed_us = rec.get("elapsed_us").and_then(|v| v.as_u64()).unwrap_or(0);
+        let e = stats.entry(primary).or_default(); e.0 += 1; e.1.push(elapsed_us); e.2 += compile_us;
+        *outcomes.entry(outcome).or_default() += 1; work_us += compile_us;
+        ordered.push((topo.iter().position(|t| t == &name).unwrap_or(usize::MAX), name, rec));
+    }
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mp95 = |mut v: Vec<u64>| -> (u64, u64) {
+        v.sort_unstable();
+        (v.get(v.len() / 2).copied().unwrap_or(0), v.get(v.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0))
+    };
+    let mut summary = crate::module_builder::CensusRecord::new();
+    summary.insert("modules_total".into(), serde_json::json!(ordered.len())); summary.insert("outcomes".into(), serde_json::json!(outcomes));
+    summary.insert("compile_work_us".into(), serde_json::json!(work_us));
+    summary.insert("by_primary".into(), serde_json::json!(stats.iter().map(|(k, (n, el, w))| (
+        k.clone(), serde_json::json!({"count": n, "median_elapsed_us": mp95(el.clone()).0, "p95_elapsed_us": mp95(el.clone()).1, "compile_us": w})
+    )).collect::<std::collections::BTreeMap<_, _>>()));
+    st.summary = Some(summary);
+    let drained: Vec<crate::module_builder::CensusRecord> = ordered.into_iter().map(|(_, _, r)| r).collect();
+    st.last_flush = Some(drained.clone());
+    drained
+}
+
+/// Snapshot of the records most recently finalized by `census_drain_ordered` (test/inspection hook;
+/// empty while the census is disabled).
+#[cfg(test)] pub(crate) fn census_last_flush() -> Vec<crate::module_builder::CensusRecord> {
+    if census_enabled() { census_state().last_flush.clone().unwrap_or_default() } else { Vec::new() }
+}
+
+/// Emit one versioned JSON object per record on stderr (never stdout), topological order first.
+pub(crate) fn census_flush(topo: &[String]) {
+    for rec in census_drain_ordered(topo) { if let Ok(line) = serde_json::to_string(&rec) { eprintln!("{line}"); } }
+}
+
+/// Emit the whole-build summary line (build elapsed, link time, counts, summed compile work and
+/// per-reason median/p95 separately). Consumes the aggregates captured by `census_drain_ordered`.
+pub(crate) fn census_emit_summary(build_ms: u64, link_us: Option<u64>) {
+    if !census_enabled() { return; }
+    let mut st = census_state();
+    let mut s = st.summary.take().unwrap_or_default();
+    s.insert("v".into(), serde_json::json!(1)); s.insert("run".into(), serde_json::json!(st.run.clone()));
+    s.insert("kind".into(), serde_json::json!("build_summary")); s.insert("whole_build_hit".into(), serde_json::json!(st.whole_build_hit));
+    s.insert("build_ms".into(), serde_json::json!(build_ms));
+    if let Some(link) = link_us { s.insert("link_us".into(), serde_json::json!(link)); }
+    st.last_summary = Some(s.clone());
+    if let Ok(line) = serde_json::to_string(&s) { eprintln!("{line}"); }
 }

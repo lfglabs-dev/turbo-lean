@@ -16585,8 +16585,13 @@ globs = ["Down.+"]
                     bg_counter.fetch_sub(1, Ordering::SeqCst);
                 }
                 "compile_subprocess_start" => {
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    // The first compile wave (M1, M2) can never observe background work — no
+                    // compile has finished yet, so no audit / CAS job can exist; only later
+                    // starts can witness the overlap. Their wait must cover the first
+                    // audit's dispatch latency (zygote prewarm + first audit-closure
+                    // materialization + spawn): 120 ms missed it on loaded 4-core CI
+                    // runners even though the audit genuinely ran mid-compile there.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if _mods.iter().any(|m| m == "Batch.M3" || m == "Batch.M4") { 2000 } else { 0 });
                     while std::time::Instant::now() < deadline {
                         if bg_counter.load(Ordering::SeqCst) > 0 {
                             overlap_flag.store(true, Ordering::SeqCst);
@@ -24290,5 +24295,156 @@ lean_lib «Analysis» where
         assert_eq!((modules, tries, entries), (2, both, base_files.len()), "once older than the window");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    // ---- W1.5-WARM-A: opt-in `TURBO_LEAN_REFUSAL_CENSUS=1` refusal census.
+
+    #[test]
+    fn test_refusal_census_primary_precedence_and_strict_opt_in() {
+        // Hard > dep_hard > policy > dep_policy > miss > hit, in the locked order.
+        assert_eq!(census_primary(&["no_action", "dep_hard", "host_read"]), "host_read");
+        assert_eq!(census_primary(&["dep_policy", "wrong_domain", "policy_csimp"]), "policy_csimp");
+        assert_eq!(census_primary(&["posture_mismatch", "dep_policy"]), "dep_policy");
+        assert_eq!(census_primary(&["artifact_mismatch", "key_changed"]), "key_changed");
+        assert_eq!(census_primary(&["missing_blob", "no_action"]), "no_action");
+        assert_eq!(census_primary(&[]), "hit");
+        // Strict opt-in: only the exact value "1" enables the census.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        assert!(!census_enabled());
+        {
+            let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+            assert!(census_enabled());
+        }
+        let _zero = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "0");
+        assert!(!census_enabled());
+    }
+
+    #[test]
+    fn test_refusal_census_count_conservation_and_no_change_when_disabled() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_conservation");
+        let proj = census_two_module_project(&dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := thm_a\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let reconcile = |rep: &NativeBuildReport, recs: &[CensusRecord]| {
+            assert_eq!(recs.len(), rep.modules_total, "one record per scheduled module");
+            let count = |o: &str| recs.iter().filter(|r| r.get("outcome").and_then(|v| v.as_str()) == Some(o)).count();
+            assert_eq!(count("compiled"), rep.modules_compiled); assert_eq!(count("cas"), rep.modules_cached);
+            assert_eq!(count("up_to_date"), rep.modules_up_to_date_reused);
+            assert_eq!(rep.modules_compiled + rep.modules_cached + rep.modules_up_to_date_reused, rep.modules_total, "scheduler counters reconcile with census outcomes");
+            for r in recs {
+                assert_eq!(r.get("v").and_then(|v| v.as_u64()), Some(1)); assert!(r.get("package").and_then(|v| v.as_str()).is_some());
+                assert!(r.get("key").and_then(|v| v.as_str()).is_some()); assert!(r.get("elapsed_us").and_then(|v| v.as_u64()).is_some());
+            }
+        };
+        // Census OFF: zero records and zero output; keys/hit decisions unchanged.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        let rep_off_cold = census_build(&mut store, &proj)?;
+        assert_eq!(rep_off_cold.modules_compiled, 2);
+        assert!(census_last_flush().is_empty());
+        // Census ON, warm: must still hit the keys the OFF run created (no key drift), one
+        // record per module, outcomes reconcile.
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let rep_on_warm = census_build(&mut store, &proj)?;
+        assert_eq!(rep_on_warm.modules_compiled, 0, "{rep_on_warm:?}");
+        reconcile(&rep_on_warm, &census_last_flush());
+        // Census ON, cold (independent store): wipe `.lake/build` so the fresh store forces real
+        // compiles; a fresh miss probes `no_action` from the read-only db metadata probe.
+        let _ = fs::remove_dir_all(proj.join(".lake/build"));
+        let mut store_b = TurboStore::open(Some(&dir.join("store2")))?;
+        let rep_on_cold = census_build(&mut store_b, &proj)?;
+        assert_eq!(rep_on_cold.modules_compiled, 2, "{rep_on_cold:?}");
+        let recs_cold = census_last_flush();
+        reconcile(&rep_on_cold, &recs_cold);
+        for r in &recs_cold {
+            assert_eq!(r.get("primary").and_then(|v| v.as_str()), Some("no_action"), "{r:?}");
+            assert_eq!(r.get("outcome").and_then(|v| v.as_str()), Some("compiled"), "{r:?}");
+            assert!(r.get("parents").and_then(|v| v.as_array()).is_some());
+        }
+        // Census OFF, warm again: the ON run's keys still hit (census never changed a key).
+        drop(_on);
+        let rep_off_warm = census_build(&mut store_b, &proj)?;
+        assert_eq!(rep_off_warm.modules_compiled, 0, "{rep_off_warm:?}");
+        assert_eq!(rep_off_warm.modules_cached, 2, "{rep_off_warm:?}");
+        assert!(census_last_flush().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The census project used by the refusal-cause tests: module `A` (content `a_src`) plus `B`
+    /// importing it (content `b_src`), in a `[lean_lib] FastLoc` with glob `FastLoc.+`.
+    fn census_two_module_project(dir: &Path, a_src: &str, b_src: &str) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("FastLoc"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n")?;
+        fs::write(proj.join("FastLoc/A.lean"), a_src)?;
+        fs::write(proj.join("FastLoc/B.lean"), b_src)?;
+        Ok(proj)
+    }
+
+    fn census_build(store: &mut TurboStore, proj: &Path) -> Result<NativeBuildReport> {
+        build_project_modules_native_with_audit(store, proj, &[], "local_unaudited", 1, false, true, None, false)
+    }
+
+    fn census_record<'a>(recs: &'a [CensusRecord], module: &str) -> &'a CensusRecord {
+        recs.iter().find(|r| r.get("module").and_then(|v| v.as_str()) == Some(module)).unwrap_or_else(|| panic!("no census record for {module} in {recs:?}"))
+    }
+
+    fn census_causes(r: &CensusRecord) -> Vec<&str> {
+        r.get("causes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default()
+    }
+
+    /// Module-record accessor for the finalized `primary` (distinct from the precedence fn [`census_primary`]).
+    fn census_primary_of(r: &CensusRecord) -> &str { r.get("primary").and_then(|v| v.as_str()).unwrap_or("?") }
+
+    #[test]
+    fn test_refusal_census_pure_csimp_root_is_policy_and_importer_dep_policy() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_csimp_policy");
+        // Pure `@[csimp]` root (no elab trigger beyond the attribute), importer `B`.
+        let a_src = "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n";
+        let proj = census_two_module_project(&dir, a_src, "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let rep = census_build(&mut store, &proj)?;
+        assert_eq!(rep.modules_compiled, 2, "refused modules still compile, uncached: {rep:?}");
+        let recs = census_last_flush();
+        let a = census_record(&recs, "FastLoc.A");
+        assert_eq!(census_primary_of(a), "policy_csimp", "{a:?}"); assert!(!census_causes(a).contains(&"elab_effect"), "{a:?}");
+        // Its importer inherits policy-tier taint: dep_policy, never dep_hard / elab_effect.
+        let b = census_record(&recs, "FastLoc.B");
+        assert_eq!(census_primary_of(b), "dep_policy", "{b:?}"); assert!(!census_causes(b).iter().any(|c| *c == "dep_hard" || *c == "elab_effect"), "{b:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_refusal_census_warm_reuse_reports_primary_hit() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_warm_hit");
+        let proj = census_two_module_project(&dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        assert_eq!(census_build(&mut store, &proj)?.modules_compiled, 2);
+        for r in census_last_flush() { assert_eq!(census_primary_of(&r), "no_action", "{r:?}"); }
+        // Fresh store, intact `.lake`: warm on-disk reuse / CAS hits resolve the miss, so the
+        // deferred miss probe never stamped stale causes: primary = "hit".
+        let mut store2 = TurboStore::open(Some(&dir.join("store2")))?;
+        assert_eq!(census_build(&mut store2, &proj)?.modules_compiled, 0);
+        for r in census_last_flush() {
+            assert_eq!(census_primary_of(&r), "hit", "{r:?}"); assert!(matches!(r.get("outcome").and_then(|v| v.as_str()), Some("up_to_date" | "cas")), "{r:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_refusal_census_link_us_is_microseconds() {
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let t = std::time::Instant::now(); std::thread::sleep(std::time::Duration::from_millis(3));
+        // The build summary passes `as_micros()`; reporting `as_millis()` would be a 1000× slip.
+        census_emit_summary(1, Some(t.elapsed().as_micros() as u64));
+        let link_us = census_state().last_summary.clone().unwrap_or_default().get("link_us").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(link_us >= 3000, "link_us must carry microseconds, got {link_us}");
     }
 }
