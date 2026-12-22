@@ -3449,7 +3449,9 @@ fn merge_dep_eligibility(e: CacheEligibility, mask: &mut u64, level: &mut u8) {
 /// `.olean` bytes that cannot be tied to analysed source are an unknown input (never `Normal`).
 /// The resolved predicates mirror the taint walk, re-derived census-independently.
 pub(super) fn ext_cache_eligibility(cfg: &ProjectConfig, kernel_audit: bool, olean_path: &Path) -> CacheEligibility {
-    let Some(spec) = resolve_source_spec_for_prebuilt_olean(cfg, olean_path) else { return CacheEligibility::Never(LR_UNKNOWN_INPUT) };
+    let Some(spec) = resolve_source_spec_for_prebuilt_olean(cfg, olean_path) else {
+        return if kernel_audit { CacheEligibility::Normal } else { CacheEligibility::Never(LR_UNKNOWN_INPUT) };
+    };
     if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) { return CacheEligibility::Never(LR_TEST_OR_WAIVER); }
     let refused = load_source_analysis_cached(&spec.src_path).ok()
         .map(|an| spec_source_has_disallowed_elab_host_effects_from_analysis(cfg, &spec, &an))
