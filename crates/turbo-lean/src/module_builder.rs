@@ -24660,4 +24660,152 @@ lean_lib «Analysis» where
         expects_rotation(&|id| id.declared_reads.push(LocalPolicyDeclaredRead { canonical_path: inc.to_string_lossy().into_owned().into_bytes(), is_dir: true, size: 7, content_digest: dir2.clone().into_bytes() }));
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
+
+    // ---- W1.5-WARM-C: `local_unaudited` CAS reuse for `LocalOnly` modules, strict non-promotion. ----
+
+    /// Pure `@[csimp]` root `A` (policy-only ⇒ `LocalOnly` in trusted fast-local runs) + importer
+    /// `B`. `FastLoc.unused` exists so the same-size mutation test can edit bytes without touching
+    /// the `@[csimp]` equation's `rfl` proof.
+    fn warm_c_project(dir: &Path) -> Result<PathBuf> {
+        census_two_module_project(dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\ndef unused (n : Nat) : Nat := n + 0\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")
+    }
+
+    fn warm_c_build(store: &mut TurboStore, proj: &Path, audit: bool) -> Result<NativeBuildReport> {
+        build_project_modules_native_with_audit(store, proj, &[], if audit { "trusted" } else { "local_unaudited" }, 1, false, true, None, audit)
+    }
+
+    fn warm_c_unit_rows(store: &TurboStore, domain: &str) -> i64 {
+        store.conn.query_row("SELECT COUNT(*) FROM actions WHERE kind='module_unit' AND trust_domain=?1", [domain], |r| r.get(0)).expect("unit count")
+    }
+
+    #[test]
+    fn test_warm_c_local_only_chain_reuses_local_unaudited_cas() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_local_reuse");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: both compile; module_unit rows are published only under `local_unaudited`.
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "LocalOnly publication must stay out of trusted rows");
+        // Warm same tree: both restore from the CAS with zero Lean compiles.
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        // Removed `.lake/build`: both restore (materialize + rehash), still zero compiles.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        // Isolated store: nothing to reuse — both compile; the first store keeps exactly its rows.
+        let mut iso = TurboStore::open(Some(&dir.join("iso")))?;
+        let rep = warm_c_build(&mut iso, &proj, false)?;
+        assert_eq!(rep.modules_compiled, 2, "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_mixed_policy_and_hard_feature_stays_never() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_mixed_never");
+        // Policy (`@[csimp]`) + hard feature (`#eval`) in one module: the mixed verdict stays
+        // `Never`, so both modules compile on every build and nothing is ever published.
+        let proj = census_two_module_project(&dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by funext n; rfl\n#eval (1 + 1)\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        for i in 0..2 {
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "build {i}: mixed policy+hard must stay Never: {rep:?}");
+        }
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 0);
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_mutations_miss_or_refuse_with_zero_stale_hits() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_mutations");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 2);
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "warm baseline must hit");
+        // Corrupt (truncate) the stored `.olean` blob while it is the only A action: the restore
+        // must miss/refuse — recompile or fail closed, never install stale bytes with 0 compiles.
+        let blob_hash: String = store.conn.query_row(
+            "SELECT ao.blob_hash FROM action_outputs ao JOIN actions a USING(action_key) WHERE a.kind='module_unit' AND a.trust_domain='local_unaudited' AND ao.rel_path LIKE '%FastLoc%A.olean' LIMIT 1",
+            [], |r| r.get(0))?;
+        let blob_path = store.blob_path(&blob_hash);
+        let bytes = fs::read(&blob_path)?;
+        fs::remove_file(&blob_path)?;
+        fs::write(&blob_path, &bytes[..bytes.len() - 1])?;
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        match warm_c_build(&mut store, &proj, false) {
+            Ok(rep) => assert!(rep.modules_compiled >= 1, "0 compiles after blob corruption is a stale hit: {rep:?}"),
+            Err(e) => assert!(!format!("{e:#}").is_empty(), "corrupt blob must fail closed or recompile"),
+        }
+        // The republish repaired the blob: the settled tree restores with zero compiles again.
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0);
+        // Same-size, same-mtime source edit: bytes are identity — the wrapped key must rotate.
+        let a_path = proj.join("FastLoc/A.lean");
+        let mtime = fs::metadata(&a_path)?.modified()?;
+        let src = fs::read_to_string(&a_path)?;
+        fs::write(&a_path, src.replace("n + 0", "n + 9"))?;
+        fs::File::options().write(true).open(&a_path)?.set_modified(mtime)?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(rep.modules_compiled, 2, "same-size/mtime byte edit must recompile: {rep:?}");
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "settled tree must hit again");
+        // Child env: absent → present-but-empty rotates the key (absent ≠ empty).
+        {
+            let _env = ScopedEnvVar::set("TURBO_WARM_C_PROBE", "");
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!(rep.modules_compiled, 2, "absent → empty child env must recompile: {rep:?}");
+        }
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0);
+        // Policy scope: allowing csimp re-classifies A `Normal` (raw v8 keys) — a different key
+        // space that never published, so with `.lake/build` removed both compile; the local rows
+        // are never read across the boundary.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        {
+            let _allow = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_CSIMP", "*");
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "policy allow must recompile: {rep:?}");
+        }
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "back to LocalOnly keys: warm hit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_audit_after_local_warm_never_promotes_local_only_authority() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_no_promotion");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        warm_c_build(&mut store, &proj, false)?;
+        warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "local warm must never mint trusted rows");
+        // `build --audit` on the same store: the `LocalOnly` rows are the wrong domain and are
+        // never read as audited authority. Without the csimp allowlist the unattested artifacts
+        // are refused outright (fail closed); nothing trusted is minted from local authority.
+        let err = warm_c_build(&mut store, &proj, true).expect_err("unattested csimp must fail the kernel audit");
+        assert!(format!("{err:#}").contains("audit rejected"), "{err:#}");
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "no trusted rows may be minted from LocalOnly authority");
+        // Allowlisted audit: both modules recompile under full kernel audit (a miss — the local
+        // rows are never consumed) and publish their own trusted rows.
+        {
+            let _allow = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_CSIMP", "*");
+            let rep = warm_c_build(&mut store, &proj, true)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (2, 0, 0), "{rep:?}");
+            assert_eq!(warm_c_unit_rows(&store, "trusted"), 2, "trusted rows come from the audit run's own compilation");
+        }
+        // Fast-local after: the `local_unaudited` rows are still the fast-local authority — both
+        // restore with zero compiles, never reading the trusted rows as LocalOnly keys.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

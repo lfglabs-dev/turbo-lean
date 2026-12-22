@@ -9817,6 +9817,14 @@ pub(crate) fn wrap_local_policy_key_pair(id: &LocalPolicyIdentity, v8_primary: &
     (wrap(v8_primary), v8_fallback.map(wrap))
 }
 
+/// W1.5-WARM-C: whether local CAS reuse for [`CacheEligibility::LocalOnly`] modules is active for a
+/// run — trusted-workspace fast-local builds only (`local_unaudited`, no kernel audit; the only
+/// mode whose eligibility classifies anything `LocalOnly`). Audit, untrusted, PR and CI modes
+/// never read or promote `LocalOnly` entries and keep the WARM-B default deny.
+pub(crate) fn local_reuse_active(kernel_audit: bool, trust_domain: &str) -> bool {
+    !kernel_audit && trust_domain == "local_unaudited"
+}
+
 pub(crate) fn record_verified_dep_source(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
