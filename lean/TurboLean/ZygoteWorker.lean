@@ -2219,7 +2219,8 @@ def CsimpEvidence.complete (e : CsimpEvidence) : Bool :=
       and ordinary recursion;
     * ownership boundary: registering module, theorem and both endpoints authorized.
     `replay n` answers (memoized by the caller) whether `n`'s non-sysroot owning closure
-    kernel-replayed exactly against the pinned imports; skipped replay rejects, fail-closed. -/
+    kernel-replayed exactly against the pinned imports — for duplicate-registration extras the
+    argument is the duplicate module's name; skipped replay rejects, fail-closed. -/
 def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : CsimpEffectivePolicy)
     (dupExtras : Std.HashMap Name (Array (ModuleIdx × Array Name)))
     (axMemo : IO.Ref ImportedAxiomMemo) (replay : Name → IO Bool)
@@ -2236,8 +2237,10 @@ def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : Cs
   unless tv?.isSome do reasons := reasons.push s!"`{entry.thmName}` lacks a complete `.thmInfo` body"
   unless pairExact do
     reasons := reasons.push s!"`{entry.thmName}` is not exactly `@{entry.fromDecl} = @{entry.toDecl}`"
-  let ownOk := [entry.ownerMod, entry.thmName, entry.fromDecl, entry.toDecl].all fun n =>
-    (ownerMod n).any policy.authorizedMods.contains
+  -- `entry.ownerMod` is already a module `Name` — authorized directly; `ownerMod` only for decls.
+  let ownOk := policy.authorizedMods.contains entry.ownerMod &&
+    [entry.thmName, entry.fromDecl, entry.toDecl].all fun n =>
+      (ownerMod n).any policy.authorizedMods.contains
   unless ownOk do reasons := reasons.push s!"ownership boundary violated for `{entry.fromDecl}`"
   -- Replacement-chain DFS with enter/exit frames: gray = on the active DFS stack (a
   -- replacement back-edge to a gray node is a cycle), black = completed shared DAG node.
@@ -2282,13 +2285,25 @@ def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : Cs
               replayOk := false
               reasons := reasons.push s!"skipped/failed kernel replay of `{n}`"
         if let some extras := dupExtras[n]? then
-          for (_, used) in extras do for u in used do
-            unless black.contains u || gray.contains u do work := work.push (1, u)
+          -- Trusted only after the duplicate module's non-sysroot closure replays (`verifiedCSimp`).
+          for (rIdx, rUsed) in extras do
+            match env.header.moduleNames[rIdx.toNat]? with
+            | none => chainOk := false; reasons := reasons.push s!"unresolved duplicate module at index {rIdx}"
+            | some rMod =>
+              unless ← replay rMod do
+                replayOk := false
+                reasons := reasons.push s!"skipped/failed kernel replay of duplicate module `{rMod}`"
+              for u in rUsed do
+                unless black.contains u || gray.contains u do work := work.push (1, u)
         if (Lean.Compiler.isUnsafeRecName? n).isNone then
           let twin := Lean.Compiler.mkUnsafeRecName n
           if (env.find? twin).isSome then work := work.push (1, twin)
         for u in ci.getUsedConstantsAsSet.toArray do
           unless black.contains u do work := work.push (1, u)
+        -- Constructor closure: `verifiedCSimp` walks `iv.ctors` too (compiled case-splits).
+        if let .inductInfo iv := ci then
+          for ctor in iv.ctors do
+            unless black.contains ctor do work := work.push (1, ctor)
         if let some nexts := snapshot.byFrom[n]? then
           if 1 < (nexts.map (·.toDecl)).toList.eraseDups.length then
             chainOk := false
@@ -2299,7 +2314,9 @@ def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : Cs
               if !nci.isTheorem || csimpReplacementPair? env nci != some (ne.fromDecl, ne.toDecl) then
                 chainOk := false
                 reasons := reasons.push s!"mismatched replacement triple `{ne.thmName}`"
-              work := work.push (2, ne.thmName); work := work.push (2, ne.toDecl)
+              -- Replacement edge is strictly `fromDecl -> toDecl`; the equivalence theorem is
+              -- closure (tag 1), so cited `@[csimp]` theorems are never false-positive cycles.
+              work := work.push (1, ne.thmName); work := work.push (2, ne.toDecl)
             | none => chainOk := false; reasons := reasons.push s!"missing csimp theorem `{ne.thmName}`"
   return {
     entry := entry

@@ -192,8 +192,9 @@ structure CsimpObservedEntry where
   fromDecl : Name
   toDecl : Name
 
-/-- Injective registration key: registering module, scope, theorem, `from` and `to`. Both the
-    snapshot dedup and the evidence memo are keyed by this — never by the bare pretty `from`. -/
+/-- Injective registration key: registering module, scope, theorem, `from` and `to`. The evidence
+    memo (`csimpEvidenceAll`) is keyed by this — never by the bare pretty `from`; the snapshot's
+    origin-conflict map drops the registering module instead (`collectCsimpSnapshot`). -/
 def csimpEntryKey (e : CsimpObservedEntry) : Name × Option Name × Name × Name × Name :=
   (e.ownerMod, e.scope, e.thmName, e.fromDecl, e.toDecl)
 
@@ -232,12 +233,13 @@ def collectCsimpSnapshot (env : Environment) : CsimpSnapshot := Id.run do
   for (ns, es) in scopedSt do
     for e in es.toArray do
       views := views.push (mkView (ownerOf e.thmName) (some ns) e)
-  let mut owners : Std.HashMap (Name × Option Name × Name × Name × Name) Name := {}
+  -- Origin-conflict key WITHOUT `ownerMod`: including it made `prev != e.ownerMod` unreachable.
+  let mut owners : Std.HashMap (Option Name × Name × Name × Name) Name := {}
   let mut entries : Array CsimpObservedEntry := #[]
   let mut byFrom : Std.HashMap Name (Array CsimpObservedEntry) := {}
   let mut conflicts : Array CsimpObservedEntry := #[]
   for e in views do
-    let k := csimpEntryKey e
+    let k := (e.scope, e.thmName, e.fromDecl, e.toDecl)
     match owners[k]? with
     | some prev => if prev != e.ownerMod then conflicts := conflicts.push e
     | none =>

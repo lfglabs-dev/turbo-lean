@@ -105,17 +105,32 @@ unchanged, so the augmented closure admits every declaration executably reachabl
 original roots. -/
 
 theorem oneStepTargets_entryRoots_congr (env : TurboLean.ProvedRuns.ProvedRunsEnv)
-    (extra : List String) (nm : String) :
-    TurboLean.ProvedRuns.oneStepTargets { env with entryRoots := env.entryRoots ++ extra } nm =
+    (roots' : List String) (nm : String) :
+    TurboLean.ProvedRuns.oneStepTargets { env with entryRoots := roots' } nm =
       TurboLean.ProvedRuns.oneStepTargets env nm := rfl
+
+/-- Coverage premise for any re-rooting; discharged for `.eraseDups` roots by `List.mem_eraseDups`. -/
+theorem entryRoots_cover_eraseDups {base extra : List String} :
+    ∀ r ∈ base, r ∈ (base ++ extra).eraseDups :=
+  fun _ hr => List.mem_eraseDups.mpr (List.mem_append.mpr (Or.inl hr))
+
+/-- Monotone coverage over any `roots'` keeping all original roots: `oneStepTargets` ignores
+    `entryRoots`, so executable reachability from the original roots carries over verbatim. -/
+theorem execReachable_entryRoots_mono (env : TurboLean.ProvedRuns.ProvedRunsEnv)
+    (roots' : List String) (h_cover : ∀ r ∈ env.entryRoots, r ∈ roots')
+    {c : String} (h : TurboLean.ProvedRuns.ExecReachable env c) :
+    TurboLean.ProvedRuns.ExecReachable
+      ({ env with entryRoots := roots' } : TurboLean.ProvedRuns.ProvedRunsEnv) c := by
+  induction h with
+  | root hr => exact .root (h_cover _ hr)
+  | step _ hv ih => exact .step ih (by rw [oneStepTargets_entryRoots_congr]; exact hv)
 
 theorem execReachable_augmented_covers (env : TurboLean.ProvedRuns.ProvedRunsEnv)
     (extra : List String) {c : String} (h : TurboLean.ProvedRuns.ExecReachable env c) :
     TurboLean.ProvedRuns.ExecReachable
-      ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv) c := by
-  induction h with
-  | root hr => exact .root (List.mem_append.mpr (Or.inl hr))
-  | step _ hv ih => exact .step ih (by rw [oneStepTargets_entryRoots_congr]; exact hv)
+      ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv) c :=
+  execReachable_entryRoots_mono env (env.entryRoots ++ extra)
+    (fun _ hr => List.mem_append.mpr (Or.inl hr)) h
 
 theorem augmented_entryRoots_cover_original (env : TurboLean.ProvedRuns.ProvedRunsEnv)
     (extra : List String) :
