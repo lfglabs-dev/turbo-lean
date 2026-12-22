@@ -1011,7 +1011,9 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         return String::new();
     }
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-kernel-policy-v1\n");
+    // v2 (W1.5-CSIMP-B): semantic `@[csimp]` admission invalidates every pre-enforcement
+    // policy digest, cascading to module CAS keys, shard and module replay shortcuts.
+    h.update(b"turbo-lean-kernel-policy-v2\n");
     for (tag, list) in [
         ("axioms", &axioms),
         ("csimp", &csimp),
@@ -21181,7 +21183,7 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         // empty `hygiene_test_modules` list (#730), so an empty test-module allowlist stays bound.
         let baseline_digest = |axioms: &[&str], excludes: &[&str]| -> String {
             let mut h = blake3::Hasher::new();
-            h.update(b"turbo-lean-kernel-policy-v1\n");
+            h.update(b"turbo-lean-kernel-policy-v2\n");
             for (tag, list) in [
                 ("axioms", axioms),
                 ("csimp", &[][..]),

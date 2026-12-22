@@ -332,6 +332,7 @@ def expectedPublicMachineryDecls : List Name := [
   `TurboLean.ZygoteWorker.csimpEvidenceFor,
   `TurboLean.ZygoteWorker.csimpEvidenceAll,
   `TurboLean.ZygoteWorker.csimpEvidenceAugmentedRoots,
+  `TurboLean.ZygoteWorker.csimpAdmissionDigest,
   `TurboLean.ZygoteWorker.CsimpSnapshot,
   `TurboLean.ZygoteWorker.CsimpSnapshot.mk,
   `TurboLean.ZygoteWorker.CsimpSnapshot.entries,

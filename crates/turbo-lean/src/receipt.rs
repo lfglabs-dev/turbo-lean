@@ -283,7 +283,9 @@ pub fn compute_active_csimp_digest(
     entries: &[(String, String, String)],
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-active-csimp-v1\n");
+    // v2 (W1.5-CSIMP-B): name-only positive, empty and pre-enforcement observations are
+    // invalidated, so older receipts no longer verify against the active policy.
+    h.update(b"turbo-lean-active-csimp-v2\n");
     let mut field = |s: &str| {
         h.update(&(s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
