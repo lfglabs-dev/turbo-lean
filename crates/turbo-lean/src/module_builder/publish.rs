@@ -4955,13 +4955,16 @@ pub(super) fn gather_module_dep_digests_and_dynlibs(
 
 /// Compute the canonical transitive ancestor `@[csimp]` posture digest for `node` across
 /// both DAG dependencies and external `.olean` dependencies (including transitive external
-/// imports recorded in `active_obs`). Returns `None` when no reachable ancestor carries any
-/// `@[csimp]` / `@[scoped csimp]` entries.
+/// imports recorded in `active_obs`), plus per-dependency observation coverage: the bool is
+/// `true` iff every reachable dependency has an entry in `active_obs` (vacuously `true` for a
+/// dependency-free module), so "observed empty" is never claimed from a global snapshot that
+/// merely observed some *other* module. Returns digest `None` when no reachable ancestor carries
+/// any `@[csimp]` / `@[scoped csimp]` entries.
 pub(super) fn compute_dep_csimp_posture_for_node(
     dag: &ModuleDag,
     node: &ModuleNode,
     active_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
-) -> Option<String> {
+) -> (Option<String>, bool) {
     let mut stack: Vec<&str> = node.direct_dag_deps.iter().map(String::as_str).collect();
     for (ext_m, _) in &node.external_olean_deps {
         stack.push(ext_m.as_str());
@@ -4970,6 +4973,7 @@ pub(super) fn compute_dep_csimp_posture_for_node(
     let mut ancestor_map: BTreeMap<String, Vec<crate::kernel::CompiledCsimpObservation>> =
         BTreeMap::new();
     let mut any_non_empty = false;
+    let mut fully_observed = true;
     while let Some(d) = stack.pop() {
         if !visited.insert(d) {
             continue;
@@ -4984,6 +4988,8 @@ pub(super) fn compute_dep_csimp_posture_for_node(
                     stack.push(imp.as_str());
                 }
             }
+        } else {
+            fully_observed = false;
         }
         if let Some(dn) = dag.nodes.get(d) {
             for dd in &dn.direct_dag_deps {
@@ -4998,14 +5004,15 @@ pub(super) fn compute_dep_csimp_posture_for_node(
             }
         }
     }
-    if any_non_empty {
+    let digest = if any_non_empty {
         Some(crate::kernel::compute_transitive_csimp_posture_digest(
             &node.module_name,
             &ancestor_map,
         ))
     } else {
         None
-    }
+    };
+    (digest, fully_observed)
 }
 
 // ---- W1.5-WARM-B: `local-policy-v1` identity collection for `CacheEligibility::LocalOnly`. ----
@@ -5024,60 +5031,47 @@ pub(super) fn try_collect_local_policy_identity(
     dep_csimp_posture: Option<&str>, posture_observed: bool,
 ) -> Option<LocalPolicyIdentity> {
     // Posture evidence: 2 = observed non-empty closure, 1 = observed empty, 0 = unavailable.
-    // Observed empty ≠ unavailable. Neither the closure nor a complete byte identity of the loaded
-    // extension-bearing artifacts may be synthesized.
+    // Observed empty ≠ unavailable, and coverage is per-dependency (DAG and external `.olean`
+    // edges alike). Neither the closure nor a complete byte identity of the loaded
+    // extension-bearing artifacts may be synthesized, so an unavailable posture refuses.
     let posture_state = if dep_csimp_posture.is_some() { 2u8 } else if posture_observed { 1u8 } else { 0u8 };
-    if posture_state == 0 && !node.direct_dag_deps.is_empty() { return None; }
-    let mut resolved: Vec<(&'static [u8], Vec<u8>)> =
-        lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
+    if posture_state == 0 && (!node.direct_dag_deps.is_empty() || !node.external_olean_deps.is_empty()) { return None; }
+    let mut resolved: Vec<(&'static [u8], Vec<u8>)> = lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
     match std::env::var_os("LEAN_SRC_PATH") { Some(v) => resolved.push((b"lean_src_path", v.to_string_lossy().into_owned().into_bytes())), None => resolved.push((b"lean_src_path_absent", Vec::new())) }
     resolved.push((b"sysroot", local_policy_path_bytes(&canonicalize_dir_cached(&cfg.toolchain_lib)?)));
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) { resolved.push((b"package_root", local_policy_path_bytes(&pkg.pkg_root))); }
     resolved.push((b"working_dir", local_policy_path_bytes(&node.pkg_root)));
     resolved.push((b"toolchain_runtime_lib", local_policy_path_bytes(&cfg.toolchain_lib_lean)));
-    resolved.push((b"manifest_config", cfg.canonical_config_digest.as_bytes().to_vec()));
-    resolved.push((b"toolchain", cfg.toolchain.as_bytes().to_vec())); resolved.push((b"target", node.target_name.as_bytes().to_vec()));
+    resolved.push((b"manifest_config", cfg.canonical_config_digest.as_bytes().to_vec())); resolved.push((b"toolchain", cfg.toolchain.as_bytes().to_vec())); resolved.push((b"target", node.target_name.as_bytes().to_vec()));
     let setup_bytes = serde_json::to_vec(&build_setup_json(cfg, dag, node, None, None).ok()?).ok()?;
     // The ordered argv actually spawned, minus its per-run staging paths (weak then strong args,
     // then the fixed `--json` posture flags the compile command appends).
     let response_bytes = node.weak_args.iter().chain(node.strong_args.iter()).map(|a| verification_lake_arg(a).as_bytes().to_vec())
-        .chain([b"--json".to_vec(), b"-Dwarn.sorry=true".to_vec(), b"-Ddebug.skipKernelTC=false".to_vec()])
-        .collect::<Vec<Vec<u8>>>().join(&0u8);
+        .chain([b"--json".to_vec(), b"-Dwarn.sorry=true".to_vec(), b"-Ddebug.skipKernelTC=false".to_vec()]).collect::<Vec<Vec<u8>>>().join(&0u8);
     let (dynlibs, load_plugins) = compute_module_setup_load_order(dag, node).ok()?;
     let plugins = dynlibs.into_iter().chain(load_plugins)
-        .map(|p| fs::read(&p).ok().map(|content| (local_policy_path_bytes(&p), *blake3::hash(&content).as_bytes())))
-        .collect::<Option<Vec<_>>>()?;
+        .map(|p| fs::read(&p).ok().map(|content| (local_policy_path_bytes(&p), *blake3::hash(&content).as_bytes()))).collect::<Option<Vec<_>>>()?;
     let child_env = local_policy_child_env(&cfg.lean_bin, lean_path_env, ld_library_path_env);
     let mut imports = Vec::new();
     for (dep, origin) in node.direct_dag_deps.iter().filter_map(|d| dag.nodes.get(d).map(|n| (d, n.olean_path.clone())))
-        .chain(node.external_olean_deps.iter().map(|(m, p)| (m, p.clone())))
-    {
-        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone();
-        let artifact_set_digest = crate::lake_build::local_policy_import_artifact_set_digest(&origin)?;
+        .chain(node.external_olean_deps.iter().map(|(m, p)| (m, p.clone()))) {
+        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone(); let artifact_set_digest = crate::lake_build::local_policy_import_artifact_set_digest(&origin)?;
         imports.push(LocalPolicyImport { name: dep.clone(), origin: local_policy_path_bytes(&origin), artifact_set_digest, recursive_inputs });
     }
     let src = fs::read(&node.src_path).ok()?;
     if blake3::hash(&src).to_hex().as_str() != node.src_blake3 { return None; } // Changed bytes.
-    let mut declared_reads = vec![LocalPolicyDeclaredRead {
-        canonical_path: local_policy_path_bytes(&fs::canonicalize(&node.src_path).ok()?),
-        is_dir: false, size: src.len() as u64, content_digest: blake3::hash(&src).as_bytes().to_vec(),
-    }];
+    let mut declared_reads = vec![LocalPolicyDeclaredRead { canonical_path: local_policy_path_bytes(&fs::canonicalize(&node.src_path).ok()?),
+        is_dir: false, size: src.len() as u64, content_digest: blake3::hash(&src).as_bytes().to_vec() }];
     if let Some(pkg) = super::dag::package_by_root(cfg, &node.pkg_root) {
         let needed: std::collections::BTreeSet<&str> = pkg.libs.iter().filter(|l| lib_can_build_module(l, &node.module_name))
-            .flat_map(|l| l.needs.iter().map(String::as_str))
-            .chain(pkg.exes.iter().filter(|e| e.root == node.module_name).flat_map(|e| e.needs.iter().map(String::as_str))).collect();
+            .flat_map(|l| l.needs.iter().map(String::as_str)).chain(pkg.exes.iter().filter(|e| e.root == node.module_name).flat_map(|e| e.needs.iter().map(String::as_str))).collect();
         for i in &pkg.inputs {
             if !needed.contains(i.name.as_str()) { continue; }
-            let digest = if i.is_dir { crate::lake_build::local_policy_dir_read_digest(&i.path)?.into_bytes() }
-                else { blake3::hash(&fs::read(&i.path).ok()?).as_bytes().to_vec() };
-            declared_reads.push(LocalPolicyDeclaredRead {
-                canonical_path: local_policy_path_bytes(&i.path), is_dir: i.is_dir,
-                size: i.path.metadata().ok()?.len(), content_digest: digest,
-            });
+            let digest = if i.is_dir { crate::lake_build::local_policy_dir_read_digest(&i.path)?.into_bytes() } else { blake3::hash(&fs::read(&i.path).ok()?).as_bytes().to_vec() };
+            declared_reads.push(LocalPolicyDeclaredRead { canonical_path: local_policy_path_bytes(&i.path), is_dir: i.is_dir, size: i.path.metadata().ok()?.len(), content_digest: digest });
         }
     }
-    Some(LocalPolicyIdentity {
-        domain: domain.to_string(), reason_mask,
+    Some(LocalPolicyIdentity { domain: domain.to_string(), reason_mask,
         policy_identity: crate::splitter::current_policy_identity_with_posture(dep_csimp_posture), posture_state,
         resolved_inputs: resolved, setup_bytes, response_bytes, plugins, child_env, imports, declared_reads,
     })
@@ -5169,7 +5163,7 @@ pub(super) fn try_compute_initial_module_action_keys(
     for (k, v) in memo_on_disk_csimp.iter() {
         combined_obs.insert(k.clone(), v.clone());
     }
-    let dep_csimp_posture = compute_dep_csimp_posture_for_node(dag, node, &combined_obs);
+    let dep_csimp_posture = compute_dep_csimp_posture_for_node(dag, node, &combined_obs).0;
     compute_module_cas_key_pair_with_dynlibs_and_csimp(
         cfg,
         node,
@@ -7017,7 +7011,7 @@ fn build_project_modules_native_inner(
             String,
             crate::kernel::CompiledModuleCsimpObservation,
         >|
-         -> Option<String> {
+         -> (Option<String>, bool) {
             compute_dep_csimp_posture_for_node(&dag, node, active_obs)
         };
 
@@ -7057,9 +7051,11 @@ fn build_project_modules_native_inner(
                             };
                             gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, active_tiers)?
                         };
+                        // Per-dependency posture observation (review 26582022): coverage is the
+                        // node's own reachable closure, never the global observation snapshot.
                         let (dep_csimp_posture_digest, dep_csimp_posture_observed) = {
                             let active_obs = if verified_ready { &compiled_csimp_obs } else { &probe_csimp_obs };
-                            (compute_dep_csimp_posture(node, active_obs), !active_obs.is_empty())
+                            compute_dep_csimp_posture(node, active_obs)
                         };
                         let (mod_key, fallback_c_key_opt) =
                             compute_module_cas_key_pair_with_dynlibs_and_csimp(
@@ -7078,15 +7074,11 @@ fn build_project_modules_native_inner(
                             // wrapped pair; identity collection failure refuses to the raw v8 key.
                             // Lookup/store decisions below run unchanged (default deny, WARM-C
                             // activates reuse).
-                            let v8_pair = (mod_key.clone(), fallback_c_key_opt.clone());
-                            let (census_key, census_alt_key) = match cache_eligibility.get(&mod_name) {
+                            let v8_pair = (mod_key.clone(), fallback_c_key_opt.clone()); let (census_key, census_alt_key) = match cache_eligibility.get(&mod_name) {
                                 Some(CacheEligibility::LocalOnly(mask)) => try_collect_local_policy_identity(
-                                    &cfg, &dag, node, trust_domain, *mask, &lean_path_env,
-                                    &ld_library_path_env, &dep_digests_vec,
+                                    &cfg, &dag, node, trust_domain, *mask, &lean_path_env, &ld_library_path_env, &dep_digests_vec,
                                     dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed,
-                                )
-                                .map(|id| wrap_local_policy_key_pair(&id, &mod_key, fallback_c_key_opt.as_deref()))
-                                .unwrap_or(v8_pair),
+                                ).map(|id| wrap_local_policy_key_pair(&id, &mod_key, fallback_c_key_opt.as_deref())).unwrap_or(v8_pair),
                                 _ => v8_pair,
                             };
                             census_update(&mod_name, serde_json::json!({
@@ -8148,7 +8140,7 @@ fn build_project_modules_native_inner(
                                         )));
                                 }
                                 let verified_dep_posture =
-                                    compute_dep_csimp_posture(node, &compiled_csimp_obs);
+                                    compute_dep_csimp_posture(node, &compiled_csimp_obs).0;
                                 if verified_dep_posture != csimp_posture_key {
                                     // Graceful fail-closed fallback: an upstream ancestor gained or
                                     // revealed `@[csimp]` posture after this module was speculatively
@@ -8708,7 +8700,7 @@ fn build_project_modules_native_inner(
                                     // posture even when `mod_name` was compiled speculatively before
                                     // an ancestor carrying `@[csimp]` finished auditing.
                                     let verified_dep_csimp =
-                                        compute_dep_csimp_posture(node, &compiled_csimp_obs);
+                                        compute_dep_csimp_posture(node, &compiled_csimp_obs).0;
                                     if verified_dep_csimp.is_some() {
                                         match gather_module_dep_digests_and_dynlibs(
                                             &cfg,
@@ -9435,7 +9427,7 @@ pub fn build_cone_export_filter_with(
             }
             continue;
         };
-        let dep_csimp_posture = compute_dep_csimp_posture_for_node(&dag, node, &cone_csimp_obs);
+        let dep_csimp_posture = compute_dep_csimp_posture_for_node(&dag, node, &cone_csimp_obs).0;
         let (key_no_c, key_with_c_opt) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
             &cfg,
             node,
