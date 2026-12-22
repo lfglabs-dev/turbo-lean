@@ -7957,9 +7957,10 @@ fn compute_cone_env_hash_for_theorem(
 /// Versioned digest binding a rendered declaration cone: the ordered original retained spans
 /// (the render, framed per line), the recognized scope and registration events (`cone_env_hash`
 /// folds the ordered directive lines and the prior-decl cone closure), and the widening tier
-/// that produced the render. Folded into the fission store keys as an extra component, so a
-/// key minted before this digest existed — which cannot carry the `:crnd:` marker — never
-/// matches a post-fix receipt (`cone-render-v1`).
+/// that produced the render (`cone-render-v1`). Kept as the versioned primitive for any future
+/// render-bound cache domain; the receipt and fission store keys stay on the raw shard prefix
+/// env, whose consumers all derive the plain key.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cone_render_digest(rendered_cone: &str, cone_env_hash: &str, tier: u8) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"cone-render-v1");

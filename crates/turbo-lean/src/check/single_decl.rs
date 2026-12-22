@@ -1650,7 +1650,7 @@ end List.Pairwise
     /// Directive hashing aligned with the rendered source: a grind registration, a pattern
     /// command and a scope event move the target's cone hash; the same words in a comment or
     /// a string do not; an unused sibling still does not. The versioned cone digest binds
-    /// render bytes, scope events and widening tier into the fission key.
+    /// render bytes, scope events and the widening tier.
     #[test]
     fn test_cone_hash_binds_grind_scope_events_and_tier() {
         let hash = |prefix: &str| {
@@ -5967,13 +5967,6 @@ pub(super) fn check_single_decl(
             })
         );
     }
-    // The fission keys bind the versioned cone digest — the ordered original retained spans of
-    // the rendered cone, the recognized scope/registration events and the widening tier — so a
-    // key minted before this binding (which cannot carry the `:crnd:` component) never reuses
-    // a pre-fix receipt, and any edit that moves the render moves the key.
-    let cone_digest =
-        splitter::cone_render_digest(&cone_src, &split.shards[shard_idx].cone_env_hash, cone_phase_built.tier);
-    let cone_prefix_env = format!("{}:crnd:{cone_digest}", shard.prefix_env_hash);
     let cone_clean_for_certification =
         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
             .is_clean_for_certification();
@@ -6007,17 +6000,12 @@ pub(super) fn check_single_decl(
         &file_lean_args,
         kernel_prov.shard_cache_digest().as_deref(),
     );
-    // The cone-flow receipt domains (store rows + singleflight) bind the exact cone render and
-    // widening tier through the `:crnd:` prefix env (as the fission keys do), so a receipt minted
-    // under another render or widening tier — or before this binding, which cannot carry the
-    // `:crnd:` marker — is never served to an attested lookup here. The `client-attested-v1:`
-    // domain stays on the raw key: only the whole-file check publishes there, and a whole-file
-    // verification is render-independent evidence for the declaration's kernel identity.
-    let mut cone_keyed_shard = shard.clone();
-    cone_keyed_shard.prefix_env_hash = cone_prefix_env.clone();
-    let cone_shard_key = compute_shard_key_with_args(
-        toolchain, &cone_keyed_shard, &file_lean_args, kernel_prov.shard_cache_digest().as_deref(),
-    );
+    // Receipt and singleflight domains stay on the raw shard key: the receipt is
+    // render-independent evidence for the declaration's kernel identity (the lookup re-attests
+    // decl + kernel type hash against the current source), and every consumer of the domain —
+    // the whole-file check, `fast_check`'s warm shard reads, the pack/MCP/pr-verify flows and
+    // the test fixtures — derives the plain key. A cone-render-bound key here would orphan
+    // those consumers and strand every pre-existing receipt.
     let make_cache_hit_json = |coalesced: bool, elapsed_ms: u128| {
         let cached_consts =
             crate::shm_cache::lookup_distilled_constants(target_decl, &shard.signature_text);
@@ -6064,7 +6052,7 @@ pub(super) fn check_single_decl(
             && !shard_has_sorry
             && db_warm_on_open
             && (store.has_attested_decl_receipt(
-                &cone_shard_key,
+                &shard_key,
                 "trusted",
                 target_decl,
                 &attested.kernel_type_hash,
@@ -6214,7 +6202,7 @@ pub(super) fn check_single_decl(
             && allow_attested_cache_hit
             && db_warm_on_open
             && store.has_attested_decl_receipt(
-                &cone_shard_key,
+                &shard_key,
                 "trusted",
                 target_decl,
                 &attested.kernel_type_hash,
@@ -6417,7 +6405,7 @@ pub(super) fn check_single_decl(
                 toolchain,
                 "trusted",
                 &[(
-                    cone_shard_key.clone(),
+                    shard_key.clone(),
                     target_decl.to_string(),
                     receipt,
                     dur_ms.max(1),
@@ -6531,7 +6519,7 @@ pub(super) fn check_single_decl(
         if let Some(remote_url) = remote_http {
             let remote_local_hit = db_warm_on_open
                 && (store.has_attested_decl_receipt(
-                    &cone_shard_key,
+                    &shard_key,
                     "trusted",
                     target_decl,
                     &attested.kernel_type_hash,
@@ -6768,7 +6756,7 @@ pub(super) fn check_single_decl(
                 store.batch_publish_theorem_shards(
                     toolchain,
                     "trusted",
-                    &[(cone_shard_key.clone(), target_decl.to_string(), receipt, (server_elapsed_ms as i64).max(dur_ms))],
+                    &[(shard_key.clone(), target_decl.to_string(), receipt, (server_elapsed_ms as i64).max(dur_ms))],
                 )?;
             }
 
@@ -6829,15 +6817,15 @@ pub(super) fn check_single_decl(
         // Zero-lock speculative path: a pure attested-receipt read, then always the leader with
         // no lease: no `flock`, no `BEGIN IMMEDIATE`, no `hit_count` bump, nothing published.
         let kth = &attested.kernel_type_hash;
-        let eph_hit = store.has_attested_decl_receipt(&cone_shard_key, "trusted", target_decl, kth)
+        let eph_hit = store.has_attested_decl_receipt(&shard_key, "trusted", target_decl, kth)
             || store.has_attested_decl_receipt(&pack::client_attested_receipt_key(&shard_key), "trusted", target_decl, kth);
         if eph_hit {
             SingleflightOutcome::CacheHit { outputs: Vec::new(), coalesced: false }
         } else {
-            SingleflightOutcome::Leader(db::SingleflightLease::leader_without_lease(&cone_shard_key, toolchain, "theorem_shard"))
+            SingleflightOutcome::Leader(db::SingleflightLease::leader_without_lease(&shard_key, toolchain, "theorem_shard"))
         }
     } else {
-        match store.acquire_singleflight(&cone_shard_key, toolchain, "theorem_shard", "trusted")? {
+        match store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")? {
             SingleflightOutcome::CacheHit { outputs, coalesced } => {
                 if store.outputs_have_attested_decl_receipt(
                     &outputs,
@@ -6846,8 +6834,8 @@ pub(super) fn check_single_decl(
                 ) {
                     SingleflightOutcome::CacheHit { outputs, coalesced }
                 } else {
-                    store.invalidate_action_for_reattestation(&cone_shard_key)?;
-                    store.acquire_singleflight(&cone_shard_key, toolchain, "theorem_shard", "trusted")?
+                    store.invalidate_action_for_reattestation(&shard_key)?;
+                    store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
                 }
             }
             other => other,
@@ -7003,7 +6991,7 @@ pub(super) fn check_single_decl(
                     .map(|s| {
                         compute_fission_store_key_with_args(
                             toolchain,
-                            &cone_prefix_env,
+                            &shard.prefix_env_hash,
                             &s.sub_shard_key,
                             &file_lean_args,
                         )
@@ -7251,7 +7239,7 @@ pub(super) fn check_single_decl(
                                     Some(&attested.kernel_type_hash),
                                 ) {
                                     let single_pub = vec![(
-                                        cone_shard_key.clone(),
+                                        shard_key.clone(),
                                         target_decl.to_string(),
                                         r_bytes,
                                         1i64,
@@ -7288,7 +7276,7 @@ pub(super) fn check_single_decl(
                     }
                     if inflight_tx_open {
                         store.rollback_inflight_publish();
-                        store.remove_singleflight_done(&cone_shard_key);
+                        store.remove_singleflight_done(&shard_key);
                         inflight_tx_open = false;
                     }
                     return None;
@@ -7854,7 +7842,7 @@ pub(super) fn check_single_decl(
                 for sub in &fission_sub_shards {
                     let f_key = compute_fission_store_key_with_args(
                         toolchain,
-                        &cone_prefix_env,
+                        &shard.prefix_env_hash,
                         &sub.sub_shard_key,
                         &file_lean_args,
                     );
