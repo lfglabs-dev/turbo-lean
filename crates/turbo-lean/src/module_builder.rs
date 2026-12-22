@@ -24700,6 +24700,110 @@ lean_lib «Analysis» where
         Ok(())
     }
 
+    /// W2-WARM-LOCAL-REUSE: the `local-policy-v1` key must not rotate when only nonsemantic
+    /// parent-env variables differ (census/debug flags, agent/CI session variables) — the Step 2
+    /// bottleneck #1 root cause. A `@[csimp]` root (Init/Nat) plus a dependent exercising List,
+    /// with no csimp allowlist configured: the cold build's `LocalOnly` entries must be found by
+    /// warm C5 and clean-worktree C4 lookups run under a *different* parent environment, and a
+    /// subsequent `build --audit` must still kernel-replay instead of promoting them.
+    #[test]
+    fn test_warm_c_local_reuse_survives_parent_env_churn_and_audit_keeps_local_entries() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_env_churn");
+        let proj = census_two_module_project(&dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : List.replicate (2 : Nat) 1 = [1, 1] := rfl\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: publish under one environment (observation-only census flag + agent session var).
+        let _churn = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let _agent = ScopedEnvVar::set("CLAUDE_CODE_WARM_LOCAL_TEST", "session-1");
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        // Warm C5 under a *different* environment (flags dropped, new agent session): every
+        // nonsemantic delta is scrubbed, so the cold entries are still found — zero compiles.
+        drop((_churn, _agent));
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "warm C5 under a changed parent env must reuse the local_unaudited CAS: {rep:?}");
+        // Clean-worktree C4 under yet another environment: restore, still zero compiles.
+        let _churn2 = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let _agent2 = ScopedEnvVar::set("SANDBOXED_NODE_WARM_LOCAL_TEST", "other-session");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "clean-worktree C4 under a changed parent env must reuse the local_unaudited CAS: {rep:?}");
+        // `build --audit`: the local rows are never read as authority — both modules kernel-replay
+        // from scratch and no trusted rows are minted from `local_unaudited` (W1.5-WARM-C).
+        drop((_churn2, _agent2));
+        let rep = warm_c_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "audit must kernel-replay, never restore local_unaudited entries: {rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "audit must never promote local_unaudited rows to trusted");
+        // Fast-local after the audit: the local entries are intact and still the local authority.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// W2 (Step 2 anomaly #2): a warm no-op build over a *clean* git-pinned dependency converges
+    /// (zero recompiles), and the v4.37.1 non-convergence signature — host-read/`elab_effect`
+    /// re-refusals cascading `dep_hard`, recompiling the closure on every no-op — appears exactly
+    /// when the pinned checkout stops being clean (any untracked file outside the allowed
+    /// build-directory artifacts fails the pin, fail-closed by design), then converges again once
+    /// the checkout is clean. Skipped on hosts without trusted Git >= 2.46, like its siblings.
+    #[test]
+    fn test_warm_c_git_pinned_dep_warm_noop_convergence_tracks_checkout_cleanliness() -> Result<()> {
+        let _guard = native_build_env_guard();
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("warm_c_git_pin_convergence");
+        let (proj, dep) = make_git_pinned_lint_dep_project(&dir, &[("Header", HEADER_LIKE_LINTER)])?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(proj.join("App/Use.lean"), "import DepLint.Header\ndef x : Nat := 1\n")?;
+        // Replace the `.git`-less snapshot with a real checkout of the same revision so pin
+        // cleanliness is validated by `git status` (the production path for regular clones).
+        let git_bin = std::env::var_os("TURBO_LEAN_GIT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("git"));
+        let origin = dir.join("dep_origin").to_string_lossy().into_owned();
+        let rev = String::from_utf8(Command::new(&git_bin).args(["-C", origin.as_str(), "rev-parse", "HEAD"]).output()?.stdout)?.trim().to_string();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "user.email", "t@e.com"],
+            vec!["config", "user.name", "T"],
+            vec!["remote", "add", "origin", origin.as_str()],
+            vec!["fetch", "--quiet", "origin"],
+            // `-f`: the snapshot's copied sources are untracked in the fresh repo; the forced
+            // detach overwrites them with the identical bytes of the pinned revision.
+            vec!["checkout", "--force", "--quiet", "--detach", rev.as_str()],
+        ] {
+            let st = Command::new(&git_bin).args(args.clone()).current_dir(&dep).status()?;
+            anyhow::ensure!(st.success(), "git {args:?} failed");
+        }
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |store: &mut TurboStore| build_project_modules_native_with_audit(store, &proj, &[], "local_unaudited", 1, false, true, None, false);
+        // Cold over the clean pinned dep: the linter's host read is admitted by the pin, so the
+        // whole closure (dep linter + both root modules) compiles and publishes.
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 3, "clean pin must compile the closure cold: {rep:?}");
+        // Warm no-op over the same clean checkout: converges — zero recompiles.
+        reset_lake_inputs_tag_memo();
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 0, "clean pin must converge on a warm no-op: {rep:?}");
+        // A stray untracked file breaks pin cleanliness ⇒ fail-closed ⇒ the closure re-refuses
+        // and recompiles on EVERY no-op — the Step 2 v4.37.1 signature (elab_effect + dep_hard).
+        fs::write(dep.join("STRAY.txt"), "stray\n")?;
+        reset_lake_inputs_tag_memo();
+        for i in 0..2 {
+            let rep = build(&mut store)?;
+            assert_eq!(rep.modules_compiled, 3, "dirty pin must re-refuse on every warm no-op (build {i}): {rep:?}");
+        }
+        // Restoring cleanliness converges again.
+        fs::remove_file(dep.join("STRAY.txt"))?;
+        reset_lake_inputs_tag_memo();
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 0, "restored clean pin must converge again: {rep:?}");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn test_warm_c_mixed_policy_and_hard_feature_stays_never() -> Result<()> {
         let _guard = native_build_env_guard();
