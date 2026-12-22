@@ -11607,6 +11607,139 @@ globs = ["Demo.+"]
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `W2-FSYNC-BATCH` fixture: a hand-built single-module `ModuleNode` whose destination tree is
+    /// `.lake/build/lib/lean/Proj/Proj/*` under a scratch package root.
+    fn fsync_batch_publish_node(dir: &Path) -> crate::module_builder::dag::ModuleNode {
+        let pkg_root = dir.join("proj");
+        let build_dir = pkg_root.join(".lake/build/lib/lean/Proj");
+        let art = |ext: &str| build_dir.join("Proj").join(format!("Main.{ext}"));
+        serde_json::from_value::<crate::module_builder::dag::ModuleNode>(serde_json::json!({
+            "module_name": "Proj.Main", "pkg_name": "proj", "target_name": "Proj", "is_root_pkg": true,
+            "pkg_root": pkg_root, "src_root": pkg_root.join("src"), "src_path": pkg_root.join("src").join("Main.lean"),
+            "build_lib_lean_dir": build_dir, "build_native_lib_dir": build_dir, "build_ir_dir": build_dir,
+            "olean_path": art("olean"), "ilean_path": art("ilean"), "c_path": art("c"),
+            "is_module": true, "has_prelude": false, "needs_c": false, "needs_co_export": false,
+            "needs_dynlib": false, "precompile_modules": false, "strong_args": [], "weak_args": [],
+            "src_blake3": blake3::hash(b"src").to_hex().to_string(),
+            "direct_dag_deps": [], "external_olean_deps": [], "expected_all_deps": [],
+            "extern_lib_digests": [], "pkg_config_digest": "",
+            "native_unsupported": Option::<String>::None, "link_unsupported": Option::<String>::None,
+        }))
+        .expect("fixture ModuleNode deserializes")
+    }
+
+    fn fsync_batch_stage_files(stage: &Path, tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        fs::create_dir_all(stage).unwrap();
+        let mk = |name: &str| {
+            let p = stage.join(name);
+            fs::write(&p, name.replace('.', "_").into_bytes()).unwrap();
+            p
+        };
+        let f = |ext: &str| mk(&format!("Main.{tag}.{ext}"));
+        (f("olean"), f("ilean"), f("olean.server"), f("olean.private"), f("ir"), f("olean.sig"), f("c"))
+    }
+
+    fn fsync_batch_leftovers(build_dir: &Path) -> Vec<String> {
+        let proj_dir = build_dir.join("Proj");
+        let mut out: Vec<String> = fs::read_dir(&proj_dir).map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".turbo_backup_") || n.starts_with(".turbo_stage_"))
+                .collect()
+        }).unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn test_publish_in_batch_scope_zero_backups_on_empty_target_and_rollback_preserved() {
+        use crate::module_builder::publish::publish_module_artifacts_atomic;
+        let dir = make_temp_test_dir("fsync_batch_publish");
+        let pkg_root = dir.join("proj");
+        let build_dir = pkg_root.join(".lake/build/lib/lean/Proj");
+        let node = fsync_batch_publish_node(&dir);
+        let stage = dir.join("stage/Proj");
+        // The publication flock binds `pkg_root` before Phase 1 creates the destination tree.
+        fs::create_dir_all(&build_dir).unwrap();
+        let (tmp_olean, tmp_ilean, tmp_srv, tmp_priv, tmp_ir, tmp_ir_sig, tmp_c) =
+            fsync_batch_stage_files(&stage, "v1");
+
+        let recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        crate::db::set_durability_recorder(recorder.clone());
+
+        // 1. Publishing into an EMPTY target dir under an active batch scope must create zero
+        //    `.turbo_backup_*` (nothing pre-exists to back up) and zero leftover `.turbo_stage_*`,
+        //    defer every destination-parent barrier, and dedupe them to a single flushed barrier
+        //    for that parent at scope end.
+        {
+            let batch_scope = crate::db::DirSyncBatchScope::new();
+            publish_module_artifacts_atomic(
+                &stage, &node, &tmp_olean, &tmp_ilean, &tmp_srv, &tmp_priv, &tmp_ir, &tmp_ir_sig, &tmp_c,
+            )
+            .expect("cold publish succeeds");
+            let evs = recorder.lock().unwrap().clone();
+            assert!(
+                !evs.iter().any(|s| s == "dir:Proj"),
+                "destination-parent barrier must be deferred while the batch scope is alive: {evs:?}"
+            );
+            assert!(
+                fsync_batch_leftovers(&build_dir).is_empty(),
+                "empty target dir must yield zero .turbo_backup_*/.turbo_stage_* leftovers"
+            );
+            batch_scope.finish().expect("build-local batch flush must succeed");
+        }
+        let evs = recorder.lock().unwrap().clone();
+        assert_eq!(
+            evs.iter().filter(|s| *s == "dir:Proj").count(),
+            1,
+            "the scope-end flush must barrier the publish parent exactly once (dedup): {evs:?}"
+        );
+        assert_eq!(fs::read(build_dir.join("Proj/Main.olean")).unwrap(), b"Main_v1_olean", "published artifact must carry the staged bytes");
+        assert!(!crate::db::dir_sync_batch_active(), "batch scope must be fully unwound after finish");
+
+        // 2. A mid-publish rename failure under an active batch scope must still roll back: the
+        //    pre-existing olean is restored byte-identical, the blocker survives, no
+        //    backup/stage leftovers remain, and the scope flush stays failure-free.
+        let dst_ilean = build_dir.join("Proj/Main.ilean");
+        fs::remove_file(&dst_ilean).unwrap();
+        fs::create_dir_all(dst_ilean.join("blocker_subfile")).unwrap();
+        let (tmp_olean2, tmp_ilean2, tmp_srv2, tmp_priv2, tmp_ir2, tmp_ir_sig2, tmp_c2) =
+            fsync_batch_stage_files(&stage, "v2");
+        let res = {
+            let batch_scope = crate::db::DirSyncBatchScope::new();
+            let res = publish_module_artifacts_atomic(
+                &stage, &node, &tmp_olean2, &tmp_ilean2, &tmp_srv2, &tmp_priv2, &tmp_ir2, &tmp_ir_sig2, &tmp_c2,
+            );
+            batch_scope.finish().expect("scope flush stays failure-free across rollback");
+            res
+        };
+        let err_txt = res
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("blocked ilean rename must fail publication");
+        assert!(
+            err_txt.contains("Main.ilean") && err_txt.contains("atomically rename"),
+            "failure must point at the blocked ilean rename: {err_txt}"
+        );
+        drop(res);
+        assert_eq!(fs::read(build_dir.join("Proj/Main.olean")).unwrap(), b"Main_v1_olean", "rollback must restore the pre-publication olean byte-identically");
+        assert!(dst_ilean.join("blocker_subfile").is_dir(), "the rename blocker must survive the failed publication");
+        for (kept, v1) in [
+            ("Main.olean.server", "Main_v1_olean_server"),
+            ("Main.olean.private", "Main_v1_olean_private"),
+            ("Main.ir", "Main_v1_ir"),
+            ("Main.ir.sig", "Main_v1_olean_sig"),
+        ] {
+            assert_eq!(fs::read(build_dir.join("Proj").join(kept)).unwrap(), v1.as_bytes(), "untouched artifacts must keep their v1 bytes after the failed publish");
+        }
+        assert!(fsync_batch_leftovers(&build_dir).is_empty(), "failed publish must clean its staging/backup files: {:?}", fsync_batch_leftovers(&build_dir));
+        assert!(!crate::db::dir_sync_batch_active(), "batch scope must be unwound");
+
+        crate::db::clear_durability_recorder();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_lean_args_allowlist_and_per_target_resolution() {
         assert!(is_allowed_lean_arg("-DmaxHeartbeats=4000000"));

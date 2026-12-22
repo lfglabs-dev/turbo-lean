@@ -4022,8 +4022,22 @@ pub(super) fn sync_parent_dir(p: &Path) -> Result<()> {
                 parent.display()
             )
         })?;
-        df.sync_all()
+        crate::db::durability_barrier(&df)
             .with_context(|| format!("Failed to fsync parent directory `{}`", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+    Ok(())
+}
+
+/// Defer the parent-dir barrier of `p` into the active build-local batch (deduped, flushed once
+/// at build end as a disposable `BuildOutputDir` entry whose ENOENT is skipped); immediate
+/// barrier when no open batch is running.
+pub(super) fn defer_sync_parent_dir(p: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = p.parent() {
+        if crate::db::defer_build_output_dir_sync(parent) { return Ok(()); }
+        return sync_parent_dir(p);
     }
     #[cfg(not(unix))]
     let _ = p;
@@ -4078,7 +4092,7 @@ pub(super) fn write_verified_copy_or_link(
     if blake3::hash(&written_bytes) != expected_hash {
         anyhow::bail!("Verified file BLAKE3 mismatch for `{}`", target_p.display());
     }
-    sync_parent_dir(target_p)?;
+    defer_sync_parent_dir(target_p)?;
     Ok((expected_hash, expected_len))
 }
 
@@ -4114,6 +4128,10 @@ pub(super) fn rollback_publish_state(
         match &rec.backup_file {
             Some((backup_p, expected_hash, expected_len)) => {
                 let restore_res: Result<()> = (|| {
+                    use std::os::unix::fs::MetadataExt;
+                    let backup_id = fs::symlink_metadata(backup_p)
+                        .ok()
+                        .and_then(|m| m.file_type().is_file().then_some((m.dev(), m.ino())));
                     if fs::rename(backup_p, &rec.dst_path).is_err() {
                         write_verified_copy_or_link(backup_p, &rec.dst_path, false, false)?;
                         fs::remove_file(backup_p).with_context(|| {
@@ -4122,6 +4140,20 @@ pub(super) fn rollback_publish_state(
                                 backup_p.display()
                             )
                         })?;
+                    }
+                    // A backup that hardlinks an untouched destination turns `rename` into a
+                    // POSIX same-file no-op, leaving the `.turbo_backup_*` link behind: unlink
+                    // it when the link still carries its recorded `(dev, ino)` identity.
+                    if let Some((bdev, bino)) = backup_id {
+                        if fs::symlink_metadata(backup_p).is_ok_and(|m| (m.dev(), m.ino()) == (bdev, bino)) {
+                            if let Err(e) = fs::remove_file(backup_p) {
+                                anyhow::ensure!(
+                                    e.kind() == std::io::ErrorKind::NotFound,
+                                    "Failed to remove no-op-rename backup file `{}`: {e}",
+                                    backup_p.display()
+                                );
+                            }
+                        }
                     }
                     let sym = fs::symlink_metadata(&rec.dst_path)?;
                     if sym.file_type().is_symlink()
@@ -5962,6 +5994,11 @@ pub fn build_project_modules_native_with_audit(
     file_hashes_opt: Option<&BTreeMap<String, String>>,
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
+    // `W2-FSYNC-BATCH`: one build-local batch collects publish/CAS directory barriers from the
+    // scheduler and every worker thread it spawns, deduped and flushed once here (fail-closed)
+    // instead of once per published file. On an early build error the scope's drop flushes
+    // best-effort, so no deferred barrier is stranded.
+    let batch_scope = crate::db::DirSyncBatchScope::new();
     build_project_modules_native_inner(
         store,
         project_dir,
@@ -5975,6 +6012,7 @@ pub fn build_project_modules_native_with_audit(
         false,
         kernel_audit,
     )
+    .and_then(|report| batch_scope.finish().map(|()| report))
 }
 
 pub(crate) struct NativeBuildHeartbeatCounters {
@@ -6814,6 +6852,9 @@ fn build_project_modules_native_inner(
             tainted: cache_excluded_mods.len(),
         },
     );
+    // `W2-FSYNC-BATCH`: bind this build's batch onto every scoped worker thread so their
+    // publish/CAS funnels defer into the same build-local flush instead of barrier immediately.
+    let build_batch_ref = &crate::db::current_dir_sync_batch();
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -6821,6 +6862,9 @@ fn build_project_modules_native_inner(
             let tx = event_tx.clone();
             let canon_dir_ref = canon_dir.as_path();
             s.spawn(move || loop {
+                // Bind the build's batch for each job so publish/CAS dir barriers defer into
+                // the build-local flush; the guard pops on break/continue.
+                let _batch_scope = build_batch_ref.clone().map(crate::db::DirSyncBatchScope::bind);
                 let job_opt = {
                     let mut guard = compile_work_queue_ref
                         .lock()
@@ -6949,6 +6993,7 @@ fn build_project_modules_native_inner(
         for _ in 0..audit_worker_count {
             let tx = event_tx.clone();
             s.spawn(move || {
+                let _batch_scope = build_batch_ref.clone().map(crate::db::DirSyncBatchScope::bind);
                 let mut zygote_ready: Option<Result<()>> = if zygote_prewarmed {
                     Some(Ok(()))
                 } else {
@@ -7021,6 +7066,7 @@ fn build_project_modules_native_inner(
             in_flight_ext_replay = true;
             let tx = event_tx.clone();
             s.spawn(move || {
+                let _batch_scope = build_batch_ref.clone().map(crate::db::DirSyncBatchScope::bind);
                 let t_bg = std::time::Instant::now();
                 let res = TurboStore::open(Some(store_root_ref))
                     .context("Failed to open TurboStore for overlapped external `.olean` replay")
@@ -7101,6 +7147,7 @@ fn build_project_modules_native_inner(
         {
             let tx = event_tx.clone();
             s.spawn(move || {
+                let _batch_scope = build_batch_ref.clone().map(crate::db::DirSyncBatchScope::bind);
                 while let Ok(mut job) = cas_rx.recv() {
                     record_scheduler_test_event(
                         "cas_hash_start",
