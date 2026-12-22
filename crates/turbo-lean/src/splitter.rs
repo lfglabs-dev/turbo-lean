@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TheoremShard {
@@ -1134,8 +1135,20 @@ impl HygieneReport {
     /// kernel gate (`ZygoteWorker` `--audit-modules`) under active `[axioms]`, `[csimp]`, `[unsafe]`,
     /// and `[implemented_by]` policies rather than requiring immediate source-level rejection.
     pub(crate) fn is_clean_or_deferred_to_kernel_gate(&self) -> bool {
+        self.is_clean_or_deferred_under(has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"))
+    }
+
+    /// [`is_clean_or_deferred_to_kernel_gate`] deferring every `csimp` finding to the unstubbed
+    /// declaration shard route, which keeps each registered replacement and its proof closure
+    /// verbatim and kernel-audits them — no `TURBO_LEAN_ALLOWED_CSIMP` policy required. A `csimp`
+    /// finding still blocks certification (`is_clean_for_certification` is untouched), so the
+    /// declaration route stays the unstubbed audit (W1.5-CSIMP-C).
+    pub(crate) fn is_clean_or_deferred_to_csimp_shard_route(&self) -> bool {
+        self.is_clean_or_deferred_under(true)
+    }
+
+    fn is_clean_or_deferred_under(&self, allow_csimp: bool) -> bool {
         let allow_axioms = Self::has_custom_axiom_policy();
-        let allow_csimp = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP");
         let allow_unsafe = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_UNSAFE");
         let allow_impl_by = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
         self.disallowed_items()
@@ -1173,6 +1186,136 @@ pub fn blocking_items(items: &[String]) -> Vec<String> {
 /// `unsafe`, `extern`/`implemented_by`/`csimp`, and checking-weakening.
 pub fn blocking_items_modulo_sorry(items: &[String]) -> Vec<String> {
     blocking_items_under(items, &allowed_axioms(), true)
+}
+
+/// One live `@[csimp]` replacement registration and the backward proof closure it requires.
+#[derive(Clone, Debug)]
+pub(crate) struct CsimpClosure {
+    /// The replacement name(s) the registration binds, for diagnostics.
+    pub(crate) reg_name: String,
+    /// Comment-stripped texts of every required span: the registering command, the theorem, its
+    /// endpoints, and every transitive proof helper of its equality.
+    pub(crate) texts: Vec<String>,
+    /// Names of required spans whose proof carries `sorry`/`admit`.
+    pub(crate) sorried: Vec<String>,
+}
+
+/// The backward closure every live `@[csimp]` replacement in `src` requires, by every
+/// registration spelling: the theorem's own leading `@[csimp]`/`@[scoped csimp]` prefix, or a
+/// standalone `attribute [csimp] t` naming a theorem declared in the same source. The seed scan
+/// reads each span's whole token stream, so a registration behind `open ... in` or
+/// `set_option ... in`, a `local`/`scoped attribute`, or inside a `mutual ... end` block (whose
+/// members share one span) is found too. Every scan walks its backward closure over the
+/// declarations its commands name — the theorem, its endpoints, and every transitive proof helper
+/// of its equality, all same-last-component candidates across namespaces — the closure a
+/// declaration-shard render keeps verbatim, so a required equality proof is never dropped, not
+/// even a guillemet-quoted one (W1.5-CSIMP-C).
+pub(crate) fn csimp_closures(src: &str) -> Vec<CsimpClosure> {
+    if !src.contains("csimp") {
+        return Vec::new();
+    }
+    let span_has_sorry = |text: &str| {
+        text.lines().any(|l| ["sorry", "sorryAx"].iter().any(|w| contains_word(l.trim(), w))
+            || contains_admit_tactic(l.trim()))
+    };
+    let csimp_entry = |entry: &[&str]| entry.split(|w| *w == ",").any(|item| item.iter().filter(|w| !matches!(**w, "local" | "scoped")).eq(["csimp"].iter()));
+    let last = |name: &str| {
+        let name = name.strip_prefix('@').unwrap_or(name);
+        canonical_lean_name_component(split_lean_name_components(name).last().copied().unwrap_or(name))
+    };
+    // A span's declaration names: guillemets scrubbed, past `open ... in`/`set_option ... in`
+    // prefixes; a `mutual` block declares one name per member line.
+    let decl_names_of = |text: &str| -> Vec<String> {
+        let mut text = scrub_lean_guillemet_idents(text.trim());
+        while text.starts_with("open ") || text.starts_with("set_option ") {
+            let Some(at) = text.find(" in ") else { break };
+            text = text[at + 4..].to_string();
+        }
+        chunk_decl_header(&text).names
+    };
+    let clean = strip_lean_comments(src);
+    let spans = parse_command_spans(src, &clean);
+    // Every declaration name → every span declaring it, across namespaces: a registration names
+    // its target by the last component wherever that was declared.
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, span) in spans.iter().enumerate() {
+        for n in decl_names_of(span.clean_text) {
+            by_name.entry(n).or_default().push(i);
+        }
+    }
+    let mut closures = Vec::new();
+    for (i, span) in spans.iter().enumerate() {
+        if !span.clean_text.contains("csimp") {
+            continue;
+        }
+        let toks = header_tokens(&span.clean_text);
+        // Seeds: the registering span itself, plus the targets a standalone attachment names
+        // (their proof lives in their own span). The scan reads the whole token stream, so a
+        // registration behind `open ... in`/`set_option ... in`, a `local`/`scoped attribute`,
+        // or inside a `mutual ... end` block (whose members share one span) still seeds.
+        let (mut seed, mut named) = (false, Vec::<String>::new());
+        let group = |at: usize| -> Option<&[&str]> {
+            let rest = &toks[at..];
+            balanced_group_len(rest, "[", "]").map(|len| &rest[1..len - 1])
+        };
+        for (at, tok) in toks.iter().enumerate() {
+            match *tok {
+                // `@[csimp] theorem t ..`: the registering span carries the proof itself.
+                "@" if toks.get(at + 1) == Some(&"[") => {
+                    seed |= group(at + 1).is_some_and(csimp_entry);
+                }
+                // `attribute [csimp] t, u` (also `local`/`scoped`): the targets are declared
+                // (and proved) elsewhere.
+                "attribute" if toks.get(at + 1) == Some(&"[") => {
+                    if let Some(entry) = group(at + 1) {
+                        if csimp_entry(entry) {
+                            seed = true;
+                            named.extend(
+                                toks[at + 2 + entry.len()..].iter().copied()
+                                    .filter(|t| !matches!(*t, "," | ":" | "@" | "[" | "]" | "("))
+                                    .map(str::to_string),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !seed {
+            continue;
+        }
+        let reg_name = if named.is_empty() { decl_names_of(span.clean_text).join(", ") } else { named.join(", ") };
+        let mut reached = vec![false; spans.len()];
+        reached[i] = true;
+        for n in &named {
+            for &j in by_name.get(&last(n)).into_iter().flatten() {
+                reached[j] = true;
+            }
+        }
+        // A reached command's tokens pull the declarations they name — the backward closure the
+        // render keeps verbatim — to a fixpoint.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (j, s2) in spans.iter().enumerate() {
+                if !reached[j] {
+                    continue;
+                }
+                for tok in header_tokens(&s2.clean_text) {
+                    for &k in by_name.get(&last(tok)).into_iter().flatten() {
+                        changed |= !reached[k];
+                        reached[k] = true;
+                    }
+                }
+            }
+        }
+        let reached_spans: Vec<_> = spans.iter().zip(&reached).filter(|(_, r)| **r).map(|(s, _)| *s).collect();
+        let texts = reached_spans.iter().map(|s| s.clean_text.to_string()).collect();
+        let sorried = reached_spans.iter().filter(|s| span_has_sorry(s.clean_text))
+            .flat_map(|s| decl_names_of(s.clean_text)).collect();
+        closures.push(CsimpClosure { reg_name, texts, sorried });
+    }
+    closures
 }
 
 impl HygieneReport {

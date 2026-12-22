@@ -2213,6 +2213,147 @@ end List.Pairwise
     }
 
     #[test]
+    fn test_cone_keeps_required_csimp_closure_unstubbed() -> Result<()> {
+        // Every registration spelling of a required `@[csimp]` replacement — self-registered,
+        // standalone, post-target (which widens the render to the original full source), or
+        // scoped — keeps the replacement and its transitive proof helper verbatim in the
+        // retained render, while an unrelated replacement stays out of it.
+        for (closure, trailing, required) in [
+            ("theorem helper : slow = fast := sorry\n@[csimp] theorem slowEqFast : slow = fast := helper\n", "", true),
+            ("theorem slowEqFast : slow = fast := sorry\nattribute [csimp] slowEqFast\n", "", true),
+            ("theorem slowEqFast : slow = fast := sorry\n", "attribute [csimp] slowEqFast\n", true),
+            ("theorem slowEqFast : slow = fast := sorry\nattribute [scoped csimp] slowEqFast\n", "", true),
+            ("@[csimp] theorem replacement : other = other := sorry\n", "", false),
+        ] {
+            let src = format!("def slow : Nat := 0\ndef fast : Nat := 0\ndef other : Nat := 0\n{closure}theorem usesSlow : slow = 0 := rfl\n{trailing}");
+            let split = split_lean_source(&src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "usesSlow")?.unwrap();
+            let cone = build_cone_scoped_decl_audit_source(&src, &split.shards[idx]);
+            assert_eq!(cone.contains("slowEqFast"), required, "{cone}");
+            assert!(!cone.contains("replacement"), "{cone}");
+            assert!(!required || cone.contains(":= sorry"), "required proof stubbed: {cone}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_csimp_closures_walk_all_candidates_and_spellings() -> Result<()> {
+        // Every registration spelling seeds — `@[csimp]`/`@[scoped csimp]` prefixes, standalone
+        // `attribute`, also behind `open ... in`, `set_option ... in`, or a `local attribute` —
+        // every same-last-component candidate is walked (a namespace-shadowed namesake never
+        // masks the sorried helper), and guillemet-quoted declaration names are indexed.
+        let shadow =
+            "namespace A\ntheorem helper : Nat := 1\nend A\nnamespace B\ntheorem helper : Nat := sorry\nend B\n";
+        for reg in [
+            "@[csimp] theorem t : Nat := B.helper",
+            "@[scoped csimp] theorem t : Nat := B.helper",
+            "theorem t : Nat := B.helper\nattribute [csimp] t",
+            "theorem t : Nat := B.helper\nopen A in attribute [csimp] t",
+            "theorem t : Nat := B.helper\nlocal attribute [csimp] t",
+            "set_option maxHeartbeats 1000 in @[csimp] theorem t : Nat := B.helper",
+            // A guillemet-quoted name is indexed, and a registration inside a `mutual ... end`
+            // block (one span) still seeds its closure.
+            "@[csimp] theorem «t» : Nat := B.helper",
+            "mutual\ntheorem t : Nat := B.helper\ntheorem u : Nat := t\nend\nattribute [csimp] t",
+        ] {
+            let src = format!("{shadow}{reg}\n");
+            let cs = splitter::csimp_closures(&src);
+            assert_eq!(cs.len(), 1, "{reg}");
+            assert_eq!(cs[0].reg_name, "t", "{reg}");
+            assert_eq!(cs[0].sorried, vec!["helper".to_string()], "{reg}");
+            assert!(cs[0].texts.iter().any(|t| t.contains(": Nat := sorry")), "{reg}");
+        }
+        // The unstubbed shard (verbatim prefix through the target) keeps every pre-target span;
+        // a post-target registration's closure is exactly what the route widens on.
+        let src = "def slow : Nat := 0\ndef fast : Nat := 0\ntheorem helper : slow = fast := rfl\n@[csimp] theorem slowEqFast : slow = fast := helper\ntheorem usesSlow : slow = 0 := rfl\nattribute [csimp] slowEqFast\n";
+        let shard = splitter::strip_lean_comments(
+            &splitter::reconstruct_unstubbed_shard_source(src, "usesSlow")?.unwrap(),
+        );
+        for c in splitter::csimp_closures(src) {
+            let post = c.texts.iter().any(|t| t.contains("attribute [csimp]"));
+            assert_eq!(c.texts.iter().all(|t| shard.contains(t.as_str())), !post, "{c:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_decl_required_csimp_sorry_refused_even_with_allow_sorry() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct PolicyEnv(Vec<(std::ffi::OsString, std::ffi::OsString)>);
+        impl Drop for PolicyEnv {
+            fn drop(&mut self) {
+                for (key, _) in std::env::vars_os()
+                    .filter(|kv| kv.0.to_string_lossy().starts_with("TURBO_LEAN_"))
+                {
+                    std::env::remove_var(key);
+                }
+                for (key, value) in &self.0 {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+        let _env = PolicyEnv(std::env::vars_os().collect());
+        let scratch =
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "csimp_closure")?;
+        fs::write(scratch.path.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            scratch.path.join("lakefile.toml"),
+            "name = \"fixture\"\n[[lean_lib]]\nname = \"Csimp\"\n",
+        )?;
+        let file = scratch.path.join("Csimp.lean");
+        // A sorry inside the required `@[csimp]` closure — in the replacement's own proof or in a
+        // transitive helper of it — is refused even under `--allow-sorry`, whether the replacement
+        // registers itself or is attached standalone after the target (which widens the render to
+        // the original full source). Even a fully clean retained closure is refused under
+        // `--allow-sorry`: the modulo-sorry replay may stub a required proof.
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", "slowEqFast");
+        let refuse = |source: &str| -> String {
+            fs::write(&file, source).unwrap();
+            let mut store =
+                TurboStore::open(Some(&scratch.path.join(format!("store_{}", crate::pack::next_tmp_id()))))
+                    .unwrap();
+            format!(
+                "{:#}",
+                crate::check::run_check_command_with_options(
+                    &mut store, false, false, file.clone(), Some("usesSlow".into()),
+                    scratch.path.clone(), None, true, None, false, true,
+                )
+                .unwrap_err()
+            )
+        };
+        for source in [
+            "def slow : Nat := 0\ndef fast : Nat := 0\ntheorem helper : slow = fast := sorry\n@[csimp] theorem slowEqFast : slow = fast := helper\ntheorem usesSlow : slow = 0 := rfl\n",
+            "def slow : Nat := 0\ndef fast : Nat := 0\ntheorem slowEqFast : slow = fast := sorry\ntheorem usesSlow : slow = 0 := rfl\nattribute [csimp] slowEqFast\n",
+            "def slow : Nat := 0\ndef fast : Nat := 0\ntheorem helper : slow = fast := rfl\n@[csimp] theorem slowEqFast : slow = fast := helper\ntheorem usesSlow : slow = 0 := rfl\n",
+        ] {
+            let err = refuse(source);
+            assert!(err.contains("csimp closure"), "{source}\nerr={err}");
+        }
+        // The target declaration itself carrying `@[csimp]` defers to the same unstubbed route.
+        fs::write(&file, "def slow : Nat := 0\ndef fast : Nat := 0\ntheorem helper : slow = fast := rfl\n@[csimp] theorem slowEqFast : slow = fast := helper\ntheorem usesSlow : slow = 0 := rfl\n")?;
+        let mut store =
+            TurboStore::open(Some(&scratch.path.join(format!("store_{}", crate::pack::next_tmp_id()))))?;
+        let result = crate::check::evaluate_check_command_value(
+            &mut store, file.clone(), Some("slowEqFast".into()), scratch.path.clone(),
+        )?;
+        assert_eq!(result["status"], "theorem_verified", "{result}");
+        // A clean required closure verifies (route-deferred) through the same route while an
+        // unrelated WIP sibling stays isolated from it.
+        fs::write(&file, "theorem wip : False := sorry\ndef slow : Nat := 0\ndef fast : Nat := 0\ntheorem helper : slow = fast := rfl\n@[csimp] theorem slowEqFast : slow = fast := helper\ntheorem usesSlow : slow = 0 := rfl\n")?;
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", "slowEqFast");
+        let mut store =
+            TurboStore::open(Some(&scratch.path.join(format!("store_{}", crate::pack::next_tmp_id()))))?;
+        let result = crate::check::evaluate_check_command_value(
+            &mut store, file.clone(), Some("usesSlow".into()), scratch.path.clone(),
+        )?;
+        assert_eq!(result["status"], "theorem_verified", "{result}");
+        scratch.remove()?;
+        Ok(())
+    }
+
+    #[test]
     fn test_cone_headers_after_block_comments() -> Result<()> {
         for prefix in ["/- comment\n-/ ", "/- outer /- inner -/ -/ "] {
             let source = format!(
@@ -3185,6 +3326,10 @@ pub(super) fn target_hygiene_violations(
             fresh.disallowed_items()
         };
     }
+    // A `csimp` finding on the target declaration itself defers to the unstubbed declaration
+    // shard route (which keeps the registration and its proof closure verbatim and kernel-audits
+    // them, W1.5-CSIMP-C); every other disallowed finding still bails.
+    items.retain(|item| !item.ends_with(": csimp"));
     items
 }
 
@@ -4568,7 +4713,7 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
     let cone = build_cone_scoped_decl_audit_source(src, shard);
     let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone));
     anyhow::ensure!(
-        hygiene.is_clean_or_deferred_to_kernel_gate(),
+        hygiene.is_clean_or_deferred_to_csimp_shard_route(),
         "Soundness hygiene violation in declaration cone: {}",
         hygiene.disallowed_items().join(", ")
     );
@@ -4585,7 +4730,7 @@ pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> 
 fn cone_retry_source(src: &str, tier: u8, allow_sorry: bool, t0: Instant) -> Option<&str> {
     if tier >= 3 || crate::zygote::remaining_timeout_ms(None, t0) == 0 { return None; }
     if !allow_sorry && !splitter::audit_hygiene(&splitter::strip_lean_comments(src))
-        .is_clean_or_deferred_to_kernel_gate()
+        .is_clean_or_deferred_to_csimp_shard_route()
     {
         return None;
     }
@@ -4641,7 +4786,8 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         let mut out = String::with_capacity(src.len());
         let mut scopes: Vec<splitter::ScopeFrame> = Vec::new();
         for span in &spans[..=top] {
-            if !splitter::audit_hygiene(span.clean_text).is_clean_or_deferred_to_kernel_gate() {
+            if !splitter::audit_hygiene(span.clean_text).is_clean_or_deferred_to_csimp_shard_route()
+            {
                 return None;
             }
             out.push_str(span.orig_text);
@@ -5892,12 +6038,18 @@ pub(super) fn check_single_decl(
     ephemeral: bool,
 ) -> Result<serde_json::Value> {
     let decl_prep_started = Instant::now();
+    let active_file = resolved_file.to_path_buf();
+    let mut active_src = recover_decl_source(src, &active_file)?;
+    // W1.5-CSIMP-C: `--ephemeral` is disabled whenever the source carries any `@[csimp]`
+    // registration — the receipt-only speculative route could answer without running the
+    // unstubbed audit that a live closure requires (like the prefix, fission, coalesced, remote
+    // and fast-olean shortcuts, which the csimp findings already keep off the clean route).
+    let csimp_closures = splitter::csimp_closures(&active_src);
+    let ephemeral = ephemeral && csimp_closures.is_empty();
     // Pinned up front so every ephemeral fallback (allow-sorry, clean miss, prefix outline)
     // stages into the private per-agent dir via `fast_staging_dir`'s recorded-worktree redirect.
     let staging_dir =
         if ephemeral { store.ephemeral_staging_dir(canon_dir) } else { store.fast_staging_dir() };
-    let active_file = resolved_file.to_path_buf();
-    let mut active_src = recover_decl_source(src, &active_file)?;
     // `--ephemeral` is strictly read-only speculative: all write sites below are skipped.
     let mark_ephemeral = |json: &mut serde_json::Value| {
         if let (true, Some(obj)) = (ephemeral, json.as_object_mut()) {
@@ -5947,11 +6099,48 @@ pub(super) fn check_single_decl(
     }
     let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
     let cone_build_started = Instant::now();
-    let cone_src = if allow_sorry {
+    let mut cone_src = if allow_sorry {
         build_cone_scoped_decl_audit_source(&active_src, shard)
     } else {
         audited_cone_source(&active_src, shard)?
     };
+    // W1.5-CSIMP-C, before any cache lookup or prefix outline: every `@[csimp]` replacement the
+    // render retains must survive the unstubbed declaration shard verbatim — registration,
+    // theorem bodies and transitive proof helpers — else the render widens to the original full
+    // source, where every registration is live and the audit is bound to all of it. A retained
+    // closure never verifies under `--allow-sorry` (the modulo-sorry replay may stub a required
+    // proof), and a required proof carrying `sorry`/`admit` is refused outright. The
+    // prefix/fission/coalesced/remote/ephemeral/fast-olean shortcuts that could stub a required
+    // theorem or skip this gate never run for it.
+    if !csimp_closures.is_empty() {
+        let cone_clean = splitter::strip_lean_comments(&cone_src);
+        let mut cone_closures: Vec<splitter::CsimpClosure> = csimp_closures.iter()
+            .filter(|c| c.texts.iter().any(|t| t.contains("csimp") && cone_clean.contains(t.as_str()))).cloned().collect();
+        if !cone_closures.is_empty() {
+            // Survival: both `cone_src` and the unstubbed declaration shard must retain every
+            // registration, theorem body and transitive proof helper from `active_src` — else widen.
+            let shard_clean = splitter::reconstruct_unstubbed_shard_source(&active_src, target_decl)
+                .ok().flatten().map(|s| splitter::strip_lean_comments(&s));
+            if !cone_closures.iter().all(|c| {
+                c.texts.iter().all(|t| cone_clean.contains(t.as_str()) && shard_clean.as_ref().is_some_and(|s| s.contains(t.as_str())))
+            }) {
+                cone_src = active_src.clone();
+                record_cone_phase(|p| { p.reason = "csimp_closure_dropped"; p.tier = 3 });
+                cone_closures = csimp_closures.clone();
+            }
+        }
+        anyhow::ensure!(
+            !(allow_sorry && !cone_closures.is_empty()),
+            "Soundness csimp closure violation for `{target_decl}`: retained `@[csimp]` closure(s) [{}] never verify under --allow-sorry (the modulo-sorry replay may stub a required proof)",
+            cone_closures.iter().map(|c| c.reg_name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        let sorried: Vec<String> = cone_closures.iter().flat_map(|c| c.sorried.iter().cloned()).collect();
+        anyhow::ensure!(
+            sorried.is_empty(),
+            "Soundness csimp closure violation for `{target_decl}`: required `@[csimp]` proof(s) [{}] carry sorry/admit; --allow-sorry is never accepted for a required csimp closure",
+            sorried.join(", ")
+        );
+    }
     // Opt-in phase diagnostics (`TURBO_LEAN_CONE_PHASES=1`): one JSON object on stderr per
     // declaration, with the widening tier, the first reason the modeler stopped at, candidate
     // and closure-iteration counts, retained/total commands and bytes, render retries and

@@ -2702,3 +2702,140 @@ theorem proofUser : slowD 3 = 4 := rfl
          `--allow-csimp`:\n{neg_stderr}"
     );
 }
+/// W1.5-CSIMP-C — the `check --decl` declaration-shard route never stubs a required `@[csimp]`
+/// closure and never accepts a sorry in one. A clean required closure (the replacement and its
+/// transitive proof helper, kept verbatim) verifies policy-deferred while an unrelated WIP
+/// sibling stays isolated from it; a sorry in the replacement's own proof, or in a transitive
+/// helper of it, or behind a standalone post-target `attribute [csimp]`, is refused even under
+/// `--allow-sorry`.
+#[test]
+fn g1_csimp_c_decl_route_keeps_required_closure_and_refuses_sorry_even_with_allow_sorry() {
+    let tmp = TempDir::new("csimp_c_decl");
+    let proj = tmp.0.join("proj");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let toolchain = repo_toolchain();
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(
+        proj.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage csimpcdecl\n\nlean_lib Root\n",
+    )
+    .unwrap();
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"*\"]\n").unwrap();
+    fs::write(proj.join("Root.lean"), "theorem baseline : True := by trivial\n").unwrap();
+    git_run(&proj, &["init"]);
+    git_run(&proj, &["add", "."]);
+    git_run(
+        &proj,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
+
+    let prefix = "\
+theorem baseline : True := by trivial
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+";
+    let check_decl = |source: &str, allow_sorry: bool| -> Output {
+        fs::write(proj.join("Root.lean"), source).unwrap();
+        let file = proj.join("Root.lean");
+        let mut args = vec![
+            "check",
+            file.to_str().unwrap(),
+            "--decl",
+            "usesSlow",
+            "--no-daemon",
+            "--no-telemetry",
+            "--json",
+            "--project-dir",
+            proj.to_str().unwrap(),
+        ];
+        if allow_sorry {
+            args.push("--allow-sorry");
+        }
+        run_turbo(&cache, &args, &[("TURBO_LEAN_ALLOWED_CSIMP", "*")])
+    };
+    let stderr_of = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // A clean required closure verifies through the declaration route, with an unrelated WIP
+    // sibling staying isolated from it.
+    let green = check_decl(
+        &format!(
+            "{prefix}theorem wip : False := sorry\ntheorem helper : @slowA = @fastA := rfl\n@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\n"
+        ),
+        false,
+    );
+    let green_json = parse_last_json(&green, "clean csimp closure decl check");
+    assert_eq!(green_json["status"], "theorem_verified", "{green_json}");
+
+    // A sorry in a transitive proof helper of a required replacement is refused even under
+    // `--allow-sorry`.
+    let helper_sorry = check_decl(
+        &format!(
+            "{prefix}theorem helper : @slowA = @fastA := sorry\n@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\n"
+        ),
+        true,
+    );
+    assert!(
+        !helper_sorry.status.success(),
+        "sorried required csimp helper accepted under --allow-sorry:\n{}",
+        stderr_of(&helper_sorry)
+    );
+    assert!(
+        stderr_of(&helper_sorry).contains("csimp closure"),
+        "{}",
+        stderr_of(&helper_sorry)
+    );
+
+    // The same holds behind a standalone post-target `attribute [csimp]` (which widens the
+    // render to the original full source).
+    let standalone = check_decl(
+        &format!(
+            "{prefix}theorem slowA_eq_fastA : @slowA = @fastA := sorry\ntheorem usesSlow : slowA 3 = 3 := rfl\nattribute [csimp] slowA_eq_fastA\n"
+        ),
+        true,
+    );
+    assert!(
+        !standalone.status.success(),
+        "sorried standalone post-target csimp accepted under --allow-sorry:\n{}",
+        stderr_of(&standalone)
+    );
+    assert!(
+        stderr_of(&standalone).contains("csimp closure"),
+        "{}",
+        stderr_of(&standalone)
+    );
+
+    // A namespace-shadowed proof helper plus an `open ... in attribute [scoped csimp]`
+    // registration spelling: every same-last-component candidate is walked, so the closure still
+    // verifies when clean and a sorried helper behind the shadowing namesake is still refused
+    // even under `--allow-sorry`.
+    let shadowed = |proof: &str| {
+        check_decl(&format!("{prefix}namespace Shadow\ndef helper : Nat := 0\nend Shadow\ntheorem helper : @slowA = @fastA := {proof}\ntheorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\nnamespace Reg\nopen Nat in attribute [scoped csimp] slowA_eq_fastA\nend Reg\n"), proof == "sorry")
+    };
+    let green = shadowed("rfl");
+    assert_eq!(
+        parse_last_json(&green, "shadowed scoped csimp decl check")["status"], "theorem_verified",
+        "{green:?}"
+    );
+    let sorried = shadowed("sorry");
+    assert!(!sorried.status.success() && stderr_of(&sorried).contains("csimp closure"),
+        "sorried namespace-shadowed helper under --allow-sorry:\n{}", stderr_of(&sorried));
+}

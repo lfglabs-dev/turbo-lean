@@ -669,7 +669,8 @@ pub(crate) fn run_check_command_inner(
                     let s = fs::read_to_string(&canon_resolved_initial)?;
                     Ok::<_, anyhow::Error>(splitter::audit_hygiene(&splitter::strip_lean_comments(&s)))
                 })?;
-            if !hygiene.is_clean_or_deferred_to_kernel_gate() {
+            let defer_csimp = |h: &splitter::HygieneReport| if decl.is_some() { h.is_clean_or_deferred_to_csimp_shard_route() } else { h.is_clean_or_deferred_to_kernel_gate() };
+            if !defer_csimp(&hygiene) {
                 let source = fs::read_to_string(&canon_resolved_initial)?;
                 let violations = if let Some(target) = decl.as_deref() {
                     let split = split_lean_source(&source, &[]);
@@ -688,11 +689,10 @@ pub(crate) fn run_check_command_inner(
                 let violations: Vec<_> = violations
                     .into_iter()
                     .filter(|v| {
-                        !splitter::HygieneReport {
+                        !defer_csimp(&splitter::HygieneReport {
                             flagged_items: vec![v.clone()],
                             ..Default::default()
-                        }
-                        .is_clean_or_deferred_to_kernel_gate()
+                        })
                     })
                     .collect();
                 anyhow::ensure!(
