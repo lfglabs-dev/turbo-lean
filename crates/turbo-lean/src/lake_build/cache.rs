@@ -163,6 +163,45 @@ pub(crate) fn single_olean_stat_bundle(
     ]
 }
 
+/// W1.5-WARM-B: full artifact-set content digest for one expected import — the public `.olean`
+/// bytes plus every companion (`.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.ir.sig`) in
+/// [`single_olean_companion_paths`] order, each length-framed and content-hashed. `None` when any
+/// member is missing or unreadable (never mtime-only evidence), so a partially written set refuses.
+pub(crate) fn local_policy_import_artifact_set_digest(olean_path: &Path) -> Option<String> {
+    let mut h = blake3::Hasher::new();
+    let comps = single_olean_companion_paths(olean_path);
+    for p in std::iter::once(olean_path).chain(comps.iter().map(|p| p.as_path())) {
+        let bytes = fs::read(p).ok()?;
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(blake3::hash(&bytes).as_bytes());
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// W1.5-WARM-B: sorted-membership digest of one declared directory read — per entry the name
+/// bytes, kind (file/dir), byte size and content digest, sorted by entry name. `None` when the
+/// path is missing, not a directory, or any entry vanishes mid-walk (races discard staged results).
+pub(crate) fn local_policy_dir_read_digest(dir: &Path) -> Option<String> {
+    let mut entries: Vec<(Vec<u8>, bool, u64, [u8; 32])> = Vec::new();
+    for e in fs::read_dir(dir).ok()? {
+        let e = e.ok()?;
+        let ty = e.file_type().ok()?;
+        let bytes = if ty.is_dir() { Vec::new() } else { fs::read(e.path()).ok()? };
+        entries.push((e.file_name().to_string_lossy().into_owned().into_bytes(), ty.is_dir(), bytes.len() as u64, *blake3::hash(&bytes).as_bytes()));
+    }
+    entries.sort();
+    let mut h = blake3::Hasher::new();
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (name, is_dir, size, digest) in &entries {
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name);
+        h.update(&[u8::from(*is_dir)]);
+        h.update(&size.to_le_bytes());
+        h.update(digest);
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
 pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
     olean_path: &Path,
     comp_paths: &[PathBuf; 5],

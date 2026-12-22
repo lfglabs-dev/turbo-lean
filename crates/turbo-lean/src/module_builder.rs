@@ -24440,11 +24440,145 @@ lean_lib «Analysis» where
 
     #[test]
     fn test_refusal_census_link_us_is_microseconds() {
+        let _guard = native_build_env_guard(); // Serialize against builds that emit summaries.
         let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
         let t = std::time::Instant::now(); std::thread::sleep(std::time::Duration::from_millis(3));
         // The build summary passes `as_micros()`; reporting `as_millis()` would be a 1000× slip.
         census_emit_summary(1, Some(t.elapsed().as_micros() as u64));
         let link_us = census_state().last_summary.clone().unwrap_or_default().get("link_us").and_then(|v| v.as_u64()).unwrap_or(0);
         assert!(link_us >= 3000, "link_us must carry microseconds, got {link_us}");
+    }
+
+    // ---- W1.5-WARM-B: exact eligibility classification and `local-policy-v1` identity. ----
+
+    #[test]
+    fn test_cache_eligibility_three_way_split_and_dag_propagation() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _csimp = ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_CSIMP");
+        let _impl = ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
+        let dir = make_temp_test_dir("warm_b_eligibility");
+        // Pure `@[csimp]` root `A` (policy-only) with importer `B`; mixed `@[csimp]` + `#eval`
+        // root `D` (hard + policy) with importer `E`.
+        let csimp_a = "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n\
+                       @[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n";
+        let proj = census_two_module_project(&dir, csimp_a, "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/D.lean"), "namespace FastLoc\ndef slow_d (n : Nat) : Nat := n + 1\ndef fast_d (n : Nat) : Nat := n.succ\n\
+            @[csimp] theorem fast_d_eq : @slow_d = @fast_d := by\n  funext n\n  rfl\n#eval (1 : Nat)\nend FastLoc\n")?;
+        fs::write(proj.join("FastLoc/E.lean"), "import FastLoc.D\ntheorem thm_e : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/F.lean"), "theorem thm_f : True := trivial\n")?;
+        let cfg = resolve_project_config(&proj)?; let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        // Pure `csimp` root: `LocalOnly`, and ONLY the policy bits are set.
+        let Some(CacheEligibility::LocalOnly(a_mask)) = elig.get("FastLoc.A") else {
+            panic!("pure csimp root must be LocalOnly, got {:?}", elig.get("FastLoc.A"));
+        };
+        assert_eq!(a_mask & !LR_POLICY_MASK, 0, "policy-only mask, got {a_mask}");
+        assert_ne!(a_mask & LR_POLICY_MASK, 0);
+        // Its importer inherits `LocalOnly` (dep-policy tier) over the DAG edge.
+        let Some(CacheEligibility::LocalOnly(b_mask)) = elig.get("FastLoc.B") else {
+            panic!("importer of LocalOnly must be LocalOnly, got {:?}", elig.get("FastLoc.B"));
+        };
+        assert_eq!(b_mask & LR_DEP_POLICY, LR_DEP_POLICY);
+        // Mixed `csimp` + `#eval`: hard host read plus policy ⇒ `Never`, never cleared.
+        let Some(CacheEligibility::Never(d_mask)) = elig.get("FastLoc.D") else {
+            panic!("mixed csimp + #eval must be Never, got {:?}", elig.get("FastLoc.D"));
+        };
+        assert_eq!(d_mask & (LR_HOST_READ | LR_POLICY_CSIMP), LR_HOST_READ | LR_POLICY_CSIMP, "{d_mask}");
+        // An importer of `Never` inherits `Never` (dep-hard tier), not `LocalOnly`.
+        let Some(CacheEligibility::Never(e_mask)) = elig.get("FastLoc.E") else {
+            panic!("importer of Never must be Never, got {:?}", elig.get("FastLoc.E"));
+        };
+        assert_eq!(e_mask & LR_DEP_HARD, LR_DEP_HARD);
+        // Untainted modules stay absent from the map (= `Normal`); default deny under audit: the
+        // same policy-only cone is `Never` in kernel-audit mode.
+        assert!(!elig.contains_key("FastLoc.F"));
+        let audited = compute_cache_eligibility(&cfg, &dag, true);
+        assert!(matches!(audited.get("FastLoc.A"), Some(CacheEligibility::Never(_))));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// One representative complete `local-policy-v1` identity (all mandatory components present).
+    fn warm_b_policy_identity() -> LocalPolicyIdentity {
+        LocalPolicyIdentity {
+            domain: "local_unaudited".into(), reason_mask: LR_POLICY_CSIMP,
+            policy_identity: "policy-identity-v1".into(), posture_state: 1,
+            resolved_inputs: vec![
+                (b"lean_path_entry".as_slice(), b"/w/.lake/build/lib/lean".to_vec()),
+                (b"lean_path_entry".as_slice(), b"/tc/lib/lean".to_vec()),
+                (b"working_dir".as_slice(), b"/w".to_vec()),
+            ],
+            setup_bytes: b"{}".to_vec(), response_bytes: b"--json".to_vec(),
+            plugins: vec![(b"/w/.lake/build/lib/plugin.so".to_vec(), [7u8; 32])],
+            child_env: vec![
+                (b"LEAN_PATH".to_vec(), Some(b"/a".to_vec())),
+                (b"PRESENT_BUT_EMPTY".to_vec(), Some(Vec::new())),
+            ],
+            imports: vec![LocalPolicyImport {
+                name: "FastLoc.A".into(), origin: b"/w/.lake/build/lib/lean/FastLoc/A.olean".to_vec(),
+                artifact_set_digest: "artifact-set-digest".into(), recursive_inputs: "recursive-inputs".into(),
+            }],
+            declared_reads: vec![LocalPolicyDeclaredRead {
+                canonical_path: b"/w/FastLoc/A.lean".to_vec(), is_dir: false, size: 3, content_digest: vec![1u8; 32],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_local_policy_v1_key_sensitivity() -> Result<()> {
+        let dir = make_temp_test_dir("warm_b_key_sensitivity");
+        let wrap = |id: &LocalPolicyIdentity| wrap_local_policy_key_pair(id, "v8-primary", Some("v8-fallback"));
+        let k0 = wrap(&warm_b_policy_identity());
+        // The wrapper wraps EACH v8 variant: same prefix, distinct wrapped keys.
+        assert_ne!(k0.0, k0.1.clone().unwrap_or_default());
+        assert_ne!(k0.0, wrap_local_policy_key_pair(&warm_b_policy_identity(), "other-v8", None).0);
+        let expects_rotation = |mutate: &dyn Fn(&mut LocalPolicyIdentity)| {
+            let mut id = warm_b_policy_identity();
+            mutate(&mut id);
+            assert_ne!(wrap(&id), k0, "mutating the identity must rotate the local-policy-v1 key");
+        };
+        expects_rotation(&|id| id.domain = "other-domain".into());
+        expects_rotation(&|id| id.reason_mask = LR_POLICY_IMPLEMENTED_BY);
+        expects_rotation(&|id| id.policy_identity = "rotated-policy".into());
+        expects_rotation(&|id| id.posture_state = 2);
+        // `LEAN_PATH` order is identity: the same entries in a different order rotate the key.
+        expects_rotation(&|id| id.resolved_inputs.reverse());
+        // Sanitized child env: absent ≠ empty, and any value byte rotates the key.
+        expects_rotation(&|id| id.child_env[1] = (b"PRESENT_BUT_EMPTY".to_vec(), None));
+        expects_rotation(&|id| id.child_env[0] = (b"LEAN_PATH".to_vec(), Some(b"/b".to_vec())));
+        // Private `.olean` bytes: same size, different content ⇒ new artifact-set digest ⇒ new key.
+        // The set digest refuses (`None`) until every companion exists — fail-closed on partial sets.
+        let art = dir.join("A.olean");
+        fs::write(&art, b"olean-bytes-aaaa")?;
+        assert!(lake_build::local_policy_import_artifact_set_digest(&art).is_none());
+        for comp in ["A.olean.server", "A.olean.private", "A.ilean", "A.ir", "A.ir.sig"] {
+            fs::write(dir.join(comp), format!("bytes-{comp}"))?;
+        }
+        let set1 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap();
+        fs::write(&art, b"olean-bytes-bbbb")?;
+        let set2 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap();
+        assert_ne!(set1, set2, "public .olean byte flips must rotate the artifact-set digest");
+        fs::write(dir.join("A.olean.private"), b"private-v2")?;
+        let set3 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap();
+        assert_ne!(set2, set3, "private companion byte flips must rotate the artifact-set digest");
+        expects_rotation(&|id| id.imports[0].artifact_set_digest = set3.clone());
+        // Declared include bytes: directory membership is identity, sorted and content-bound.
+        let inc = dir.join("inputs");
+        fs::create_dir_all(&inc)?;
+        fs::write(inc.join("one.txt"), b"one")?;
+        let dir1 = lake_build::local_policy_dir_read_digest(&inc).unwrap();
+        fs::write(inc.join("one.txt"), b"ONE")?;
+        assert_ne!(dir1, lake_build::local_policy_dir_read_digest(&inc).unwrap(), "content flips rotate the dir digest");
+        fs::write(inc.join("two.txt"), b"two")?;
+        let dir2 = lake_build::local_policy_dir_read_digest(&inc).unwrap();
+        assert_ne!(dir1, dir2, "membership changes rotate the sorted-membership digest");
+        expects_rotation(&|id| id.declared_reads.push(LocalPolicyDeclaredRead {
+            canonical_path: inc.to_string_lossy().into_owned().into_bytes(),
+            is_dir: true,
+            size: 7,
+            content_digest: dir2.clone().into_bytes(),
+        }));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

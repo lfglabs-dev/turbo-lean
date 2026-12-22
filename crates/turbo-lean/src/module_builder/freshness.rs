@@ -9660,6 +9660,172 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     let primary = finalize_with_needs_c(prefix, needs_c_override);
     Ok((primary, fallback))
 }
+
+// ---- W1.5-WARM-B: refusal reason mask + `local-policy-v1` identity wrapper. ----
+// The v8 keys above stay the ONLY keys for `CacheEligibility::Normal`. A `LocalOnly` module wraps
+// each of its v8 variants with the mandatory identity components below; until WARM-C activates
+// reuse the wrapped key is carried (census-observable) but never answers a lookup.
+
+/// Reason-mask bits for [`CacheEligibility`] (W1.5-WARM-B). Policy bits mark an unallowlisted
+/// `@[csimp]`/`@[implemented_by]` refusal, dep bits an inherited one, hard bits mirror the locked
+/// census cause names in order. Deterministic and census-independent, so the mask (and the
+/// `local-policy-v1` key it feeds) is identical with `TURBO_LEAN_REFUSAL_CENSUS` on or off.
+pub(crate) const LR_POLICY_CSIMP: u64 = 1 << 0; pub(crate) const LR_POLICY_IMPLEMENTED_BY: u64 = 1 << 1;
+pub(crate) const LR_DEP_POLICY: u64 = 1 << 2; pub(crate) const LR_DEP_HARD: u64 = 1 << 3;
+pub(crate) const LR_INVALID_SOURCE: u64 = 1 << 8; pub(crate) const LR_TEST_OR_WAIVER: u64 = 1 << 9;
+pub(crate) const LR_HOST_READ: u64 = 1 << 10; pub(crate) const LR_UNCOVERED_INCLUDE: u64 = 1 << 11;
+pub(crate) const LR_ELAB_EFFECT: u64 = 1 << 12; pub(crate) const LR_EXTERN_OR_UNSAFE_IO: u64 = 1 << 13;
+pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14;
+pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY;
+
+/// Census-independent refusal reason mask for one module already known refused by
+/// `node_cache_excluded_for_mode`. Every hard predicate that fires sets its bit; an unavailable
+/// analysis, unreadable source, or bytes that no longer match the DAG-keyed digest is itself hard
+/// (`LR_INVALID_SOURCE`), and a refusal without a derivable cause is `LR_UNKNOWN_INPUT` (unknown ⇒
+/// `Never`). Mirrors the hard predicates of `census_note_analysis_causes` and
+/// `source_ineligible_for_stamp_reuse_from_analysis` without depending on the opt-in census.
+pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -> u64 {
+    let Some(an) = load_source_analysis_cached(&node.src_path).ok()
+        .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+    else { return LR_INVALID_SOURCE; };
+    let f = an.root_runtime_flags;
+    let mut m = 0u64;
+    if an.hygiene.waived_as_test_module(&node.module_name) || splitter::hygiene_test_module(&node.module_name)
+        || splitter::hygiene_negative_control_module(&node.module_name)
+    {
+        m |= LR_TEST_OR_WAIVER;
+    }
+    if an.reads_host_state { m |= LR_HOST_READ; }
+    if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
+    if an.elab_host_effects_allow_pure_macros && !(f.has_csimp || f.has_implemented_by || f.has_extern_or_unsafe_io) {
+        m |= LR_ELAB_EFFECT;
+    }
+    // `include_str!` modules: the stamp check is the only authority for include coverage (and
+    // re-derives host reads / unknown-package input on exactly the analysed bytes).
+    if an.uses_include_str
+        && super::host_effects::source_ineligible_for_stamp_reuse_from_analysis(
+            cfg, &node.pkg_root, &node.module_name, &node.src_path, &an,
+        )
+    {
+        m |= LR_UNCOVERED_INCLUDE;
+    }
+    if f.has_csimp && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { m |= LR_POLICY_CSIMP; }
+    if f.has_implemented_by && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") {
+        m |= LR_POLICY_IMPLEMENTED_BY;
+    }
+    if m == 0 { LR_UNKNOWN_INPUT } else { m }
+}
+
+/// One Merkle-bound expected import: the module name, the resolved origin artifact bytes, the full
+/// artifact-set digest (public `.olean` plus `.olean.server`/`.olean.private`/`.ilean`/IR
+/// companions, content-hashed — never mtime-only) and the recursive identity of the import's own
+/// transitive input closure.
+pub(crate) struct LocalPolicyImport {
+    pub(crate) name: String, pub(crate) origin: Vec<u8>,
+    pub(crate) artifact_set_digest: String, pub(crate) recursive_inputs: String,
+}
+
+/// One declared file/directory read: canonical path bytes, kind, byte size and content digest.
+/// For directories the digest is the sorted-membership digest from
+/// `lake_build::local_policy_dir_read_digest` (entry name, kind, size, content per entry).
+pub(crate) struct LocalPolicyDeclaredRead {
+    pub(crate) canonical_path: Vec<u8>, pub(crate) is_dir: bool,
+    pub(crate) size: u64, pub(crate) content_digest: Vec<u8>,
+}
+
+/// Complete mandatory `local-policy-v1` identity inputs for one `CacheEligibility::LocalOnly`
+/// module — nothing here is implied by the v8 argument list alone. Owned so a collector can build
+/// it from resolved project state and tests can construct it directly.
+pub(crate) struct LocalPolicyIdentity {
+    /// Trust domain, e.g. `local_unaudited`; the `LR_*` reason mask that made this `LocalOnly`.
+    pub(crate) domain: String, pub(crate) reason_mask: u64,
+    /// Full effective `current_policy_identity_with_posture`: policy/schema epoch, exact
+    /// normalized csimp/unsafe/implemented_by/FFI/host-trust/test/waiver settings and the built-in
+    /// audited-module ownership table, with the bound transitive compiled `csimp` closure.
+    pub(crate) policy_identity: String,
+    /// Posture evidence state: 0 = unavailable, 1 = observed empty, 2 = observed non-empty.
+    /// Observed empty ≠ unavailable; if neither the compiled closure nor a complete byte identity
+    /// of loaded extension-bearing artifacts is available, the collector refuses.
+    pub(crate) posture_state: u8,
+    /// Ordered resolved inputs, each tagged: every `LEAN_PATH` entry in order, `LEAN_SRC_PATH`
+    /// (present or explicitly absent), sysroot, package roots, working directory, resolved
+    /// toolchain runtime libraries, manifest/config identity bytes and the selected target.
+    pub(crate) resolved_inputs: Vec<(&'static [u8], Vec<u8>)>,
+    /// Actual Lean setup bytes (the resolved setup JSON, including the ordered load list) and
+    /// response bytes (the canonical ordered `lean` argv actually spawned).
+    pub(crate) setup_bytes: Vec<u8>, pub(crate) response_bytes: Vec<u8>,
+    /// Ordered plugin/load paths with content digests (extension-bearing artifacts).
+    pub(crate) plugins: Vec<(Vec<u8>, [u8; 32])>,
+    /// The actual sanitized child environment, sorted by name bytes, length-framed by the wrapper;
+    /// `None` value = variable absent (absent ≠ empty). Nonsemantic volatile and secret-bearing
+    /// variables are scrubbed before hashing (and before execution once WARM-C lands).
+    pub(crate) child_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) imports: Vec<LocalPolicyImport>, pub(crate) declared_reads: Vec<LocalPolicyDeclaredRead>,
+}
+
+/// Nonsemantic volatile variables scrubbed from the child environment before hashing (and before
+/// execution once WARM-C lands): session/shell bookkeeping and scheduler sizing that cannot change
+/// elaboration output, so a key must not rotate when they do.
+const LOCAL_POLICY_VOLATILE_ENV: &[&str] = &["_", "OLDPWD", "PWD", "SHLVL", "LS_COLORS", "TERM", "COLORTERM", "DISPLAY", "XAUTHORITY", "WINDOWID", "SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_AUTH_SOCK", "LC_TERMINAL", "HISTFILE", "SHELL", "HOSTNAME", "COLUMNS", "LINES", "LEAN_NUM_THREADS", "LEAN_STACK_SIZE_KB"];
+
+/// Whether `name` is scrubbed from the sanitized child env: a volatile session variable, or a
+/// secret-bearing variable under the same pattern [`scrub_untrusted_env`] applies at exec time.
+/// Secrets are never hashed and never appear in diagnostics.
+fn local_policy_env_scrubbed(name: &str) -> bool {
+    let ku = name.to_ascii_uppercase();
+    LOCAL_POLICY_VOLATILE_ENV.contains(&ku.as_str())
+        || ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"].iter().any(|s| ku.contains(s))
+        || ["AWS_", "GH_", "GITHUB_", "GIT_", "OPENAI_", "ANTHROPIC_"].iter().any(|s| ku.starts_with(s))
+        || matches!(ku.as_str(), "LAKE" | "LAKE_HOME" | "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES")
+}
+
+/// The actual sanitized child environment for a trusted module compile, mirroring
+/// `build_module_compile_command`'s trusted overrides (`PATH`, `LEAN_PATH`, `LD_LIBRARY_PATH`) on
+/// top of the scrubbed parent environment, sorted by name bytes. Present variables hash as
+/// `Some(value)`; the wrapper frames an absent variable distinctly, so absent ≠ empty.
+pub(crate) fn local_policy_child_env(lean_bin: &Path, lean_path_env: &str, ld_library_path_env: &str) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut env: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = std::env::vars_os()
+        .filter(|(k, _)| !local_policy_env_scrubbed(&k.to_string_lossy()))
+        .map(|(k, v)| (k.to_string_lossy().into_owned().into_bytes(), Some(v.to_string_lossy().into_owned().into_bytes()))).collect();
+    env.extend([("PATH".as_bytes().to_vec(), Some(super::dag::verifier_path(lean_bin).into_bytes())), ("LEAN_PATH".as_bytes().to_vec(), Some(lean_path_env.as_bytes().to_vec())), ("LD_LIBRARY_PATH".as_bytes().to_vec(), Some(ld_library_path_env.as_bytes().to_vec()))]);
+    env.into_iter().collect()
+}
+
+pub(crate) fn local_policy_path_bytes(p: &Path) -> Vec<u8> { p.to_string_lossy().into_owned().into_bytes() }
+
+/// Wrap each v8 variant (`primary`, optional C-superset fallback) with the length-prefixed BLAKE3
+/// `local-policy-v1` identity: domain, reason mask, every mandatory component of `id`, then the v8
+/// key itself. Both variants share the identical prefix so a `LocalOnly` module's pair stays a pair.
+pub(crate) fn wrap_local_policy_key_pair(id: &LocalPolicyIdentity, v8_primary: &str, v8_fallback: Option<&str>) -> (String, Option<String>) {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-local-policy-v1\n");
+    update_lp(&mut h, b"domain", id.domain.as_bytes()); h.update(&id.reason_mask.to_le_bytes());
+    update_lp(&mut h, b"policy_identity", id.policy_identity.as_bytes()); h.update(&[id.posture_state]);
+    h.update(&(id.resolved_inputs.len() as u64).to_le_bytes());
+    for (tag, value) in &id.resolved_inputs { update_lp(&mut h, tag, value); }
+    update_lp(&mut h, b"setup_bytes", &id.setup_bytes); update_lp(&mut h, b"response_bytes", &id.response_bytes);
+    h.update(&(id.plugins.len() as u64).to_le_bytes());
+    for (path, digest) in &id.plugins { update_lp(&mut h, b"plugin_path", path); h.update(digest); }
+    h.update(&(id.child_env.len() as u64).to_le_bytes());
+    for (name, value) in &id.child_env {
+        update_lp(&mut h, b"env_name", name);
+        match value { Some(v) => update_lp(&mut h, b"env_value", v), None => update_lp(&mut h, b"env_absent", b"") }
+    }
+    h.update(&(id.imports.len() as u64).to_le_bytes());
+    for imp in &id.imports {
+        update_lp(&mut h, b"import_name", imp.name.as_bytes()); update_lp(&mut h, b"import_origin", &imp.origin);
+        update_lp(&mut h, b"import_artifacts", imp.artifact_set_digest.as_bytes());
+        update_lp(&mut h, b"import_inputs", imp.recursive_inputs.as_bytes());
+    }
+    h.update(&(id.declared_reads.len() as u64).to_le_bytes());
+    for r in &id.declared_reads {
+        update_lp(&mut h, b"read_path", &r.canonical_path);
+        h.update(&[u8::from(r.is_dir)]); h.update(&r.size.to_le_bytes()); h.update(&r.content_digest);
+    }
+    let wrap = |v8: &str| { let mut w = h.clone(); update_lp(&mut w, b"v8_key", v8.as_bytes()); w.finalize().to_hex().to_string() };
+    (wrap(v8_primary), v8_fallback.map(wrap))
+}
+
 pub(crate) fn record_verified_dep_source(
     cfg: &ProjectConfig,
     dag: &ModuleDag,

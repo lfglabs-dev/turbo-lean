@@ -5008,6 +5008,81 @@ pub(super) fn compute_dep_csimp_posture_for_node(
     }
 }
 
+// ---- W1.5-WARM-B: `local-policy-v1` identity collection for `CacheEligibility::LocalOnly`. ----
+// Default deny: in WARM-B the collected identity only feeds the census-observable wrapped key;
+// WARM-C will gate actual local reuse on it. Every mandatory component is collected from resolved
+// project state, and any unavailable component refuses (`None`) — never a synthetic observation.
+
+/// Collect the complete mandatory `local-policy-v1` identity inputs for one `LocalOnly` module.
+/// `None` refuses (no wrapped key exists): any mandatory component is missing, unreadable, source
+/// bytes changed after the DAG keyed them, or the compiled `csimp` closure is neither observed
+/// (from the bound dep-artifact snapshot) nor vacuously complete for a dependency-free module.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_collect_local_policy_identity(
+    cfg: &ProjectConfig, dag: &ModuleDag, node: &ModuleNode, domain: &str, reason_mask: u64,
+    lean_path_env: &str, ld_library_path_env: &str, dep_digests: &[(String, String)],
+    dep_csimp_posture: Option<&str>, posture_observed: bool,
+) -> Option<LocalPolicyIdentity> {
+    // Posture evidence: 2 = observed non-empty closure, 1 = observed empty, 0 = unavailable.
+    // Observed empty ≠ unavailable. Neither the closure nor a complete byte identity of the loaded
+    // extension-bearing artifacts may be synthesized.
+    let posture_state = if dep_csimp_posture.is_some() { 2u8 } else if posture_observed { 1u8 } else { 0u8 };
+    if posture_state == 0 && !node.direct_dag_deps.is_empty() { return None; }
+    let mut resolved: Vec<(&'static [u8], Vec<u8>)> =
+        lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
+    match std::env::var_os("LEAN_SRC_PATH") { Some(v) => resolved.push((b"lean_src_path", v.to_string_lossy().into_owned().into_bytes())), None => resolved.push((b"lean_src_path_absent", Vec::new())) }
+    resolved.push((b"sysroot", local_policy_path_bytes(&canonicalize_dir_cached(&cfg.toolchain_lib)?)));
+    for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) { resolved.push((b"package_root", local_policy_path_bytes(&pkg.pkg_root))); }
+    resolved.push((b"working_dir", local_policy_path_bytes(&node.pkg_root)));
+    resolved.push((b"toolchain_runtime_lib", local_policy_path_bytes(&cfg.toolchain_lib_lean)));
+    resolved.push((b"manifest_config", cfg.canonical_config_digest.as_bytes().to_vec()));
+    resolved.push((b"toolchain", cfg.toolchain.as_bytes().to_vec())); resolved.push((b"target", node.target_name.as_bytes().to_vec()));
+    let setup_bytes = serde_json::to_vec(&build_setup_json(cfg, dag, node, None, None).ok()?).ok()?;
+    // The ordered argv actually spawned, minus its per-run staging paths (weak then strong args,
+    // then the fixed `--json` posture flags the compile command appends).
+    let response_bytes = node.weak_args.iter().chain(node.strong_args.iter()).map(|a| verification_lake_arg(a).as_bytes().to_vec())
+        .chain([b"--json".to_vec(), b"-Dwarn.sorry=true".to_vec(), b"-Ddebug.skipKernelTC=false".to_vec()])
+        .collect::<Vec<Vec<u8>>>().join(&0u8);
+    let (dynlibs, load_plugins) = compute_module_setup_load_order(dag, node).ok()?;
+    let plugins = dynlibs.into_iter().chain(load_plugins)
+        .map(|p| fs::read(&p).ok().map(|content| (local_policy_path_bytes(&p), *blake3::hash(&content).as_bytes())))
+        .collect::<Option<Vec<_>>>()?;
+    let child_env = local_policy_child_env(&cfg.lean_bin, lean_path_env, ld_library_path_env);
+    let mut imports = Vec::new();
+    for (dep, origin) in node.direct_dag_deps.iter().filter_map(|d| dag.nodes.get(d).map(|n| (d, n.olean_path.clone())))
+        .chain(node.external_olean_deps.iter().map(|(m, p)| (m, p.clone())))
+    {
+        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone();
+        let artifact_set_digest = crate::lake_build::local_policy_import_artifact_set_digest(&origin)?;
+        imports.push(LocalPolicyImport { name: dep.clone(), origin: local_policy_path_bytes(&origin), artifact_set_digest, recursive_inputs });
+    }
+    let src = fs::read(&node.src_path).ok()?;
+    if blake3::hash(&src).to_hex().as_str() != node.src_blake3 { return None; } // Changed bytes.
+    let mut declared_reads = vec![LocalPolicyDeclaredRead {
+        canonical_path: local_policy_path_bytes(&fs::canonicalize(&node.src_path).ok()?),
+        is_dir: false, size: src.len() as u64, content_digest: blake3::hash(&src).as_bytes().to_vec(),
+    }];
+    if let Some(pkg) = super::dag::package_by_root(cfg, &node.pkg_root) {
+        let needed: std::collections::BTreeSet<&str> = pkg.libs.iter().filter(|l| lib_can_build_module(l, &node.module_name))
+            .flat_map(|l| l.needs.iter().map(String::as_str))
+            .chain(pkg.exes.iter().filter(|e| e.root == node.module_name).flat_map(|e| e.needs.iter().map(String::as_str))).collect();
+        for i in &pkg.inputs {
+            if !needed.contains(i.name.as_str()) { continue; }
+            let digest = if i.is_dir { crate::lake_build::local_policy_dir_read_digest(&i.path)?.into_bytes() }
+                else { blake3::hash(&fs::read(&i.path).ok()?).as_bytes().to_vec() };
+            declared_reads.push(LocalPolicyDeclaredRead {
+                canonical_path: local_policy_path_bytes(&i.path), is_dir: i.is_dir,
+                size: i.path.metadata().ok()?.len(), content_digest: digest,
+            });
+        }
+    }
+    Some(LocalPolicyIdentity {
+        domain: domain.to_string(), reason_mask,
+        policy_identity: crate::splitter::current_policy_identity_with_posture(dep_csimp_posture), posture_state,
+        resolved_inputs: resolved, setup_bytes, response_bytes, plugins, child_env, imports, declared_reads,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_compute_initial_module_action_keys(
     store: &TurboStore,
@@ -6361,7 +6436,13 @@ fn build_project_modules_native_inner(
             shared_lib_local_mods.insert(lm.clone());
         }
     }
-    let cache_excluded_mods = compute_cache_exclusions(&cfg, &dag, kernel_audit);
+    // W1.5-WARM-B: exact 3-way eligibility. The excluded set is unchanged (every non-`Normal`
+    // verdict was already excluded); `LocalOnly` verdicts additionally carry a reason mask and a
+    // `local-policy-v1` identity for the wrapped key below. Default deny: `LocalOnly` still
+    // compiles and never restores until WARM-C activates local reuse.
+    let cache_eligibility = compute_cache_eligibility(&cfg, &dag, kernel_audit);
+    let cache_excluded_mods: HashSet<String> = cache_eligibility.iter()
+        .filter(|(_, e)| !matches!(e, CacheEligibility::Normal)).map(|(m, _)| m.clone()).collect();
     let priorities = compute_module_priorities(
         store,
         &cfg,
@@ -6976,13 +7057,9 @@ fn build_project_modules_native_inner(
                             };
                             gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, active_tiers)?
                         };
-                        let dep_csimp_posture_digest = {
-                            let active_obs = if verified_ready {
-                                &compiled_csimp_obs
-                            } else {
-                                &probe_csimp_obs
-                            };
-                            compute_dep_csimp_posture(node, active_obs)
+                        let (dep_csimp_posture_digest, dep_csimp_posture_observed) = {
+                            let active_obs = if verified_ready { &compiled_csimp_obs } else { &probe_csimp_obs };
+                            (compute_dep_csimp_posture(node, active_obs), !active_obs.is_empty())
                         };
                         let (mod_key, fallback_c_key_opt) =
                             compute_module_cas_key_pair_with_dynlibs_and_csimp(
@@ -6997,8 +7074,23 @@ fn build_project_modules_native_inner(
                         let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
                             || node_cache_excluded_for_mode(&cfg, node, kernel_audit);
                         if census_enabled() {
+                            // W1.5-WARM-B: a `LocalOnly` module reports its `local-policy-v1`
+                            // wrapped pair; identity collection failure refuses to the raw v8 key.
+                            // Lookup/store decisions below run unchanged (default deny, WARM-C
+                            // activates reuse).
+                            let v8_pair = (mod_key.clone(), fallback_c_key_opt.clone());
+                            let (census_key, census_alt_key) = match cache_eligibility.get(&mod_name) {
+                                Some(CacheEligibility::LocalOnly(mask)) => try_collect_local_policy_identity(
+                                    &cfg, &dag, node, trust_domain, *mask, &lean_path_env,
+                                    &ld_library_path_env, &dep_digests_vec,
+                                    dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed,
+                                )
+                                .map(|id| wrap_local_policy_key_pair(&id, &mod_key, fallback_c_key_opt.as_deref()))
+                                .unwrap_or(v8_pair),
+                                _ => v8_pair,
+                            };
                             census_update(&mod_name, serde_json::json!({
-                                "key": &mod_key, "alt_c_key": &fallback_c_key_opt, "lookup_domain": trust_domain,
+                                "key": &census_key, "alt_c_key": &census_alt_key, "lookup_domain": trust_domain,
                                 "input_component_digests": dep_digests_vec.iter().collect::<std::collections::BTreeSet<_>>(),
                             }));
                         }
