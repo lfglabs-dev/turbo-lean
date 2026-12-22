@@ -4481,6 +4481,73 @@ pub(super) fn cas_outputs_bound_to_node(outputs: &[BlobEntry], target_root: &Pat
         })
 }
 
+/// W1.5-WARM-C: one bound `(kind, path, size, content hash)` row of a `LocalOnly` published set.
+pub(super) type LocalOnlyManifestRow = (String, String, u64, String);
+
+/// W1.5-WARM-C: manifest sidecar (`thm:local_manifest`) binding the complete published output
+/// set of a `LocalOnly` module — module, wrapped action key, and per-row (kind, path, size,
+/// content hash) — under a blake3 digest over the canonical row encoding, so a restore verifies
+/// it is materializing exactly the set that was published. (The manifest row itself is bound by
+/// its own content-addressed blob hash.)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct LocalOnlyOutputManifest { pub module: String, pub key: String, pub set_digest: String, pub rows: Vec<LocalOnlyManifestRow> }
+
+/// W1.5-WARM-C: canonical blake3 digest binding `(module, key, kind, path, size, content hash)`
+/// across the complete output set — rows sorted by `(rel_path, kind)` and encoded as one
+/// canonical JSON document (tuples are arrays; no map-key ambiguity), so splicing rows between
+/// sets or reordering cannot reproduce a digest.
+pub(super) fn local_only_output_set_digest(module: &str, key: &str, rows: &[LocalOnlyManifestRow]) -> String {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+    blake3::hash(&serde_json::to_vec(&(module, key, sorted)).unwrap()).to_hex().to_string()
+}
+
+/// W1.5-WARM-C: a published row's `kind` must match its path role — a `.olean` row labeled `c`
+/// (or any other swap) refuses the whole `LocalOnly` hit, never silently dropped; a `c` row only
+/// exists for a `needs_c` module.
+pub(super) fn local_only_kind_matches_path(needs_c: bool, kind: &str, rel_path: &str) -> bool {
+    let tail = |suffix: &str| rel_path.ends_with(suffix);
+    match kind {
+        "olean" => tail(".olean"), "ilean" => tail(".ilean"), "olean_server" => tail(".olean.server"), "olean_private" => tail(".olean.private"),
+        "ir" => tail(".ir") && !tail(".ir.sig"), "ir_sig" => tail(".ir.sig"), "c" => needs_c && tail(".c"), _ => false,
+    }
+}
+
+/// W1.5-WARM-C: complete output-set validation for a `LocalOnly` CAS restore. Succeeds only
+/// when every stored row is expected: the `thm:*` sidecars are exactly {`thm:trace_log`,
+/// `thm:csimp_posture`, `thm:local_manifest`}, every non-sidecar row's `kind` matches its path
+/// role (a forged `.olean` row labeled `c` refuses — never silently dropped), and the
+/// `thm:local_manifest` blob content-verifies, binds `(module, key)`, and covers the complete
+/// row set under its bound `(module, key, kind, path, size, content hash)` artifact-set digest.
+pub(super) fn validate_local_only_output_set(outputs: &[BlobEntry], module: &str, action_key: &str, needs_c: bool, store: &TurboStore) -> Option<()> {
+    let mut manifest: Option<&BlobEntry> = None;
+    for e in outputs {
+        if e.rel_path.starts_with("thm:") {
+            match e.rel_path.as_str() {
+                "thm:trace_log" | "thm:csimp_posture" => {}
+                "thm:local_manifest" if manifest.is_none() => manifest = Some(e),
+                _ => return None,
+            }
+        } else if !local_only_kind_matches_path(needs_c, &e.kind, &e.rel_path) {
+            return None;
+        }
+    }
+    let entry = manifest?;
+    if entry.kind != "local_manifest" { return None; }
+    let bytes = store.read_blob_verified(&entry.blob_hash).ok()?;
+    if bytes.len() as u64 != entry.size_bytes { return None; }
+    let man: LocalOnlyOutputManifest = serde_json::from_slice(&bytes).ok()?;
+    if man.module != module || man.key != action_key { return None; }
+    let mut rows = man.rows.clone();
+    // The manifest binds every row except itself (its own integrity is its content hash).
+    let mut outs: Vec<LocalOnlyManifestRow> = outputs.iter().filter(|e| e.rel_path != "thm:local_manifest")
+        .map(|e| (e.kind.clone(), e.rel_path.clone(), e.size_bytes, e.blob_hash.clone())).collect();
+    rows.sort();
+    outs.sort();
+    if rows.len() != outs.len() || rows.iter().zip(outs.iter()).any(|(a, b)| a != b) { return None; }
+    (local_only_output_set_digest(&man.module, &man.key, &man.rows) == man.set_digest).then_some(())
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn store_module_artifacts_in_cas(
@@ -5021,9 +5088,10 @@ pub(super) fn compute_dep_csimp_posture_for_node(
 // project state, and any unavailable component refuses (`None`) — never a synthetic observation.
 
 /// Collect the complete mandatory `local-policy-v1` identity inputs for one `LocalOnly` module.
-/// `None` refuses (no wrapped key exists): any mandatory component is missing, unreadable, source
-/// bytes changed after the DAG keyed them, or the compiled `csimp` closure is neither observed
-/// (from the bound dep-artifact snapshot) nor vacuously complete for a dependency-free module.
+/// `None` refuses (no wrapped key exists): any mandatory component is missing, unreadable, or the
+/// source bytes changed after the DAG keyed them. The posture evidence class (`posture_state`) is
+/// bound verbatim — observed closures hash as `2`/`1`, and a dump-unobserved fast-local closure
+/// hashes as `0` with every dep's artifact bytes content-bound in the wrapped key.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_collect_local_policy_identity(
     cfg: &ProjectConfig, dag: &ModuleDag, node: &ModuleNode, domain: &str, reason_mask: u64,
@@ -5032,10 +5100,11 @@ pub(super) fn try_collect_local_policy_identity(
 ) -> Option<LocalPolicyIdentity> {
     // Posture evidence: 2 = observed non-empty closure, 1 = observed empty, 0 = unavailable.
     // Observed empty ≠ unavailable, and coverage is per-dependency (DAG and external `.olean`
-    // edges alike). Neither the closure nor a complete byte identity of the loaded
-    // extension-bearing artifacts may be synthesized, so an unavailable posture refuses.
-    if !posture_observed { return None; }
-    let posture_state = if dep_csimp_posture.is_some() { 2u8 } else { 1u8 };
+    // edges alike). W1.5-WARM-C: state `0` (unavailable/partial posture) relies on the spec's
+    // second evidence channel: every dep's complete artifact bytes (public + private/server/IR
+    // companions) plus loaded extension-bearing artifacts and loader/toolchain identity are bound
+    // below; partial observation stays state `0`, never promoted to `2`.
+    let posture_state = if !posture_observed { 0u8 } else if dep_csimp_posture.is_some() { 2u8 } else { 1u8 };
     let mut resolved: Vec<(&'static [u8], Vec<u8>)> = lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
     match std::env::var_os("LEAN_SRC_PATH") { Some(v) => resolved.push((b"lean_src_path", v.to_string_lossy().into_owned().into_bytes())), None => resolved.push((b"lean_src_path_absent", Vec::new())) }
     resolved.push((b"sysroot", local_policy_path_bytes(&canonicalize_dir_cached(&cfg.toolchain_lib)?)));
@@ -5053,9 +5122,12 @@ pub(super) fn try_collect_local_policy_identity(
         .map(|p| fs::read(&p).ok().map(|content| (local_policy_path_bytes(&p), *blake3::hash(&content).as_bytes()))).collect::<Option<Vec<_>>>()?;
     let child_env = local_policy_child_env(&cfg.lean_bin, lean_path_env, ld_library_path_env);
     let mut imports = Vec::new();
-    for (dep, origin) in node.direct_dag_deps.iter().filter_map(|d| dag.nodes.get(d).map(|n| (d, n.olean_path.clone())))
-        .chain(node.external_olean_deps.iter().map(|(m, p)| (m, p.clone()))) {
-        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone(); let artifact_set_digest = crate::lake_build::local_policy_import_artifact_set_digest(&origin)?;
+    // DAG deps carry their node's `is_module` (the writer emits `.olean.server`/`.olean.private`
+    // exactly for module headers); external `.olean` deps have no node and stay `None`.
+    let dag_dep_iter = node.direct_dag_deps.iter().filter_map(|d| dag.nodes.get(d).map(|n| (d, n.olean_path.clone(), Some(n.is_module))));
+    let ext_dep_iter = node.external_olean_deps.iter().map(|(m, p)| (m, p.clone(), None));
+    for (dep, origin, dep_is_module) in dag_dep_iter.chain(ext_dep_iter) {
+        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone(); let artifact_set_digest = local_policy_import_set_digest_presence_bound(&origin, dep_is_module)?;
         imports.push(LocalPolicyImport { name: dep.clone(), origin: local_policy_path_bytes(&origin), artifact_set_digest, recursive_inputs });
     }
     let src = fs::read(&node.src_path).ok()?;
@@ -5075,6 +5147,47 @@ pub(super) fn try_collect_local_policy_identity(
         policy_identity: crate::splitter::current_policy_identity_with_posture(dep_csimp_posture), posture_state,
         resolved_inputs: resolved, setup_bytes, response_bytes, plugins, child_env, imports, declared_reads,
     })
+}
+
+/// W1.5-WARM-C: presence-bound import artifact-set digest for the `local-policy-v1` identity.
+/// [`crate::lake_build::local_policy_import_artifact_set_digest`] fails closed on partial
+/// companion sets — right for kernel-audit builds, which always emit the full set — but a
+/// fast-local `needs_c == false` compile legitimately produces only `.olean` + `.ilean`, which
+/// would refuse every importer forever. Complete sets keep the strict WARM-B digest; partial
+/// sets bind a presence flag plus (len, digest) per companion slot (the `.olean` itself must
+/// still exist): a companion appearing, vanishing, or mutating bytes still rotates the key.
+///
+/// Fail-closed refusals (`None`): the `.olean` must be a present regular file; every `.olean`/
+/// companion that *exists* must be a regular file (`fs::symlink_metadata` — a symlink or
+/// directory refuses, never read through); any non-[`std::io::ErrorKind::NotFound`] I/O error
+/// refuses; `.ilean` is always required; and a dep that compiles as a `module` (`dep_is_module`,
+/// from `dep_node.is_module`) additionally requires its `.olean.server`/`.olean.private`
+/// companions. An external dep of unknown provenance with a torn module set (exactly one of the
+/// two module companions present) refuses rather than binding a half-written set.
+pub(super) fn local_policy_import_set_digest_presence_bound(olean_path: &Path, dep_is_module: Option<bool>) -> Option<String> {
+    let comp_paths = crate::lake_build::single_olean_companion_paths(olean_path);
+    for p in std::iter::once(olean_path).chain(comp_paths.iter().map(|p| p.as_path())) {
+        if let Ok(md) = fs::symlink_metadata(p) { if !md.is_file() { return None; } }
+    }
+    if let Some(dig) = crate::lake_build::local_policy_import_artifact_set_digest(olean_path) { return Some(format!("full:{dig}")); }
+    let bytes = fs::read(olean_path).ok()?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"local-import-set-partial-v1"); h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes());
+    let mut present = [false; 5];
+    for (slot, p) in comp_paths.iter().enumerate() {
+        match fs::read(p) {
+            Ok(bytes) => { present[slot] = true; h.update(&[1u8]); h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes()); }
+            // A legitimately absent optional companion binds presence `0`; every other I/O
+            // error (permission, directory raced in, broken symlink, …) fails closed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => { h.update(&[0u8]); }
+            Err(_) => return None,
+        }
+    }
+    // Required companions fail closed: `.ilean` always; `.olean.server`/`.olean.private` for a
+    // dep that compiles as a `module`; a torn module set (exactly one of the two) for an
+    // external dep of unknown provenance.
+    if !present[2] || (dep_is_module == Some(true) && (!present[0] || !present[1])) || (dep_is_module.is_none() && present[0] != present[1]) { return None; }
+    Some(format!("part:{}", h.finalize().to_hex()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6432,9 +6545,11 @@ fn build_project_modules_native_inner(
     }
     // W1.5-WARM-B: exact 3-way eligibility. The excluded set is unchanged (every non-`Normal`
     // verdict was already excluded); `LocalOnly` verdicts additionally carry a reason mask and a
-    // `local-policy-v1` identity for the wrapped key below. Default deny: `LocalOnly` still
-    // compiles and never restores until WARM-C activates local reuse.
+    // `local-policy-v1` identity for the wrapped key below. W1.5-WARM-C activates reuse: in
+    // trusted-workspace fast-local builds an eligible `LocalOnly` module may look up, restore, and
+    // publish the `local_unaudited` CAS under its wrapped key (never in audit/untrusted modes).
     let cache_eligibility = compute_cache_eligibility(&cfg, &dag, kernel_audit);
+    let local_reuse = super::freshness::local_reuse_active(kernel_audit, trust_domain);
     let cache_excluded_mods: HashSet<String> = cache_eligibility.iter()
         .filter(|(_, e)| !matches!(e, CacheEligibility::Normal)).map(|(m, _)| m.clone()).collect();
     let priorities = compute_module_priorities(
@@ -6472,6 +6587,10 @@ fn build_project_modules_native_inner(
             mod_key: String,
             dur_ms: i64,
             stdout_str: String,
+            /// W1.5-WARM-C: the pre-compile wrapped `local-policy-v1` pair, carried from the
+            /// lookup-time collection so the write path can refuse publication when the identity
+            /// re-collected after compilation wraps to a different key (input mutated mid-compile).
+            local_pair: Option<(String, Option<String>)>,
         },
     }
 
@@ -6530,6 +6649,10 @@ fn build_project_modules_native_inner(
     ready_to_evaluate.make_contiguous().sort_by_key(|name| Reverse(priorities[name].0));
     let mut ready_compile_heap = BinaryHeap::new();
     let mut compile_keys: HashMap<String, String> = HashMap::new();
+    // W1.5-WARM-C: the pre-compile wrapped `local-policy-v1` pair per module, captured at lookup
+    // and carried through `PendingAuditOrigin::Compiled` so the write path can refuse publication
+    // on an identity that mutated while the module was compiling.
+    let mut pre_compile_local_pairs: HashMap<String, Option<(String, Option<String>)>> = HashMap::new();
     let mut module_epoch: HashMap<String, u64> = HashMap::new();
     let mut pending_audit_queue: VecDeque<String> = VecDeque::new();
     let mut pending_audit_meta: HashMap<String, PendingAuditOrigin> = HashMap::new();
@@ -7069,18 +7192,23 @@ fn build_project_modules_native_inner(
                             )?;
                         let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
                             || node_cache_excluded_for_mode(&cfg, node, kernel_audit);
+                        // W1.5-WARM-C: an eligible `LocalOnly` module looks up, restores, and
+                        // publishes the `local_unaudited` CAS strictly under its `local-policy-v1`
+                        // wrapped pair. The same pair (from this one collection) drives the lookup
+                        // below, the C-superset fallback, the snapshot revalidation before
+                        // materialization, and the post-compile publication. An uncollectable
+                        // identity forecloses reuse for this run — never a raw v8 fallback — and
+                        // non-fast-local modes never take this path (audit/untrusted keep WARM-B
+                        // default deny; `LocalOnly` verdicts do not even exist under kernel audit).
+                        let local_pair = |posture: Option<&str>, observed: bool| {
+                            local_reuse_mask(&cache_eligibility, &mod_name).and_then(|mask| {
+                                try_collect_local_policy_identity(&cfg, &dag, node, trust_domain, mask, &lean_path_env, &ld_library_path_env, &dep_digests_vec, posture, observed)
+                                    .map(|id| wrap_local_policy_key_pair(&id, &mod_key, fallback_c_key_opt.as_deref()))
+                            })
+                        };
+                        let local_pair_opt = local_reuse.then(|| local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed)).flatten();
                         if census_enabled() {
-                            // W1.5-WARM-B: a `LocalOnly` module reports its `local-policy-v1`
-                            // wrapped pair; identity collection failure refuses to the raw v8 key.
-                            // Lookup/store decisions below run unchanged (default deny, WARM-C
-                            // activates reuse).
-                            let v8_pair = (mod_key.clone(), fallback_c_key_opt.clone()); let (census_key, census_alt_key) = match cache_eligibility.get(&mod_name) {
-                                Some(CacheEligibility::LocalOnly(mask)) => try_collect_local_policy_identity(
-                                    &cfg, &dag, node, trust_domain, *mask, &lean_path_env, &ld_library_path_env, &dep_digests_vec,
-                                    dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed,
-                                ).map(|id| wrap_local_policy_key_pair(&id, &mod_key, fallback_c_key_opt.as_deref())).unwrap_or(v8_pair),
-                                _ => v8_pair,
-                            };
+                            let (census_key, census_alt_key) = local_pair_opt.clone().unwrap_or_else(|| (mod_key.clone(), fallback_c_key_opt.clone()));
                             census_update(&mod_name, serde_json::json!({
                                 "key": &census_key, "alt_c_key": &census_alt_key, "lookup_domain": trust_domain,
                                 "input_component_digests": dep_digests_vec.iter().collect::<std::collections::BTreeSet<_>>(),
@@ -7099,6 +7227,18 @@ fn build_project_modules_native_inner(
                                     cas_hit_outputs = Some(outputs);
                                 }
                             }
+                        } else if let Some((lp_key, lf_key)) = &local_pair_opt {
+                            if let Some(outputs) = store.get_cached_action(lp_key, trust_domain)? { cas_hit_outputs = Some(outputs); }
+                            else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action(c_key, trust_domain)? { cas_hit_outputs = Some(outputs); } }
+                        }
+                        // W1.5-WARM-C snapshot revalidation: a `LocalOnly` hit is consumed only
+                        // when a fresh identity re-collection over the current bytes (source, dep
+                        // artifact sets, loaded plugins, child env, policy) wraps to the same keys;
+                        // any drift discards the staged result to the compile path.
+                        if cas_hit_outputs.is_some() && local_pair_opt.is_some()
+                            && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
+                        {
+                            cas_hit_outputs = None; census_cause(&mod_name, "posture_mismatch");
                         }
                         if kernel_audit && !node_has_elab_host_effects && cas_hit_outputs.is_none() {
                             if let Some(ref rem_url) = remote_cache_url {
@@ -7140,7 +7280,15 @@ fn build_project_modules_native_inner(
                         let had_cas_hit = cas_hit_outputs.is_some();
                         // Census: a hit whose stored outputs do not bind to this node fell back to
                         // compile — an artifact mismatch, not a plain miss.
-                        let cas_hit_outputs = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node));
+                        let cas_hit_outputs = cas_hit_outputs
+                            .filter(|o| cas_outputs_bound_to_node(o, target_root, node))
+                            // W1.5-WARM-C: a `LocalOnly` restore validates the complete output set
+                            // before it may materialize — only the expected `thm:*` sidecars,
+                            // every row's `kind` bound to its path role, and a `thm:local_manifest`
+                            // binding (module, action key, kind, path, size, content hash) over
+                            // the complete set. Any forgery refuses the whole hit to the compile
+                            // path.
+                            .filter(|o| local_pair_opt.as_ref().is_none_or(|(lp_key, _)| validate_local_only_output_set(o, &mod_name, lp_key, node.needs_c, store).is_some()));
                         if had_cas_hit && cas_hit_outputs.is_none() { census_cause(&mod_name, "artifact_mismatch"); }
                         let census_restore_t = Instant::now();
                         if let Some(outputs) = cas_hit_outputs {
@@ -7193,6 +7341,16 @@ fn build_project_modules_native_inner(
                                     Ok(obs_opt) => Some(obs_opt),
                                     Err(_) => None,
                                 };
+                                // W1.5-WARM-C post-lock revalidation: the identity inputs (source
+                                // bytes, dep artifact sets, plugins, child env, policy) may have
+                                // drifted between the pre-lookup collection and this PUBLISH_LOCK/
+                                // flock acquisition; any drift discards the staged hit to the
+                                // compile path (wipe + fallback below), never a stale restore.
+                                if cas_trace_log.is_some() && local_pair_opt.is_some()
+                                    && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
+                                {
+                                    cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                }
                                 let checked_outputs: Vec<BlobEntry> = outputs
                                     .iter()
                                     .filter(|e| {
@@ -7201,8 +7359,10 @@ fn build_project_modules_native_inner(
                                     })
                                     .cloned()
                                     .collect();
-                                let allow_shm_hash =
-                                    !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+                                // W1.5-WARM-C: a `LocalOnly` restore never trusts stat/shm
+                                // memoization — every verified entry's bytes on disk are truly
+                                // rehashed below (`allow_shm_hash = false`).
+                                let allow_shm_hash = local_pair_opt.is_none() && !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
                                 let expected_set: HashSet<PathBuf> = checked_outputs
                                     .iter()
                                     .map(|e| target_root.join(&e.rel_path))
@@ -7280,11 +7440,30 @@ fn build_project_modules_native_inner(
                                             wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set)?;
                                             shared_exp_memo.remove(&(mod_name.clone(), false));
                                             shared_exp_memo.remove(&(mod_name.clone(), true));
-                                            store.materialize_into_worktree(target_root, &project_name, &checked_outputs)?;
-                                            if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.pkg_root, &node.olean_path, limit)?; }
-                                            if !node.needs_c { crate::db::remove_artifact(&node.pkg_root, &node.c_path)?; }
+                                            match store.materialize_into_worktree(target_root, &project_name, &checked_outputs) {
+                                                Ok(_) => {
+                                                    if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.pkg_root, &node.olean_path, limit)?; }
+                                                    if !node.needs_c { crate::db::remove_artifact(&node.pkg_root, &node.c_path)?; }
+                                                }
+                                                // W1.5-WARM-C: a mid-set materialization failure on a
+                                                // `LocalOnly` restore must not leak a partially
+                                                // materialized worktree: wipe the module's files and
+                                                // fall back to compile (the `restored.is_none()` wipe
+                                                // below). Other classes keep the fatal propagation.
+                                                Err(_e) if local_pair_opt.is_some() => { cas_trace_log = None; }
+                                                Err(e) => return Err(e),
+                                            }
                                         }
                                     }
+                                }
+                                // W1.5-WARM-C: revalidate once more after any materialization and
+                                // before the hit is committed/returned; drift discards the set —
+                                // the `restored.is_none()` wipe below removes anything freshly
+                                // materialized and the build falls back to compile.
+                                if cas_trace_log.is_some() && local_pair_opt.is_some()
+                                    && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
+                                {
+                                    cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
                                 }
                                 let mut paths: Vec<_> = olean_artifact_paths(&node.olean_path)
                                     .into_iter()
@@ -7560,6 +7739,7 @@ fn build_project_modules_native_inner(
                         }
                         let prio = priorities[&mod_name];
                         compile_keys.insert(mod_name.clone(), mod_key);
+                        pre_compile_local_pairs.insert(mod_name.clone(), local_pair_opt.clone());
                         ready_compile_heap.push((prio, Reverse(mod_name)));
                         Ok(())
                     })();
@@ -7869,6 +8049,7 @@ fn build_project_modules_native_inner(
                 ready_to_evaluate.clear();
                 ready_compile_heap.clear();
                 compile_keys.clear();
+                pre_compile_local_pairs.clear();
                 pending_audit_queue.clear();
                 {
                     let mut guard = compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -8011,6 +8192,7 @@ fn build_project_modules_native_inner(
                                             mod_key,
                                             dur_ms,
                                             stdout_str,
+                                            local_pair: pre_compile_local_pairs.remove(&mod_name).flatten(),
                                         },
                                     );
                                     pending_audit_queue.push_back(mod_name);
@@ -8096,6 +8278,11 @@ fn build_project_modules_native_inner(
                         let node = dag.nodes.get(&mod_name).expect("audited module in dag");
                         let preserve_lake =
                             preserve_project || package_is_read_only(&canon_dir, &node.pkg_root);
+                        // W1.5-WARM-C: a fast-local `LocalOnly` module publishes its
+                        // `local_unaudited` action under its wrapped key (gates below); every
+                        // other excluded class stays outside the publication gate.
+                        let local_write_mask = local_reuse.then(|| local_reuse_mask(&cache_eligibility, &mod_name)).flatten();
+                        let local_write = local_write_mask.is_some();
                         let auth_dig_opt = match snap_auth_opt.as_ref() {
                             Some(ModuleAuditAuthority::Snapshot((snap, _, _))) => {
                                 crate::zygote::ensure_bound_audit_closure(
@@ -8123,6 +8310,10 @@ fn build_project_modules_native_inner(
                             auth_dig_opt.as_deref() == Some(expected_dig)
                         };
 
+                        // W1.5-WARM-C: the pre-compile wrapped pair carried out of
+                        // `PendingAuditOrigin::Compiled` (arm pattern bindings do not escape the
+                        // arm closure, so it is forwarded here for the write-time race check).
+                        let mut compiled_pre_pair: Option<(String, Option<String>)> = None;
                         let step_res: Result<AcceptedAuditStep> = match origin {
                             PendingAuditOrigin::CasRestored {
                                 dig,
@@ -8467,6 +8658,11 @@ fn build_project_modules_native_inner(
                                     replay_batch.invalidate_memo();
                                     let prio = priorities[&mod_name];
                                     compile_keys.insert(mod_name.clone(), mod_key);
+                                    // Warm-adopted fallback re-queues never pass the lookup-time
+                                    // LocalOnly collection (adoption requires `!node_has_elab_host_
+                                    // effects`); clear any stale pre-compile pair so the write-time
+                                    // race check below refuses rather than trusting an old key.
+                                    pre_compile_local_pairs.insert(mod_name.clone(), None);
                                     ready_compile_heap.push((prio, Reverse(mod_name.clone())));
                                     return Ok(None);
                                 }
@@ -8542,7 +8738,9 @@ fn build_project_modules_native_inner(
                                 mod_key,
                                 dur_ms,
                                 stdout_str,
+                                local_pair: pre_compile_pair,
                             } => (|| {
+                                compiled_pre_pair = pre_compile_pair;
                                 // `[hygiene] test_modules`: a module whose `run_cmd` was waived is
                                 // tainted (never cached or published), so its test fixtures
                                 // (probe axioms, inline externs) need not pass the publication
@@ -8623,8 +8821,9 @@ fn build_project_modules_native_inner(
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!audit_exempt
-                                    && !cache_excluded_mods.contains(&mod_name)
-                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                    && (local_write
+                                        || (!cache_excluded_mods.contains(&mod_name)
+                                            && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))))
                                 .then_some((mod_key, dur_ms, trace_log));
                                 census_update(&mod_name, serde_json::json!({
                                     "outcome": "compiled", "published": cas_store_opt.is_some(),
@@ -8699,8 +8898,8 @@ fn build_project_modules_native_inner(
                                     // Ensure CAS key reflects verified transitive ancestor `@[csimp]`
                                     // posture even when `mod_name` was compiled speculatively before
                                     // an ancestor carrying `@[csimp]` finished auditing.
-                                    let verified_dep_csimp =
-                                        compute_dep_csimp_posture(node, &compiled_csimp_obs).0;
+                                    let (verified_dep_csimp, verified_posture_observed) =
+                                        compute_dep_csimp_posture(node, &compiled_csimp_obs);
                                     if verified_dep_csimp.is_some() {
                                         match gather_module_dep_digests_and_dynlibs(
                                             &cfg,
@@ -8725,6 +8924,38 @@ fn build_project_modules_native_inner(
                                             }
                                         }
                                     }
+                                    // W1.5-WARM-C: a `LocalOnly` module publishes only under a
+                                    // freshly re-collected `local-policy-v1` identity bound to the
+                                    // verified dep posture and current dep bytes; a collection
+                                    // refusal forecloses publication — never the raw v8 key — and
+                                    // publication additionally requires the complete expected
+                                    // artifact set (the compiled C-ABI gate) on disk.
+                                    let cas_write_key: Option<String> = if local_write {
+                                        if !validate_materialized_module_artifacts(node, preserve_lake) {
+                                            fatal_err = Some(anyhow::anyhow!(
+                                                "LocalOnly module `{}` finished with an incomplete artifact set; refusing local publication",
+                                                mod_name
+                                            ));
+                                            break;
+                                        }
+                                        // Write-time race check: the identity re-collected from the
+                                        // current inputs must wrap to exactly the pre-compile wrapped
+                                        // key. If anything the identity bound mutated while this
+                                        // module compiled, the staged artifacts are stale for the new
+                                        // key — refuse the write (the module completes without a CAS
+                                        // entry and recompiles next build); never publish stale
+                                        // artifacts under the new key.
+                                        let recollected = gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, &tier_digests).ok().and_then(|(dep_digs, _, _)| {
+                                            try_collect_local_policy_identity(&cfg, &dag, node, trust_domain, local_write_mask.unwrap_or(0), &lean_path_env, &ld_library_path_env, &dep_digs, verified_dep_csimp.as_deref(), verified_posture_observed)
+                                                .map(|id| wrap_local_policy_key_pair(&id, &cas_key, None))
+                                        });
+                                        match (compiled_pre_pair.as_ref(), recollected) {
+                                            (Some((pre_wrapped, _)), Some((wrapped, _))) if wrapped == *pre_wrapped => Some(wrapped),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        Some(cas_key)
+                                    };
                                     match read_consistent_module_cas_blobs_locked(&canon_dir, node)
                                     {
                                         Ok(mut raw_items) => {
@@ -8800,21 +9031,38 @@ fn build_project_modules_native_inner(
                                                     }
                                                 }
                                             }
-                                            if cas_tx
-                                                .send(CasHashJob {
-                                                    mod_name: mod_name.clone(),
-                                                    mod_key: cas_key,
-                                                    dur_ms: cas_dur_ms,
-                                                    raw_items,
-                                                })
-                                                .is_ok()
-                                            {
-                                                in_flight_cas += 1;
+                                            // `None` (LocalOnly identity refused at write time)
+                                            // skips publication: the module completes without a
+                                            // CAS entry and simply recompiles next build.
+                                            if let Some(cas_write_key) = cas_write_key {
+                                                // W1.5-WARM-C: bind the complete output set —
+                                                // (module, wrapped key, kind, path, size, content
+                                                // hash) per row — into the `thm:local_manifest`
+                                                // sidecar consumed by the restore-side output-set
+                                                // validation.
+                                                if local_write {
+                                                    let man_rows: Vec<LocalOnlyManifestRow> = raw_items.iter().map(|(h, b, k, rp, sz)| (k.clone(), rp.clone(), *sz, if h.is_empty() { blake3::hash(b).to_hex().to_string() } else { h.clone() })).collect();
+                                                    let set_digest = local_only_output_set_digest(&mod_name, &cas_write_key, &man_rows);
+                                                    match serde_json::to_vec(&LocalOnlyOutputManifest { module: mod_name.clone(), key: cas_write_key.clone(), set_digest, rows: man_rows }) {
+                                                        Ok(man_bytes) => {
+                                                            let sz = man_bytes.len() as u64;
+                                                            let h = blake3::hash(&man_bytes).to_hex().to_string();
+                                                            raw_items.push((h, man_bytes, "local_manifest".to_string(), "thm:local_manifest".to_string(), sz));
+                                                        }
+                                                        Err(e) => { fatal_err = Some(e.into()); break; }
+                                                    }
+                                                }
+                                                if cas_tx.send(CasHashJob { mod_name: mod_name.clone(), mod_key: cas_write_key, dur_ms: cas_dur_ms, raw_items }).is_ok() {
+                                                    in_flight_cas += 1;
+                                                } else {
+                                                    fatal_err = Some(anyhow::anyhow!("Background CAS hashing worker terminated unexpectedly"));
+                                                    break;
+                                                }
                                             } else {
-                                                fatal_err = Some(anyhow::anyhow!(
-                                                    "Background CAS hashing worker terminated unexpectedly"
-                                                ));
-                                                break;
+                                                // W1.5-WARM-C: the write was refused (identity drift
+                                                // or collection refusal), so the census must not claim
+                                                // `published: true / cas_store` for this module.
+                                                census_update(&mod_name, serde_json::json!({"outcome": "compiled", "published": false, "publish_reason": "local_identity_refused"}));
                                             }
                                         }
                                         Err(e) => {
