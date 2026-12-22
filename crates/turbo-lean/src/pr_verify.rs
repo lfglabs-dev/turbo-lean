@@ -4810,6 +4810,19 @@ pub fn run_seed_shards_command(
     Ok(())
 }
 
+/// W1.5-CSIMP-D: `pr-verify`/`ci-verify` never honor ambient `--allow-csimp` or inherited
+/// `TURBO_LEAN_ALLOWED_CSIMP` overrides — their `[csimp] allow` policy comes from the pinned
+/// revision config only. The CLI already rejects the flag for these commands; this drops any
+/// inherited override that lacks `_FROM_CONFIG` provenance (the marker `main` attaches when it
+/// resolves the base policy from the pinned checkout config) so a daemon or MCP ancestor cannot
+/// authorize csimp admissions here.
+pub(crate) fn drop_ambient_csimp_override() {
+    if std::env::var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG").as_deref() != Ok("1") {
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG");
+    }
+}
+
 /// Execute `turbo-lean ci-verify`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ci_verify_command(
@@ -4822,6 +4835,7 @@ pub fn run_ci_verify_command(
     seed_shards: bool,
     scope: Option<PathBuf>,
 ) -> Result<()> {
+    drop_ambient_csimp_override();
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();
@@ -14033,6 +14047,7 @@ pub fn run_pr_verify_command(
     max_cone_jobs: usize,
     nanoda_bin: Option<PathBuf>,
 ) -> Result<()> {
+    drop_ambient_csimp_override();
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();

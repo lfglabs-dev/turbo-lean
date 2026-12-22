@@ -2045,15 +2045,17 @@ pub struct CsimpImportPolicyDecision {
     /// module (not project-owned), sorted and de-duplicated.
     pub imported_allow: Vec<String>,
     /// `(owner module, theorem)` pairs owned by project modules that the configured allowlist
-    /// does not cover, sorted and de-duplicated.
-    pub requires_explicit_allow: Vec<(String, String)>,
+    /// does not cover, sorted and de-duplicated. `PendingSemantic`: scraped hints for routing and
+    /// diagnostics only — never exported as user authority, and terminal `Denied` only on an
+    /// admission route that lacks the verified semantic evidence (W1.5-CSIMP-D).
+    pub pending_semantic: Vec<(String, String)>,
 }
 
 impl CsimpImportPolicyDecision {
     /// Whether the zero-config default plus the configured allowlist already satisfy the policy,
-    /// so the run can proceed without a manual `[csimp] allow` entry.
+    /// so no rule is left pending mandatory semantic verification.
     pub fn is_zero_config_satisfied(&self) -> bool {
-        self.requires_explicit_allow.is_empty()
+        self.pending_semantic.is_empty()
     }
 }
 
@@ -2091,15 +2093,17 @@ pub fn csimp_pattern_allows(configured_allow: &[String], theorem: &str) -> bool 
 /// pairs observed in a module's transitive compiled-import cone.
 ///
 /// An entry whose owner module is not in `owned_modules` (the project's own module names) is
-/// auto-allowed; an entry owned by a project module must already be admitted by
-/// `configured_allow` to keep the manual gate for the project's own replacements.
+/// auto-allowed; an entry owned by a project module that `configured_allow` does not admit stays
+/// `PendingSemantic` and routes to mandatory semantic verification at admission (W1.5-CSIMP-D):
+/// unknown ownership stays unresolved until compilation, so scraped pairs never preempt the
+/// kernel gate.
 pub fn decide_csimp_import_policy(
     owned_modules: &BTreeSet<String>,
     entries: &[(String, String)],
     configured_allow: &[String],
 ) -> CsimpImportPolicyDecision {
     let mut imported: BTreeSet<String> = BTreeSet::new();
-    let mut requires: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending: BTreeSet<(String, String)> = BTreeSet::new();
     for (owner, theorem) in entries {
         let theorem = theorem.trim();
         if theorem.is_empty() {
@@ -2107,7 +2111,7 @@ pub fn decide_csimp_import_policy(
         }
         if owned_modules.contains(owner.trim()) {
             if !csimp_pattern_allows(configured_allow, theorem) {
-                requires.insert((owner.trim().to_string(), theorem.to_string()));
+                pending.insert((owner.trim().to_string(), theorem.to_string()));
             }
         } else {
             imported.insert(theorem.to_string());
@@ -2115,46 +2119,73 @@ pub fn decide_csimp_import_policy(
     }
     CsimpImportPolicyDecision {
         imported_allow: imported.into_iter().collect(),
-        requires_explicit_allow: requires.into_iter().collect(),
+        pending_semantic: pending.into_iter().collect(),
+    }
+}
+
+/// Effective zero-config `csimp` posture: the exported allowlist plus the `PendingSemantic`
+/// routing decision (W1.5-CSIMP-D).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CsimpEffectivePolicy {
+    /// The configured patterns plus the zero-config auto-allowed imported entries, trimmed,
+    /// sorted and de-duplicated. Scraped project-owned names are never manufactured into this
+    /// allowlist (no `*` is invented for them): they stay [`Self::pending_semantic`] hints.
+    pub allowlist: Vec<String>,
+    /// Unmatched project-owned `(owner, theorem)` pairs routed to mandatory semantic verification.
+    pub pending_semantic: Vec<(String, String)>,
+}
+
+/// Resolve the effective `csimp` posture without preempting semantic verification: unmatched
+/// project-owned rules stay `PendingSemantic` (mandatory in-kernel verification at admission;
+/// a route without that evidence still rejects) instead of erroring in the preflight.
+pub fn effective_csimp_policy_posture(
+    owned_modules: &BTreeSet<String>,
+    entries: &[(String, String)],
+    configured_allow: &[String],
+) -> CsimpEffectivePolicy {
+    let decision = decide_csimp_import_policy(owned_modules, entries, configured_allow);
+    let mut allowlist: Vec<String> = configured_allow
+        .iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    allowlist.extend(decision.imported_allow);
+    allowlist.sort();
+    allowlist.dedup();
+    CsimpEffectivePolicy {
+        allowlist,
+        pending_semantic: decision.pending_semantic,
     }
 }
 
 /// Fail-closed effective `csimp` allowlist: the configured patterns plus the zero-config
 /// auto-allowed imported entries, sorted and de-duplicated.
 ///
-/// Errors before any expensive work when a project-owned `@[csimp]` theorem is not covered by
-/// the configured allowlist, naming the offending entries and how to allow them.
+/// Refuses when a project-owned `@[csimp]` theorem is still pending mandatory semantic
+/// verification and the route carries no semantic evidence: full in-kernel verification is then
+/// required. A matching allowlist pattern records requested intent only — it is never
+/// authorization for an unverified edge, so the refusal never suggests waiving the missing
+/// proof through `[csimp] allow` or `TURBO_LEAN_ALLOWED_CSIMP`.
 pub fn effective_csimp_policy_allowlist(
     owned_modules: &BTreeSet<String>,
     entries: &[(String, String)],
     configured_allow: &[String],
 ) -> Result<Vec<String>> {
-    let decision = decide_csimp_import_policy(owned_modules, entries, configured_allow);
-    if !decision.is_zero_config_satisfied() {
-        let listed = decision
-            .requires_explicit_allow
+    let posture = effective_csimp_policy_posture(owned_modules, entries, configured_allow);
+    if !posture.pending_semantic.is_empty() {
+        let listed = posture
+            .pending_semantic
             .iter()
             .map(|(m, t)| format!("`{t}` (module `{m}`)"))
             .collect::<Vec<_>>()
             .join(", ");
         anyhow::bail!(
-            "[TurboLean.KernelGate] csimp import policy decided before expensive work: \
-             project-owned `@[csimp]` theorem(s) {listed} are not covered by the configured \
-             allowlist; add them under `[csimp] allow = [\"...\"]` in `turbo-lean.toml` (or set \
-             `TURBO_LEAN_ALLOWED_CSIMP`), or drop the `@[csimp]` attribute. Imported \
-             dependency-module replacements are auto-allowed; project-owned replacements keep \
-             the manual gate"
+            "[TurboLean.KernelGate] csimp import policy refused: semantic verification evidence \
+             is absent for project-owned `@[csimp]` theorem(s) {listed}; this route cannot \
+             proceed without full semantic kernel verification. A matching allowlist pattern \
+             records requested intent only and never authorizes an unverified edge. Imported \
+             dependency-module replacements are auto-allowed; project-owned replacements must \
+             be verified in-kernel, or drop the `@[csimp]` attribute"
         );
     }
-    let mut effective: Vec<String> = configured_allow
-        .iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    effective.extend(decision.imported_allow);
-    effective.sort();
-    effective.dedup();
-    Ok(effective)
+    Ok(posture.allowlist)
 }
 
 /// Canonical module name of one `exported_imports` token.
@@ -2999,11 +3030,11 @@ mod tests {
             ("Verity.Own".to_string(), "Verity.slow_eq_fast".to_string()),
         ];
 
-        // Empty config: imported dependency entries auto-allowed, project-owned entry gated.
+        // Empty config: imported dependency entries auto-allowed, project-owned entry pending.
         let decision = decide_csimp_import_policy(&owned, &entries, &[]);
         assert_eq!(decision.imported_allow, vec!["Batteries.scan_eq"]);
         assert_eq!(
-            decision.requires_explicit_allow,
+            decision.pending_semantic,
             vec![("Verity.Own".to_string(), "Verity.slow_eq_fast".to_string())]
         );
         assert!(!decision.is_zero_config_satisfied());
@@ -3011,7 +3042,7 @@ mod tests {
         // Covered config: zero-config satisfied.
         let decision =
             decide_csimp_import_policy(&owned, &entries, &["Verity.slow_eq_fast".to_string()]);
-        assert!(decision.requires_explicit_allow.is_empty());
+        assert!(decision.pending_semantic.is_empty());
         assert!(decision.is_zero_config_satisfied());
 
         // Deterministic: same inputs, same decision.
@@ -3051,19 +3082,28 @@ mod tests {
         .unwrap();
         assert_eq!(effective, vec!["a_eq", "b_eq", "z_eq"]);
 
-        // Uncovered owned entries fail closed with the actionable fix.
+        // Uncovered owned entries stay `PendingSemantic` in the posture (W1.5-CSIMP-D routing)
+        // and the fail-closed allowlist still refuses without evidence.
         let mut owned2 = BTreeSet::new();
         owned2.insert("Verity.Own".to_string());
-        let err = effective_csimp_policy_allowlist(
-            &owned2,
-            &[("Verity.Own".to_string(), "slow_eq_fast".to_string())],
-            &[],
-        )
-        .unwrap_err();
+        let entries2 = [("Verity.Own".to_string(), "slow_eq_fast".to_string())];
+        let posture = effective_csimp_policy_posture(&owned2, &entries2, &[]);
+        assert_eq!(
+            posture.pending_semantic,
+            vec![("Verity.Own".to_string(), "slow_eq_fast".to_string())]
+        );
+        assert_eq!(posture.allowlist, Vec::<String>::new());
+        let err = effective_csimp_policy_allowlist(&owned2, &entries2, &[]).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("slow_eq_fast"), "error must name the theorem: {msg}");
-        assert!(msg.contains("[csimp] allow"), "error must name the fix: {msg}");
-        assert!(msg.contains("turbo-lean.toml"), "error must name the file: {msg}");
+        assert!(
+            msg.contains("semantic verification evidence is absent")
+                && msg.contains("full semantic kernel verification")
+                && !msg.contains("[csimp] allow")
+                && !msg.contains("TURBO_LEAN_ALLOWED_CSIMP"),
+            "error must state the missing evidence, require in-kernel verification, and never \
+             suggest a name waiver: {msg}"
+        );
     }
 
     #[test]

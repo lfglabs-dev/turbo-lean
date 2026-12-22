@@ -1546,6 +1546,11 @@ pub fn run_build_command_with_diagnostics(
 /// `turbo-lean build` with explicit kernel-audit mode (`audit = false` runs fast-local build
 /// matching `lake build`'s local trust model under `"local_unaudited"` CAS isolation;
 /// `audit = true` runs full `Kernel.Environment.replay` + `KernelGate` and mints `"trusted"` CAS).
+///
+/// W1.5-CSIMP-D contract: the fast-local default may compile `PendingSemantic` `@[csimp]` rules
+/// as `audited=false`, `fast_local`, `local_unaudited` only (subject to WARM eligibility; no
+/// semantic receipt, verified seed, or promotion), while `--audit`, forced untrusted audits,
+/// `pr-verify`, and `ci-verify` stay strictly fail-closed on semantic verification.
 #[allow(clippy::too_many_arguments)]
 pub fn run_build_command_with_diagnostics_and_audit(
     store: &mut TurboStore,
@@ -2294,6 +2299,7 @@ fn run_build(
                 let mut obj = serde_json::json!({
                     "status": if cache_hit { "cache_hit" } else { "built" }, "audited": audited, "audit_mode": audit_mode,
                     "build_engine": "native_module_dag", "target_cone_scoped": true, "targets": targets,
+                    "trust_domain": &effective_trust_domain,
                     "modules_total": build_report.modules_total, "modules_up_to_date_reused": build_report.modules_up_to_date_reused,
                     "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                     "shards_seeded": seeded_shards, "config_digest": build_report.config_digest,
@@ -2468,6 +2474,7 @@ fn run_build(
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                     "status": "cache_hit", "audited": effective_audit, "audit_mode": audit_mode,
+                    "trust_domain": &effective_trust_domain,
                     "coalesced_singleflight": coalesced, "action_key": action_key, "interface_hash": interface_hash,
                     "materialized_files": linked, "shards_seeded": seeded_shards, "elapsed_ms": elapsed_ms
                 }))?);
@@ -2578,6 +2585,7 @@ fn run_build(
             if json_output {
                 let mut obj = serde_json::json!({
                     "status": "built", "audited": audited, "audit_mode": audit_mode, "build_engine": "native_module_dag",
+                    "trust_domain": &effective_trust_domain,
                     "action_key": action_key, "interface_hash": interface_hash, "module_full_published": !manifest_hash.is_empty(),
                     "manifest_hash": manifest_hash, "artifacts_stored": outputs.len(), "materialized_files": linked,
                     "shards_seeded": seeded_shards, "executables_restored": exes_restored, "modules_total": build_report.modules_total,
