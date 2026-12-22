@@ -7798,6 +7798,13 @@ fn extract_inductive_constructors(clean_text: &str) -> Vec<String> {
     ctors
 }
 
+/// Whether the command's first balanced Lean token is exactly `word`: `grind_pattern` as a
+/// command, not a `grind_pattern2` declaration and not the word inside a string or comment
+/// (`clean_text` is comment-stripped, so the token check is what keeps strings out).
+fn cone_command_leads_with_token(clean_text: &str, word: &str) -> bool {
+    take_leading_lean_ident(clean_text).is_some_and(|(name, _)| name == word)
+}
+
 fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
     let trimmed = clean_text.trim();
     if trimmed.is_empty() {
@@ -7810,7 +7817,11 @@ fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
         || is_scope_or_context_command(trimmed)
         || extract_leading_attributes(trimmed)
             .iter()
-            .any(|attr| contains_word(attr, "simproc") || contains_word(attr, "csimp"))
+            .any(|attr| {
+                contains_word(attr, "simproc")
+                    || contains_word(attr, "csimp")
+                    || contains_word(attr, "grind")
+            })
     {
         return true;
     }
@@ -7834,6 +7845,10 @@ fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
     ]
     .iter()
     .any(|&kw| after == kw || after.starts_with(kw))
+        // A standalone registration command, read at the token level: the whole normalized
+        // command (patterns, `=` and priority modifiers, qualified names) hashes as one
+        // scope event, and a declaration may not be named past its boundary.
+        || cone_command_leads_with_token(after, "grind_pattern")
 }
 
 fn register_prior_decl(
@@ -7937,6 +7952,25 @@ fn compute_cone_env_hash_for_theorem(
     }
 
     hasher.finalize().to_hex().to_string()
+}
+
+/// Versioned digest binding a rendered declaration cone: the ordered original retained spans
+/// (the render, framed per line), the recognized scope and registration events (`cone_env_hash`
+/// folds the ordered directive lines and the prior-decl cone closure), and the widening tier
+/// that produced the render. Folded into the fission store keys as an extra component, so a
+/// key minted before this digest existed — which cannot carry the `:crnd:` marker — never
+/// matches a post-fix receipt (`cone-render-v1`).
+pub(crate) fn cone_render_digest(rendered_cone: &str, cone_env_hash: &str, tier: u8) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cone-render-v1");
+    h.update(&[tier]);
+    h.update(&(rendered_cone.len() as u64).to_le_bytes());
+    for line in rendered_cone.split_inclusive('\n') {
+        h.update(&(line.len() as u64).to_le_bytes());
+        h.update(line.as_bytes());
+    }
+    h.update(cone_env_hash.as_bytes());
+    h.finalize().to_hex()[..32].to_string()
 }
 
 // A command name from an optional library can be a plain identifier
@@ -8141,7 +8175,7 @@ pub(crate) fn qualified_decl_name(name: &str, stack: &[ScopeFrame]) -> String {
 /// Format closing `end` statements for all currently open frames on `stack`.
 /// Consecutive `Namespace` frames opened by the same multi-token `namespace A.B.C` command
 /// (`open_span_idx`) are re-joined as `end A.B.C` (or `end A.B` if `C` was already closed).
-fn format_closing_scopes(stack: &[ScopeFrame]) -> String {
+pub(crate) fn format_closing_scopes(stack: &[ScopeFrame]) -> String {
     if stack.is_empty() {
         return String::new();
     }

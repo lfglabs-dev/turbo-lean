@@ -1504,6 +1504,180 @@ theorem good : Witness.value = 7 := rfl
         assert_cone_agrees_with_lean("cone_taint", &cases)
     }
 
+    /// Batteries `List.Pairwise.isChain` reduced (no vendored source): a prior
+    /// `rel_of_isChain_cons_cons`, a dotted provider whose body uses it, and a retained
+    /// consumer reading it through binder dot-projection. Lean resolves `h.isChain` through
+    /// the receiver's type namespace, which the token does not spell, so the cone must keep
+    /// the provider and, to a fixed point, what its body needs — or a flipped provider must
+    /// reject cold and primed alike. A same-component sibling joins too, never a first match.
+    #[test]
+    fn test_cone_dot_projection_resolves_clean_providers() -> Result<()> {
+        let providers = "\
+theorem rel_of_isChain_cons_cons {α : Type} {R : α → α → Prop} {a : α} {l : List α}
+    (h : List.Pairwise R (a :: l)) : List.Pairwise R l := by cases h with | cons _ p => exact p
+namespace List.Pairwise
+theorem isChain {α : Type} {R : α → α → Prop} {a : α} {l : List α}
+    (h : List.Pairwise R (a :: l)) : List.Pairwise R l := rel_of_isChain_cons_cons h
+end List.Pairwise
+";
+        // One application strips one `cons`, so single reads bind one index and the chained
+        // read two; the receiver type carries that many conses over `l`.
+        let consumer = |binders: &str, conses: &str, read: &str| {
+            format!(
+                "theorem good {{α : Type}} {{R : α → α → Prop}} {{{binders} : α}} {{l : List α}}\n \
+                 (h : List.Pairwise R ({conses} :: l)) : List.Pairwise R l := {read}\n"
+            )
+        };
+        let read = consumer("a", "a", "h.isChain");
+        let mut cases = vec![
+            (format!("import Lean\n{providers}{read}"), "good", false),
+            (format!("import Lean\n{providers}{}", consumer("a b", "a :: b", "(h.isChain).isChain")), "good", false),
+            (format!("import Lean\n{providers}{}", consumer("a", "a", "h.«isChain»")), "good", false),
+            (format!("import Lean\n{providers}{}", consumer("a", "a", ".isChain h")), "good", false),
+            (format!("import Lean\n{providers}{}", consumer("a", "a", "(h).isChain")), "good", false),
+        ];
+        // A flipped provider (`sorry` in the dotted body or in the lemma it calls) still
+        // reaches `good`, so Lean rejects through the chain and the cone must not verify.
+        for (from, to) in [
+            ("rel_of_isChain_cons_cons h", "sorry"),
+            ("| cons _ p => exact p", "| cons _ p => sorry"),
+        ] {
+            cases.push((format!("import Lean\n{}{read}", providers.replace(from, to)), "good", true));
+        }
+        // A clean same-component sibling in another namespace joins the candidates.
+        let sibling = "namespace Q\ntheorem isChain {α : Type} {R : α → α → Prop} {a : α} {l : List α}\n    (h : List.Pairwise R (a :: l)) : List.Pairwise R l := rel_of_isChain_cons_cons h\nend Q\n";
+        cases.push((format!("import Lean\n{providers}{sibling}{read}"), "good", false));
+        assert_cone_agrees_with_lean("cone_dot_projection", &cases)?;
+        // Both names and original bodies survive, and an unreferenced WIP sibling outside the
+        // narrow scope stays excluded.
+        let wip = format!("import Lean\n{providers}theorem wip : False := sorry\n{read}");
+        let cone = cone_for(&wip, "good")?;
+        assert!(cone.contains("theorem isChain"), "{cone}");
+        assert!(
+            cone.contains("rel_of_isChain_cons_cons h") && cone.contains("theorem rel_of_isChain_cons_cons"),
+            "{cone}"
+        );
+        assert!(cone.contains("h.isChain") && !cone.contains("theorem wip"), "{cone}");
+        Ok(())
+    }
+
+    /// A retained `grind` invocation reads the whole registry that could be in force: every
+    /// registration before the target joins with no token naming it — `@[grind =]`, a
+    /// standalone `attribute [grind =]`, a `grind_pattern` command, scoped ones across a
+    /// reopening, `open scoped`, `[local …]`, `attribute … in`, erasure and private owners.
+    #[test]
+    fn test_cone_grind_registrations_are_implicit_providers() -> Result<()> {
+        let good = "theorem good (n : Nat) : f (f n) = n + 2 := by grind\n";
+        let mut cases = Vec::new();
+        for (registration, rejects) in [
+            ("@[grind =] theorem f_add (n : Nat) : f n = n + 1 := rfl\n", false),
+            ("theorem f_add (n : Nat) : f n = n + 1 := rfl\nattribute [grind =] f_add\n", false),
+            ("theorem f_add (n : Nat) : f n = n + 1 := rfl\ngrind_pattern f_add => (f n)\n", false),
+            (
+                "namespace S\ntheorem f_add (n : Nat) : f n = n + 1 := rfl\n\
+                 attribute [scoped grind =] S.f_add\nend S\nopen scoped S\n",
+                false,
+            ),
+            ("theorem f_add (n : Nat) : f n = n + 1 := rfl\nattribute [local grind =] f_add in\n", false),
+            ("private theorem f_add (n : Nat) : f n = n + 1 := rfl\nattribute [grind =] f_add\n", false),
+            ("@[grind =] theorem f_add (n : Nat) : f n = n + 1 := rfl\nattribute [-grind] f_add\n", true),
+            ("theorem f_add (n : Nat) : f n = n + 1 := rfl\n", true),
+        ] {
+            cases.push((
+                format!("import Lean\ndef f (n : Nat) : Nat := n + 1\n{registration}{good}"),
+                "good",
+                rejects,
+            ));
+            // The flipped registration (its proof `sorry`) must reject through the same chain.
+            cases.push((
+                format!(
+                    "import Lean\ndef f (n : Nat) : Nat := n + 1\n{}{good}",
+                    registration.replace(":= rfl", ":= sorry")
+                ),
+                "good",
+                true,
+            ));
+        }
+        assert_cone_agrees_with_lean("cone_grind_registry", &cases)
+    }
+
+    /// Verdicts over the store, cold and with the cache primed: a flipped grind provider must
+    /// reject twice, and the clean fixture must verify twice.
+    #[test]
+    fn test_cone_grind_provider_flip_rejects_cold_and_primed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "grind_flip")?;
+        fs::write(scratch.path.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let file = scratch.path.join("Cone.lean");
+        let source = |body: &str| {
+            format!(
+                "def f (n : Nat) : Nat := n + 1\n@[grind =] theorem f_add (n : Nat) : f n = n + 1 \
+                 := {body}\ntheorem good (n : Nat) : f (f n) = n + 2 := by grind\n"
+            )
+        };
+        for (src, rejects) in [(source("rfl"), false), (source("sorry"), true)] {
+            for round in 0..2 {
+                fs::write(&file, &src)?;
+                let verdict = crate::check::evaluate_check_command_value(
+                    &mut store,
+                    file.clone(),
+                    Some("good".into()),
+                    scratch.path.clone(),
+                );
+                assert_eq!(verdict.is_err(), rejects, "round {round}: {verdict:?}");
+                if rejects {
+                    assert!(format!("{:#}", verdict.unwrap_err()).contains("declaration cone"));
+                } else if round == 0 {
+                    assert_eq!(verdict.unwrap()["status"], "theorem_verified");
+                } else {
+                    verdict.unwrap();
+                }
+            }
+        }
+        scratch.remove()?;
+        Ok(())
+    }
+
+    /// Directive hashing aligned with the rendered source: a grind registration, a pattern
+    /// command and a scope event move the target's cone hash; the same words in a comment or
+    /// a string do not; an unused sibling still does not. The versioned cone digest binds
+    /// render bytes, scope events and widening tier into the fission key.
+    #[test]
+    fn test_cone_hash_binds_grind_scope_events_and_tier() {
+        let hash = |prefix: &str| {
+            let src = format!(
+                "import Lean\n{prefix}def f (n : Nat) : Nat := n + 1\n\
+                 theorem good (n : Nat) : f (f n) = n + 2 := by grind\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            split.shards.iter().find(|s| s.name == "good").unwrap().cone_env_hash.clone()
+        };
+        let plain = hash("");
+        assert_ne!(plain, hash("@[grind =] theorem z (n : Nat) : f n = n + 1 := rfl\n"));
+        assert_ne!(
+            plain,
+            hash("theorem z (n : Nat) : f n = n + 1 := rfl\ngrind_pattern z => (f n)\n")
+        );
+        assert_ne!(plain, hash("namespace S\nend S\nopen scoped S\n"));
+        assert_ne!(
+            plain,
+            hash("theorem z (n : Nat) : f n = n + 1 := rfl\nattribute [scoped grind =] z\n")
+        );
+        assert_eq!(plain, hash("/- grind_pattern f_add -/\n"));
+        assert_eq!(plain, hash("def note : String := \"grind_pattern f_add\"\n"));
+        assert_eq!(plain, hash("def unused (n : Nat) : Nat := n\n"));
+        let digest = |cone: &str, events: &str, tier: u8| splitter::cone_render_digest(cone, events, tier);
+        let base = digest("a\nb\n", "env", 0);
+        assert_ne!(base, digest("a\nb \n", "env", 0));
+        assert_ne!(base, digest("a\nb\n", "env2", 0));
+        assert_ne!(base, digest("a\nb\n", "env", 3));
+        let plain_key = compute_fission_store_key("tc", "pfx", "sub");
+        assert_ne!(plain_key, compute_fission_store_key("tc", "pfx:crnd:hash", "sub"));
+        assert!(!plain_key.contains("crnd:"));
+    }
+
+
     /// #848 notes, case 3: Lean wraps a `mutual` block in its members' common namespace, `A`
     /// here; pruned to `A.B.user`, the block's namespace becomes `A.B` and `helper` would be
     /// `A.B.helper`. The siblings stay whenever pruning would narrow the namespace.
@@ -3933,6 +4107,30 @@ enum ConeLookup {
     Edge,
 }
 
+/// The widening tier a declaration cone rendered at: `0` the modeled narrow render, `2` the
+/// original prefix through the target's complete command group with balanced closes, `3` the
+/// original module. `1` is reserved for the containing balanced section, which the narrow
+/// render already emits through its scope frames; a bail between narrow and prefix would
+/// widen to it, and none of today's bail reasons needs less than the whole prefix.
+#[derive(Clone, Copy, Default)]
+struct ConePhase {
+    tier: u8, reason: &'static str, candidates: usize, iterations: usize,
+    retained_commands: usize, total_commands: usize, retries: usize,
+}
+
+thread_local! {
+    /// What the last cone this thread built did, for the opt-in phase diagnostics and the
+    /// widening-tier component of the cone digest. Reset by the reader.
+    static LAST_CONE_PHASE: std::cell::RefCell<ConePhase> = std::cell::RefCell::default();
+}
+
+fn record_cone_phase(update: impl FnOnce(&mut ConePhase)) {
+    LAST_CONE_PHASE.with(|cell| update(&mut cell.borrow_mut()));
+}
+
+/// The phase of the last cone this thread built, resetting the record.
+fn cone_phase() -> ConePhase { LAST_CONE_PHASE.with(std::cell::RefCell::take) }
+
 /// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
 /// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
 fn cone_words(clean_text: &str) -> Vec<&str> {
@@ -4371,6 +4569,36 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     if spans.is_empty() {
         return src.to_string();
     }
+    record_cone_phase(|p| *p = ConePhase { total_commands: spans.len(), ..ConePhase::default() });
+    // Tier 2: the original prefix through `top`'s complete command or mutual group, verbatim
+    // with balanced closes. Sound as a widening because a declaration's elaboration reads only
+    // its prefix, and it is offered only where every command of that prefix is clean, so the
+    // audit can accept the render where the whole module's bytes were the only alternative.
+    let prefix_through_target = |top: usize| -> Option<String> {
+        let mut out = String::with_capacity(src.len());
+        let mut scopes: Vec<splitter::ScopeFrame> = Vec::new();
+        for span in &spans[..=top] {
+            if !splitter::audit_hygiene(span.clean_text).is_clean_or_deferred_to_kernel_gate() {
+                return None;
+            }
+            out.push_str(span.orig_text);
+            out.push('\n');
+            splitter::update_scope_stack_with_idx(&mut scopes, span.orig_text, usize::MAX);
+        }
+        out.push_str(&splitter::format_closing_scopes(&scopes));
+        Some(out)
+    };
+    // Monotonic widening from the modeled render: a prefix-scoped bail reason tries tier 2
+    // first; every other reason, or a refused prefix render, keeps the original module
+    // (tier 3). These are source renders only — a policy or hygiene failure is never retried
+    // away, since `audited_cone_source` still audits whatever is rendered.
+    let widen = |reason: &'static str, top: Option<usize>| -> String {
+        record_cone_phase(|p| { p.reason = reason; p.tier = 3; p.retries += usize::from(top.is_some()); });
+        match top.and_then(prefix_through_target) {
+            Some(render) => { record_cone_phase(|p| p.tier = 2); render }
+            None => src.to_string(),
+        }
+    };
 
     struct DeclNode {
         top_idx: usize,
@@ -4407,6 +4635,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         protected_decl: bool,
         names: Vec<String>,
         deps: Vec<String>,
+        // Whether the command reads the `grind` registry (`by grind`, or a registration of its
+        // own): a retained one pulls every grind registration that could be in force.
+        grind_marked: bool,
+        // Whether the command registers for `grind` (`@[grind ..]`, `attribute [grind ..]`,
+        // `grind_pattern`), potentially in force for a retained `grind` with no token overlap.
+        grind_provider: bool,
         unclean: bool,
         text: String,
     }
@@ -4480,7 +4714,9 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               target_top_idx: &mut Option<usize>| {
         // The command past its own `open ... in`s, which the edges read below.
         let decl_text = cone_skip_open_in_prefixes(sub_span.clean_text);
-        let attachment = splitter::strip_decl_prefixes(decl_text).starts_with("attribute ");
+        let grind_pattern_cmd = cone_starts_command(decl_text, "grind_pattern");
+        let attachment = splitter::strip_decl_prefixes(decl_text).starts_with("attribute ")
+            || grind_pattern_cmd;
         let Some((kw, raw_name)) = cone_classify_decl(decl_text)
             .or_else(|| attachment.then(|| ("attribute", String::new())))
             .or_else(|| {
@@ -4624,7 +4860,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             .collect::<Vec<_>>();
         let parameterized_alias = !raw_name.is_empty()
             && cone_parameterized_alias(decl_text, kw, &raw_name, result_type, has_explicit_type);
-        let mut triggers = cone_extract_ident_tokens(if attachment {
+        let mut triggers = cone_extract_ident_tokens(if grind_pattern_cmd {
+            // The command names the theorem it registers a pattern for; that theorem must be
+            // in the cone for the registration to elaborate.
+            let after = decl_text["grind_pattern".len()..].trim_start();
+            cone_take_leading_ident(after).map_or("", |(name, _)| name)
+        } else if attachment {
             decl_text
                 .split_once(']')
                 .map(|(_, tail)| tail)
@@ -4685,6 +4926,11 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             *target_node_idx = Some(idx);
             *target_top_idx = Some(top_idx);
         }
+        // `grind` reads its registry with no name in the command: the tactic, the pattern
+        // command and the `@[grind ..]` / `attribute [grind ..]` forms all speak to it.
+        let grind_provider = grind_pattern_cmd || attributes.iter().any(|t| t == "grind");
+        let grind_marked =
+            grind_provider || tokens.iter().any(|t| t == "grind" || t == "grind_pattern");
         nodes.push(DeclNode {
             top_idx,
             sub_idx,
@@ -4717,6 +4963,8 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
             deps: tokens,
+            grind_marked,
+            grind_provider,
             unclean: !splitter::audit_hygiene(sub_span.clean_text).is_clean_for_certification(),
             text: sub_span.clean_text.replacen(raw_name.as_str(), "", 1),
         });
@@ -4798,14 +5046,16 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 let kind = prefixes.fold(around, |k, &h| k.max(cone_in_prefix_kind(&words, h)));
                 let target = match (in_at, kind) {
                     (None, ConeInPrefix::InPlace) => Some(&mut opens),
-                    (None, ConeInPrefix::Unknown) => return src.to_string(),
+                    (None, ConeInPrefix::Unknown) => {
+                        return widen("in_prefix_unknown", target_top_idx)
+                    }
                     (Some(_), _) if carry => Some(&mut next_pending),
                     _ => None,
                 };
                 if let Some(target) = target {
                     for name in names {
                         if visible.len() + this_all.len() > CONE_OPEN_READINGS_CAP {
-                            return src.to_string();
+                            return widen("open_readings_cap", target_top_idx);
                         }
                         let under = |exact_only: bool, this: &[String]| -> Vec<String> {
                             let open = visible.iter().filter(|open| open.2 || !exact_only);
@@ -4825,7 +5075,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                         // Whether Lean added a namespace under a `def` or a theorem is not known
                         // here.
                         let Some(mut exact) = exact else {
-                            return src.to_string();
+                            return widen("unresolved_open_scope", target_top_idx);
                         };
                         exact.retain(|ns| reaches(ns));
                         let all = under(false, &this_all);
@@ -4852,22 +5102,40 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             ConeInPrefix::InPlace
         };
         if opens.len() + pending.len() > CONE_OPEN_READINGS_CAP {
-            return src.to_string();
+            return widen("open_readings_cap", target_top_idx);
         }
     }
 
     let Some(t_node_idx) = target_node_idx else {
+        record_cone_phase(|p| { p.reason = "target_not_found"; p.tier = 3 });
         return src.to_string();
     };
     let max_top_idx = target_top_idx.unwrap_or(spans.len() - 1);
     if split_mutual <= max_top_idx {
-        return src.to_string();
+        return widen("split_mutual_prefix", Some(max_top_idx));
     }
 
     let mut name_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, node) in nodes.iter().enumerate() {
         for nm in &node.names {
             name_to_nodes.entry(nm.clone()).or_default().push(idx);
+        }
+    }
+    // #900's last-component check above protects against dropped tainted declarations; this is
+    // the positive reading for clean providers. Earlier declarations indexed by their final
+    // Lean component, qualified names kept: a projection read (`h.isChain`, `.isChain h`) names
+    // no declaration — Lean resolves it through the receiver's type namespace, which the token
+    // does not spell — so every earlier declaration of that component joins the candidates.
+    let mut component_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        for c in node
+            .names
+            .iter()
+            .filter_map(|nm| splitter::split_lean_name_components(nm).pop())
+            .map(splitter::canonical_lean_name_component)
+            .filter(|c| !c.is_empty())
+        {
+            component_to_nodes.entry(c).or_default().push(idx);
         }
     }
     // Lean generates names under a declaration that `names` does not list (`C.val`, `T.toP`,
@@ -5059,13 +5327,75 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .all(|&r| relevant[r])
         })
     };
-    let dependencies: Vec<Vec<usize>> = nodes
+    let mut cone_candidates = 0usize;
+    // Words after a standalone `.` (`(U.mk).bar`, `.isChain h`) split off in the word stream:
+    // projection readings the token-based lookups below never see as dotted. They come off the
+    // original words, so a suppressed receiver never suppresses its fields.
+    let node_projection_components: Vec<HashSet<String>> = nodes
         .iter()
         .map(|node| {
-            node.deps
-                .iter()
-                .flat_map(|dep| resolve_with(node, dep, ConeLookup::Edge))
+            let words = cone_words(&node.text);
+            words.iter().enumerate().skip(1)
+                .filter(|(i, _)| words[*i - 1] == ".")
+                .flat_map(|(_, w)| splitter::split_lean_name_components(w))
+                .map(splitter::canonical_lean_name_component)
+                .filter(|c| !c.is_empty())
                 .collect()
+        })
+        .collect();
+    // Clean providers only: a dropped unclean namesake stays out, so the dropped-taint check
+    // below still fails the cone closed (`s.ux` over a sorry'd `Op.ux` is whole-file, never a
+    // cone that keeps the sorry).
+    let component_candidates = |component: &str, top: usize| -> Vec<usize> {
+        component_to_nodes
+            .get(component)
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|&i| nodes[i].top_idx <= top && !nodes[i].unclean)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let dependencies: Vec<Vec<usize>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let mut deps: Vec<usize> = Vec::new();
+            for dep in &node.deps {
+                let found = resolve_with(node, dep, ConeLookup::Edge);
+                let tail = splitter::split_lean_name_components(dep);
+                // A dotted token's tail is a projection reading when the exact lookup cannot
+                // name it — nothing found, or only an owner of the dotted prefix, which names
+                // the namespace, not the field (`h.isChain`, `t.foo`, a `T.bar` under a
+                // structure). A bare token is no reading of anything (`s!"{s}.{ux}"`
+                // interpolates `ux` across slices, with no `.` in Lean's eyes), and a
+                // genuinely-found dotted one (`T.f`, `S.foo`) is resolved by name: unioning
+                // its tail would drag in same-component siblings (`Outer.T.f`) whose trigger
+                // readings flip implicit attachments.
+                let last = tail.last().map(|c| splitter::canonical_lean_name_component(c));
+                let tail_last = |nm: &String| {
+                    splitter::split_lean_name_components(nm).last().map(|c| splitter::canonical_lean_name_component(c))
+                };
+                let genuine = tail.len() < 2
+                    || found.iter().any(|&i| nodes[i].names.iter().any(|nm| tail_last(nm) == last));
+                if !found.is_empty() && genuine {
+                    deps.extend(found);
+                    continue;
+                }
+                deps.extend(found);
+                if let Some(last) = last.filter(|_| tail.len() >= 2) {
+                    let adds = component_candidates(&last, node.top_idx);
+                    cone_candidates += adds.len();
+                    deps.extend(adds);
+                }
+            }
+            let adds: Vec<usize> = node_projection_components[idx]
+                .iter().flat_map(|c| component_candidates(c, node.top_idx)).collect();
+            cone_candidates += adds.len();
+            deps.extend(adds);
+            deps
         })
         .collect();
     let closure = |seeds: Vec<usize>| {
@@ -5080,10 +5410,25 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         seen
     };
     let mut relevant = closure(vec![t_node_idx]);
+    let mut cone_iterations = 0usize;
     loop {
+        cone_iterations += 1;
         let mut additions = Vec::new();
+        // A retained `grind` invocation, pattern or attribute reads the whole registry that
+        // could be in force: every grind registration before the target joins, even though no
+        // token names it — scoped ones across reopenings, local ones and erased ones included,
+        // which the retained registration commands model.
+        let grind_used =
+            nodes.iter().enumerate().any(|(i, node)| relevant[i] && node.grind_marked && node.top_idx <= max_top_idx);
         for (idx, node) in nodes.iter().enumerate() {
-            if relevant[idx] || !node.implicit_dependency || node.top_idx > max_top_idx {
+            if relevant[idx] || node.top_idx > max_top_idx {
+                continue;
+            }
+            if node.grind_provider && grind_used {
+                additions.push(idx);
+                continue;
+            }
+            if !node.implicit_dependency {
                 continue;
             }
             let matches_relevant = if node.attachment {
@@ -5184,6 +5529,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .enumerate()
                 .any(|(i, &seen)| seen && needed[i])
             {
+                record_cone_phase(|p| { p.reason = "post_target_runtime_attachment"; p.tier = 3 });
                 return src.to_string();
             }
         }
@@ -5271,6 +5617,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                         && mentions(&dropped_unclean, &cone_words(span.clean_text), true))
             }))
     {
+        record_cone_phase(|p| {
+            p.reason = "dropped_unclean_reach";
+            p.tier = 3;
+        });
         return src.to_string();
     }
 
@@ -5297,6 +5647,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     let mut out = String::with_capacity(src.len());
     let mut open_scopes: Vec<splitter::ScopeFrame> = Vec::new();
     let mut prev_end_line: Option<usize> = None;
+    let mut emitted_commands = 0usize;
 
     for (top_idx, span) in spans[..=max_top_idx].iter().enumerate() {
         if let Some((hdr, inner, ftr)) = mutual_map.get(&top_idx) {
@@ -5309,6 +5660,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             if kept_subs.is_empty() {
                 continue;
             }
+            emitted_commands += 1;
             if let Some(pe) = prev_end_line {
                 out.push(if pe == span.start_line { ' ' } else { '\n' });
             }
@@ -5347,6 +5699,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             // A needed prefix goes with its command only where Lean ends it there (`local`); a
             // global, mixed or erasing list may outlive it, and the cone is then the whole file.
             if needed[n_idx] && text.is_none() && !attribute("local") {
+                record_cone_phase(|p| { p.reason = "attachment_outlives_command"; p.tier = 3 });
                 return src.to_string();
             }
             if let (true, Some(text)) = (needed[n_idx], text) {
@@ -5354,6 +5707,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     out.push(if pe == span.start_line { ' ' } else { '\n' });
                 }
                 out.push_str(text);
+                emitted_commands += 1;
                 prev_end_line = Some(span.end_line);
             }
         } else {
@@ -5363,6 +5717,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     out.push(if pe == span.start_line { ' ' } else { '\n' });
                 }
                 out.push_str(span.orig_text);
+                emitted_commands += 1;
                 prev_end_line = Some(span.end_line);
             }
         }
@@ -5401,6 +5756,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
     }
     out.push('\n');
+    record_cone_phase(|p| {
+        p.tier = 0; p.reason = ""; p.retained_commands = emitted_commands;
+        p.candidates += cone_candidates; p.iterations = cone_iterations;
+    });
     out
 }
 
@@ -5521,11 +5880,37 @@ pub(super) fn check_single_decl(
         );
     }
     let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
+    let cone_build_started = Instant::now();
     let cone_src = if allow_sorry {
         build_cone_scoped_decl_audit_source(&active_src, shard)
     } else {
         audited_cone_source(&active_src, shard)?
     };
+    // Opt-in phase diagnostics (`TURBO_LEAN_CONE_PHASES=1`): one JSON object on stderr per
+    // declaration, with the widening tier, the first reason the modeler stopped at, candidate
+    // and closure-iteration counts, retained/total commands and bytes, render retries and
+    // planning time. Nothing is emitted, and nothing else reads the environment, when unset.
+    let cone_phase_built = cone_phase();
+    if std::env::var_os("TURBO_LEAN_CONE_PHASES").is_some_and(|v| v == "1") {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "v": 1, "phase": "cone_plan", "decl": target_decl,
+                "tier": cone_phase_built.tier, "reason": cone_phase_built.reason,
+                "candidate_count": cone_phase_built.candidates, "closure_iterations": cone_phase_built.iterations,
+                "retained_commands": cone_phase_built.retained_commands, "total_commands": cone_phase_built.total_commands,
+                "retained_bytes": cone_src.len(), "total_bytes": active_src.len(),
+                "retries": cone_phase_built.retries, "planning_us": cone_build_started.elapsed().as_micros(),
+            })
+        );
+    }
+    // The fission keys bind the versioned cone digest — the ordered original retained spans of
+    // the rendered cone, the recognized scope/registration events and the widening tier — so a
+    // key minted before this binding (which cannot carry the `:crnd:` component) never reuses
+    // a pre-fix receipt, and any edit that moves the render moves the key.
+    let cone_digest =
+        splitter::cone_render_digest(&cone_src, &split.shards[shard_idx].cone_env_hash, cone_phase_built.tier);
+    let cone_prefix_env = format!("{}:crnd:{cone_digest}", shard.prefix_env_hash);
     let cone_clean_for_certification =
         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
             .is_clean_for_certification();
@@ -6544,7 +6929,7 @@ pub(super) fn check_single_decl(
                     .map(|s| {
                         compute_fission_store_key_with_args(
                             toolchain,
-                            &shard.prefix_env_hash,
+                            &cone_prefix_env,
                             &s.sub_shard_key,
                             &file_lean_args,
                         )
@@ -7388,7 +7773,7 @@ pub(super) fn check_single_decl(
                 for sub in &fission_sub_shards {
                     let f_key = compute_fission_store_key_with_args(
                         toolchain,
-                        &shard.prefix_env_hash,
+                        &cone_prefix_env,
                         &sub.sub_shard_key,
                         &file_lean_args,
                     );
