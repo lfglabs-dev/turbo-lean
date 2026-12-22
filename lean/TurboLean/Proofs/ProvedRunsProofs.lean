@@ -97,4 +97,50 @@ theorem provedRuns_mutant_ignore_twins_killed_bridge :
       [] [] ["verifyBlock"] = true :=
   TurboLean.ProvedRuns.mutant_ignore_twins_killed
 
+/-! ## W1.5-CSIMP-A: augmented-root ProvedRuns closure covers all original roots
+
+Adding candidate `@[csimp]` endpoints and their equivalence proofs to `entryRoots` — leaving
+every other `ProvedRunsEnv` field fixed — is a monotone extension: `oneStepTargets` is
+unchanged, so the augmented closure admits every declaration executably reachable from the
+original roots. -/
+
+theorem oneStepTargets_entryRoots_congr (env : TurboLean.ProvedRuns.ProvedRunsEnv)
+    (extra : List String) (nm : String) :
+    TurboLean.ProvedRuns.oneStepTargets { env with entryRoots := env.entryRoots ++ extra } nm =
+      TurboLean.ProvedRuns.oneStepTargets env nm := rfl
+
+theorem execReachable_augmented_covers (env : TurboLean.ProvedRuns.ProvedRunsEnv)
+    (extra : List String) {c : String} (h : TurboLean.ProvedRuns.ExecReachable env c) :
+    TurboLean.ProvedRuns.ExecReachable
+      ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv) c := by
+  induction h with
+  | root hr => exact .root (List.mem_append.mpr (Or.inl hr))
+  | step _ hv ih => exact .step ih (by rw [oneStepTargets_entryRoots_congr]; exact hv)
+
+theorem augmented_entryRoots_cover_original (env : TurboLean.ProvedRuns.ProvedRunsEnv)
+    (extra : List String) :
+    ∀ r ∈ env.entryRoots,
+      r ∈ ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv).entryRoots :=
+  fun _ hr => List.mem_append.mpr (Or.inl hr)
+
+/-- Reusing `verifyProvedRunsCertificate` on the augmented environment inherits its full
+    soundness: every declaration executably reachable from the ORIGINAL roots is still admitted
+    with zero unwaiverable bypasses and line-locked pins for every trust boundary. -/
+theorem augmented_certificate_admits_original_reachable
+    (env : TurboLean.ProvedRuns.ProvedRunsEnv) (extra : List String)
+    (slices : List TurboLean.ProvedRuns.DiskSlice) (pins : List TurboLean.ProvedRuns.TrustedPin)
+    (reachableSet : List String)
+    (h_ok : TurboLean.ProvedRuns.verifyProvedRunsCertificate
+      ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv)
+      slices pins reachableSet = true)
+    (c : String) (h_reach : TurboLean.ProvedRuns.ExecReachable env c) :
+    ∃ d, TurboLean.ProvedRuns.lookupDecl env.decls c = some d ∧ d.unwaiverable = [] ∧
+      ∀ k ∈ d.trustBoundaries, ∃ pin ∈ pins,
+        TurboLean.ProvedRuns.pinMatchesDecl slices d k pin = true := by
+  have h_aug := execReachable_augmented_covers env extra h_reach
+  have h_sound := TurboLean.ProvedRuns.verifyProvedRunsCertificate_sound
+    ({ env with entryRoots := env.entryRoots ++ extra } : TurboLean.ProvedRuns.ProvedRunsEnv)
+    slices pins reachableSet h_ok
+  exact h_sound.2.2.1 c h_aug
+
 end TurboLean.Proofs
