@@ -6,7 +6,7 @@ mod diagnostics;
 mod directory;
 mod identity;
 mod remote;
-mod single_decl;
+pub(crate) mod single_decl;
 mod single_file;
 #[cfg(test)]
 mod tests;

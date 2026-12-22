@@ -20,6 +20,7 @@ mod check;
 pub mod dag_scheduler;
 mod db;
 pub mod fast_check;
+pub mod funnel;
 pub mod kernel;
 mod lake_build;
 pub mod materialize_plan;
@@ -243,6 +244,18 @@ enum Commands {
         /// Lean project root; a relative `FILE` is resolved against it (like `check`)
         #[arg(long)]
         project_dir: Option<PathBuf>,
+    },
+    /// Fast read-only counterexample refuter (W1-FUNNEL0): kernel-certified `Falsified`,
+    /// `NotFalsified`, or fail-closed `Unknown` within `--budget-ms`
+    Falsify {
+        /// Path to the `.lean` file containing the declaration
+        file: PathBuf,
+        /// Optional declaration name (`auto` selects the first extractable theorem/lemma)
+        #[arg(long)]
+        decl: Option<String>,
+        /// Wall-clock budget in milliseconds for the refutation attempt (0 = unbounded)
+        #[arg(long, default_value_t = 4000)]
+        budget_ms: u64,
     },
     /// Show live machine-wide CAS, SQLite WAL, and Singleflight status
     Status,
@@ -2375,6 +2388,10 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             fast_check::run_fast_check_command(&mut store, cli.json, file, decl)
+        }
+
+        Commands::Falsify { file, decl, budget_ms } => {
+            funnel::run_falsify_command(&file, decl.as_deref(), budget_ms, cli.json)
         }
 
         Commands::Status => {
