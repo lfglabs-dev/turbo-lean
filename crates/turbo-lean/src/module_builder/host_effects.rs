@@ -1804,6 +1804,7 @@ pub(super) fn build_module_compile_command(
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     compile_pool_size: usize,
+    local_only: bool,
 ) -> Result<Command> {
     build_module_compile_command_with_priority(
         cfg,
@@ -1819,6 +1820,7 @@ pub(super) fn build_module_compile_command(
         bwrap_bin,
         compile_pool_size,
         false,
+        local_only,
     )
 }
 
@@ -1837,6 +1839,7 @@ pub(super) fn build_module_compile_command_with_priority(
     bwrap_bin: Option<&Path>,
     active_workers: usize,
     is_critical_path: bool,
+    local_only: bool,
 ) -> Result<Command> {
     let stack_kb = if is_untrusted {
         "262144".to_string()
@@ -1992,12 +1995,19 @@ pub(super) fn build_module_compile_command_with_priority(
     } else {
         let mut c = Command::new(&cfg.lean_bin);
         c.current_dir(&node.pkg_root);
-        // W1.5-WARM-B (review 26582022): the trusted child must inherit exactly the environment
-        // the `local-policy-v1` identity hashes — volatile/secret/launcher variables
-        // (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) are scrubbed here as well as at hash time, so
-        // nothing reaches compilation unhashed and unscrubbed. The `LEAN_STACK_SIZE_KB` /
+        // W1.5-WARM-B (review 26582022): the trusted child inherits exactly the environment the
+        // `local-policy-v1` identity hashes — the narrow volatile/secret/launcher scrubber
+        // (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) applies here as well as at hash time, so nothing
+        // reaches compilation unhashed and unscrubbed. W2-WARM-LOCAL-REUSE (Astra v1): the
+        // extended ambient scrubber (`TURBO_LEAN_*`, `CLAUDE*`, `SANDBOXED_*`, `AI_AGENT`,
+        // `CARGO_*`, `RUSTUP_*`, CI session vars) applies strictly to `LocalOnly` compiles — the
+        // only class whose identity hashes `local_policy_child_env` and the only class proven
+        // `mask_is_policy_only` (zero host-read/elab-effect bits) — matching the hashed env on
+        // both sides (hash == exec). Every non-`LocalOnly` compile (`Never` / host-read / audited)
+        // keeps 100% of its original parent env contract. The `LEAN_STACK_SIZE_KB` /
         // `LEAN_NUM_THREADS` overrides below are re-applied after the scrub.
-        for (k, _) in std::env::vars_os() { if super::freshness::local_policy_env_scrubbed(&k.to_string_lossy()) { c.env_remove(&k); } }
+        let ambient_scrub = if local_only { super::freshness::local_policy_env_scrubbed_local_only } else { super::freshness::local_policy_env_scrubbed };
+        for (k, _) in std::env::vars_os() { if ambient_scrub(&k.to_string_lossy()) { c.env_remove(&k); } }
         c.env("PATH", verifier_path(&cfg.lean_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
@@ -2081,6 +2091,8 @@ pub(super) fn compile_single_module_staged(
     preserve_lake: bool,
     compile_pool_size: usize,
 ) -> Result<StagedModuleCompileOutput> {
+    // Outside the scheduler's local-policy loop no `local-policy-v1` identity is hashed for these
+    // compiles, so they always take the narrow (non-`LocalOnly`) parent-env scrubber.
     compile_single_module_staged_with_priority(
         cfg,
         dag,
@@ -2092,6 +2104,7 @@ pub(super) fn compile_single_module_staged(
         bwrap_bin,
         preserve_lake,
         compile_pool_size,
+        false,
         false,
     )
 }
@@ -2109,6 +2122,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     preserve_lake: bool,
     active_workers: usize,
     is_critical_path: bool,
+    local_only: bool,
 ) -> Result<StagedModuleCompileOutput> {
     let t0 = Instant::now();
     record_scheduler_test_event(
@@ -2156,6 +2170,7 @@ pub(super) fn compile_single_module_staged_with_priority(
         bwrap_bin,
         active_workers,
         is_critical_path,
+        local_only,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
     let output = run_command_with_timeout(

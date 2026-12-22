@@ -9759,7 +9759,10 @@ pub(crate) struct LocalPolicyIdentity {
     /// The actual sanitized child environment, sorted by name bytes, length-framed by the wrapper;
     /// `None` value = variable absent (absent ≠ empty). Nonsemantic volatile and secret-bearing
     /// variables are scrubbed before hashing and before every trusted compile executes, so the
-    /// hashed env is exactly the inherited env (no unhashed `LD_PRELOAD`/`LAKE`/… leak).
+    /// hashed env is exactly the inherited env (no unhashed `LD_PRELOAD`/`LAKE`/… leak); for these
+    /// `LocalOnly` identities the extended ambient scrubber
+    /// ([`local_policy_env_scrubbed_local_only`]) additionally drops `TURBO_LEAN_*` and agent/CI
+    /// session variables from both the hashed and the executed env.
     pub(crate) child_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub(crate) imports: Vec<LocalPolicyImport>, pub(crate) declared_reads: Vec<LocalPolicyDeclaredRead>,
 }
@@ -9769,22 +9772,40 @@ pub(crate) struct LocalPolicyIdentity {
 /// output, so a key must not rotate when they do.
 const LOCAL_POLICY_VOLATILE_ENV: &[&str] = &["_", "OLDPWD", "PWD", "SHLVL", "LS_COLORS", "TERM", "COLORTERM", "DISPLAY", "XAUTHORITY", "WINDOWID", "SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_AUTH_SOCK", "LC_TERMINAL", "HISTFILE", "SHELL", "HOSTNAME", "COLUMNS", "LINES", "LEAN_NUM_THREADS", "LEAN_STACK_SIZE_KB"];
 
-/// Whether `name` is scrubbed from the sanitized child env: a volatile session variable, a
-/// turbo-lean variable, an agent/CI harness variable, or a secret-bearing or launcher variable
-/// (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) under the same pattern [`scrub_untrusted_env`] applies
-/// at exec time. Shared by the trusted compile-command builder, so a variable excluded from the
-/// hash is also removed from the executed child env — nothing reaches compilation unhashed and
-/// unscrubbed. Secrets are never hashed and never appear in diagnostics.
+/// Whether `name` is scrubbed from the sanitized child env: a volatile session variable, or a
+/// secret-bearing or launcher variable (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) under the same
+/// pattern [`scrub_untrusted_env`] applies at exec time. Shared by the trusted compile-command
+/// builder, so a variable excluded from the hash is also removed from the executed child env —
+/// nothing reaches compilation unhashed and unscrubbed. Secrets are never hashed and never appear
+/// in diagnostics.
 ///
-/// The spawned child is the plain toolchain `lean` binary, which reads none of these: policy
-/// `TURBO_LEAN_*` knobs are already bound in the key via `policy_identity` (the kernel policy
-/// digest), the rest of `TURBO_LEAN_*` (census/profile/telemetry/debug flags, `TURBO_LEAN_HOME`,
-/// `TURBO_LEAN_GIT`, fork scheduling) is parent-side only, and agent/CI harness variables
-/// (`CLAUDE*`, `SANDBOXED_*`, `CARGO_*`, `CI`, …) churn per invocation. Binding them rotated the
-/// `local-policy-v1` key on every run whose parent env differed (a census or debug flag toggled,
-/// a new agent session), permanently orphaning the cold-published `LocalOnly` entries and
-/// re-elaborating every policy-refused module on every warm build (Step 2, bottleneck #1).
+/// W2-WARM-LOCAL-REUSE (Astra v1): this narrow baseline is the *only* scrubber for
+/// non-[`CacheEligibility::LocalOnly`] compilations — a `Never`/host-read elaborator (or an
+/// audited build) that legitimately calls `IO.getEnv "CI"` or `IO.getEnv "CLAUDE_PROJECT_DIR"`
+/// keeps 100% of its original parent env contract. The extended ambient scrubber is
+/// [`local_policy_env_scrubbed_local_only`].
 pub(crate) fn local_policy_env_scrubbed(name: &str) -> bool {
+    let ku = name.to_ascii_uppercase();
+    LOCAL_POLICY_VOLATILE_ENV.contains(&ku.as_str()) || ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"].iter().any(|s| ku.contains(s))
+        || ["AWS_", "GH_", "GITHUB_", "GIT_", "OPENAI_", "ANTHROPIC_"].iter().any(|s| ku.starts_with(s))
+        || matches!(ku.as_str(), "LAKE" | "LAKE_HOME" | "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES")
+}
+
+/// The extended ambient scrubber, applied strictly to [`CacheEligibility::LocalOnly`] compilations
+/// (solely a policy refusal: `mask_is_policy_only`, so zero host-read/elab-effect bits — no
+/// elaboration in the child can observe any of these) and shared by BOTH the hashed
+/// [`local_policy_child_env`] and the executed `LocalOnly` child spawn env, preserving hash ==
+/// exec. On top of [`local_policy_env_scrubbed`] it drops every `TURBO_LEAN_*` knob — policy
+/// knobs are already bound in the key via `policy_identity` (the kernel policy digest), and the
+/// rest of `TURBO_LEAN_*` (census/profile/telemetry/debug flags, `TURBO_LEAN_HOME`,
+/// `TURBO_LEAN_GIT`, fork scheduling) is parent-side only — and the agent/CI harness variables
+/// (`CLAUDE*`, `SANDBOXED_*`, `AI_AGENT`, `CARGO_*`, `RUSTUP_*`, CI session vars) that churn per
+/// invocation. Binding them rotated the `local-policy-v1` key on every run whose parent env
+/// differed (a census or debug flag toggled, a new agent session), permanently orphaning the
+/// cold-published `LocalOnly` entries and re-elaborating every policy-refused module on every
+/// warm build (Step 2, bottleneck #1). The spawned child is the plain toolchain `lean` binary,
+/// which reads none of these.
+pub(crate) fn local_policy_env_scrubbed_local_only(name: &str) -> bool {
     let ku = name.to_ascii_uppercase();
     if ku.starts_with("TURBO_LEAN_") || ku.starts_with("CLAUDE") || ku.starts_with("SANDBOXED_")
         || ku.starts_with("CARGO_") || ku.starts_with("RUSTUP_") || ku.starts_with("AGENT_")
@@ -9792,18 +9813,18 @@ pub(crate) fn local_policy_env_scrubbed(name: &str) -> bool {
         || ku.starts_with("TEAMCITY_") || ku.starts_with("TRAVIS_") || ku.starts_with("DRONE_")
         || matches!(ku.as_str(), "AI_AGENT" | "CI" | "CIRCLECI" | "APPVEYOR" | "GITLAB_CI" | "TF_BUILD" | "BUILD_NUMBER" | "BUILD_URL" | "JOB_NAME" | "JENKINS_URL")
     { return true; }
-    LOCAL_POLICY_VOLATILE_ENV.contains(&ku.as_str()) || ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"].iter().any(|s| ku.contains(s))
-        || ["AWS_", "GH_", "GITHUB_", "GIT_", "OPENAI_", "ANTHROPIC_"].iter().any(|s| ku.starts_with(s))
-        || matches!(ku.as_str(), "LAKE" | "LAKE_HOME" | "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES")
+    local_policy_env_scrubbed(name)
 }
 
 /// The actual sanitized child environment for a trusted module compile, mirroring
 /// `build_module_compile_command`'s trusted overrides (`PATH`, `LEAN_PATH`, `LD_LIBRARY_PATH`) on
 /// top of the scrubbed parent environment, sorted by name bytes. Present variables hash as
-/// `Some(value)`; the wrapper frames an absent variable distinctly, so absent ≠ empty.
+/// `Some(value)`; the wrapper frames an absent variable distinctly, so absent ≠ empty. Only ever
+/// consumed for [`CacheEligibility::LocalOnly`] lookups, so the extended ambient scrubber applies
+/// on both the hashed and the executed side (hash == exec, W2-WARM-LOCAL-REUSE).
 pub(crate) fn local_policy_child_env(lean_bin: &Path, lean_path_env: &str, ld_library_path_env: &str) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let mut env: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = std::env::vars_os()
-        .filter(|(k, _)| !local_policy_env_scrubbed(&k.to_string_lossy())).map(|(k, v)| (k.to_string_lossy().into_owned().into_bytes(), Some(v.to_string_lossy().into_owned().into_bytes()))).collect();
+        .filter(|(k, _)| !local_policy_env_scrubbed_local_only(&k.to_string_lossy())).map(|(k, v)| (k.to_string_lossy().into_owned().into_bytes(), Some(v.to_string_lossy().into_owned().into_bytes()))).collect();
     env.extend([("PATH".as_bytes().to_vec(), Some(super::dag::verifier_path(lean_bin).into_bytes())), ("LEAN_PATH".as_bytes().to_vec(), Some(lean_path_env.as_bytes().to_vec())), ("LD_LIBRARY_PATH".as_bytes().to_vec(), Some(ld_library_path_env.as_bytes().to_vec()))]);
     env.into_iter().collect()
 }
