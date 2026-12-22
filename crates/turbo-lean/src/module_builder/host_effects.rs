@@ -1991,8 +1991,14 @@ pub(super) fn build_module_compile_command_with_priority(
         c
     } else {
         let mut c = Command::new(&cfg.lean_bin);
-        c.current_dir(&node.pkg_root)
-            .env("PATH", verifier_path(&cfg.lean_bin))
+        c.current_dir(&node.pkg_root);
+        // W1.5-WARM-B (review 26582022): the trusted child must inherit exactly the environment
+        // the `local-policy-v1` identity hashes — volatile/secret/launcher variables
+        // (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) are scrubbed here as well as at hash time, so
+        // nothing reaches compilation unhashed and unscrubbed. The `LEAN_STACK_SIZE_KB` /
+        // `LEAN_NUM_THREADS` overrides below are re-applied after the scrub.
+        for (k, _) in std::env::vars_os() { if super::freshness::local_policy_env_scrubbed(&k.to_string_lossy()) { c.env_remove(&k); } }
+        c.env("PATH", verifier_path(&cfg.lean_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
             .env("LEAN_STACK_SIZE_KB", &stack_kb)
@@ -3405,6 +3411,77 @@ pub(crate) fn compute_cache_exclusions(
         }
     }
     tainted
+}
+
+// ---- W1.5-WARM-B: exact 3-way cache eligibility (`Normal | LocalOnly | Never`). ----
+// Diagnostics-adjacent classification that never changes a WARM-B hit decision: a `LocalOnly`
+// module still compiles and is never restored until WARM-C activates local reuse (default deny).
+// Every hard predicate below refuses exactly what the WARM-A taint walk refuses, so
+// [`compute_cache_eligibility`]'s non-`Normal` set contains [`compute_cache_exclusions`]'s set;
+// the only additions are `Never` verdicts for unresolvable external `.olean` provenance (unknown
+// inputs the taint walk cannot see). The split names *why* a module is excluded and which
+// exclusions are sole policy decisions.
+
+/// Eligible for the ordinary v8-key module cache (unchanged behavior) / solely an unallowlisted
+/// `@[csimp]`/`@[implemented_by]` policy refusal (trusted-workspace fast-local / explicit
+/// `local_unaudited`, non-test root package) or inherited from a `LocalOnly` upstream — still
+/// compiled in WARM-B — / any hard refusal (extern/unsafe IO, `#eval`/`run_cmd`/initializers, host
+/// reads, untracked includes, test/negative-control/waived modules, unknown inputs) or inherited
+/// from a `Never` upstream (unknown ⇒ `Never`). The payload carries the reason bits from
+/// `self_refusal_reason_mask` (`freshness.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheEligibility { Normal, LocalOnly(u64), Never(u64) }
+
+/// Solely a policy refusal: at least one policy bit and no hard bit.
+fn mask_is_policy_only(m: u64) -> bool { m & !LR_POLICY_MASK == 0 && m & LR_POLICY_MASK != 0 }
+
+/// `Never > LocalOnly > Normal` merge of one dependency edge into the accumulator.
+fn merge_dep_eligibility(e: CacheEligibility, mask: &mut u64, level: &mut u8) {
+    match e {
+        CacheEligibility::Never(m) => { *level = 2; *mask |= LR_DEP_HARD | m; } CacheEligibility::LocalOnly(m) => { *level = (*level).max(1); *mask |= LR_DEP_POLICY | m; }
+        CacheEligibility::Normal => {}
+    }
+}
+
+/// External-edge eligibility for one prebuilt `.olean` provenance: a refused provenance is always
+/// `Never` (external evidence is never a root-package policy admission), a fast-local
+/// `hygiene_test_module` provenance is hard, and an unresolved provenance is `Never` too —
+/// `.olean` bytes that cannot be tied to analysed source are an unknown input (never `Normal`).
+/// The resolved predicates mirror the taint walk, re-derived census-independently.
+pub(super) fn ext_cache_eligibility(cfg: &ProjectConfig, kernel_audit: bool, olean_path: &Path) -> CacheEligibility {
+    let Some(spec) = resolve_source_spec_for_prebuilt_olean(cfg, olean_path) else {
+        return if kernel_audit { CacheEligibility::Normal } else { CacheEligibility::Never(LR_UNKNOWN_INPUT) };
+    };
+    if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) { return CacheEligibility::Never(LR_TEST_OR_WAIVER); }
+    let refused = load_source_analysis_cached(&spec.src_path).ok()
+        .map(|an| spec_source_has_disallowed_elab_host_effects_from_analysis(cfg, &spec, &an))
+        .unwrap_or_else(|| fs::read_to_string(&spec.src_path).map(|s| spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s)).unwrap_or(true));
+    if refused { CacheEligibility::Never(LR_DEP_HARD) } else { CacheEligibility::Normal }
+}
+
+/// Exact 3-way eligibility per module, propagated `Never > LocalOnly > Normal` over every DAG and
+/// external edge in topological order. Only non-`Normal` modules get entries; absence means
+/// `Normal`. The refinement contains the WARM-A taint walk's excluded set (every hard predicate is
+/// re-derived from the same frozen analyses), which keeps the W1.5-WARM-A census attribution in
+/// [`compute_cache_exclusions`] bit-identical; the sole additions are `Never` verdicts for
+/// unresolvable external provenance. This walk records no census causes of its own beyond that
+/// walk's (deduplicated).
+pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, kernel_audit: bool) -> HashMap<String, CacheEligibility> {
+    let tainted = compute_cache_exclusions(cfg, dag, kernel_audit);
+    let mut ext_memo: HashMap<PathBuf, CacheEligibility> = HashMap::new(); let mut elig: HashMap<String, CacheEligibility> = HashMap::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else { continue };
+        let (mut mask, mut level) = (0u64, 0u8); // level: 2 = Never, 1 = LocalOnly, 0 = Normal.
+        if tainted.contains(mod_name) && node_cache_excluded_for_mode(cfg, node, kernel_audit) {
+            mask = self_refusal_reason_mask(cfg, node); level = if !kernel_audit && !cfg.is_untrusted && node.is_root_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
+        }
+        for d in &node.direct_dag_deps { if let Some(&e) = elig.get(d) { merge_dep_eligibility(e, &mut mask, &mut level); } }
+        for (_, p) in &node.external_olean_deps {
+            merge_dep_eligibility(*ext_memo.entry(p.clone()).or_insert_with(|| ext_cache_eligibility(cfg, kernel_audit, p)), &mut mask, &mut level);
+        }
+        if level > 0 { elig.insert(mod_name.clone(), if level == 2 { CacheEligibility::Never(mask) } else { CacheEligibility::LocalOnly(mask) }); }
+    }
+    elig
 }
 
 #[derive(Deserialize)]
