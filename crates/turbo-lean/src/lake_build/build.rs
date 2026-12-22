@@ -2323,18 +2323,28 @@ fn run_build(
     }
     let cfg = workspace_cfg_opt.as_ref().context("missing Lake configuration for full build")?;
     let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets, effective_audit, trusted_audit)?;
-    let (base_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(store, &canon_dir, &toolchain, &targets, &effective_trust_domain)?;
-    let scoped = coverage.scoped_key(&canon_dir, &base_key, &file_hashes)?;
+    let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    // `local_only` conditions decidable before the (expensive) project interface key computation,
+    // which hashes and splits every workspace and dependency-package `.lean` file: when one holds,
+    // no `module_full` action can ever be published, so skip the hashing entirely and build
+    // locally with empty cache keys.
+    let static_local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
+        || super::native_link::native_link_enabled()
+        || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty())
+        || (!resolved_exe_targets.is_empty()
+            && (packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()))
+                || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()))));
+    let (base_key, interface_hash, file_hashes, scoped) = if static_local_only {
+        (String::new(), String::new(), std::collections::BTreeMap::new(), None)
+    } else {
+        let (base_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(store, &canon_dir, &toolchain, &targets, &effective_trust_domain)?;
+        let scoped = coverage.scoped_key(&canon_dir, &base_key, &file_hashes)?;
+        (base_key, interface_hash, file_hashes, scoped)
+    };
     let unbound = scoped.is_none();
     let action_key = scoped.unwrap_or_else(|| base_key.clone());
-    let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
-    let mut local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
-        || unbound || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty());
-    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
-    if !resolved_exe_targets.is_empty() {
-        local_only |= packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()))
-            || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()));
-    }
+    let mut local_only = static_local_only || unbound;
     let mut roots = Vec::new();
     for t in &resolved_exe_targets {
         let (p, exe) = find_resolved_exe_cfg(cfg, t).context("missing executable package")?;
@@ -2437,7 +2447,7 @@ fn run_build(
                 ensure_clean_pkg_build_dirs(&canon_dir, cfg, false);
                 let _ = crate::module_builder::build_project_modules_native_with_audit(
                     store, &canon_dir, &module_prep_targets, &effective_trust_domain,
-                    pin_level, false, json_output, Some(&file_hashes), effective_audit,
+                    pin_level, false, json_output, (!static_local_only).then_some(&file_hashes), effective_audit,
                 )?;
                 restore_or_link_executables(store, &resolved_exe_targets)?;
             }
@@ -2474,7 +2484,7 @@ fn run_build(
             ensure_clean_pkg_build_dirs(&canon_dir, cfg, is_untrusted);
             let mut build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &module_prep_targets, &effective_trust_domain,
-                pin_level, is_untrusted, json_output, Some(&file_hashes), effective_audit,
+                pin_level, is_untrusted, json_output, (!static_local_only).then_some(&file_hashes), effective_audit,
             )?;
             let native_ms = t_native.elapsed().as_millis();
             let t_link = std::time::Instant::now();
