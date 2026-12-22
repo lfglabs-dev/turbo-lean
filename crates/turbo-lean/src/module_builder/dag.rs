@@ -13264,7 +13264,16 @@ fn build_module_dag_inner_unchecked(
                             }
                         }
                         let mut dep_revisit = Vec::new();
+                        let native_link_allows_cone = crate::lake_build::native_link_enabled()
+                            && !is_untrusted
+                            && !existing.precompile_modules
+                            && !explicit_dynlib_mods.contains(&spec.module_name)
+                            && existing.link_unsupported.is_none()
+                            && existing.native_unsupported.is_none();
                         for (ext_mod, _) in &existing.external_olean_deps {
+                            if native_link_allows_cone && dep_cones.owner(ext_mod)?.is_some() {
+                                continue;
+                            }
                             if let Some(dspec) = cfg.dep_pkgs.iter().find_map(|dp| {
                                 resolve_importable_module_in_package(dp, false, ext_mod)
                             }) {
@@ -13480,7 +13489,19 @@ fn build_module_dag_inner_unchecked(
                             && requested_shared_libs
                                 .iter()
                                 .any(|(_, ln)| ln == &spec.target_name));
-                    if !importer_needs_native {
+                    let allow_cone_for_native_exe = crate::lake_build::native_link_enabled()
+                        && !is_untrusted
+                        && !exe_cone_roots.is_empty()
+                        && !global_emit_c
+                        && !spec.precompile_modules
+                        && !explicit_dynlib_mods.contains(&spec.module_name)
+                        && !(!spec.is_exe_target
+                            && requested_shared_libs
+                                .iter()
+                                .any(|(_, ln)| ln == &spec.target_name))
+                        && spec.link_unsupported.is_none()
+                        && spec.native_unsupported.is_none();
+                    if !importer_needs_native || allow_cone_for_native_exe {
                         if let Some(cone_closure) =
                             collect_dep_cone_closure(
                                 cfg,

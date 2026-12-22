@@ -153,7 +153,7 @@ pub(super) fn clean_worktree_rel_path(p: &Path, project_dir: &Path, canon_proj: 
     (!segs.is_empty()).then(|| segs.join("/").replace('\\', "/"))
 }
 
-fn find_resolved_exe_cfg<'a>(
+pub(super) fn find_resolved_exe_cfg<'a>(
     cfg: &'a crate::module_builder::ProjectConfig, exe_t: &crate::module_builder::ResolvedExeLinkTarget,
 ) -> Option<(&'a crate::module_builder::PackageConfig, &'a crate::module_builder::LeanExeConfig)> {
     let pkg = std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).find(|p| p.pkg_root == exe_t.pkg_root)?;
@@ -2273,7 +2273,7 @@ fn run_build(
                     }
                 }
                 let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-                let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
+            let resolved_env = if preserve || super::native_link::native_link_enabled() { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
                 if let Some((ref env_vars, is_new)) = resolved_env {
                     if is_new { let _ = store.put_lake_env(&env_key, env_vars); }
                     if !crate::zygote::daemon_disabled() { pack::warm_local_zygote_daemon_nonblocking(store, env_vars); }
@@ -2353,6 +2353,9 @@ fn run_build(
     let outcome = if local_only { None } else { Some(store.acquire_singleflight(&action_key, &toolchain, "module_full", &effective_trust_domain)?) };
     let link_resolved_executables = |exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<()> {
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(()); }
+        if super::native_link::native_link_enabled() {
+            return super::native_link::link_executables_native(&canon_dir, cfg, exe_targets);
+        }
         let specs: Vec<String> = exe_targets.iter().map(|t| t.lake_spec.clone()).collect();
         lake_build_modules(&canon_dir, &specs, None)?;
         for exe_t in exe_targets {
@@ -2368,7 +2371,8 @@ fn run_build(
     // Only fast-local builds (`local_unaudited`): an executable link is never published to, or
     // restored into, an audited build before that build's cone is verified (review B03).
     let exe_cache_enabled = !effective_audit && effective_trust_domain == "local_unaudited" && !is_untrusted && !preserve
-        && !has_external_dep_build && std::env::var_os("TURBO_LEAN_NO_EXE_CACHE").is_none();
+        && !has_external_dep_build && !super::native_link::native_link_enabled()
+        && std::env::var_os("TURBO_LEAN_NO_EXE_CACHE").is_none();
     let restore_or_link_executables = |store: &mut TurboStore, exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<usize> {
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(0); }
         let (mut misses, mut restored) = (Vec::new(), 0usize);
@@ -2491,7 +2495,7 @@ fn run_build(
                 }
             }
             let link_start = build_report.staged_target_paths.len();
-            if !resolved_exe_targets.is_empty() && !local_only {
+            if !resolved_exe_targets.is_empty() && !local_only && !super::native_link::native_link_enabled() {
                 if targets.is_empty() && preserve {
                     local_only = true;
                 } else {
@@ -2507,7 +2511,7 @@ fn run_build(
 
             let t_env = std::time::Instant::now();
             let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-            let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
+            let resolved_env = if preserve || super::native_link::native_link_enabled() { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
             let env_ms = t_env.elapsed().as_millis();
 
             let t_stage = std::time::Instant::now();

@@ -57,12 +57,13 @@ pub fn build_epoch_short() -> &'static str {
     &TURBO_LEAN_BUILD_EPOCH[..16]
 }
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 #[cfg_attr(not(test), allow(unused_imports))]
 use db::TurboStore;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Parser)]
 #[command(
@@ -156,6 +157,12 @@ enum Commands {
         /// on `503`/timeout/error)
         #[arg(long, env = "TURBO_LEAN_RBE_URL")]
         remote: Option<String>,
+        /// Link `lean_exe` targets natively with `leanc` + cached dependency-cone archives (zero `lake build`; also `TURBO_LEAN_NATIVE_LINK=1`)
+        #[arg(long, default_value_t = false)]
+        native_link: bool,
+        /// Optional path to `lean-native` binary for hybrid native executable lowering (also `TURBO_LEAN_NATIVE_BIN`)
+        #[arg(long)]
+        lean_native: Option<PathBuf>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -674,6 +681,21 @@ enum Commands {
         #[command(subcommand)]
         command: authority_pack::AuthorityCommands,
     },
+    /// Fast `.olean`-only transitive axiom audit (`0` re-elaboration)
+    AuditAxioms {
+        /// Lean module names to audit (e.g. `MyPkg.Main`)
+        #[arg(required = true)]
+        modules: Vec<String>,
+        /// Lean project root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Additional axiom names to allow beyond `{propext, Classical.choice, Quot.sound}` (repeatable)
+        #[arg(long = "allow-axiom")]
+        allow_axiom: Vec<String>,
+        /// Allow `Lean.ofReduceBool` and `Lean.trustCompiler` (used by `native_decide`)
+        #[arg(long, default_value_t = false)]
+        allow_native_decide: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -729,6 +751,20 @@ fn main() -> Result<()> {
             return onboarding::run_setup(*agent, scope, dir, *dry_run, cli.json);
         }
         Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
+        Commands::AuditAxioms {
+            modules,
+            project_dir,
+            allow_axiom,
+            allow_native_decide,
+        } => {
+            return run_audit_axioms_command(
+                modules,
+                project_dir,
+                allow_axiom,
+                *allow_native_decide,
+                cli.json,
+            );
+        }
         _ => {}
     }
     let _lifecycle = if matches!(
@@ -918,6 +954,229 @@ fn under_project_dir(project_dir: Option<&Path>, file: &Path) -> PathBuf {
         Some(dir) if file.is_relative() && dir.join(file).exists() => dir.join(file),
         _ => file.to_path_buf(),
     }
+}
+
+// --------------------------------------------------------------------------- `audit-axioms`
+
+/// Root modules per `lean --run` audit chunk (>200 roots are split and run in parallel).
+const AUDIT_AXIOMS_CHUNK: usize = 200;
+
+/// The axioms every Lean development is allowed to use implicitly.
+pub const AUDIT_AXIOMS_BASELINE: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// Build the `.olean`-only axiom audit script for one chunk of root modules. The script imports
+/// the modules (zero re-elaboration), iterates each root module's constants, and prints one JSON
+/// line: `[{decl, axioms}]` for every declaration with an unexpected transitive axiom.
+fn audit_axioms_chunk_script(mods: &[String], allowed: &[String]) -> String {
+    let mods_json: Vec<String> = mods
+        .iter()
+        .map(|m| format!("`{}", m.replace('«', "").replace('»', "")))
+        .collect();
+    let allowed_json: Vec<String> = allowed.iter().map(|a| format!("`{a}")).collect();
+    format!(
+        r#"import Lean
+open Lean
+
+def main : IO UInt32 := do
+  let mods : Array Name := #[{mods}]
+  let allowed : List Name := [{allowed}]
+  let imports : Array Import :=
+    mods.map fun m => ({{ module := m, isExported := true, importAll := false }} : Import)
+  let env ← importModules imports {{}}
+  let core : CoreM (Array Json) := do
+    let mut out : Array Json := #[]
+    for m in mods do
+      let some idx := env.getModuleIdx? m | continue
+      for n in env.header.moduleData[idx.toNat]!.constNames do
+        if n.isInternal then continue
+        let axs ← collectAxioms n
+        if axs.any (fun a => !allowed.contains a) then
+          let j : Json := Json.mkObj [("decl", toJson (toString n)), ("axioms", toJson ((axs.map toString).toList))]
+          out := out.push j
+    return out
+  let ctx : Core.Context := {{ fileName := "<audit-axioms>", fileMap := default }}
+  let (res, _) ← core.toIO ctx {{ env }}
+  IO.println (Json.arr res).compress
+  return if res.isEmpty then 0 else 1
+"#,
+        mods = mods_json.join(", "),
+        allowed = allowed_json.join(", "),
+    )
+}
+
+/// One chunk's offender list from `lean --run`'s stdout. The script exits 1 both when it found
+/// offenders (after printing its JSON line) and when it crashed, so the JSON line — not the exit
+/// code — is the success signal; a run without JSON is a hard error carrying its stderr.
+fn parse_audit_axioms_chunk(output: &std::process::Output) -> Result<Vec<serde_json::Value>> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('['))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "audit-axioms script produced no JSON (exit {}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })?;
+    serde_json::from_str(line).with_context(|| format!("Malformed audit-axioms JSON: {line}"))
+}
+
+/// `turbo-lean audit-axioms <MODULES...>`: verify every declaration of the already-built modules
+/// uses only `{propext, Classical.choice, Quot.sound}` ∪ `--allow-axiom` (plus the
+/// `native_decide` axioms with `--allow-native-decide`), by importing their `.olean`s directly —
+/// zero re-elaboration. Exits 1 listing every offending declaration.
+fn run_audit_axioms_command(
+    modules: &[String],
+    project_dir: &Path,
+    allow_axiom: &[String],
+    allow_native_decide: bool,
+    json: bool,
+) -> Result<()> {
+    use crate::module_builder::{
+        build_lean_search_path, olean_search_dirs, resolve_olean_along_search_dirs,
+    };
+    let canon_dir = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
+    anyhow::ensure!(
+        !modules.is_empty(),
+        "audit-axioms requires at least one module"
+    );
+    for m in modules {
+        anyhow::ensure!(
+            !m.trim().is_empty() && m.split('.').all(|p| !p.is_empty()),
+            "Invalid module name `{m}`"
+        );
+    }
+    let cfg = module_builder::resolve_project_config(&canon_dir)
+        .with_context(|| format!("Cannot resolve Lean project config for {}", canon_dir.display()))?;
+    anyhow::ensure!(
+        cfg.lean_bin.as_os_str().is_empty() == false && cfg.lean_bin.is_file(),
+        "audit-axioms requires an installed Lean toolchain (resolved `{}`)",
+        cfg.lean_bin.display()
+    );
+    // Fail fast (before any `lean` spawn) when a root module has no `.olean` along the search path.
+    let (lean_path, _) = build_lean_search_path(&cfg, false);
+    let dirs = olean_search_dirs(&lean_path, &cfg.toolchain_lib_lean);
+    for m in modules {
+        let resolved = resolve_olean_along_search_dirs(&dirs, m);
+        anyhow::ensure!(
+            resolved.is_some(),
+            "audit-axioms: module `{m}` has no built `.olean` along the search path; build it first"
+        );
+    }
+    let mut allowed: Vec<String> = AUDIT_AXIOMS_BASELINE
+        .iter()
+        .map(|s| s.to_string())
+        .chain(allow_axiom.iter().filter(|a| !a.trim().is_empty()).cloned())
+        .collect();
+    if allow_native_decide {
+        // `native_decide` axioms across supported toolchains: `Lean.ofReduceBool` /
+        // `Lean.trustCompiler` (≤4.31) and the per-declaration `*._native.native_decide.ax*`
+        // emitted by 4.32+.
+        allowed.push("Lean.ofReduceBool".to_string());
+        allowed.push("Lean.trustCompiler".to_string());
+    }
+    allowed.sort();
+    allowed.dedup();
+    let chunks: Vec<&[String]> = modules.chunks(AUDIT_AXIOMS_CHUNK.max(1)).collect();
+    let run_chunk = |chunk: &[String]| -> Result<Vec<serde_json::Value>> {
+        let work = std::env::temp_dir().join(format!(
+            "turbo-lean-audit-axioms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&work)?;
+        let script = work.join("audit_axioms.lean");
+        fs::write(&script, audit_axioms_chunk_script(chunk, &allowed))?;
+        let output = Command::new(&cfg.lean_bin)
+            .arg("--run")
+            .arg(&script)
+            .env("LEAN_PATH", &lean_path)
+            .env_remove("LAKE")
+            .env_remove("LAKE_HOME")
+            .output()
+            .with_context(|| format!("Failed to spawn `{}`", cfg.lean_bin.display()))?;
+        let _ = fs::remove_dir_all(&work);
+        parse_audit_axioms_chunk(&output)
+    };
+    let mut offenders: Vec<serde_json::Value> = if chunks.len() > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let all: std::sync::Mutex<Vec<serde_json::Value>> =
+            std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..chunks.len().min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)) {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(chunk) = chunks.get(i) else { break };
+                    match run_chunk(chunk) {
+                        Ok(v) => all.lock().unwrap().extend(v),
+                        Err(e) => {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        all.into_inner().unwrap()
+    } else {
+        run_chunk(modules)?
+    };
+    offenders.sort_by(|a, b| {
+        (a["decl"].as_str().unwrap_or_default(), a["axioms"].as_str().unwrap_or_default())
+            .cmp(&(b["decl"].as_str().unwrap_or_default(), b["axioms"].as_str().unwrap_or_default()))
+    });
+    let clean = offenders.is_empty();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": clean,
+                "allowed_axioms": allowed,
+                "modules": modules,
+                "offenders": offenders,
+            })
+        );
+    } else if clean {
+        println!(
+            "[turbo-lean] AUDIT AXIOMS CLEAN ({} modules, allowed: {})",
+            modules.len(),
+            allowed.join(", ")
+        );
+    } else {
+        for o in &offenders {
+            println!(
+                "[turbo-lean] AXIOM OFFENDER {}: {}",
+                o["decl"].as_str().unwrap_or("?"),
+                o["axioms"]
+                    .as_array()
+                    .map(|axs| axs.iter().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    anyhow::ensure!(
+        clean,
+        "audit-axioms found {} offending declaration{}",
+        offenders.len(),
+        if offenders.len() == 1 { "" } else { "s" }
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2209,10 +2468,18 @@ fn run(cli: Cli) -> Result<()> {
             audit,
             diagnostics_out,
             remote,
+            native_link,
+            lean_native,
             ..
         } => {
             if let Some(rem_url) = remote.as_ref().filter(|s| !s.trim().is_empty()) {
                 std::env::set_var(rbe::RBE_URL_ENV, rem_url.trim());
+            }
+            if native_link {
+                std::env::set_var(lake_build::NATIVE_LINK_ENV, "1");
+            }
+            if let Some(ln_bin) = lean_native.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                std::env::set_var(lake_build::LEAN_NATIVE_BIN_ENV, ln_bin);
             }
             lake_build::run_build_command_with_diagnostics_and_audit(
                 &mut store,
@@ -2226,6 +2493,7 @@ fn run(cli: Cli) -> Result<()> {
                 audit,
             )
         }
+        Commands::AuditAxioms { .. } => unreachable!("AuditAxioms handled before run()"),
 
         Commands::HydrateTraces { project_dir } => {
             lake_build::run_hydrate_traces_command(cli.json, project_dir)
