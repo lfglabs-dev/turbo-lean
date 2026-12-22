@@ -370,14 +370,14 @@ class KernelGateAudit(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def audit(self, *args: str) -> dict:
-        res = subprocess.run([str(ZYGOTE), "--audit-modules", *args], env=self.env,
+    def audit(self, *args: str, env: dict | None = None) -> dict:
+        res = subprocess.run([str(ZYGOTE), "--audit-modules", *args], env=env or self.env,
                              capture_output=True, text=True, timeout=120)
         self.assertNotIn("PANIC", res.stderr, res.stderr)
         return json.loads(res.stdout.strip().splitlines()[-1])
 
-    def assert_rejected(self, mod: str, needle: str, *extra: str) -> None:
-        r = self.audit(*extra, mod)
+    def assert_rejected(self, mod: str, needle: str, *extra: str, env: dict | None = None) -> None:
+        r = self.audit(*extra, mod, env=env)
         self.assertFalse(r["ok"], r)
         self.assertEqual(r["audited"], [mod])
         self.assertTrue(any(needle in v for v in r["violations"]), r)
@@ -405,13 +405,17 @@ class KernelGateAudit(unittest.TestCase):
         self.assert_rejected("FxCsimpInlineLocal", "local csimp replacement `slowI_eq`")
 
     def test_global_csimp_rejected(self) -> None:
-        self.assert_rejected("FxCsimpGlobal", "csimp replacement `slowGlob_eq`")
-        env_allow = dict(self.env, TURBO_LEAN_ALLOWED_CSIMP="slowGlob_eq")
-        res = subprocess.run([str(ZYGOTE), "--audit-modules", "FxCsimpGlobal"], env=env_allow,
-                             capture_output=True, text=True, timeout=120)
-        r = json.loads(res.stdout.strip().splitlines()[-1])
+        # W1.5-CSIMP-B: a clean same-owner project `@[csimp]` rule admits SEMANTICALLY, with
+        # no `TURBO_LEAN_ALLOWED_CSIMP` pin at all, and the reply binds its registration set
+        # (`csimp_admission`); an unsound closure (a hand-written `@[implemented_by]` mutant)
+        # still fails closed even under the `*` name pattern.
+        r = self.audit("FxCsimpGlobal")
         self.assertTrue(r["ok"], r)
-        self.assertEqual(r.get("csimp_entries"), [["slowGlob_eq", "slowGlob", "fastGlob"]])
+        self.assertEqual(r["csimp_entries"], [["slowGlob_eq", "slowGlob", "fastGlob"]])
+        self.assertEqual(r.get("csimp_admission"), "c3190749841896d0a59dc1e4a893471a247a852447581966fb72df9ec9abfe02")
+        self.assert_rejected(
+            "FxCsimpImplBy", "csimp replacement `usesCtrl_eq`",
+            env=dict(self.env, TURBO_LEAN_ALLOWED_CSIMP="*"))
 
     def test_csimp_shaped_theorem_accepted_without_attribute(self) -> None:
         self.assertTrue(self.audit("FxCsimpPlain")["ok"])
@@ -424,9 +428,12 @@ class KernelGateAudit(unittest.TestCase):
         r = self.audit("--audit-imports", "FxCsimpCtorIdx")
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["audited"], ["FxCsimpCtorIdx"])
-        # Without `--audit-imports` there is no verification pass, so the entry still
-        # fails closed like any other unpinned csimp replacement.
-        self.assert_rejected("FxCsimpCtorIdx", "csimp replacement `enumIdx_eq`")
+        # W1.5-CSIMP-B: the same semantic admission holds without `--audit-imports` —
+        # the entry no longer fails closed on the missing compiled-import pass.
+        r0 = self.audit("FxCsimpCtorIdx")
+        self.assertTrue(r0["ok"], r0)
+        self.assertEqual(r0["csimp_entries"], [["enumIdx_eq", "enumIdx", "enumIdx'"]])
+        self.assertEqual(r0.get("csimp_admission"), "e8caa040d678153a0f606d1612cc33179af893965eebbd6b17ef64964a8b18fa")
 
     def test_audit_imports_handwritten_implemented_by_in_csimp_closure_rejected(self) -> None:
         # Fail-closed control for the derived-`ctorIdx` exemption: a csimp closure reaching
@@ -435,17 +442,16 @@ class KernelGateAudit(unittest.TestCase):
 
     def test_meta_gate_cve_subspec_kernel_gate_two_sided(self) -> None:
         # Stage B two-sided `MetaGateSpec` / `CveSubspec` posture: the attested bundle
-        # (clean `rfl` witnesses on both sides) is admitted exactly when its
-        # compiled-import replacement entry is pinned in the csimp allowlist; a forged
-        # tightness witness (`tight := by sorry`) and the unpinned entry both fail closed.
-        env_allow = dict(self.env, TURBO_LEAN_ALLOWED_CSIMP="cve_slow_eq")
-        res = subprocess.run([str(ZYGOTE), "--audit-modules", "FxMetaGateOk"], env=env_allow,
-                             capture_output=True, text=True, timeout=120)
-        r = json.loads(res.stdout.strip().splitlines()[-1])
+        # (clean `rfl` witnesses on both sides) semantically admits its compiled-import
+        # replacement entry with no allowlist pin at all, while a forged tightness
+        # witness (`tight := by sorry`) still fails closed even under a `*` allowlist.
+        r = self.audit("FxMetaGateOk")
         self.assertTrue(r["ok"], r)
         self.assertEqual(r.get("csimp_entries"), [["cve_slow_eq", "cveSlow", "cveFast"]])
-        self.assert_rejected("FxMetaGateSorryTight", "disallowed axiom `sorryAx`")
-        self.assert_rejected("FxMetaGateOk", "csimp replacement `cve_slow_eq`")
+        self.assertEqual(r.get("csimp_admission"), "da23ab49f48c1c66b8ca87e08f04a7930523f9a15a34db9aec8a94f2c9258325")
+        self.assert_rejected(
+            "FxMetaGateSorryTight", "disallowed axiom `sorryAx`",
+            env=dict(self.env, TURBO_LEAN_ALLOWED_CSIMP="*"))
 
     def test_policy_gates_metaspec_cvesubspec_two_sided_surface(self) -> None:
         # The canonical kernel gate surface (`lean/TurboLean/PolicyGates.lean`, compiled

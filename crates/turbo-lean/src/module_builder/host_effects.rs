@@ -3579,7 +3579,7 @@ fn scheduler_audit_rejects_panicked_success() {
     let modules = ["App.Main".to_string()];
     let mut out = std::process::Output {
         status: std::process::ExitStatus::from_raw(0),
-        stdout: br#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["PANIC at example","f","g"]]}"#.to_vec(),
+        stdout: br#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["PANIC at example","f","g"]],"csimp_admission":"9445c8e8ad83a353818b7224ea57b009e3777065ac9753f4efcb921c4916e3d6"}"#.to_vec(),
         stderr: Vec::new(),
     };
     let entries = parse_worker_audit_reply_with_csimp(&out, &modules).unwrap();

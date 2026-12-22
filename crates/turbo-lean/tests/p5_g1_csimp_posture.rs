@@ -2385,11 +2385,7 @@ fn csimp_b_fixture(
     fs::create_dir_all(&proj).unwrap();
     fs::create_dir_all(&cache).unwrap();
     fs::write(proj.join("lean-toolchain"), format!("{}\n", repo_toolchain())).unwrap();
-    fs::write(
-        proj.join("lakefile.lean"),
-        format!("import Lake\nopen Lake DSL\n\npackage csimpb\n\n{libs}\n"),
-    )
-    .unwrap();
+    fs::write(proj.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\n\npackage csimpb\n\n{libs}\n")).unwrap();
     fs::write(proj.join("turbo-lean.toml"), config).unwrap();
     if let Some(dep) = dep_src {
         fs::write(proj.join("Dep.lean"), dep).unwrap();
@@ -2486,15 +2482,8 @@ def usesDep : Nat := slowD 3
 ",
     );
     let build_out = csimp_b_build(&cache, &proj);
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&build_out.stdout),
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    assert!(
-        !build_out.status.success(),
-        "W1.5-CSIMP-B must reject a cross-module `@[csimp]` override despite `allow=[\"*\"]`:\n{combined}"
-    );
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+    assert!(!build_out.status.success(), "W1.5-CSIMP-B must reject a cross-module `@[csimp]` override despite `allow=[\"*\"]`:\n{combined}");
     assert!(
         combined.contains("csimp replacement") && combined.contains("forbidden"),
         "rejection must be the KernelGate csimp admission verdict:\n{combined}"
@@ -2559,11 +2548,7 @@ def usesSlow : Nat := slowA 3
     )
     .unwrap();
     let second = csimp_b_build(&cache, &proj);
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&second.stdout),
-        String::from_utf8_lossy(&second.stderr)
-    );
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&second.stdout), String::from_utf8_lossy(&second.stderr));
     assert!(
         !second.status.success(),
         "warm rebuild must recheck the mutated registration (no stale reuse):\n{combined}"

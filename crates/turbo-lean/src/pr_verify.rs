@@ -17387,10 +17387,14 @@ end Fixture
         ]);
         let auditor = crate::zygote::ensure_zygote_binary(&store, &cfg.lean_bin, &env)?;
         let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        // W1.5-CSIMP-B: a clean same-owner project `@[csimp]` registration is admitted
+        // SEMANTICALLY by the compiled auditor under every `TURBO_LEAN_ALLOWED_CSIMP`
+        // value — the legacy manual name pin (exact, wrong, or absent) no longer gates
+        // it; the axiom side below stays fail-closed.
         for (permission, expected) in [
             ("Fixture.fast_eq", true),
-            ("Fixture.other_eq", false),
-            ("", false),
+            ("Fixture.other_eq", true),
+            ("", true),
         ] {
             let out = Command::new(&auditor)
                 .current_dir(&dir)
@@ -17420,7 +17424,7 @@ end Fixture
                 );
             }
         }
-        println!("kernel policy compiled auditor: exact csimp permission admitted; wrong/absent permission rejected");
+        println!("kernel policy compiled auditor: clean same-owner project csimp semantically admitted under any name pin");
         let cli = std::env::current_exe()?
             .parent()
             .and_then(Path::parent)

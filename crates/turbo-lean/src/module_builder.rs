@@ -18998,7 +18998,7 @@ globs = ["Down.+"]
             "low budget and chunks-beyond-slots decline"
         );
         assert_eq!(host_effects::audit_fanout(true, 4, 4, true).map(|f| f.shards), Some(3), "N = min(chunks, slots - 1)");
-        let clean = r#"{"ok":true,"audited":["W1.M0"],"violations":[],"module_csimp":{"W1.M0":[]},"audit_forks":3,"shards_completed":3}"#;
+        let clean = r#"{"ok":true,"audited":["W1.M0"],"violations":[],"module_csimp":{"W1.M0":[]},"csimp_admission":"6c4fa00d5f37213dfaec94f7e04426f01769110c69dd37ab563f5e6affcb86f7","audit_forks":3,"shards_completed":3}"#;
         let parse = |body: &str, code: i32| host_effects::parse_audit_fanout_reply(&reply(body, code), &mods, 3);
         assert!(parse("garbage", 0).is_err(), "malformed JSON");
         assert!(parse(r#"{"ok":true,"audited":["W1.M0"],"violations":[]}"#, 0).is_err(), "missing shard confirmation");
@@ -20510,9 +20510,10 @@ end Fixture
             );
         }
 
-        // Without csimp permission, `are_all_project_oleans_replayed_in_store` must return false
-        // and `ensure_project_and_imported_oleans_replayed_in_store` must reject the `.olean` via
-        // the compiled kernel auditor.
+        // Without the csimp name pin, the stored policy-bound audit record no longer matches
+        // (`are_all_project_oleans_replayed_in_store` stays false), while the fresh compiled
+        // kernel audit ADMITS the clean same-owner registration semantically (W1.5-CSIMP-B:
+        // the `TURBO_LEAN_ALLOWED_CSIMP` manual name pin no longer gates project `@[csimp]`).
         assert!(
             !crate::lake_build::are_all_project_oleans_replayed_in_store(
                 &store,
@@ -20521,17 +20522,11 @@ end Fixture
             ),
             "replay-only or different-policy `.olean` must not satisfy `are_all_project_oleans_replayed_in_store`"
         );
-        let audit_err = crate::lake_build::ensure_project_and_imported_oleans_replayed_in_store(
+        crate::lake_build::ensure_project_and_imported_oleans_replayed_in_store(
             &store,
             &canon,
             &file_hashes,
-        )
-        .expect_err("unpermitted csimp `.olean` must fail compiled kernel audit");
-        assert!(
-            format!("{audit_err:#}").contains("audit")
-                || format!("{audit_err:#}").contains("csimp"),
-            "unexpected error: {audit_err:#}"
-        );
+        )?;
 
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
