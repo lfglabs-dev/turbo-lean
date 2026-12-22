@@ -182,6 +182,110 @@ def provedRunsIsCertModuleName (m : Name) (explicitCertMods : Std.HashSet Name) 
       let low := seg.toLower
       low == "certs" || low == "cert"
 
+/-- One `@[csimp]` registration view over the bound environment snapshot (W1.5-CSIMP-A):
+    the registering module, the attribute scope (`none` = global, `some ns` = `scoped [ns]`)
+    and the exact `(theorem, from, to)` triple as registered. -/
+structure CsimpObservedEntry where
+  ownerMod : Name
+  scope : Option Name
+  thmName : Name
+  fromDecl : Name
+  toDecl : Name
+
+/-- Injective registration key: registering module, scope, theorem, `from` and `to`. The evidence
+    memo (`csimpEvidenceAll`) is keyed by this — never by the bare pretty `from`; the snapshot's
+    origin-conflict map drops the registering module instead (`collectCsimpSnapshot`). -/
+def csimpEntryKey (e : CsimpObservedEntry) : Name × Option Name × Name × Name × Name :=
+  (e.ownerMod, e.scope, e.thmName, e.fromDecl, e.toDecl)
+
+/-- Bound-environment snapshot of every observed `@[csimp]` registration (W1.5-CSIMP-A):
+    module entries plus global and scoped states, retaining registering module, scope,
+    theorem, `from` and `to`. -/
+structure CsimpSnapshot where
+  entries : Array CsimpObservedEntry
+  byFrom : Std.HashMap Name (Array CsimpObservedEntry)
+  originConflicts : Array CsimpObservedEntry
+
+/-- Enumerate module + global/scoped `@[csimp]` registrations over the bound environment
+    (W1.5-CSIMP-A). Module-data views keep their registering module; active-state views resolve
+    their origin from the owning module of the theorem. Duplicate views resolve to the actual
+    registration; a registration key observed under two different registering modules is a
+    conflicting origin, reported in `originConflicts`. -/
+def collectCsimpSnapshot (env : Environment) : CsimpSnapshot := Id.run do
+  let modName (i : ModuleIdx) : Name := env.header.moduleNames[i.toNat]?.getD .anonymous
+  let ownerOf (n : Name) : Name :=
+    match env.getModuleIdxFor? n with | some i => modName i | none => .anonymous
+  let mkView (owner : Name) (sc : Option Name) (e : Lean.Compiler.CSimp.Entry) : CsimpObservedEntry :=
+    { ownerMod := owner, scope := sc, thmName := e.thmName
+      fromDecl := e.fromDeclName, toDecl := e.toDeclName }
+  let mut views : Array CsimpObservedEntry := #[]
+  for i in [:env.header.moduleData.size] do
+    let mIdx : ModuleIdx := i
+    let owner := modName mIdx
+    for scEntry in Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx do
+      views := views.push (match scEntry with
+        | .global e => mkView owner none e
+        | .scoped ns e => mkView owner (some ns) e)
+  let globalSt := Lean.Compiler.CSimp.ext.getState env
+  for (_, e) in globalSt.map do
+    views := views.push (mkView (ownerOf e.thmName) none e)
+  let scopedSt := (Lean.Compiler.CSimp.ext.ext.getState env).scopedEntries.map
+  for (ns, es) in scopedSt do
+    for e in es.toArray do
+      views := views.push (mkView (ownerOf e.thmName) (some ns) e)
+  -- Origin-conflict key WITHOUT `ownerMod`: including it made `prev != e.ownerMod` unreachable.
+  let mut owners : Std.HashMap (Option Name × Name × Name × Name) Name := {}
+  let mut entries : Array CsimpObservedEntry := #[]
+  let mut byFrom : Std.HashMap Name (Array CsimpObservedEntry) := {}
+  let mut conflicts : Array CsimpObservedEntry := #[]
+  for e in views do
+    let k := (e.scope, e.thmName, e.fromDecl, e.toDecl)
+    match owners[k]? with
+    | some prev => if prev != e.ownerMod then conflicts := conflicts.push e
+    | none =>
+      owners := owners.insert k e.ownerMod
+      entries := entries.push e
+      byFrom := byFrom.insert e.fromDecl ((byFrom[e.fromDecl]?.getD #[]).push e)
+  return { entries := entries, byFrom := byFrom, originConflicts := conflicts }
+
+/-- Duplicate-view extras: theorems whose constants are re-listed in a module other than their
+    owning module, with that module's index and the duplicate view's used constants (the
+    `verifiedCSimp` unchecked-duplicate-body walk, factored out over the snapshot). -/
+def csimpDupThmExtras (env : Environment) : Std.HashMap Name (Array (ModuleIdx × Array Name)) :=
+  Id.run do
+    let mut m : Std.HashMap Name (Array (ModuleIdx × Array Name)) := {}
+    for i in [:env.header.moduleData.size] do
+      let mIdx : ModuleIdx := i
+      for ci in env.header.moduleData[i]!.constants do
+        if let .thmInfo tv := ci then
+          if env.getModuleIdxFor? ci.name != some mIdx then
+            let used := tv.type.getUsedConstants ++ tv.value.getUsedConstants
+            m := m.insert ci.name ((m[ci.name]?.getD #[]).push (mIdx, used))
+    return m
+
+/-- Additional proved-runs entry roots contributed by candidate `@[csimp]` registrations
+    (W1.5-CSIMP-A): replacement endpoints and their equivalence-proof theorems. -/
+structure CsimpAugmentedRoots where
+  endpoints : List String
+  proofs : List String
+
+/-- Existing entry roots plus the candidate csimp endpoints and equivalence proofs as
+    additional roots (order-preserving, deduplicated augmentation of the audited closure). -/
+def csimpAugmentedEntryRoots (env : TurboLean.ProvedRuns.ProvedRunsEnv) (extra : CsimpAugmentedRoots) :
+    List String :=
+  (env.entryRoots ++ extra.endpoints ++ extra.proofs).eraseDups
+
+/-- Augmented-root certificate (W1.5-CSIMP-A): reuse `TurboLean.ProvedRuns.verifyProvedRunsCertificate`
+    unchanged with `entryRoots` grown by the candidate csimp endpoints and equivalence proofs;
+    `csimpEdges`, `oneStepTargets`, `ExecReachable` edges and `twins` are exactly the base
+    environment's, and the augmented closure monotonically covers all original roots
+    (`TurboLean.Proofs.ProvedRunsProofs`). -/
+def verifyProvedRunsCertificateWithCsimpRoots (env : TurboLean.ProvedRuns.ProvedRunsEnv)
+    (slices : List TurboLean.ProvedRuns.DiskSlice) (pins : List TurboLean.ProvedRuns.TrustedPin)
+    (reachableSet : List String) (extra : CsimpAugmentedRoots) : Bool :=
+  TurboLean.ProvedRuns.verifyProvedRunsCertificate
+    { env with entryRoots := csimpAugmentedEntryRoots env extra } slices pins reachableSet
+
 def provedRunsIsMainEntry (c : Name) : Bool :=
   let u := Lean.privateToUserName c
   match u with
@@ -934,6 +1038,22 @@ def provedRunsAuditCliMain
     replayErrors.isEmpty &&
     TurboLean.ProvedRuns.verifyProvedRunsCertificate certEnv certCtx.slices certCtx.pins certReachable
 
+  -- W1.5-CSIMP-A (observational only): the existing entry roots plus every candidate `@[csimp]`
+  -- endpoint and equivalence proof as additional roots, re-verifying the same certificate. No
+  -- admission decision changes here (that activates in CSIMP-B).
+  let csimpAug : CsimpAugmentedRoots :=
+    { endpoints := csimpRawEdges.toList.filterMap fun (_, toD, _) =>
+        if isNonSysrootConst toD && certReachable.contains (provedRunsNodeId toD) then
+          some (provedRunsNodeId toD) else none
+      proofs := csimpRawEdges.toList.filterMap fun (_, _, thmD) =>
+        if !thmD.isAnonymous && isNonSysrootConst thmD && certReachable.contains (provedRunsNodeId thmD) then
+          some (provedRunsNodeId thmD) else none }
+  let augVerified : Bool :=
+    certCtx.manifestParseOk && replayErrors.isEmpty &&
+    verifyProvedRunsCertificateWithCsimpRoots certEnv certCtx.slices certCtx.pins certReachable csimpAug
+  let augRootsJson := jsonStrList (csimpAugmentedEntryRoots certEnv csimpAug)
+  let augBoolJson := if augVerified then "true" else "false"
+
   let rootsList := (baseEntryRoots.map (canonicalName ∘ Lean.privateToUserName)).toList
   let bypassJson := String.intercalate "," (trustBypasses.toList.map provedRunsTrustBypassToJson)
   let csimpJson := String.intercalate "," (csimpTriples.toList.map fun (f, t, th) =>
@@ -944,7 +1064,7 @@ def provedRunsAuditCliMain
     s!"[\"{jsonEscape bc}\",\"{jsonEscape tc}\",\"{jsonEscape bu}\",\"{jsonEscape tu}\"]")
   let certBoolJson := if certVerified then "true" else "false"
   let payload :=
-    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"certificate_verified\":{certBoolJson},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}],\"kernel_twin_pairs\":[{kernelTwinsJson}]}"
+    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"certificate_verified\":{certBoolJson},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}],\"kernel_twin_pairs\":[{kernelTwinsJson}],\"csimp_augmented_roots\":[{augRootsJson}],\"csimp_augmented_certificate_verified\":{augBoolJson}}"
   return (true, payload)
 
 end TurboLean.ZygoteWorker

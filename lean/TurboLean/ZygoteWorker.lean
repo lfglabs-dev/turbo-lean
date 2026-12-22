@@ -1912,6 +1912,7 @@ def csimpReplacementPair? (env : Environment) (ci : ConstantInfo) : Option (Name
       none
   | _ => none
 
+
 def compilerAuditCodeViolations (env : Environment) : List String := Id.run do
   let mut out := []
   for i in [:env.header.moduleNames.size] do
@@ -2174,6 +2175,183 @@ def isPinnedFfiOpaque (env : Environment) (ffiAllow : Array (Name × Name × Str
           ffiAllow.contains (m, cinfo.name, sym) ||
             ffiAllow.contains (m, Lean.privateToUserName cinfo.name, sym)
   | _ => false
+
+/-- Bound effective policy for the CSIMP-A semantic decision: the authorized project ownership
+    boundary (canonical compiled module names resolved from build-graph module indices — never
+    namespaces, CLI targets or the worker batch), the separately pinned sysroot modules, the
+    effective allowed-axiom predicate, and the pinned-FFI opaque allowances. -/
+structure CsimpEffectivePolicy where
+  authorizedMods : Std.HashSet Name
+  sysrootMods : Std.HashSet Name
+  allowedAxiom : Name → Bool
+  ffiAllow : Array (Name × Name × String)
+
+/-- Structured semantic evidence for one candidate `@[csimp]` edge (W1.5-CSIMP-A). Every
+    conjunct of the eventual `Admit(e)` rule is recorded independently — a name match never
+    short-circuits any other conjunct — alongside concrete rejection reasons. CSIMP-A extracts
+    this evidence only: `csimpAllowed` and every existing admission decision stay unchanged
+    (enforcement activates in CSIMP-B). -/
+structure CsimpEvidence where
+  entry : CsimpObservedEntry
+  snapshotComplete : Bool
+  ownershipAuthorized : Bool
+  replayedExactEq : Bool
+  axiomClosureAllowed : Bool
+  orientedPairExact : Bool
+  verifiedChain : Bool
+  executablePolicyOk : Bool
+  reasons : Array String
+
+/-- `Admit(e)` conjunction over the extracted semantic evidence (inactive until CSIMP-B). -/
+def CsimpEvidence.complete (e : CsimpEvidence) : Bool :=
+  e.snapshotComplete && e.ownershipAuthorized && e.replayedExactEq && e.axiomClosureAllowed &&
+    e.orientedPairExact && e.verifiedChain && e.executablePolicyOk
+
+/-- Build the structured semantic evidence for one candidate `@[csimp]` edge over the bound
+    snapshot (W1.5-CSIMP-A):
+    * real `.thmInfo` with a complete body and exact oriented `csimpReplacementPair?`
+      (universes and endpoint types included);
+    * transitive axiom closure via `collectDeclAxiomsIO` intersected with the effective
+      allowed-axiom policy (rejects `sorryAx`, `native_decide`, trust primitives, placeholder
+      stubs, skipped replay and unresolved constants);
+    * replacement-chain DFS over every possible active global/scoped edge (not just the first
+      destination), rejecting cycles via the active DFS stack while allowing shared DAG nodes
+      and ordinary recursion;
+    * ownership boundary: registering module, theorem and both endpoints authorized.
+    `replay n` answers (memoized by the caller) whether `n`'s non-sysroot owning closure
+    kernel-replayed exactly against the pinned imports — for duplicate-registration extras the
+    argument is the duplicate module's name; skipped replay rejects, fail-closed. -/
+def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : CsimpEffectivePolicy)
+    (dupExtras : Std.HashMap Name (Array (ModuleIdx × Array Name)))
+    (axMemo : IO.Ref ImportedAxiomMemo) (replay : Name → IO Bool)
+    (entry : CsimpObservedEntry) : IO CsimpEvidence := do
+  let ownerMod (n : Name) : Option Name :=
+    (env.getModuleIdxFor? n).map fun i => env.header.moduleNames[i.toNat]?.getD .anonymous
+  let tv? : Option TheoremVal :=
+    match env.find? entry.thmName with | some (.thmInfo tv) => some tv | _ => none
+  let pairExact := match tv? with
+    | some tv => csimpReplacementPair? env (.thmInfo tv) == some (entry.fromDecl, entry.toDecl)
+    | none => false
+  let mut reasons : Array String := #[]
+  let snapshotComplete := snapshot.originConflicts.isEmpty && entry.ownerMod != .anonymous
+  unless tv?.isSome do reasons := reasons.push s!"`{entry.thmName}` lacks a complete `.thmInfo` body"
+  unless pairExact do
+    reasons := reasons.push s!"`{entry.thmName}` is not exactly `@{entry.fromDecl} = @{entry.toDecl}`"
+  -- `entry.ownerMod` is already a module `Name` — authorized directly; `ownerMod` only for decls.
+  let ownOk := policy.authorizedMods.contains entry.ownerMod &&
+    [entry.thmName, entry.fromDecl, entry.toDecl].all fun n =>
+      (ownerMod n).any policy.authorizedMods.contains
+  unless ownOk do reasons := reasons.push s!"ownership boundary violated for `{entry.fromDecl}`"
+  -- Replacement-chain DFS with enter/exit frames: gray = on the active DFS stack (a
+  -- replacement back-edge to a gray node is a cycle), black = completed shared DAG node.
+  let mut gray : Std.HashSet Name := {}
+  let mut black : Std.HashSet Name := {}
+  let mut chainOk := true
+  let mut axiomOk := true
+  let mut policyOk := true
+  let mut replayOk := true
+  -- frames: (0, n) exit · (1, n) enter via closure edge · (2, n) enter via replacement edge
+  let mut work : Array (Nat × Name) := #[(1, entry.thmName), (1, entry.toDecl), (1, entry.fromDecl)]
+  while !work.isEmpty do
+    let (tag, n) := work.back!
+    work := work.pop
+    if tag == 0 then
+      gray := gray.erase n
+      black := black.insert n
+    else if black.contains n then
+      continue
+    else if gray.contains n then
+      if tag == 2 then
+        chainOk := false
+        reasons := reasons.push s!"replacement cycle through `{n}` on the active DFS stack"
+    else
+      gray := gray.insert n
+      work := work.push (0, n)
+      match env.find? n with
+      | none => chainOk := false; reasons := reasons.push s!"unresolved constant `{n}`"
+      | some ci =>
+        unless (← collectDeclAxiomsIO {} env n (fun _ => false) none (some axMemo)).all policy.allowedAxiom do
+          axiomOk := false
+          reasons := reasons.push s!"forbidden axiom in closure of `{n}`"
+        if ci.isUnsafe then policyOk := false
+        if isExplicitSorryStub ci then chainOk := false
+        if let some idx := env.getModuleIdxFor? n then
+          if Lean.isExtern env n && !(isPinnedFfiOpaque env policy.ffiAllow idx ci) then policyOk := false
+          if (Lean.Compiler.getImplementedBy? env n).any (fun tgt => !isDerivedCtorIdxImplPair env n tgt) then
+            policyOk := false
+        if let some om := ownerMod n then
+          unless policy.sysrootMods.contains om do
+            unless ← replay n do
+              replayOk := false
+              reasons := reasons.push s!"skipped/failed kernel replay of `{n}`"
+        if let some extras := dupExtras[n]? then
+          -- Trusted only after the duplicate module's non-sysroot closure replays (`verifiedCSimp`).
+          for (rIdx, rUsed) in extras do
+            match env.header.moduleNames[rIdx.toNat]? with
+            | none => chainOk := false; reasons := reasons.push s!"unresolved duplicate module at index {rIdx}"
+            | some rMod =>
+              unless ← replay rMod do
+                replayOk := false
+                reasons := reasons.push s!"skipped/failed kernel replay of duplicate module `{rMod}`"
+              for u in rUsed do
+                unless black.contains u || gray.contains u do work := work.push (1, u)
+        if (Lean.Compiler.isUnsafeRecName? n).isNone then
+          let twin := Lean.Compiler.mkUnsafeRecName n
+          if (env.find? twin).isSome then work := work.push (1, twin)
+        for u in ci.getUsedConstantsAsSet.toArray do
+          unless black.contains u do work := work.push (1, u)
+        -- Constructor closure: `verifiedCSimp` walks `iv.ctors` too (compiled case-splits).
+        if let .inductInfo iv := ci then
+          for ctor in iv.ctors do
+            unless black.contains ctor do work := work.push (1, ctor)
+        if let some nexts := snapshot.byFrom[n]? then
+          if 1 < (nexts.map (·.toDecl)).toList.eraseDups.length then
+            chainOk := false
+            reasons := reasons.push s!"ambiguous competing replacements for `{n}`"
+          for ne in nexts do
+            match env.find? ne.thmName with
+            | some nci =>
+              if !nci.isTheorem || csimpReplacementPair? env nci != some (ne.fromDecl, ne.toDecl) then
+                chainOk := false
+                reasons := reasons.push s!"mismatched replacement triple `{ne.thmName}`"
+              -- Replacement edge is strictly `fromDecl -> toDecl`; the equivalence theorem is
+              -- closure (tag 1), so cited `@[csimp]` theorems are never false-positive cycles.
+              work := work.push (1, ne.thmName); work := work.push (2, ne.toDecl)
+            | none => chainOk := false; reasons := reasons.push s!"missing csimp theorem `{ne.thmName}`"
+  return {
+    entry := entry
+    snapshotComplete := snapshotComplete
+    ownershipAuthorized := ownOk
+    replayedExactEq := replayOk
+    axiomClosureAllowed := axiomOk
+    orientedPairExact := tv?.isSome && pairExact
+    verifiedChain := chainOk
+    executablePolicyOk := policyOk
+    reasons := reasons
+  }
+
+/-- Evaluate the semantic evidence for every observed registration in the bound snapshot
+    (W1.5-CSIMP-A). Only completed results are memoized, keyed by the full registration
+    `(owner, scope, theorem, from, to)` key under this policy — never the bare pretty name. -/
+def csimpEvidenceAll (env : Environment) (snapshot : CsimpSnapshot) (policy : CsimpEffectivePolicy)
+    (replay : Name → IO Bool) : IO (Array CsimpEvidence) := do
+  let dupExtras := csimpDupThmExtras env
+  let axMemo ← IO.mkRef ({} : ImportedAxiomMemo)
+  let memo ← IO.mkRef ({} : Std.HashMap (Name × Option Name × Name × Name × Name) CsimpEvidence)
+  snapshot.entries.mapM fun entry => do
+    if let some ev := (← memo.get)[csimpEntryKey entry]? then return ev
+    let ev ← csimpEvidenceFor env snapshot policy dupExtras axMemo replay entry
+    memo.modify (·.insert (csimpEntryKey entry) ev)
+    return ev
+
+/-- Candidate csimp roots for the augmented ProvedRuns closure (W1.5-CSIMP-A): every
+    fully-evidenced registration contributes its replacement endpoint and equivalence-proof
+    theorem as injective proved-runs node ids. CSIMP-A reports candidates; admission
+    activates in CSIMP-B. -/
+def csimpEvidenceAugmentedRoots (evidences : Array CsimpEvidence) : CsimpAugmentedRoots :=
+  let complete := evidences.toList.filter CsimpEvidence.complete
+  { endpoints := complete.map fun ev => provedRunsNodeId ev.entry.toDecl
+    proofs := complete.map fun ev => provedRunsNodeId ev.entry.thmName }
 
 /-- Validated prefix stubs of a compiled shard module (`consts`): the host names each stub by its
     source name (`stubOk`, once per stub; matched by unescaped name-component suffix, `resolveStubNames`).

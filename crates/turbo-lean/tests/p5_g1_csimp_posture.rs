@@ -2294,3 +2294,81 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
         );
     }
 }
+
+/// W1.5-CSIMP-A: the semantic evidence extractor + augmented-root ProvedRuns closure land
+/// WITHOUT granting admission. A genuine project `@[csimp]` rule must keep the exact
+/// pre-existing posture: the audited build stays green, `transitive_csimp_posture_digest`
+/// is still emitted, and the CAS `thm:csimp_posture` blob still enumerates exactly the one
+/// flat `global:from->to:thm` registration (registering module, scope, theorem, from, to) —
+/// no new admission decision, no extra posture entry, no weakened gate.
+#[test]
+fn g1_csimp_a_evidence_extractor_keeps_posture_and_admission_unchanged() {
+    let tmp = TempDir::new("csimp_a_evidence");
+    let proj = tmp.0.join("proj");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let toolchain = repo_toolchain();
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(
+        proj.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage csimpaposture\n\nlean_lib Root\n",
+    )
+    .unwrap();
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"*\"]\n").unwrap();
+    fs::write(
+        proj.join("Root.lean"),
+        "\
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := rfl
+def usesSlow : Nat := slowA 3
+",
+    )
+    .unwrap();
+
+    let build_out = run_turbo(
+        &cache,
+        &[
+            "build",
+            "--audit",
+            "--no-daemon",
+            "--no-telemetry",
+            "--json",
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "Root",
+        ],
+        &[],
+    );
+    assert!(
+        build_out.status.success(),
+        "CSIMP-A must keep the audited build green:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json = parse_last_json(&build_out, "csimp-a posture build");
+    let posture = build_json["transitive_csimp_posture_digest"]
+        .as_str()
+        .expect("CSIMP-A must keep the transitive_csimp_posture_digest posture gate");
+    assert!(is_hex64(posture));
+
+    let keys = query_module_action_keys_and_csimp_blobs(&cache, "Root.olean");
+    assert_eq!(keys.len(), 1, "expected 1 CAS entry for Root: {keys:?}");
+    let blob_hash = keys[0]
+        .1
+        .as_ref()
+        .expect("Root must carry a thm:csimp_posture blob");
+    let blob = read_csimp_posture_blob_json(&cache, blob_hash);
+    let entries = blob["csimp_entries"].as_array().expect("csimp_entries array");
+    assert_eq!(
+        entries.len(),
+        1,
+        "CSIMP-A must not add or grant any admission decision: {entries:?}"
+    );
+    assert_eq!(
+        entries[0].as_str(),
+        Some("global:slowA->fastA:slowA_eq_fastA"),
+        "extractor must keep the exact flat (scope:from->to:theorem) registration enumeration: {entries:?}"
+    );
+}
