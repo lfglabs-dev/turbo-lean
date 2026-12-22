@@ -19,12 +19,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::find_resolved_exe_cfg;
 use crate::module_builder::{
     build_lean_search_path, module_name_to_rel_slash, olean_search_dirs,
     read_olean_binary_imports_cached, resolve_olean_along_search_dirs, PackageConfig,
     ProjectConfig, ResolvedExeLinkTarget, ToolchainExecutables,
 };
-use super::find_resolved_exe_cfg;
 
 /// Enables native executable linking (also `--native-link`).
 pub const NATIVE_LINK_ENV: &str = "TURBO_LEAN_NATIVE_LINK";
@@ -70,7 +70,11 @@ fn sanitize_archive_pkg_name(name: &str) -> String {
             }
         })
         .collect();
-    if s.is_empty() { "_".to_string() } else { s }
+    if s.is_empty() {
+        "_".to_string()
+    } else {
+        s
+    }
 }
 
 /// One workspace module of a native link closure.
@@ -161,9 +165,7 @@ fn olean_import_closure<'a>(
     }
     // Deterministic order: root-package modules first, then dependencies, both by module name.
     let mut out: Vec<NativeModule<'a>> = modules.into_values().collect();
-    out.sort_by(|a, b| {
-        (!a.is_root_pkg, &a.module_name).cmp(&(!b.is_root_pkg, &b.module_name))
-    });
+    out.sort_by(|a, b| (!a.is_root_pkg, &a.module_name).cmp(&(!b.is_root_pkg, &b.module_name)));
     Ok(out)
 }
 
@@ -212,7 +214,10 @@ fn ensure_module_c(
     }
     let src = pkg.pkg_src_dir().join(format!("{rel}.lean"));
     let (lean_path, _) = build_lean_search_path(cfg, false);
-    if let Some(ir) = module_ir_candidates(pkg, module_name).into_iter().find(|p| p.is_file()) {
+    if let Some(ir) = module_ir_candidates(pkg, module_name)
+        .into_iter()
+        .find(|p| p.is_file())
+    {
         // `{"name", "isModule", "imports": null, "importArts": {}, "dynlibs": [], "plugins": [],
         // "options": {}}` — the documented `leanir` setup document shape.
         let is_module = src
@@ -244,9 +249,20 @@ fn ensure_module_c(
             "native link: toolchain `leanir` missing at `{}`",
             leanc.display()
         );
+        // `leanir <setup> <ir> <out.c>` writes `<ir>.ir.sig` into the parent directory of its
+        // `.ir` input; dep-cone `.ir`s may be hardlinked/symlinked into a read-only CAS tree, so
+        // stage a writable copy under `work_dir` first (its sig cache then also survives runs).
+        let staged_ir = work_dir.join(format!("{}.ir", rel.replace('/', "_")));
+        fs::copy(&ir, &staged_ir).with_context(|| {
+            format!(
+                "native link: cannot stage `{}` as writable `{}`",
+                ir.display(),
+                staged_ir.display()
+            )
+        })?;
         let status = Command::new(&leanc)
             .arg(&setup)
-            .arg(&ir)
+            .arg(&staged_ir)
             .arg(&out_c)
             .env("LEAN_PATH", &lean_path)
             .output()
@@ -255,7 +271,8 @@ fn ensure_module_c(
             return Ok(out_c);
         }
         eprintln!(
-            "[turbo-lean] native link: `leanir` failed for `{module_name}`; falling back to `lean -c`"
+            "[turbo-lean] native link: `leanir` failed for `{module_name}`; falling back to `lean -c`: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
         );
         let _ = fs::remove_file(&out_c);
     }
@@ -319,7 +336,8 @@ fn cone_archive_key(
     pkg_key: &str,
     export_symbols: bool,
     inputs: &[(String, String)],
-) -> String {    let mut h = blake3::Hasher::new();
+) -> String {
+    let mut h = blake3::Hasher::new();
     let mut put = |b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
@@ -340,38 +358,82 @@ fn cone_archive_key(
     h.finalize().to_hex().to_string()
 }
 
-/// The compile-input digest of one module: its `.ir` when the `.olean`'s cone/layout provides one
-/// (`.c` is then derived from it), else the `.c` itself (compiled from source).
+/// The compile-input digest of one module: the first existing `.ir` candidate (the `.c` is then
+/// derived from it), else the existing `.c` (in-package first, then the caller's), else the
+/// `.lean` source (the `lean -c` fallback input). Never spawns anything, so the archive key can
+/// be computed cache-first.
 fn module_input_digest(pkg: &PackageConfig, module_name: &str, c_path: &Path) -> Result<String> {
     let rel = module_name_to_rel_slash(module_name);
-    let ir = pkg
-        .build_root()
-        .join(&pkg.lean_lib_dir)
-        .join(format!("{rel}.ir"));
-    let src: PathBuf = if ir.is_file() { ir } else { c_path.to_path_buf() };
-    let bytes = fs::read(&src)
-        .with_context(|| format!("native link: cannot read `{}`", src.display()))?;
+    let pkg_c = pkg.build_root().join(&pkg.ir_dir).join(format!("{rel}.c"));
+    let src: PathBuf = module_ir_candidates(pkg, module_name)
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| pkg_c.is_file().then_some(pkg_c))
+        .or_else(|| c_path.is_file().then(|| c_path.to_path_buf()))
+        .unwrap_or_else(|| pkg.pkg_src_dir().join(format!("{rel}.lean")));
+    let bytes =
+        fs::read(&src).with_context(|| format!("native link: cannot read `{}`", src.display()))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-/// Compile `(module, c)` pairs to their objects in parallel across `TURBO_LEAN_JOBS`-bounded
-/// workers, stopping at the first failure.
-fn compile_objects_parallel(
+/// Run `f(i)` for every index `0..len` across `workers` threads, storing each result at its own
+/// index so the outputs keep the input order.
+fn collect_parallel<T: Send, E: Send>(
+    workers: usize,
+    slots: std::sync::Mutex<Vec<Option<T>>>,
+    f: impl Fn(usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let len = slots.lock().unwrap().len();
+    run_parallel(workers, len, |i| {
+        let out = f(i)?;
+        slots.lock().unwrap()[i] = Some(out);
+        Ok(())
+    })?;
+    let mut slots = slots.into_inner().unwrap();
+    debug_assert!(slots.iter().all(Option::is_some));
+    Ok(slots
+        .drain(..)
+        .map(|s| s.expect("filled in order"))
+        .collect())
+}
+
+/// Provision the `.c` inputs of one dependency package's modules in parallel across
+/// `TURBO_LEAN_JOBS`-bounded workers (reached only on an archive cache miss), stopping at the
+/// first failure and preserving the modules' (sorted) order.
+fn ensure_dep_modules_c_parallel(
+    cfg: &ProjectConfig,
     tools: &ToolchainExecutables,
-    compiled: &[(String, PathBuf)],
-    obj_list: &[(String, PathBuf)],
-    export_symbols: bool,
-) -> Result<()> {
-    debug_assert_eq!(compiled.len(), obj_list.len());
-    let workers = super::standalone_recheck_worker_count(obj_list.len());
-    if workers <= 1 || obj_list.len() <= 1 {
-        for ((_, c), (_, o)) in compiled.iter().zip(obj_list.iter()) {
-            compile_object(tools, c, o, export_symbols)?;
+    pkg: &PackageConfig,
+    mods: &[NativeModule<'_>],
+    module_work: &Path,
+) -> Result<Vec<(String, PathBuf)>> {
+    let workers = super::standalone_recheck_worker_count(mods.len());
+    let slots: std::sync::Mutex<Vec<Option<(String, PathBuf)>>> =
+        std::sync::Mutex::new((0..mods.len()).map(|_| None).collect());
+    collect_parallel(workers, slots, |i| {
+        let m = &mods[i];
+        let c = ensure_module_c(cfg, tools, pkg, &m.module_name, module_work, false).with_context(
+            || format!("native link: cannot provision `.c` of `{}`", m.module_name),
+        )?;
+        Ok((m.module_name.clone(), c))
+    })
+}
+
+/// Run `f(i)` for every index `0..len` across `workers` threads, stopping at the first failure
+/// and reporting deterministically the first one.
+fn run_parallel<E: Send>(
+    workers: usize,
+    len: usize,
+    f: impl Fn(usize) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    if workers <= 1 || len <= 1 {
+        for i in 0..len {
+            f(i)?;
         }
         return Ok(());
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    let first_err: std::sync::Mutex<Option<E>> = std::sync::Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
@@ -379,13 +441,13 @@ fn compile_objects_parallel(
                     break;
                 }
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(((name, c), (_, o))) = compiled.get(i).zip(obj_list.get(i)) else {
+                if i >= len {
                     break;
-                };
-                if let Err(e) = compile_object(tools, c, o, export_symbols) {
+                }
+                if let Err(e) = f(i) {
                     let mut guard = first_err.lock().unwrap();
                     if guard.is_none() {
-                        *guard = Some(e.context(format!("native link: compiling `{name}`")));
+                        *guard = Some(e);
                     }
                     break;
                 }
@@ -398,44 +460,68 @@ fn compile_objects_parallel(
     }
 }
 
-/// Build (or reuse from cache) `libdepcone_<pkg>_<key16>.a` for one dependency package's modules.
-/// Provision the dependency package's module `.c` inputs and compute the deterministic archive
-/// plan: `(pkg_key, key16, compiled (module, .c) pairs)`. The key binds every compile input, so
-/// the caller can consult the local archive cache / CAS mirror before building.
+/// Compile `(module, c)` pairs to their objects in parallel across `TURBO_LEAN_JOBS`-bounded
+/// workers, stopping at the first failure.
+fn compile_objects_parallel(
+    tools: &ToolchainExecutables,
+    compiled: &[(String, PathBuf)],
+    obj_list: &[(String, PathBuf)],
+    export_symbols: bool,
+) -> Result<()> {
+    debug_assert_eq!(compiled.len(), obj_list.len());
+    let workers = super::standalone_recheck_worker_count(obj_list.len());
+    run_parallel(workers, obj_list.len(), |i| {
+        let ((name, c), (_, o)) = (&compiled[i], &obj_list[i]);
+        compile_object(tools, c, o, export_symbols)
+            .with_context(|| format!("native link: compiling `{name}`"))
+    })
+}
+
+/// Deterministic archive plan `(pkg_key, key16)` for one dependency package's modules, computed
+/// cache-first from each module's existing `.ir`/`.c` inputs — `leanir`/`lean` never run here, so
+/// the caller can consult the local archive cache / CAS mirror before any `.c` is provisioned.
+/// A module lacking both `.ir` and `.c` binds its `.lean` source, keeping the key deterministic
+/// for the `lean -c` fallback.
 fn plan_dep_cone_archive(
     cfg: &ProjectConfig,
-    tools: &ToolchainExecutables,
     pkg: &PackageConfig,
     mods: &[NativeModule<'_>],
     export_symbols: bool,
     work_dir: &Path,
-) -> Result<(String, String, Vec<(String, PathBuf)>)> {
+) -> Result<(String, String)> {
     let module_work = work_dir.join("c");
-    let mut compiled: Vec<(String, PathBuf)> = Vec::with_capacity(mods.len());
+    let mut inputs: Vec<(String, String)> = Vec::with_capacity(mods.len());
     for m in mods {
-        let c = ensure_module_c(cfg, tools, pkg, &m.module_name, &module_work, false)
-            .with_context(|| format!("native link: cannot provision `.c` of `{}`", m.module_name))?;
-        compiled.push((m.module_name.clone(), c));
-    }
-    let mut inputs: Vec<(String, String)> = Vec::with_capacity(compiled.len());
-    for (name, c) in &compiled {
-        inputs.push((name.clone(), module_input_digest(pkg, name, c)?));
+        let c = module_work.join(format!(
+            "{}.c",
+            module_name_to_rel_slash(&m.module_name).replace('/', "_")
+        ));
+        inputs.push((
+            m.module_name.clone(),
+            module_input_digest(pkg, &m.module_name, &c)?,
+        ));
     }
     inputs.sort();
     let pkg_key = sanitize_archive_pkg_name(&pkg.base_name);
     let key = cone_archive_key(cfg, &pkg_key, export_symbols, &inputs);
-    Ok((pkg_key, key[..16].to_string(), compiled))
+    Ok((pkg_key, key[..16].to_string()))
 }
 
-/// Compile and pack `libdepcone_<pkg>_<key16>.a` from the planned module `.c` inputs.
+/// Compile and pack `libdepcone_<pkg>_<key16>.a` from the planned module `.c` inputs. Reached
+/// only on a local/CAS archive cache miss: every module `.c` is provisioned in parallel across
+/// `TURBO_LEAN_JOBS`-bounded workers, then the objects are compiled in parallel, then packed.
 fn build_dep_cone_archive(
+    cfg: &ProjectConfig,
     tools: &ToolchainExecutables,
+    pkg: &PackageConfig,
+    mods: &[NativeModule<'_>],
     pkg_key: &str,
     key16: &str,
-    compiled: &[(String, PathBuf)],
     export_symbols: bool,
     work_dir: &Path,
 ) -> Result<PathBuf> {
+    let module_work = work_dir.join("c");
+    let compiled = ensure_dep_modules_c_parallel(cfg, tools, pkg, mods, &module_work)?;
     let cone_dir = turbo_home().join(CONE_NATIVE_DIR);
     let archive = cone_dir.join(format!("libdepcone_{pkg_key}_{key16}.a"));
     // Objects go into a per-key work dir; the response file keeps `ARG_MAX` bounded.
@@ -444,10 +530,13 @@ fn build_dep_cone_archive(
         .iter()
         .map(|(name, _c)| {
             let rel = module_name_to_rel_slash(name);
-            (name.clone(), obj_dir.join(format!("{}.c.o", rel.replace('/', "_"))))
+            (
+                name.clone(),
+                obj_dir.join(format!("{}.c.o", rel.replace('/', "_"))),
+            )
         })
         .collect();
-    compile_objects_parallel(tools, compiled, &obj_list, export_symbols)?;
+    compile_objects_parallel(tools, &compiled, &obj_list, export_symbols)?;
     let ar = tools
         .lean
         .parent()
@@ -498,10 +587,11 @@ fn collect_extern_lib_archives(cfg: &ProjectConfig) -> Result<Vec<PathBuf>> {
                 el.name,
                 pkg.name
             );
-            let path = el
-                .static_artifact_path
-                .clone()
-                .unwrap_or_else(|| pkg.build_root().join("lib").join(format!("lib{}.a", el.name)));
+            let path = el.static_artifact_path.clone().unwrap_or_else(|| {
+                pkg.build_root()
+                    .join("lib")
+                    .join(format!("lib{}.a", el.name))
+            });
             anyhow::ensure!(
                 path.is_file(),
                 "native link: extern_lib `{}` of `{}` is not built (expected `{}`); build it once with `lake build {name}.static` or drop the target",
@@ -566,14 +656,17 @@ fn pull_archive_over_cas(canon_dir: &Path, key16: &str, archive: &Path) -> bool 
         Ok(true) => true,
         Ok(false) => false,
         Err(e) => {
-            eprintln!("[turbo-lean] native link: CAS mirror pull of `{artifact_key}` failed: {e:#}");
+            eprintln!(
+                "[turbo-lean] native link: CAS mirror pull of `{artifact_key}` failed: {e:#}"
+            );
             false
         }
     }
 }
 
-/// Compile the root package's objects of the closure; the exe root object comes first so `main`
-/// and `initialize_<Root>` are unconditionally pulled in.
+/// Compile the root package's objects of the closure in parallel across `TURBO_LEAN_JOBS`-bounded
+/// workers (matching `compile_objects_parallel`), stopping at the first failure; the exe root
+/// object comes first so `main` and `initialize_<Root>` are unconditionally pulled in.
 fn compile_root_objects(
     cfg: &ProjectConfig,
     tools: &ToolchainExecutables,
@@ -582,28 +675,41 @@ fn compile_root_objects(
     export_symbols: bool,
 ) -> Result<Vec<PathBuf>> {
     let work_root = turbo_home().join("root-native");
-    let mut objs: Vec<(String, PathBuf)> = Vec::with_capacity(root_mods.len());
-    for m in root_mods {
-        let pkg = m.pkg;
-        let rel = module_name_to_rel_slash(&m.module_name);
-        let obj = pkg.build_root().join(&pkg.ir_dir).join(format!("{rel}.c.o"));
-        let c = ensure_module_c(cfg, tools, pkg, &m.module_name, &work_root, true)
-            .with_context(|| format!("native link: cannot provision root `.c` of `{}`", m.module_name))?;
-        // Recompile when the object is missing or older than its `.c` source.
-        let stale = match (fs::symlink_metadata(&obj), fs::symlink_metadata(&c)) {
-            (Ok(o), Ok(c)) => o
-                .modified()
-                .ok()
-                .zip(c.modified().ok())
-                .is_none_or(|(o, c)| o < c),
-            _ => true,
-        };
-        if stale {
-            compile_object(tools, &c, &obj, export_symbols)
-                .with_context(|| format!("native link: compiling root module `{}`", m.module_name))?;
-        }
-        objs.push((m.module_name.clone(), obj));
-    }
+    let workers = super::standalone_recheck_worker_count(root_mods.len());
+    let slots: std::sync::Mutex<Vec<Option<(String, PathBuf)>>> =
+        std::sync::Mutex::new((0..root_mods.len()).map(|_| None).collect());
+    let mut objs: Vec<(String, PathBuf)> =
+        collect_parallel::<_, anyhow::Error>(workers, slots, |i| {
+            let m = &root_mods[i];
+            let pkg = m.pkg;
+            let rel = module_name_to_rel_slash(&m.module_name);
+            let obj = pkg
+                .build_root()
+                .join(&pkg.ir_dir)
+                .join(format!("{rel}.c.o"));
+            let c = ensure_module_c(cfg, tools, pkg, &m.module_name, &work_root, true)
+                .with_context(|| {
+                    format!(
+                        "native link: cannot provision root `.c` of `{}`",
+                        m.module_name
+                    )
+                })?;
+            // Recompile when the object is missing or older than its `.c` source.
+            let stale = match (fs::symlink_metadata(&obj), fs::symlink_metadata(&c)) {
+                (Ok(o), Ok(c)) => o
+                    .modified()
+                    .ok()
+                    .zip(c.modified().ok())
+                    .is_none_or(|(o, c)| o < c),
+                _ => true,
+            };
+            if stale {
+                compile_object(tools, &c, &obj, export_symbols).with_context(|| {
+                    format!("native link: compiling root module `{}`", m.module_name)
+                })?;
+            }
+            Ok((m.module_name.clone(), obj))
+        })?;
     objs.sort_by(|(a, _), (b, _)| (a != exe_root, a).cmp(&(b != exe_root, b)));
     Ok(objs.into_iter().map(|(_, o)| o).collect())
 }
@@ -632,7 +738,10 @@ pub(super) fn link_executables_native(
             .as_ref()
             .or(exe.native_unsupported.as_ref())
             .map(|w| w.clone())
-            .or_else(|| pkg.precompile_modules.then(|| "precompile_modules".to_string()));
+            .or_else(|| {
+                pkg.precompile_modules
+                    .then(|| "precompile_modules".to_string())
+            });
         anyhow::ensure!(
             unsupported.is_none(),
             "native link: `{}` cannot be linked natively ({}); build it with Lake instead",
@@ -652,7 +761,9 @@ pub(super) fn link_executables_native(
         );
         let closure = olean_import_closure(cfg, &root_olean)?;
         anyhow::ensure!(
-            closure.iter().any(|m| m.module_name == exe.root && m.is_root_pkg),
+            closure
+                .iter()
+                .any(|m| m.module_name == exe.root && m.is_root_pkg),
             "native link: exe root `{}` missing from the import closure of `{}`",
             exe.root,
             target.lake_spec
@@ -680,8 +791,10 @@ pub(super) fn link_executables_native(
         for (_, mut mods) in dep_mods {
             mods.sort_by(|a, b| a.module_name.cmp(&b.module_name));
             let dep_pkg = mods[0].pkg;
-            let (pkg_key, key16, compiled) =
-                plan_dep_cone_archive(cfg, &tools, dep_pkg, &mods, export_symbols, &work_root)?;
+            // Cache-first: bind the archive key from existing `.ir`/`.c` inputs (never running
+            // `leanir`), then consult the local archive cache / CAS mirror before provisioning.
+            let (pkg_key, key16) =
+                plan_dep_cone_archive(cfg, dep_pkg, &mods, export_symbols, &work_root)?;
             let cone_dir = turbo_home().join(CONE_NATIVE_DIR);
             let archive = cone_dir.join(format!("libdepcone_{pkg_key}_{key16}.a"));
             if !(archive.is_file() && fs::metadata(&archive).is_ok_and(|m| m.len() > 0)) {
@@ -689,7 +802,16 @@ pub(super) fn link_executables_native(
                     && pull_archive_over_cas(canon_dir, &key16, &archive)
                     && archive.is_file();
                 if !pulled {
-                    build_dep_cone_archive(&tools, &pkg_key, &key16, &compiled, export_symbols, &work_root)?;
+                    build_dep_cone_archive(
+                        cfg,
+                        &tools,
+                        dep_pkg,
+                        &mods,
+                        &pkg_key,
+                        &key16,
+                        export_symbols,
+                        &work_root,
+                    )?;
                     if cas_cone_native_enabled() {
                         pending_cas.push((key16.clone(), archive.clone()));
                     }
@@ -847,10 +969,140 @@ mod tests {
             .output()
             .expect("spawn leanc");
         assert!(
-            out.status.success() && out_c.is_file() && fs::metadata(&out_c).map(|m| m.len() > 0).unwrap_or(false),
+            out.status.success()
+                && out_c.is_file()
+                && fs::metadata(&out_c).map(|m| m.len() > 0).unwrap_or(false),
             "leanir failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// A dep-cone `.ir` may live in a read-only (hardlink/symlink CAS) directory, and `leanir`
+    /// writes its `<input>.ir.sig` cache into the parent directory of its `.ir` input:
+    /// `ensure_module_c` must stage a writable `.ir` copy under `work_dir` first, or `leanir`
+    /// fails and provisioning silently falls back to a full `lean -c` re-elaboration.
+    #[test]
+    #[cfg(unix)]
+    fn ensure_module_c_stages_writable_ir_for_leanir_from_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let prefix = Command::new("lean")
+            .arg("--print-prefix")
+            .output()
+            .expect("spawn lean");
+        assert!(prefix.status.success(), "`lean --print-prefix` failed");
+        let prefix = PathBuf::from(String::from_utf8_lossy(&prefix.stdout).trim());
+        let lib = prefix.join("lib").join("lean");
+        if !prefix.join("bin").join("leanir").is_file() {
+            eprintln!("skipping: no `leanir` in the active toolchain");
+            return;
+        }
+        // Any small top-level `<Mod>.ir` with a matching `<Mod>.olean` (imports resolve against
+        // the pristine toolchain library, exactly like a real dep-cone link).
+        let ir = fs::read_dir(&lib)
+            .expect("toolchain lib dir")
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "ir"))
+            .map(|e| e.path())
+            .filter(|p| {
+                p.with_extension("olean").is_file()
+                    && !p.file_stem().unwrap().to_string_lossy().contains('.')
+            })
+            .min_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX))
+            .expect("toolchain ships at least one top-level `.ir`");
+        let module = ir.file_stem().unwrap().to_string_lossy().into_owned();
+
+        let work = std::env::temp_dir().join(format!(
+            "turbo_leanc_ro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&work).unwrap();
+        // Read-only dep-cone layout: `<pkg_root>/.lake/build/lib/lean/<Mod>.ir` in a directory
+        // of mode `0555` (like a CAS hardlink cone). Only the `.ir` lives there — imports (and
+        // the module's own `.olean`) resolve against the pristine toolchain via `LEAN_PATH`.
+        // The guard restores `0755` so the temp tree can always be dropped.
+        struct ReadOnlyDirGuard(PathBuf);
+        impl Drop for ReadOnlyDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let pkg_root = work.join("pkg");
+        let lib_dir = pkg_root.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::copy(&ir, lib_dir.join(format!("{module}.ir"))).unwrap();
+        let ro_guard = ReadOnlyDirGuard(lib_dir.clone());
+        fs::set_permissions(&lib_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let pkg = PackageConfig {
+            name: "dep_pkg".to_string(),
+            base_name: "dep_pkg".to_string(),
+            pkg_root: pkg_root.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+            recipes_deferred: None,
+        };
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.37.1".to_string(),
+            lean_bin: prefix.join("bin/lean"),
+            lean_githash: "fixture".to_string(),
+            toolchain_lib_lean: lib.clone(),
+            toolchain_lib: lib
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| lib.clone()),
+            root_pkg: pkg.clone(),
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let tools = ToolchainExecutables {
+            lean: prefix.join("bin/lean"),
+            lake: prefix.join("bin/lake"),
+            leanc: prefix.join("bin/leanc"),
+        };
+        let out_c = ensure_module_c(&cfg, &tools, &pkg, &module, &work, false)
+            .unwrap_or_else(|e| panic!("ensure_module_c failed for `{module}`: {e:#}"));
+        assert!(
+            out_c.is_file() && fs::metadata(&out_c).map(|m| m.len() > 0).unwrap_or(false),
+            "expected a non-empty `.c` at `{}`",
+            out_c.display()
+        );
+        // `leanir`'s `.ir.sig` cache landed next to the staged copy in the writable work dir,
+        // never inside the read-only cone directory.
+        assert!(work.join(format!("{module}.ir.sig")).is_file());
+        assert!(!lib_dir.join(format!("{module}.ir.sig")).exists());
+        drop(ro_guard);
         let _ = fs::remove_dir_all(&work);
     }
 }
