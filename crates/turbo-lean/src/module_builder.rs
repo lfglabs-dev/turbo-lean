@@ -25346,4 +25346,44 @@ lean_lib «Analysis» where
         assert!(BuildZygotePool::select(&cfg, &build_module_dag_with_trust(&cfg, &[], false).unwrap(), &dir.join("store")).is_none(), "CoW must stay Linux-gated");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// W2-C05-BATCH-CAS (d): a 6-module native `local_unaudited` build under the grouped
+    /// batch-commit path seals strictly fewer epoch packs (`dir:epochs` barriers) than the
+    /// `TURBO_LEAN_BATCH_CAS_COMMIT=0` kill-switch, which seals one 1-blob `thm:trace_log` pack
+    /// per module while one batch flush seals exactly one (total barriers no longer
+    /// discriminate: W2-C05 deliberately fsyncs loose data before the batch SQLite `COMMIT`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_w2_batch_cas_e2e_multi_module_fsync_ab() {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_batch_cas_e2e");
+        let run = |tag: &str, kill: bool| -> (usize, usize) {
+            let proj = dir.join(tag);
+            fs::create_dir_all(proj.join("W2")).unwrap(); fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+            fs::write(proj.join("lakefile.toml"), "name = \"w2_batch_proj\"\ndefaultTargets = [\"W2\"]\n[[lean_lib]]\nname = \"W2\"\nglobs = [\"W2.+\"]\n").unwrap();
+            fs::write(proj.join("W2/Root.lean"), "namespace W2\ndef r : Nat := let unusedRoot := 5; 3\nend W2\n").unwrap();
+            for n in ["A", "B", "C"] {
+                fs::write(proj.join(format!("W2/{n}.lean")), format!("import W2.Root\nnamespace W2\ndef v{n} : Nat := let unused{n} := 5; r + 7\ntheorem t{n} : v{n} - 7 = r := rfl\nend W2\n")).unwrap();
+            }
+            fs::write(proj.join("W2/D.lean"), "import W2.A\nimport W2.B\nnamespace W2\ndef vd : Nat := let unusedD := 5; vA + vB\ntheorem tD : vd - vB = vA := rfl\nend W2\n").unwrap();
+            fs::write(proj.join("W2/E.lean"), "import W2.D\nnamespace W2\ntheorem tE : vd - vA = vB := rfl\nend W2\n").unwrap();
+            let recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            crate::db::set_durability_recorder(recorder.clone());
+            let _kill = if kill { ScopedEnvVar::set("TURBO_LEAN_BATCH_CAS_COMMIT", "0") } else { ScopedEnvVar::unset("TURBO_LEAN_BATCH_CAS_COMMIT") };
+            std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "120");
+            let mut store = TurboStore::open(Some(&dir.join(format!("store_{tag}")))).unwrap();
+            let rep = build_project_modules_native_with_audit(&mut store, &proj, &[], "local_unaudited", 1, false, true, None, false).unwrap();
+            std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+            crate::db::clear_durability_recorder();
+            assert_eq!(rep.modules_compiled, 6, "all six modules must compile ({tag}): {rep:?}");
+            let acts: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE status='completed'", [], |r| r.get(0)).unwrap();
+            assert!(acts >= 6, "every module must publish CAS authority rows ({tag}): {acts}");
+            let evs = recorder.lock().unwrap().clone();
+            (evs.iter().filter(|e| e.starts_with("file:") || e.starts_with("dir:")).count(), evs.iter().filter(|e| *e == "dir:epochs").count())
+        };
+        let (kill_switch, kill_seals) = run("kill", true); let (batched, batched_seals) = run("batch", false);
+        println!("W2-C05-BATCH-CAS fsync A/B: kill-switch={kill_switch} (seals={kill_seals}) batched={batched} (seals={batched_seals})");
+        assert!(batched_seals < kill_seals, "one batch flush must seal strictly fewer epoch packs than per-module kill-switch commits: batched_seals={batched_seals} kill_seals={kill_seals}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
