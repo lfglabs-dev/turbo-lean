@@ -9,6 +9,8 @@
 import Lean.Elab.Frontend
 import Lean.Elab.Command
 import Lean.Elab.App
+import Lean.Setup
+import Lean.Server.References
 import Lean.Elab.PreDefinition.Structural.Main
 import Lean.Elab.PreDefinition.WF.Main
 import Lean.Elab.PreDefinition.PartialFixpoint.Main
@@ -141,6 +143,25 @@ local elab "#emit_zygote_toolchain_shims" : command => do
       | _ => none)
     else
     `(command| def originatingMessage? (_ : MessageData) : Option MessageData := none))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.runModuleLintersAsync then
+    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
+      Command.runModuleLintersAsync cmds)
+    else if env.contains `Lean.Elab.Command.runModuleLinters then
+    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
+      Command.runModuleLinters cmds)
+    else
+    `(command| def buildModuleRunLinters (_cmds : Array Syntax) : Command.CommandElabM Unit := pure ()))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.State.codeQualityEntryTasks then
+    `(command| def buildModuleRecordLints (fileMap : FileMap) (st : Command.State)
+        (lints : Array (Option Syntax × MessageLog)) : BaseIO Environment := do
+      let mut fenv := st.env
+      for task in st.codeQualityEntryTasks do
+        fenv := Lean.Linter.codeQualityLogExt.modifyState fenv (fun entries => entries ++ task.get)
+      Linter.recordLints fileMap fenv lints)
+    else
+    `(command| def buildModuleRecordLints (_fileMap : FileMap) (st : Command.State)
+        (_lints : Array (Option Syntax × MessageLog)) : BaseIO Environment :=
+      Linter.recordLints st.env st.messages))
 
 #emit_zygote_toolchain_shims
 
@@ -4455,6 +4476,133 @@ def diagnoseShardHotspots
   let hbEnd ← IO.getNumHeartbeats
   return ((tEnd - tStart) / 1000, hbEnd - hbStart, allMsgs, allErrs, suffix)
 
+-- ## W2-BUILD-ZYGOTE: exact-header quiescent CoW build worker
+--
+-- A build-zygote parent (`--build-module <bootPath>`) imports one exact header's dependency cone
+-- once (quiesced: stock level derivation via `Elab.processHeaderCore`, task manager finalized
+-- once pre-fork), then serves request lines on stdin by CoW-forking one elaboration child per
+-- module — the quiesced parent only `fork()`s and answers `{"spawned":true,"pid":…}` (sub-ms), so
+-- every compile worker forks and elaborates in parallel. Children replicate the stock
+-- `lean <src> --json -o/-i --setup` pipeline against the inherited environment (per-command
+-- isolated streams, `lean --json` diagnostics, module linters, `recordLints`, code-quality merge,
+-- tmp+rename `.olean` companions, stock `.ilean` emission) and reply `{ok, stdout_json, stderr,
+-- err}` atomically (tmp+rename) to a private reply path. Every refusal or crash is fail-closed:
+-- the host re-runs the module with stock `lean`, so only the fully-successful child path ever
+-- emits artifacts.
+
+partial def buildModuleProcessCommands (header : HeaderSyntax) (hdrMsgs : MessageLog) (hdrImports : Array Import)
+    (modName : String) (opts : Options) :
+    Lean.Elab.Frontend.FrontendM (Array (Option Syntax × MessageLog) × Array Lean.Elab.InfoTree) := do
+  let inputCtx := (← read).inputCtx; let fileMap := inputCtx.fileMap
+  let mut lints : Array (Option Syntax × MessageLog) := #[]; let mut infoTrees : Array Lean.Elab.InfoTree := #[]
+  -- stock `processHeaderCore` tail: deprecation + portability checks, reported before all commands
+  let s0 ← get; let mut hdrLog := hdrMsgs
+  hdrLog := checkDeprecatedImports s0.commandState.env hdrImports opts inputCtx (HeaderSyntax.startPos header) hdrLog (some header) (some header)
+  hdrLog := checkModuleNamePortability (parseModuleName modName) inputCtx (HeaderSyntax.startPos header) hdrLog
+  lints := lints.push (none, hdrLog)
+  for msg in hdrLog.toList do
+    unless msg.isSilent do IO.println (← msg.toJson).compress
+  -- stock batch parity: `runFrontend` defaults `internal.cmdlineSnapshots` to true, and the
+  -- language runner then reports non-terminal commands with minimal snapshots (`stx? := none`),
+  -- so `recordLints` records their lint entries with `position? = none` (only terminal commands
+  -- keep their declaration range)
+  let mut done := false; let minimalSnapshots := Lean.internal.cmdlineSnapshots.get (Lean.internal.cmdlineSnapshots.setIfNotSet opts true)
+  while !done do
+    let st ← get; let beginPos := st.cmdPos
+    let scopeOpts := st.commandState.scopes.head!.opts
+    let preCount := st.commandState.messages.toList.length
+    let (captured, done') ← IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scopeOpts) Frontend.processCommand
+    done := done'
+    unless captured.isEmpty do
+      modify fun s => { s with commandState := { s.commandState with
+        messages := s.commandState.messages.add { fileName := inputCtx.fileName, severity := MessageSeverity.information, pos := fileMap.toPosition beginPos, data := captured } } }
+    let stNow ← get; if done && !stNow.commands.isEmpty then Frontend.runCommandElabM (buildModuleRunLinters stNow.commands)
+    let stFin ← get; let delta := stFin.commandState.messages.toList.drop preCount
+    for msg in delta do
+      unless msg.isSilent do IO.println (← msg.toJson).compress
+    lints := lints.push ((match stFin.commands.back? with
+      | some cmdStx => if minimalSnapshots && !Parser.isTerminalCommand cmdStx then none else some cmdStx | none => none), delta.foldl (fun l m => l.add m) {})
+    -- stock ilean parity: the language runner reports each command's tree from
+    -- `infoState.substituteLazy` (`trees[0]`, `elabCommandTopLevel` resets the state per command)
+    let infoSt := stFin.commandState.infoState.substituteLazy.get; if let some t := infoSt.trees[0]? then infoTrees := infoTrees.push t
+  return (lints, infoTrees)
+
+/-- Build-zygote parent: import the boot header's dependency cone once, permanently quiesce
+    (`finalizeTaskManager` + `SIGCHLD=SIG_IGN`), then serve one CoW-forked elaboration child per
+    request line with a sub-ms `{"spawned":true,"pid":…}` handshake and atomic per-module reply. -/
+def buildModuleParentMain (bootPath : String) : IO UInt32 := do
+  let replyLine (ok : Bool) (stdoutJson : String) (err : Option String) : String :=
+    let errPart := match err with | some e => s!"\"{jsonEscape e}\"" | none => "null"
+    "{\"ok\":" ++ toString ok ++ ",\"stdout_json\":\"" ++ jsonEscape stdoutJson ++ "\",\"stderr\":\"\",\"err\":" ++ errPart ++ "}"
+  let stdout ← IO.getStdout; let rawBoot ← IO.FS.readFile bootPath
+  let bootParsed : Except String (Array Import × Bool × String × String) := do
+    let j ← Json.parse rawBoot
+    pure (← j.getObjValAs? (Array Import) "imports", ← j.getObjValAs? Bool "isModule", ← j.getObjValAs? String "setupPath", ← j.getObjValAs? String "encodedArgs")
+  let (bootImports, bootIsModule, bootSetupPath, bootEncodedArgs) ← match bootParsed with
+    | .ok v => pure v | .error msg => throw <| IO.userError s!"failed to load build-module boot from {bootPath}: {msg}"
+  -- stock option order: command-line args parsed first, setup options win, import runs on the merge
+  let setup ← Lean.ModuleSetup.load bootSetupPath
+  let preOpts ← applyEncodedLeanArgs {} bootEncodedArgs
+  let opts := preOpts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
+  try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
+  let (env, hdrMsgs) ← Elab.processHeaderCore 0 bootImports bootIsModule opts {} (Parser.mkInputContext "" "<build-zygote>") (leakEnv := true) (mainModule := Name.anonymous) (package? := setup.package?) (arts := setup.importArts)
+  if hdrMsgs.hasErrors then
+    let why ← String.intercalate "; " <$> hdrMsgs.toList.mapM fun m => m.data.toString; stdout.putStrLn (replyLine false "" (some s!"build-module import failed: {why}")); stdout.flush
+    return 1
+  -- Permanently quiesced serve loop (F1): `finalizeTaskManager` runs once before the first fork.
+  TurboLean.ZygoteFork.finalizeTaskManager; TurboLean.ZygoteFork.setSigchldDisposition 1
+  while true do
+    let line ← (← IO.getStdin).getLine
+    if line.isEmpty then return 0
+    let reqParsed : Except String (String × String × String × String × String × Nat) := do
+      let j ← Json.parse line.trimAscii.toString
+      pure (← j.getObjValAs? String "modName", ← j.getObjValAs? String "srcPath", ← j.getObjValAs? String "oleanPath", ← j.getObjValAs? String "ileanPath", ← j.getObjValAs? String "replyPath", ← j.getObjValAs? Nat "threads")
+    match reqParsed with
+    | .error _ => do stdout.putStrLn (replyLine false "" (some "malformed request line")); stdout.flush; return 1
+    | .ok (modName, srcPath, oleanPathStr, ileanPathStr, replyPath, threads) =>
+      let workers : UInt32 := if threads == 0 then 1 else threads.toUInt32
+      let pid ← TurboLean.ZygoteFork.posixForkRaw
+      if pid == 0 then
+        TurboLean.ZygoteFork.setSigchldDisposition 0; TurboLean.ZygoteFork.initTaskManagerUsing workers
+        let code ← try
+          let reply ← try
+            let inputCtx := Parser.mkInputContext (← IO.FS.readFile (System.FilePath.mk srcPath)) srcPath
+            let (header, parserState, hdrMsgs) ← Parser.parseHeader inputCtx
+            let hdrImports := Elab.headerToImports header; let effIsModule := setup.isModule || HeaderSyntax.isModule header
+            if hdrMsgs.hasErrors || effIsModule != bootIsModule || hdrImports.size != bootImports.size
+                || !(hdrImports.zip bootImports).all (fun (a, b) => a == b) then throw <| IO.userError s!"build-module exact-header mismatch in {srcPath}"
+            let childEnv := env.setMainModule (parseModuleName modName) |>.setModulePackage setup.package?
+            let childOpts := opts.setBool `Elab.async false; let cmdState := Command.mkState childEnv {} childOpts
+            let (outStr, ok) ← IO.FS.withIsolatedStreams (isolateStderr := false) do
+              let ((lints, infoTrees), st) ← (buildModuleProcessCommands header hdrMsgs hdrImports modName childOpts { inputCtx }).run
+                { commandState := cmdState, parserState := parserState, cmdPos := parserState.pos }
+              let lintEnv ← buildModuleRecordLints inputCtx.fileMap st.commandState lints; if st.commandState.messages.hasErrors then return false
+              let oleanPath := System.FilePath.mk oleanPathStr; if let some parent := oleanPath.parent then IO.FS.createDirAll parent
+              let cpid ← IO.Process.getPID; let ts ← IO.monoNanosNow
+              let tmpBase := oleanPath.withExtension s!"zygote_tmp_{cpid}_{ts}.olean"
+              try
+                Lean.writeModule lintEnv tmpBase
+                if lintEnv.header.isModule then
+                  for (srcP, dstP) in [(System.FilePath.mk s!"{tmpBase}.server", System.FilePath.mk s!"{oleanPathStr}.server"),
+                    (System.FilePath.mk s!"{tmpBase}.private", System.FilePath.mk s!"{oleanPathStr}.private"),
+                    (tmpBase.withExtension "ir.sig", oleanPath.withExtension "ir.sig"), (tmpBase.withExtension "ir", oleanPath.withExtension "ir"), (tmpBase, oleanPath)] do
+                    if ← srcP.pathExists then IO.FS.rename srcP dstP
+                else IO.FS.rename tmpBase oleanPath
+              catch e =>
+                for p in [tmpBase, System.FilePath.mk s!"{tmpBase}.server", System.FilePath.mk s!"{tmpBase}.private", tmpBase.withExtension "ir", tmpBase.withExtension "ir.sig"] do try IO.FS.removeFile p catch _ => pure ()
+                throw e
+              let references := Lean.Server.findModuleRefs inputCtx.fileMap infoTrees (localVars := false)
+              let (moduleRefs, decls) ← references.toLspModuleRefs
+              let ilean : Lean.Server.Ilean := { module := parseModuleName modName, directImports := Lean.Server.collectImports header, references := moduleRefs, decls }
+              IO.FS.writeFile (System.FilePath.mk ileanPathStr) (Lean.Json.compress (Lean.toJson ilean)); pure true
+            pure (replyLine ok outStr none)
+          catch e => pure (replyLine false "" (some (toString e)))
+          IO.FS.writeFile (System.FilePath.mk s!"{replyPath}.tmp") reply; IO.FS.rename (System.FilePath.mk s!"{replyPath}.tmp") (System.FilePath.mk replyPath); pure 0
+        catch _ => pure 1
+        TurboLean.ZygoteFork.posixExitImmediate code; return 0
+      stdout.putStrLn s!"\{\"spawned\":true,\"pid\":{pid}}"; stdout.flush
+  pure 0
+
 end TurboLean.ZygoteWorker
 
 /-- Persistent stdin/stdout Zygote worker loop with `Command.State` prefix checkpointing,
@@ -4637,6 +4785,10 @@ def main (args : List String) : IO Unit := do
       IO.Process.exit 3
     | .ok =>
       IO.println "{\"ok\":true}"
+    return
+  | ["--build-module", bootPath] =>
+    let code ← TurboLean.ZygoteWorker.buildModuleParentMain bootPath
+    IO.Process.exit code.toUInt8
     return
   | _ => pure ()
   try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()

@@ -663,7 +663,7 @@ fn compile_overlay_module(
 ) -> Result<()> {
     // Overlay (posture) recompiles hash no `local-policy-v1` identity: narrow parent-env scrub.
     let staged = compile_single_module_staged_with_priority(
-        cfg, dag, node, root, lp, ld, false, None, true, 1, false, false,
+        cfg, dag, node, root, lp, ld, false, None, true, 1, false, false, None,
     )?;
     // Publication and rollback both constrain filesystem operations to
     // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
@@ -6319,6 +6319,9 @@ fn build_project_modules_native_inner(
     } else {
         build_module_dag_with_trust(&cfg, targets, is_untrusted)?
     };
+    // W2-BUILD-ZYGOTE: select exact-header CoW groups up front (parents spawn lazily on first
+    // dispatch; `None` = disabled or no eligible group — the stock path is used unchanged).
+    let build_zygote_pool = BuildZygotePool::select(&cfg, &dag, &store.root);
     let dag_ms = t_dag.elapsed().as_millis();
     if profile_phases {
         eprintln!(
@@ -6868,6 +6871,7 @@ fn build_project_modules_native_inner(
     let store_root_buf = store.root.clone();
     let cfg_ref = &cfg;
     let dag_ref = &dag;
+    let build_zygote_pool_ref = build_zygote_pool.as_ref();
     let lp_ref = lean_path_env.as_str();
     let ld_ref = ld_library_path_env.as_str();
     let bwrap_ref = bwrap_bin.as_deref();
@@ -7130,6 +7134,7 @@ fn build_project_modules_native_inner(
                             // `local_policy_child_env` and the only class proven
                             // `mask_is_policy_only` (zero host-read/elab-effect bits).
                             local_reuse_mask(cache_eligibility_ref, &mod_name).is_some(),
+                            build_zygote_pool_ref,
                         );
                         // W2-RSS: take this thread's sampled per-child peak RSS for the
                         // online estimator and the advisory per-module peak-RSS receipt.

@@ -34,6 +34,8 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
+mod build_zygote;
+pub(crate) use self::build_zygote::BuildZygotePool;
 mod prefetch;
 pub(crate) use self::prefetch::*;
 
@@ -25228,5 +25230,120 @@ lean_lib «Analysis» where
         assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "healed tree must hit again");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    // ---- W2-BUILD-ZYGOTE Phase 2: exact-header quiescent CoW build parents ----
+
+    /// `Zyg.Root` + exact-header siblings `Zyg.A`/`Zyg.B` (`import Zyg.Root`) and `Zyg.M1`/`Zyg.M2`
+    /// (import-free Lean 4.36 `module`-header siblings exercising the `.olean.server`/`.olean.private`
+    /// companions — a `module` cannot import a classic module), all under a non-default package
+    /// option (`-DmaxHeartbeats=1000000` must reach the CoW child via the boot's encoded args);
+    /// `sorry` adds same-header `Zyg.S` (rejected by the host's unchanged sorry gate); `ext` adds
+    /// `Zyg.C` (`@[extern]` ⇒ `needs_c` ⇒ CoW-ineligible).
+    fn write_zygote_fixture(root: &Path, sorry: bool, ext: bool) {
+        let z = root.join("Zyg"); fs::create_dir_all(&z).unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(root.join("lakefile.toml"), "name = \"zyg_proj\"\ndefaultTargets = [\"Zyg\"]\n[leanOptions]\nmaxHeartbeats = 1000000\n[[lean_lib]]\nname = \"Zyg\"\nglobs = [\"Zyg.+\"]\n").unwrap();
+        fs::write(z.join("Root.lean"), "namespace Zyg\ndef r : Nat := 3\nend Zyg\n").unwrap();
+        for (n, i) in [("A", 7), ("B", 11)] {
+            fs::write(z.join(format!("{n}.lean")), format!("import Zyg.Root\nnamespace Zyg\ndef v{n} : Nat := r + {i}\ntheorem t{n} : v{n} - {i} = r := rfl\nend Zyg\n")).unwrap();
+        }
+        for n in ["M1", "M2"] {
+            fs::write(z.join(format!("{n}.lean")), format!("module\nnamespace Zyg\n@[expose] public def w{n} : Nat := 42\npublic theorem u{n} : w{n} = 42 := rfl\nend Zyg\n")).unwrap();
+        }
+        if sorry { fs::write(z.join("S.lean"), "import Zyg.Root\nnamespace Zyg\ntheorem s_bad : 1 = 2 := by sorry\nend Zyg\n").unwrap(); }
+        if ext { fs::write(z.join("C.lean"), "import Zyg.Root\nnamespace Zyg\n@[export zyg_leaf_c]\ndef leaf : UInt32 := 0\nend Zyg\n").unwrap(); }
+    }
+
+    fn zygote_events(on: bool) -> Vec<NativeSchedulerTestEvent> {
+        let mut g = TEST_NATIVE_SCHEDULER_EVENTS.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if on { *g = Some(Vec::new()); Vec::new() } else { g.take().unwrap_or_default() }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_exact_header_parity_and_sorry_rejection() {
+        let _guard = native_build_env_guard(); let dir = make_temp_test_dir("zygote_parity");
+        for d in ["cow", "stock", "sorry"] { write_zygote_fixture(&dir.join(d), d == "sorry", false); }
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1"); std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        // The sorry sibling shares A's exact header: CoW elaborates it, and the unchanged host-side
+        // sorry gate must reject the CoW reply exactly as it rejects stock stderr.
+        zygote_events(true);
+        let err = build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store_sorry"))).unwrap(), &dir.join("sorry"), &[], "trusted-internal", 1, false, true, None).unwrap_err().to_string();
+        assert!(err.contains("sorry"), "CoW sorry must be rejected: {err}");
+        let evs_sorry = zygote_events(false);
+        assert!(evs_sorry.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == "Zyg.S")), "no CoW dispatch for Zyg.S before sorry rejection: {evs_sorry:?}");
+        // A/B: identical fixtures built with TURBO_LEAN_BUILD_ZYGOTE=1 vs =0 must agree
+        // byte-for-byte — with overlapping j=2 compile workers (F1 parallel forking), through the
+        // audited (kernel-replay) build entry (F4), and with the non-default `-D` (F4) reaching
+        // the child via the boot's encoded args.
+        std::env::set_var("TURBO_LEAN_JOBS", "2");
+        zygote_events(true);
+        let rep = build_project_modules_native_with_audit(&mut TurboStore::open(Some(&dir.join("store_cow"))).unwrap(), &dir.join("cow"), &[], "trusted-internal", 1, false, true, None, true).unwrap();
+        let evs = zygote_events(false);
+        std::env::remove_var("TURBO_LEAN_JOBS");
+        assert!(rep.modules_compiled >= 5, "expected Root/A/B/M1/M2 compiled: {}", rep.modules_compiled);
+        std::env::set_var(kill, "0");
+        build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store_stock"))).unwrap(), &dir.join("stock"), &[], "trusted-internal", 1, false, true, None).unwrap();
+        std::env::remove_var(kill); std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        // Overlapping elaboration: both exact-header groups dispatched CoW children under j=2.
+        for m in ["Zyg.A", "Zyg.B", "Zyg.M1", "Zyg.M2"] { assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == m)), "no CoW dispatch for {m}: {evs:?}"); }
+        for (m, companions) in [("Root", false), ("A", false), ("B", false), ("M1", true)] {
+            let (c, s) = (dir.join(format!("cow/.lake/build/lib/lean/Zyg/{m}.olean")), dir.join(format!("stock/.lake/build/lib/lean/Zyg/{m}.olean")));
+            assert_eq!(fs::read(&c).unwrap(), fs::read(&s).unwrap(), "olean parity for {m}");
+            assert_eq!(fs::read(c.with_extension("ilean")).unwrap(), fs::read(s.with_extension("ilean")).unwrap(), "ilean parity for {m}");
+            // `module`-header companions must be byte-identical too (F4 artifact-set parity).
+            if companions { for ext in ["server", "private"] { assert_eq!(fs::read(PathBuf::from(format!("{}.{ext}", c.display()))).unwrap(), fs::read(PathBuf::from(format!("{}.{ext}", s.display()))).unwrap(), "olean.{ext} parity for {m}"); } }
+        }
+        // RAII: no `--build-module` parent may outlive the build; Drop removes every boot dir.
+        let lingering: Vec<String> = fs::read_dir("/proc").unwrap().filter_map(|e| {
+            fs::read_to_string(e.ok()?.path().join("cmdline")).ok().filter(|c| c.contains("--build-module"))
+        }).collect();
+        assert!(lingering.is_empty(), "lingering build-zygote parents: {lingering:?}");
+        assert!(!fs::read_dir(dir.join("cow/.lake/build")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".turbo_build_zygote_")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_fallback_needs_c_and_kill_switch() {
+        let _guard = native_build_env_guard(); let dir = make_temp_test_dir("zygote_fallback");
+        write_zygote_fixture(&dir.join("proj"), false, true);
+        let cfg = resolve_project_config(&dir.join("proj")).unwrap(); let dag = build_module_dag_with_trust(&cfg, &[], false).unwrap();
+        assert!(dag.nodes["Zyg.C"].needs_c, "extern module must require the C backend");
+        let (kill, sd) = (super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV, dir.join("store"));
+        std::env::set_var(kill, "1"); std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        assert!(BuildZygotePool::select(&cfg, &dag, &sd).is_some(), "Root/A/B form an exact-header group");
+        // F2: thread-shaping argv (`-j8` via `moreLeanArgs`) must fail closed to stock — the child
+        // elaborates encoded args, so no CoW group may be selected at all.
+        write_zygote_fixture(&dir.join("proj_j"), false, false);
+        fs::write(dir.join("proj_j/lakefile.toml"), "name = \"zyg_proj\"\ndefaultTargets = [\"Zyg\"]\n[[lean_lib]]\nname = \"Zyg\"\nglobs = [\"Zyg.+\"]\nmoreLeanArgs = [\"-j8\"]\n").unwrap();
+        let cfgj = resolve_project_config(&dir.join("proj_j")).unwrap();
+        assert!(BuildZygotePool::select(&cfgj, &build_module_dag_with_trust(&cfgj, &[], false).unwrap(), &sd).is_none(), "thread-shaping moreLeanArgs must fail closed to stock");
+        let ucfg = resolve_project_config_with_trust(&dir.join("proj"), true).unwrap();
+        assert!(BuildZygotePool::select(&ucfg, &dag, &sd).is_none(), "untrusted never selects CoW parents");
+        std::env::set_var(kill, "0");
+        assert!(BuildZygotePool::select(&cfg, &dag, &sd).is_none(), "kill-switch must force the stock path");
+        std::env::remove_var(kill); std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        // End-to-end: kill-switch on → Root/A/B dispatch via CoW while the C-backend sibling runs
+        // stock; the needs_c module must still compile and publish.
+        zygote_events(true);
+        build_project_modules_native(&mut TurboStore::open(Some(&sd)).unwrap(), &dir.join("proj"), &[], "trusted-internal", 1, false, true, None).unwrap();
+        let evs = zygote_events(false);
+        assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch"), "expected CoW dispatch events: {evs:?}");
+        assert!(dir.join("proj/.lake/build/lib/lean/Zyg/C.olean").is_file(), "C-backend module must compile via the stock path");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_build_zygote_select_none_on_non_linux() {
+        // F4: non-Linux hosts never select CoW groups; every module takes the stock path.
+        let dir = make_temp_test_dir("zygote_nonlinux");
+        write_zygote_fixture(&dir.join("proj"), false, false);
+        let cfg = resolve_project_config(&dir.join("proj")).unwrap();
+        assert!(BuildZygotePool::select(&cfg, &build_module_dag_with_trust(&cfg, &[], false).unwrap(), &dir.join("store")).is_none(), "CoW must stay Linux-gated");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
