@@ -2110,6 +2110,35 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
         .lock()
         .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
     let _flock_guard = acquire_publish_flock(&node.pkg_root, false)?;
+    write_lake_module_hashes_and_trace_lockless(
+        cfg,
+        dag,
+        node,
+        expected_artifact_digest,
+        audited_artifact_digest,
+        kernel_audit_clean,
+        trace_log,
+        exp_memo,
+        &_flock_guard,
+    )
+}
+
+/// W2-PARALLEL-RESTORE: [`write_lake_module_hashes_and_trace_with_memo`] with the in-process
+/// `PUBLISH_LOCK` and per-package flock already held by the caller (once per wave, not once per
+/// module). Per-module sidecar files are disjoint, so a parallel wave of these calls is exactly
+/// the serial behavior; cross-publisher safety still comes from the shared flock.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_lake_module_hashes_and_trace_lockless(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    expected_artifact_digest: &str,
+    audited_artifact_digest: Option<&str>,
+    kernel_audit_clean: bool,
+    trace_log: &[serde_json::Value],
+    exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
+    _flock_guard: &crate::shm_cache::PublishFlockGuard,
+) -> Result<()> {
     let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
     let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
     let ir_path = node.olean_path.with_extension("ir");
@@ -6178,6 +6207,17 @@ const W2_RSS_UNKNOWN_MODULE_ESTIMATE_MB: u64 = 512;
 /// dispatches are deferred while at least one worker is active (`TURBO_LEAN_RSS_PSI_VETO_AVG10`).
 const W2_RSS_PSI_VETO_AVG10: f32 = 25.0;
 
+/// W2-PARALLEL-RESTORE: restore/finalize wave fan-out (`TURBO_LEAN_PARALLEL_RESTORE`, default
+/// on; `=0` restores the exact pre-W2 serial restore + finalize behavior for A/B benchmarking).
+fn w2_parallel_restore_enabled() -> bool {
+    !matches!(
+        crate::shm_cache::parse_relaxed_bool(
+            &std::env::var("TURBO_LEAN_PARALLEL_RESTORE").unwrap_or_default(),
+        ),
+        Some(false)
+    )
+}
+
 /// R-16 page-cache headroom: the share of the effective memory budget compile workers may
 /// reserve as private anonymous memory; the rest stays page cache for the shared, mmapped
 /// `.olean` closure they all read (mirrors `replay_anon_budget_pct`;
@@ -8603,9 +8643,180 @@ fn build_project_modules_native_inner(
                         Vec<String>,
                         Vec<String>,
                     )> = Vec::new();
-                    while let Some((mod_name, (mod_audit_res, snap_auth_opt))) =
-                        finalize_queue.pop_front()
-                    {
+                    // W2-PARALLEL-RESTORE: finalize in drain-batches so waiting-ancestor modules
+                    // pushed mid-loop by `module_accepted` join the next wave. Per batch, only a
+                    // fully accepted CAS-restored module — clean audit result, verified
+                    // dependency posture, authority digest still matching the CAS digest, and a
+                    // package that may take sidecar writes — is admitted to the parallel
+                    // sidecar-emission wave: its worker recomputes the post-audit artifact-set
+                    // digest and writes the Lake `.hash`/`.trace` sidecars + `setup.json` only
+                    // while that digest still matches. The in-process `PUBLISH_LOCK` plus ONE
+                    // exclusive per-package flock per package (acquired in sorted `pkg_root`
+                    // order, deadlock-free) are held around the whole wave, matching the serial
+                    // writer. Every scheduler-state mutation stays in the serial loop below,
+                    // which re-runs the exact inline emission for any module whose parallel
+                    // attempt failed — byte-identical outputs, fail-closed on worker error or
+                    // the `TURBO_LEAN_PARALLEL_RESTORE=0` kill-switch.
+                    'w2_fin: while !finalize_queue.is_empty() {
+                    let w2_batch: Vec<(String, PerModuleAuditOutcome)> =
+                        finalize_queue.drain(..).collect();
+                    let mut w2_finalize_pre: HashMap<String, Result<String, anyhow::Error>> =
+                        HashMap::new();
+                    if w2_parallel_restore_enabled() && w2_batch.len() > 1 {
+                        let w2_wave: Vec<(String, String, Vec<serde_json::Value>)> = {
+                            let mut jobs = Vec::new();
+                            for (m, (mod_audit_res, snap_auth_opt)) in w2_batch.iter() {
+                                if mod_audit_res.is_err() {
+                                    continue;
+                                }
+                                let Some(PendingAuditOrigin::CasRestored {
+                                    dig,
+                                    preserve_lake: cas_preserve,
+                                    trace_log,
+                                    csimp_posture_key,
+                                    ..
+                                }) = pending_audit_meta.get(m)
+                                else {
+                                    continue;
+                                };
+                                if *cas_preserve || !emit_lake_sidecars {
+                                    continue;
+                                }
+                                let Some(node) = dag.nodes.get(m) else {
+                                    continue;
+                                };
+                                if compute_dep_csimp_posture(node, &compiled_csimp_obs).0
+                                    != *csimp_posture_key
+                                {
+                                    continue;
+                                }
+                                let snap_ok = match snap_auth_opt.as_ref() {
+                                    Some(ModuleAuditAuthority::Snapshot((snap, _, _))) => {
+                                        crate::zygote::ensure_bound_audit_closure(
+                                            snap,
+                                            "sched_finalize_verify",
+                                        )
+                                        .is_ok()
+                                            && crate::zygote::snapshot_module_artifact_set_digest(
+                                                snap, m,
+                                            )
+                                            .as_deref()
+                                                == Some(dig.as_str())
+                                    }
+                                    Some(ModuleAuditAuthority::FastStore(fast_auth)) => {
+                                        replay_batch.verify_fast_store_authority(fast_auth)
+                                            && fast_auth.artifact_digest == *dig
+                                    }
+                                    Some(ModuleAuditAuthority::FastLocalUnaudited(d)) => {
+                                        !kernel_audit && d == dig
+                                    }
+                                    None => false,
+                                };
+                                if snap_ok {
+                                    jobs.push((m.clone(), dig.clone(), trace_log.clone()));
+                                }
+                            }
+                            jobs
+                        };
+                        if w2_wave.len() > 1 {
+                            let w2_workers = max_jobs.min(8);
+                            let shm_scope = crate::shm_cache::ThreadShmScope::capture();
+                            // Group by `pkg_root` so at most ONE exclusive package flock is held at
+                            // a time (prevents cross-package hard-link flock self-deadlock), and
+                            // fall back cleanly to the serial loop on any lock failure (never `?`
+                            // out of the scheduler scope past worker shutdown).
+                            let mut by_pkg: std::collections::BTreeMap<
+                                PathBuf,
+                                Vec<(String, String, Vec<serde_json::Value>)>,
+                            > = std::collections::BTreeMap::new();
+                            for item in w2_wave {
+                                if let Some(n) = dag.nodes.get(&item.0) {
+                                    by_pkg.entry(n.pkg_root.clone()).or_default().push(item);
+                                }
+                            }
+                            let memo_arc = std::sync::Arc::new(std::sync::Mutex::new(
+                                shared_exp_memo.clone(),
+                            ));
+                            if let Ok(_publish_guard) =
+                                PUBLISH_LOCK.get_or_init(|| Mutex::new(())).lock()
+                            {
+                                for (pkg_root, pkg_jobs) in by_pkg {
+                                    if pkg_jobs.len() < 2 {
+                                        continue;
+                                    }
+                                    let Ok(flock) = acquire_publish_flock_mode(&pkg_root, true, false) else {
+                                        continue;
+                                    };
+                                    let w2_run = |idx: usize| {
+                                        let (m, dig, trace_log) = &pkg_jobs[idx];
+                                        let inner = || -> Result<String> {
+                                            let _shm_guard = shm_scope.enter();
+                                            let node = dag.nodes.get(m).ok_or_else(|| {
+                                                anyhow::anyhow!("restored module `{m}` left the dag")
+                                            })?;
+                                            let post = compute_olean_artifact_set_digest_locked(
+                                                &node.olean_path,
+                                                Some(&flock),
+                                            )?;
+                                            if post == *dig {
+                                                let mut memo = memo_arc.lock().map_err(|_| {
+                                                    anyhow::anyhow!("wave export memo poisoned")
+                                                })?.clone();
+                                                write_lake_module_hashes_and_trace_lockless(
+                                                    &cfg, &dag, node, dig, Some(&post), true,
+                                                    trace_log, &mut memo, &flock,
+                                                )?;
+                                                if let Ok(mut shared) = memo_arc.lock() {
+                                                    shared.extend(memo);
+                                                }
+                                                write_ephemeral_sidecar_atomic(
+                                                    &module_setup_json_path(node),
+                                                    &serde_json::to_vec(&build_setup_json(
+                                                        &cfg, &dag, node, None, None,
+                                                    )?)?,
+                                                )?;
+                                            }
+                                            Ok(post)
+                                        };
+                                        let res = match std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(inner),
+                                        ) {
+                                            Ok(Ok(post)) => Ok(post),
+                                            Ok(Err(e)) => Err(anyhow::anyhow!(
+                                                "parallel restore wave worker failed for `{m}`: {e:#}"
+                                            )),
+                                            Err(_) => Err(anyhow::anyhow!(
+                                                "parallel restore wave worker panicked for `{m}`"
+                                            )),
+                                        };
+                                        (m.clone(), res)
+                                    };
+                                    // Use a 32 MiB stack per worker (4x Linux main thread, 16x Rust
+                                    // default) so deep export/setup DAG traversals match or exceed
+                                    // serial stack headroom; any spawn failure falls back serially.
+                                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                                    let results_mu = Mutex::new(Vec::with_capacity(pkg_jobs.len()));
+                                    std::thread::scope(|scope| {
+                                        for _ in 0..w2_workers.min(pkg_jobs.len()) {
+                                            let _ = std::thread::Builder::new().name("w2-restore".into()).stack_size(32 * 1024 * 1024).spawn_scoped(scope, || loop {
+                                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                                if idx >= pkg_jobs.len() { break; }
+                                                let r = w2_run(idx);
+                                                if let Ok(mut g) = results_mu.lock() { g.push(r); }
+                                            });
+                                        }
+                                    });
+                                    if let Ok(mut w2_results) = results_mu.into_inner() {
+                                        for (m, res) in w2_results.drain(..) { w2_finalize_pre.insert(m, res); }
+                                    }
+                                }
+                                if let Ok(shared) = memo_arc.lock() {
+                                    shared_exp_memo.extend(shared.iter().map(|(k, v)| (k.clone(), v.clone())));
+                                }
+                            }
+                        }
+                    }
+                    for (mod_name, (mod_audit_res, snap_auth_opt)) in w2_batch {
                         let Some(origin) = pending_audit_meta.remove(&mod_name) else {
                             continue;
                         };
@@ -8813,6 +9024,12 @@ fn build_project_modules_native_inner(
                                         (obs, raw)
                                     });
                                 }
+                                // W2-PARALLEL-RESTORE: always revalidate the live post-audit digest
+                                // serially after the wave releases its flock (fast memoized stat
+                                // check when unchanged; catches concurrent mutation and runs
+                                // `wipe_node_locked` below). Only sidecar emission is elided when
+                                // the wave already wrote them for this exact digest.
+                                let w2_pre = w2_finalize_pre.remove(&mod_name);
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
                                     cas_preserve,
@@ -8827,7 +9044,13 @@ fn build_project_modules_native_inner(
                                 if !json_output {
                                     print_lake_trace_log(&trace_log);
                                 }
-                                if !cas_preserve && emit_lake_sidecars {
+                                // `Some(Ok(_))` = the wave emitted the sidecars itself under its
+                                // held `PUBLISH_LOCK` + exclusive package flock (admission
+                                // required every publication gate). Anything else re-emits
+                                // inline. Verified dep sources are recorded serially regardless
+                                // of who wrote the sidecars.
+                                let w2_wave_emitted = w2_pre.is_some_and(|r| r.is_ok_and(|post| post == dig));
+                                if !cas_preserve && emit_lake_sidecars && !w2_wave_emitted {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
                                         &dag,
@@ -8838,27 +9061,27 @@ fn build_project_modules_native_inner(
                                         &trace_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    if kernel_audit && !is_untrusted {
-                                        record_verified_dep_source_cached(
-                                            &cfg,
-                                            &dag,
-                                            node,
-                                            cache_excluded_mods.contains(&mod_name),
-                                            &dig,
-                                            node.is_root_pkg,
-                                            &olean_digests,
-                                            &tier_digests,
-                                            &mut verified_manifest_cache,
-                                            true,
-                                            cached_ws_inputs_digest.as_deref(),
-                                        );
-                                    }
                                     write_ephemeral_sidecar_atomic(
                                         &module_setup_json_path(node),
                                         &serde_json::to_vec(&build_setup_json(
                                             &cfg, &dag, node, None, None,
                                         )?)?,
                                     )?;
+                                }
+                                if kernel_audit && !is_untrusted && !cas_preserve && emit_lake_sidecars {
+                                    record_verified_dep_source_cached(
+                                        &cfg,
+                                        &dag,
+                                        node,
+                                        cache_excluded_mods.contains(&mod_name),
+                                        &dig,
+                                        node.is_root_pkg,
+                                        &olean_digests,
+                                        &tier_digests,
+                                        &mut verified_manifest_cache,
+                                        true,
+                                        cached_ws_inputs_digest.as_deref(),
+                                    );
                                 }
                                 report.modules_cached += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
@@ -9505,6 +9728,10 @@ fn build_project_modules_native_inner(
                                 break;
                             }
                         }
+                    }
+                    if fatal_err.is_some() {
+                        break 'w2_fin;
+                    }
                     }
                     if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
                         for (_, snap, rep_mods, aud_mods) in pending_snap_records {
