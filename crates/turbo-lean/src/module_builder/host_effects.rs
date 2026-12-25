@@ -1795,6 +1795,14 @@ pub(crate) fn per_worker_lean_num_threads_with_slack(
     configured.map_or(budget, |c| c.min(budget)).max(1)
 }
 
+/// The exact per-worker Lean task-thread count the stock `lean` command receives
+/// (`LEAN_NUM_THREADS` env / `-j`), shared with the CoW request so a forked child's
+/// `lean_init_task_manager_using` matches stock argument-for-argument (F2).
+pub(crate) fn effective_lean_num_threads(active_workers: usize, is_critical_path: bool, is_untrusted: bool) -> usize {
+    let raw_env = if is_untrusted { None } else { std::env::var("LEAN_NUM_THREADS").ok() };
+    per_worker_lean_num_threads_with_slack(raw_env.as_deref(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4), active_workers, is_critical_path, is_untrusted)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_module_compile_command(
@@ -1852,21 +1860,7 @@ pub(super) fn build_module_compile_command_with_priority(
     } else {
         std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string())
     };
-    let host_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let lean_threads = per_worker_lean_num_threads_with_slack(
-        if is_untrusted {
-            None
-        } else {
-            std::env::var("LEAN_NUM_THREADS").ok()
-        }
-        .as_deref(),
-        host_cores,
-        active_workers,
-        is_critical_path,
-        is_untrusted,
-    );
+    let lean_threads = effective_lean_num_threads(active_workers, is_critical_path, is_untrusted);
     let lean_threads_str = lean_threads.to_string();
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
@@ -2112,6 +2106,7 @@ pub(super) fn compile_single_module_staged(
         compile_pool_size,
         false,
         false,
+        None,
     )
 }
 
@@ -2129,6 +2124,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     active_workers: usize,
     is_critical_path: bool,
     local_only: bool,
+    pool: Option<&BuildZygotePool>,
 ) -> Result<StagedModuleCompileOutput> {
     let t0 = Instant::now();
     record_scheduler_test_event(
@@ -2179,28 +2175,34 @@ pub(super) fn compile_single_module_staged_with_priority(
         local_only,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
-    let output = run_command_with_timeout(
-        &mut cmd,
-        std::time::Duration::from_secs(timeout_secs),
-        is_untrusted,
-    )
-    .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
-    record_scheduler_test_event(
-        "compile_subprocess_end",
-        std::slice::from_ref(&node.module_name),
-    );
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-    if !output.status.success() {
-        anyhow::bail!(
-            "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
-            node.module_name,
-            node.src_path.display(),
-            format_trace_log_like_lean(&parse_lean_diagnostics_for_lake(cfg, node, &stdout_str))
-                .trim(),
-            stderr_str.trim()
-        );
-    }
+    // W2-BUILD-ZYGOTE: exact-header CoW attempt first; on any refusal the stock subprocess below
+    // runs unchanged. `local_only` compiles keep their scrubbed parent-env contract. The forked
+    // child receives the stock command's exact `lean_threads` (F2 argument parity).
+    let lean_threads = effective_lean_num_threads(active_workers, is_critical_path, is_untrusted);
+    let cow_out = if local_only {
+        None
+    } else {
+        pool.and_then(|p| p.try_dispatch(cfg, dag, node, &tmp_olean, &tmp_ilean, lean_path_env, ld_library_path_env, std::time::Duration::from_secs(timeout_secs), lean_threads))
+    };
+    let (stdout_str, stderr_str) = if let Some(s) = cow_out {
+        (s, String::new())
+    } else {
+        let output = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(timeout_secs), is_untrusted)
+            .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
+        record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
+        let so = String::from_utf8_lossy(&output.stdout).to_string();
+        let se = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            anyhow::bail!(
+                "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
+                node.module_name,
+                node.src_path.display(),
+                format_trace_log_like_lean(&parse_lean_diagnostics_for_lake(cfg, node, &so)).trim(),
+                se.trim()
+            );
+        }
+        (so, se)
+    };
     if stdout_str.contains("declaration uses ") || stderr_str.contains("declaration uses ") {
         anyhow::bail!(
             "Native Lean compilation rejected module `{}` ({}) due to `sorry` axiom usage",

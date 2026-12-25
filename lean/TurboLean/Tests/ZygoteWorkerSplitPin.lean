@@ -171,6 +171,8 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.TimeoutHotspotEntry,
   `TurboLean.ZygoteWorker.SimpHotspotEntry,
   `TurboLean.ZygoteWorker.diagnoseShardHotspots,
+  `TurboLean.ZygoteWorker.buildModuleProcessCommands,
+  `TurboLean.ZygoteWorker.buildModuleParentMain,
   `main
 ]
 
