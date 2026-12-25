@@ -5487,6 +5487,72 @@ pub(super) fn commit_staged_module_cas_entry(
     }
 }
 
+/// `W2-C05-BATCH-CAS`: one `CasHashFinished` result buffered for grouped publication.
+pub(super) struct PendingCasCommit { mod_name: String, mod_key: String, dur_ms: i64, hashed_items: StagedCasBlobItems }
+
+/// Flush triggers: 64 buffered modules or 64 MiB of pending blob bytes.
+const W2_CAS_BATCH_MAX_MODULES: usize = 64;
+const W2_CAS_BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Acquisition plan for one buffered batch: the unique pending indices ordered by action key
+/// (so concurrent batches always take `acquire_singleflight` leases in one global sorted order —
+/// deadlock-free — and duplicate keys never re-`flock` their own held lease) plus, for every
+/// input index, the first occurrence it mirrors for result scatter.
+fn w2_batch_acquire_order(pending: &[PendingCasCommit]) -> (Vec<usize>, Vec<usize>) {
+    let (mut first_of, mut unique) = (Vec::<usize>::with_capacity(pending.len()), Vec::new());
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(pending.len());
+    for (i, p) in pending.iter().enumerate() {
+        let f = *seen.entry(p.mod_key.as_str()).or_insert(i); first_of.push(f); if f == i { unique.push(i); }
+    }
+    unique.sort_by(|&a, &b| pending[a].mod_key.cmp(&pending[b].mod_key));
+    (unique, first_of)
+}
+
+/// Publish every buffered module in ONE guarded batch: singleflight leases are acquired per
+/// module (`CacheHit` entries skip cleanly), then [`TurboStore::stage_and_publish_module_cas_batch`]
+/// commits all leader rows in one SQLite transaction. Returns `(mod_name, mod_key, entries)` per
+/// input, in input order.
+pub(super) fn commit_staged_module_cas_batch(
+    store: &mut TurboStore, mut pending: Vec<PendingCasCommit>, toolchain: &str, trust_domain: &str, pin_level: i64,
+) -> Result<Vec<(String, String, Vec<BlobEntry>)>> {
+    let (unique, first_of) = w2_batch_acquire_order(&pending);
+    let names: Vec<(String, String)> = pending.iter().map(|p| (p.mod_name.clone(), p.mod_key.clone())).collect();
+    let (mut leader_orig, mut leaders, mut hits) = (Vec::with_capacity(unique.len()), Vec::with_capacity(unique.len()), Vec::new());
+    for &i in &unique {
+        let p = &mut pending[i];
+        match store.acquire_singleflight(&p.mod_key, toolchain, "module_unit", trust_domain)? {
+            SingleflightOutcome::Leader(lease) => { leader_orig.push(i); leaders.push((lease, crate::db::ModuleCasBatchItem { action_key: std::mem::take(&mut p.mod_key), dur_ms: p.dur_ms, blob_items: std::mem::take(&mut p.hashed_items) })); }
+            SingleflightOutcome::CacheHit { outputs, .. } => hits.push((i, outputs)),
+        }
+    }
+    let mut out: Vec<Option<Vec<BlobEntry>>> = vec![None; pending.len()];
+    let committed = store.stage_and_publish_module_cas_batch(&leaders, trust_domain, pin_level);
+    if committed.is_err() { for (_, item) in &leaders { store.remove_singleflight_done(&item.action_key); } }
+    // Scatter each leader's published entries to its exact original input index(es): cache hits
+    // interleave the input, so committed results are dense over leaders, not over inputs.
+    for (entries, &i) in committed?.into_iter().zip(&leader_orig) { out[i] = Some(entries); }
+    for (i, outputs) in hits { out[i] = Some(outputs); }
+    for (i, f) in first_of.into_iter().enumerate() { if i != f { out[i] = out[f].clone(); } }
+    Ok(names.into_iter().zip(out).map(|((n, k), e)| (n, k, e.expect("batch entry committed or cache-hit"))).collect())
+}
+
+/// Flush buffered `CasHashFinished` commits as one grouped batch, then push each committed
+/// module action to the remote cache exactly as the per-module path does.
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_cas_commits(
+    store: &mut TurboStore, pending: Vec<PendingCasCommit>, toolchain: &str, trust_domain: &str, pin_level: i64, dag: &ModuleDag,
+    remote: Option<(&str, Option<&str>)>, remote_manifest_cache: &mut Option<crate::pack::DeltaManifest>, push_remote: bool, is_untrusted: bool,
+) -> Result<()> {
+    let committed = commit_staged_module_cas_batch(store, pending, toolchain, trust_domain, pin_level)?;
+    if let Some((rem_url, token)) = remote.filter(|_| push_remote) {
+        for (mod_name, mod_key, _) in &committed {
+            let replay_dig = dag.nodes.get(mod_name).and_then(|n| compute_replayed_olean_ilean_digest(&n.olean_path).ok());
+            let _ = crate::pack::try_push_remote_module_action(store, rem_url, token, remote_manifest_cache, mod_key, mod_name, replay_dig.as_deref(), trust_domain, is_untrusted);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct HydrateTracesReport {
     pub packages_scanned: usize,
@@ -7343,6 +7409,18 @@ fn build_project_modules_native_inner(
         let mut in_flight_compiles: usize = 0;
         let mut in_flight_audits: usize = 0;
         let mut in_flight_cas: usize = 0;
+        // W2-C05-BATCH-CAS: buffer `CasHashFinished` commits and publish them in grouped batches
+        // (one epoch seal pair + one SQLite commit per flush instead of one per module).
+        // `TURBO_LEAN_BATCH_CAS_COMMIT=0` restores the per-module path verbatim (A/B kill-switch).
+        let batch_cas_commit_enabled =
+            std::env::var("TURBO_LEAN_BATCH_CAS_COMMIT").ok().is_none_or(|v| v.trim() != "0");
+        let mut pending_cas_commits: Vec<PendingCasCommit> = Vec::new();
+        let mut pending_cas_bytes: usize = 0;
+        let push_remote_enabled = kernel_audit && !is_untrusted && trust_domain == "trusted";
+        let flush_pending = |store: &mut TurboStore, pending: Vec<PendingCasCommit>, remote_manifest_cache: &mut Option<crate::pack::DeltaManifest>| {
+            if pending.is_empty() { return Ok(()); }
+            flush_pending_cas_commits(store, pending, &cfg.toolchain, trust_domain, pin_level, &dag, remote_cache_url.as_deref().map(|u| (u, remote_cache_token.as_deref())), remote_manifest_cache, push_remote_enabled, is_untrusted)
+        };
         let mut sent_zygote_prewarm: bool = zygote_prewarmed || !kernel_audit;
         let mut fatal_err: Option<anyhow::Error> = None;
         let mut pending_csimp_obs: HashMap<
@@ -9458,7 +9536,14 @@ fn build_project_modules_native_inner(
                     }
                     match res {
                         Ok(hashed_items) => {
-                            if let Err(e) = commit_staged_module_cas_entry(
+                            if batch_cas_commit_enabled {
+                                pending_cas_bytes += hashed_items.iter().map(|i| i.1.len()).sum::<usize>();
+                                pending_cas_commits.push(PendingCasCommit { mod_name, mod_key, dur_ms, hashed_items });
+                                if pending_cas_commits.len() >= W2_CAS_BATCH_MAX_MODULES || pending_cas_bytes >= W2_CAS_BATCH_MAX_BYTES {
+                                    pending_cas_bytes = 0;
+                                    if let Err(e) = flush_pending(store, std::mem::take(&mut pending_cas_commits), &mut remote_manifest_cache) { fatal_err = Some(e); }
+                                }
+                            } else if let Err(e) = commit_staged_module_cas_entry(
                                 store,
                                 &mod_key,
                                 &cfg.toolchain,
@@ -9531,6 +9616,12 @@ fn build_project_modules_native_inner(
         audit_work_cv.notify_all();
         drop(result_tx);
         drop(cas_tx);
+
+        // W2-C05-BATCH-CAS: flush the tail of the buffered CAS commits (never on a fatal error —
+        // partial/failed state is dropped, never published) before any manifest flush or return.
+        if fatal_err.is_none() && !pending_cas_commits.is_empty() {
+            if let Err(e) = flush_pending(store, std::mem::take(&mut pending_cas_commits), &mut remote_manifest_cache) { fatal_err = Some(e); }
+        }
 
         flush_all_verified_dep_manifests(&mut verified_manifest_cache);
 
@@ -10258,5 +10349,52 @@ mod w2_rss_tests {
         // no deadlock); a non-panicking body passes its value through unchanged.
         assert_eq!(w2_rss_catch_job_panic(|| -> u64 { panic!("boom") }).unwrap_err().to_string(), "compile worker panicked");
         assert_eq!(w2_rss_catch_job_panic(|| 7_u64).unwrap(), 7, "happy path passes through");
+    }
+}
+#[cfg(test)]
+mod w2_batch_cas_publish {
+    use super::*;
+
+    fn w2_pending(key: &str, tag: &str) -> PendingCasCommit {
+        let b = format!("{tag}-payload").into_bytes();
+        PendingCasCommit { mod_name: format!("M{key}"), mod_key: format!("w2pub-{key}"), dur_ms: 1, hashed_items: vec![(String::new(), b.clone(), "olean".to_string(), format!(".lake/build/lib/{key}.olean"), b.len() as u64)] }
+    }
+
+    /// (1) Mixed `[CacheHit, Leader]` batch: the leader's published entries scatter to its exact
+    /// original input index — the old dense `enumerate` scatter panicked (`out[1] = None`) when a
+    /// cache hit preceded a leader, and mis-mapped results even where it did not panic.
+    #[test]
+    fn w2_batch_cas_mixed_hit_leader_scatter_exact_indices() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2pub-a-{}", crate::pack::next_tmp_id()));
+        let mut store = TurboStore::open(Some(&dir))?;
+        let hit = commit_staged_module_cas_batch(&mut store, vec![w2_pending("k0", "a")], "testtc", "trusted", 0)?.remove(0).2;
+        let res = commit_staged_module_cas_batch(&mut store, vec![w2_pending("k0", "a"), w2_pending("k1", "b")], "testtc", "trusted", 0)?;
+        assert_eq!((res[0].0.as_str(), res[0].2[0].blob_hash.as_str()), ("Mk0", hit[0].blob_hash.as_str()), "input 0 must map to the cache hit's exact outputs");
+        assert_eq!((res[1].0.as_str(), res[1].2[0].blob_hash.as_str()), ("Mk1", blake3::hash(b"b-payload").to_hex().to_string().as_str()), "input 1 must map to the leader's own entries");
+        drop(store); let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// (2) Duplicate action keys in one batch dedupe to the first occurrence's lease (the second
+    /// acquire can never `flock` its own held lock) and every input slot mirrors the result.
+    #[test]
+    fn w2_batch_cas_duplicate_keys_no_self_deadlock_both_slots() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2pub-b-{}", crate::pack::next_tmp_id()));
+        let mut store = TurboStore::open(Some(&dir))?;
+        let res = commit_staged_module_cas_batch(&mut store, vec![w2_pending("dup", "x"), w2_pending("dup", "x")], "testtc", "trusted", 0)?;
+        assert_eq!(res.len(), 2, "both input slots populated"); assert_eq!(res[0].2[0].blob_hash, res[1].2[0].blob_hash, "the duplicate mirrors the first occurrence's published entries");
+        assert_eq!(res[0].2[0].blob_hash, blake3::hash(b"x-payload").to_hex().to_string());
+        assert_eq!(store.conn.query_row("SELECT count(*) FROM actions WHERE action_key='w2pub-dup'", [], |r| r.get::<_, i64>(0))?, 1, "exactly one deduped actions row");
+        drop(store); let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// (3) Reversed input `[B, A]` acquires unique leases in globally sorted key order `[A, B]`,
+    /// so concurrent `[A, B]`/`[B, A]` batches can never take leases in opposing orders.
+    #[test]
+    fn w2_batch_cas_reversed_input_acquires_sorted_order() {
+        let (unique, first_of) = w2_batch_acquire_order(&[w2_pending("k_b", "x"), w2_pending("k_a", "y"), w2_pending("k_b", "x")]);
+        assert_eq!(unique, vec![1, 0], "reversed input [B, A] must acquire unique leases in sorted [A(1), B(0)] order");
+        assert_eq!(first_of, vec![0, 1, 0], "duplicate index 2 mirrors first occurrence 0 for result scatter");
     }
 }
