@@ -2189,10 +2189,10 @@ pub(super) fn compile_single_module_staged_with_priority(
     } else {
         let output = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(timeout_secs), is_untrusted)
             .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
-        record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
         let so = String::from_utf8_lossy(&output.stdout).to_string();
         let se = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
+            record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
             anyhow::bail!(
                 "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
                 node.module_name,
@@ -2203,6 +2203,7 @@ pub(super) fn compile_single_module_staged_with_priority(
         }
         (so, se)
     };
+    record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
     if stdout_str.contains("declaration uses ") || stderr_str.contains("declaration uses ") {
         anyhow::bail!(
             "Native Lean compilation rejected module `{}` ({}) due to `sorry` axiom usage",
