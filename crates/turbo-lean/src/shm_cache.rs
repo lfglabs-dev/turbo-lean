@@ -2724,7 +2724,10 @@ pub fn record_project_peak_rss_kib(project_dir: &Path, peak_rss_kib: u64) {
     };
     if peak_rss_kib <= existing { return; }
     if let Ok(bytes) = serde_json::to_vec(&PersistedPeakRss { peak_rss_kib }) {
-        let _ = crate::db::write_in_store_subdir_durable(&root, "peak_rss", &leaf, 0o644, &bytes);
+        // `W2-FSYNC-BATCH`: the peak-RSS receipt is an advisory memory-preflight hint — a crash
+        // losing it only resets the hint (the next build re-records its own peak), so publish it
+        // rename-atomically without file/dir durability barriers.
+        let _ = crate::db::write_in_store_subdir_volatile(&root, "peak_rss", &leaf, 0o644, &bytes);
     }
 }
 

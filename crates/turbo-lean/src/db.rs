@@ -345,7 +345,10 @@ pub(crate) fn ensure_store_locks_dir_durable(store_root: &Path) -> Result<PathBu
         anc = p.parent();
     }
     if open_file_in_dir_nofollow(&locks_fd, STORE_TREE_DURABLE_MARKER, false, false).is_err() {
-        write_in_store_subdir_durable(&raw_store, "locks", STORE_TREE_DURABLE_MARKER, 0o644, b"1\n")?;
+        // `W2-FSYNC-BATCH`: write the marker through the already-open `locks` fd without
+        // re-barring the store root — every ancestor that names `locks/` (including the store
+        // root itself) was synced by the walks above, so a root barrier here only repeats work.
+        write_in_dir_fd_nofollow(&locks_fd, None, STORE_TREE_DURABLE_MARKER, 0o644, true, |f| f.write_all(b"1\n"))?;
     }
     Ok(abs_locks)
 }
@@ -354,7 +357,15 @@ pub(crate) fn open_store_lock_durable(store_root: &Path, name: &str) -> Result<F
     let _ = ensure_store_locks_dir_durable(store_root)?;
     let created = open_store_lock_file(store_root, name, false).is_err();
     let file = open_store_lock_file(store_root, name, true)?;
-    if created { sync_store_subdir(store_root, "locks")?; }
+    if created {
+        // `W2-FSYNC-BATCH`: a lock file's on-disk existence needs no durability — flock
+        // ownership dies with the process and every user re-creates the file on demand. Under
+        // an active build batch the barrier joins the build-scope flush; with no open batch
+        // (or one already closed for flushing) it is taken immediately.
+        if !defer_anchored_store_dir_sync(store_root, &store_root.join("locks")) {
+            sync_store_subdir(store_root, "locks")?;
+        }
+    }
     Ok(file)
 }
 
@@ -2440,6 +2451,11 @@ impl TurboStore {
         if let Some(dirs) = batch_dirs {
             dirs.insert(parent.to_owned());
             dirs.extend(ensure_dir_tracking(parent, &self.root)?);
+        } else if dir_sync_batch_active() {
+            defer_anchored_store_dir_sync(&self.root, parent);
+            for dir in ensure_dir_tracking(parent, &self.root)? {
+                defer_anchored_store_dir_sync(&self.root, &dir);
+            }
         } else {
             sync_store_dir(&self.root, parent)?;
             for dir in ensure_dir_tracking(parent, &self.root)? {
@@ -2555,11 +2571,22 @@ impl TurboStore {
         let owned = is_exclusively_created_immutable_cas_inode(&meta, hash)
             || (allow_committed_row && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash = ?1 AND inode = ?2)", params![hash, ino], |r| r.get::<_, bool>(0))?);
         if !owned || !verify_open_cas_blob_ref(&mut file, hash, expected_len)? { return Ok(None); }
-        durability_barrier(&file)?;
+        // `W2-FSYNC-BATCH`: CAS reuse barriers join the build-scope flush — the probed bytes are
+        // the ones a previous build already made durable (nothing is written here), so the
+        // in-batch skip stays covered by the digest-probe eviction contract; shard rename
+        // barriers drop for the same reason as in `sync_published_anchored`.
+        cas_blob_durability_barrier(&file)?;
         if let Some(parent) = dest.parent() {
             let ancestors = ensure_dir_tracking(parent, &self.root)?;
-            sync_store_dir(&self.root, parent)?;
-            for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            if dir_sync_batch_active() {
+                if !is_cas_blob_shard_dir(Some(&self.root), parent) {
+                    defer_anchored_store_dir_sync(&self.root, parent);
+                }
+                for dir in ancestors { defer_anchored_store_dir_sync(&self.root, &dir); }
+            } else {
+                sync_store_dir(&self.root, parent)?;
+                for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            }
         }
         Ok(Some(ino))
     }
@@ -5990,6 +6017,170 @@ pub(crate) fn durability_barrier_data(f: &File) -> std::io::Result<()> {
     f.sync_data()
 }
 
+/// Build-scoped directory-barrier batching (`W2-FSYNC-BATCH`). Each build installs its own
+/// build-local batch ([`DirSyncBatchScope::new`]) and binds the same instance onto every worker
+/// thread it spawns ([`DirSyncBatchScope::bind`]); while a batch is open on the calling thread,
+/// the publish/CAS funnels below defer and dedup their directory barriers into that batch,
+/// flushed once by [`finish_dir_sync_batch`] at the end of the build. CAS-blob staging-byte
+/// barriers skip while batched ([`cas_blob_durability_barrier`]) and CAS blob-shard rename
+/// barriers are dropped: a crash under a batch can leave a DB-rowed blob missing or torn on
+/// disk; the digest probe on read detects both and evicts fail-closed (the same recovery
+/// contract as the `W1-EPOCH` pack route). SQLite, lock and epoch-pack barriers keep their
+/// immediate semantics, and with no open batch every funnel barriers exactly as before. Batches
+/// are isolated per build and per nested scope — concurrent builds cannot drain or steal each
+/// other's barriers or errors.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum DeferredDirSync {
+    /// Store-anchored directory, flushed through `open_anchored_dir_fd`; a vanished store
+    /// directory is an integrity error, so ENOENT fails closed.
+    AnchoredStore { store_root: PathBuf, dir: PathBuf },
+    /// Build-output directory (`.lake` publish parent); ENOENT is skipped — a rollback or
+    /// stale-artifact cleanup can remove it after its publish deferred the barrier (a removed
+    /// directory has nothing left to make durable, and the removal itself is covered by its
+    /// parent's deferred barrier or next-run orphan cleanup) — while every other open error
+    /// fails closed.
+    BuildOutputDir(PathBuf),
+}
+
+pub(crate) struct DirSyncBatchInner {
+    closed: bool,
+    entries: std::collections::BTreeSet<DeferredDirSync>,
+}
+
+pub(crate) type DirSyncBatch = std::sync::Arc<std::sync::Mutex<DirSyncBatchInner>>;
+
+thread_local! {
+    static CURRENT_DIR_SYNC_BATCH: std::cell::RefCell<Vec<DirSyncBatch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII binding of a build-local batch onto the current thread. `new()` creates the build's own
+/// batch and drains it on drop (best-effort, so an early error or panic unwind never strands
+/// deferred barriers); `bind()` attaches an existing build's batch to a worker thread.
+pub(crate) struct DirSyncBatchScope {
+    batch: DirSyncBatch,
+    owner: bool,
+}
+
+impl DirSyncBatchScope {
+    pub(crate) fn new() -> Self {
+        Self::push(std::sync::Arc::new(std::sync::Mutex::new(DirSyncBatchInner { closed: false, entries: Default::default() })), true)
+    }
+    pub(crate) fn bind(batch: DirSyncBatch) -> Self {
+        Self::push(batch, false)
+    }
+    fn push(batch: DirSyncBatch, owner: bool) -> Self {
+        CURRENT_DIR_SYNC_BATCH.with(|s| s.borrow_mut().push(batch.clone()));
+        Self { batch, owner }
+    }
+    /// Close the batch (later deferrals return `false` so callers barrier immediately), then
+    /// barrier every drained entry — continuing through all remaining entries even after a
+    /// failure — and surface the first error.
+    pub(crate) fn finish(self) -> Result<()> {
+        let out = finish_dir_sync_batch(&self.batch);
+        drop(self);
+        out
+    }
+}
+
+impl Drop for DirSyncBatchScope {
+    fn drop(&mut self) {
+        CURRENT_DIR_SYNC_BATCH.with(|s| {
+            let mut stack = s.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|b| std::sync::Arc::ptr_eq(b, &self.batch)) { stack.remove(pos); }
+        });
+        if self.owner {
+            if let Err(e) = finish_dir_sync_batch(&self.batch) {
+                eprintln!("[turbo-lean] deferred directory durability barrier failed: {e:#}");
+            }
+        }
+    }
+}
+
+/// The build batch bound on this thread, if any (innermost for nested scopes).
+pub(crate) fn current_dir_sync_batch() -> Option<DirSyncBatch> {
+    CURRENT_DIR_SYNC_BATCH.with(|s| s.borrow().last().cloned())
+}
+
+/// True when this thread runs inside an open (not yet finished) build-local batch.
+pub(crate) fn dir_sync_batch_active() -> bool {
+    current_dir_sync_batch().is_some_and(|b| !b.lock().unwrap_or_else(|e| e.into_inner()).closed)
+}
+
+fn defer_dir_sync_entry(entry: DeferredDirSync) -> bool {
+    let Some(batch) = current_dir_sync_batch() else { return false };
+    let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+    // `closed` is synchronized under the same mutex as enqueueing: a deferral that races the
+    // finish drain reports `false` instead of joining a flush that will never carry it.
+    if inner.closed {
+        return false;
+    }
+    inner.entries.insert(entry);
+    true
+}
+
+/// Collect a store-anchored directory for one deduplicated barrier at the end of the build;
+/// `false` = barrier now.
+pub(crate) fn defer_anchored_store_dir_sync(store_root: &Path, dir: &Path) -> bool {
+    defer_dir_sync_entry(DeferredDirSync::AnchoredStore { store_root: store_root.to_path_buf(), dir: dir.to_path_buf() })
+}
+
+/// Collect a build-output directory for the end-of-build flush; `false` = barrier now.
+pub(crate) fn defer_build_output_dir_sync(dir: &Path) -> bool {
+    defer_dir_sync_entry(DeferredDirSync::BuildOutputDir(dir.to_path_buf()))
+}
+
+/// Close `batch` to further deferrals and barrier every drained entry, continuing through all
+/// remaining entries even when one fails, and surfacing the first error.
+fn finish_dir_sync_batch(batch: &DirSyncBatch) -> Result<()> {
+    let entries = {
+        let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        std::mem::take(&mut inner.entries)
+    };
+    let mut first_err = None;
+    for entry in &entries {
+        if let Err(e) = sync_deferred_dir(entry) { first_err = first_err.or(Some(e)); }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn sync_deferred_dir(entry: &DeferredDirSync) -> Result<()> {
+    match entry {
+        DeferredDirSync::AnchoredStore { store_root, dir } => {
+            let anchor = (!store_root.as_os_str().is_empty()).then_some(store_root.as_path());
+            // Fail closed on ENOENT: a vanished store directory is an integrity error.
+            let f = open_anchored_dir_fd(anchor, dir, false)
+                .with_context(|| format!("Failed to open deferred store dir `{}` for fsync", dir.display()))?;
+            durability_barrier(&f).with_context(|| format!("Failed to fsync deferred store dir `{}`", dir.display()))
+        }
+        DeferredDirSync::BuildOutputDir(dir) => match open_dir_fd(dir, false) {
+            Ok(df) => durability_barrier(&df).with_context(|| format!("Failed to fsync deferred dir `{}`", dir.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("Failed to open deferred dir `{}` for fsync", dir.display())),
+        },
+    }
+}
+
+/// File-barrier helper for CAS blob publication/reuse ONLY (`reusable_cas_inode`, CAS blob
+/// puts): skipped while a build-local batch is open — the bytes are digest-verified on every
+/// read and a crash-torn blob is evicted fail-closed by the next probe (W1-EPOCH contract).
+/// Every non-CAS funnel keeps its unconditional `durability_barrier`.
+pub(crate) fn cas_blob_durability_barrier(f: &File) -> std::io::Result<()> {
+    if dir_sync_batch_active() { return Ok(()); }
+    durability_barrier(f)
+}
+
+/// True when `dir` is a CAS blob shard (`blobs/<2-hex>` under `store_anchor`), i.e. only holds
+/// content-addressed renames whose loss a crash detects via the digest probe.
+pub(crate) fn is_cas_blob_shard_dir(store_anchor: Option<&Path>, dir: &Path) -> bool {
+    let Some(root) = store_anchor else { return false };
+    let Some(name) = dir.file_name() else { return false };
+    let Some(parent) = dir.parent() else { return false };
+    parent.file_name() == Some(std::ffi::OsStr::new("blobs"))
+        && dir.starts_with(root)
+        && parse_cas_shard_prefix(name).is_ok()
+}
+
 type DurabilityHook = std::sync::Arc<dyn Fn(&File) -> std::io::Result<()> + Send + Sync>;
 
 thread_local! {
@@ -6296,7 +6487,9 @@ impl PrivateStagedCasBlob {
         let mut out = Self { store_root: store_root.to_path_buf(), staging_path, key: (0, 0), created_dirs, published: false };
         f.write_all(bytes)?;
         out.key = seal_exclusively_created_cas_inode_mode(Some(store_root), &f, &out.staging_path, 0o444, hash, false)?;
-        durability_barrier(&f)?;
+        // `W2-FSYNC-BATCH`: CAS blob put — the only staging barrier allowed to join the batch
+        // (torn-blob recovery is governed by the digest-probe eviction contract).
+        cas_blob_durability_barrier(&f)?;
         Ok(out)
     }
 
@@ -6334,7 +6527,7 @@ impl PrivateStagedCasBlob {
         }
         let (_, dm) = open_store_regular_nofollow(&self.store_root, dest)?;
         anyhow::ensure!((dm.dev(), dm.ino()) == self.key, "Lost CAS publication ownership");
-        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs)?;
+        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs, false)?;
         Ok(self.key.1 as i64)
     }
 }
@@ -6522,6 +6715,8 @@ impl NativeStaging {
         };
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        // `W2-FSYNC-BATCH`: native snapshots are not CAS blob puts — the staging-byte barrier
+        // stays unconditional.
         durability_barrier(&file)?;
         let meta = file.metadata()?;
         anyhow::ensure!(
@@ -6761,6 +6956,7 @@ fn stage_and_publish_durable_ext<T, P, Pub>(
     immutable_cas_hash: Option<&str>,
     dest: &Path,
     created: &[PathBuf],
+    cas_blob: bool,
     populate: P,
     publish: Pub,
 ) -> std::io::Result<T>
@@ -6782,7 +6978,10 @@ where
                 store_anchor, &f, &staging, mode, hash,
             )?);
         }
-        durability_barrier(&f)?;
+        // `W2-FSYNC-BATCH`: only CAS blob publication may suppress its staging-byte barrier
+        // under a batch (digest-probe recovery); every other caller stays unconditionally
+        // immediate.
+        if cas_blob { cas_blob_durability_barrier(&f)?; } else { durability_barrier(&f)?; }
         let out = publish(&f, &staging, dest)?;
         #[cfg(unix)]
         if let Some(sk) = sealed_key {
@@ -6792,7 +6991,7 @@ where
                 update_sealed_cas_anchor(sk, Some(&staging), dest);
             }
         }
-        sync_published_anchored(store_anchor, dest, created)?;
+        sync_published_anchored(store_anchor, dest, created, cas_blob)?;
         Ok(out)
     })();
     drop(f);
@@ -6820,7 +7019,7 @@ where
     Pub: FnOnce(&File, &Path, &Path) -> std::io::Result<T>,
 {
     stage_and_publish_durable_ext(
-        None, stage_dir, stem, mode, None, dest, created, populate, publish,
+        None, stage_dir, stem, mode, None, dest, created, false, populate, publish,
     )
 }
 
@@ -7127,7 +7326,7 @@ pub(crate) fn remove_dir_tree_at_nofollow(parent_fd: &File, name: &str) -> std::
     }
     Ok(())
 }
-fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> {
+fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, sync: bool, bytes: &[u8]) -> Result<()> {
     if !store_root.as_os_str().is_empty() && !store_root.exists() {
         if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()); }
         fs::create_dir_all(store_root)?;
@@ -7135,10 +7334,13 @@ fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &st
     let root_fd = open_dir_fd(store_root, false)?;
     let sub_opt = match subdir { Some(s) => Some(child_directory(&root_fd, std::ffi::OsStr::new(s), true)?), None => None };
     let dir_fd = sub_opt.as_ref().unwrap_or(&root_fd);
-    Ok(write_in_dir_fd_nofollow(dir_fd, Some(&root_fd).filter(|_| sub_opt.is_some()), leaf, mode, true, |f| f.write_all(bytes))?)
+    Ok(write_in_dir_fd_nofollow(dir_fd, Some(&root_fd).filter(|_| sub_opt.is_some()), leaf, mode, sync, |f| f.write_all(bytes))?)
 }
-pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, bytes) }
-pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, bytes) }
+pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, true, bytes) }
+/// Volatile (`rename`-atomic but not fsynced) store-dir write for advisory receipts: losing the
+/// leaf to a crash only resets the hint it caches, so it never justifies file/dir barriers.
+pub(crate) fn write_in_store_subdir_volatile(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, false, bytes) }
+pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, true, bytes) }
 pub(crate) fn list_dir_entries_fd(dir_fd: &File) -> std::io::Result<Vec<(std::ffi::OsString, u8)>> {
     use std::os::unix::{ffi::OsStringExt, io::AsRawFd};
     let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -7874,7 +8076,7 @@ pub(crate) fn publish_durable_link(
     if link_regular_nofollow(src, dest).is_ok() {
         if let Ok((_, dst_meta)) = open_regular_nofollow(dest) {
             if dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino() {
-                return sync_published_anchored(None, dest, created);
+                return sync_published_anchored(None, dest, created, false);
             }
         }
         let _ = fs::remove_file(dest);
@@ -7923,14 +8125,14 @@ pub(crate) fn publish_verified_durable_blob_anchored(
                 if buf.len() as u64 != expected_len || blake3::hash(&buf).to_hex().as_str() != expected_hash {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "staged hardlink digest mismatch"));
                 }
-                durability_barrier(&f)?;
+                cas_blob_durability_barrier(&f)?;
                 #[cfg(test)]
                 if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) { hook(src, dest); }
                 let ino = meta.ino() as i64;
                 drop(f);
                 rename_cas_output_anchored(dst_anchor, &staged_link, dest)?;
                 update_sealed_cas_anchor((meta.dev(), meta.ino()), None, dest);
-                sync_published_anchored(dst_anchor, dest, created)?;
+                sync_published_anchored(dst_anchor, dest, created, true)?;
                 Ok(ino)
             })();
             let _ = unlink_anchored_nofollow(dst_anchor, &staged_link);
@@ -7946,7 +8148,7 @@ pub(crate) fn publish_verified_durable_blob_anchored(
     };
     if src_open.is_none() { raw_fallback = Some(get_verified_raw(&mut raw_fallback)?); }
     stage_and_publish_durable_ext(
-        dst_anchor, parent, &stem, 0o444, Some(expected_hash), dest, created,
+        dst_anchor, parent, &stem, 0o444, Some(expected_hash), dest, created, true,
         |dst_file| {
             #[cfg(target_os = "linux")]
             if let Some((ref src_file, _)) = src_open {
@@ -7999,14 +8201,27 @@ pub(crate) fn write_bytes_durable(
     stage_and_rename_durable(dest, "file", 0o644, created, |f| f.write_all(bytes))
 }
 
-fn sync_published_anchored(store_anchor: Option<&Path>, dest: &Path, created: &[PathBuf]) -> std::io::Result<()> {
+fn sync_published_anchored(store_anchor: Option<&Path>, dest: &Path, created: &[PathBuf], allow_defer: bool) -> std::io::Result<()> {
+    let batched = allow_defer && dir_sync_batch_active();
+    let anchored = |dir: &Path| -> std::io::Result<()> {
+        if batched {
+            // An empty store anchor keeps the plain-path (`open_dir_fd`) flush semantics.
+            defer_anchored_store_dir_sync(store_anchor.unwrap_or(Path::new("")), dir);
+            Ok(())
+        } else {
+            let f = open_anchored_dir_fd(store_anchor, dir, false)?;
+            durability_barrier(&f)
+        }
+    };
     if let Some(parent) = dest.parent() {
-        let f = open_anchored_dir_fd(store_anchor, parent, false)?;
-        durability_barrier(&f)?;
+        // Under a batch, CAS blob-shard rename barriers are dropped: a crash can leave a rowed
+        // blob missing, which the digest probe detects and evicts fail-closed.
+        if !(batched && is_cas_blob_shard_dir(store_anchor, parent)) {
+            anchored(parent)?;
+        }
     }
     for dir in created {
-        let f = open_anchored_dir_fd(store_anchor, dir, false)?;
-        durability_barrier(&f)?;
+        anchored(dir)?;
     }
     Ok(())
 }
@@ -8218,6 +8433,7 @@ pub(crate) fn write_blob_bytes_checked(
         Some(hash),
         dest,
         &created_dirs,
+        true,
         |f| f.write_all(bytes),
         |f, staging_path, dst| {
             let staged_ino = f.metadata()?.ino() as i64;
@@ -8326,12 +8542,22 @@ pub(crate) fn ensure_blob_file(
                         && decompress_tlz1(&buf)
                             .is_some_and(|raw| blake3::hash(&raw).to_hex().as_str() == hash)));
             if verified {
-                durability_barrier(&f)?;
+                cas_blob_durability_barrier(&f)?;
                 if let Some(parent) = dest.parent() {
                     let ancestors = ensure_dir_tracking(parent, store_root)?;
-                    sync_store_dir(store_root, parent)?;
-                    for dir in ancestors {
-                        sync_store_dir(store_root, &dir)?;
+                    if dir_sync_batch_active() {
+                        // Shard renames are probe-verified (see `sync_published_anchored`).
+                        if !is_cas_blob_shard_dir(Some(store_root), parent) {
+                            defer_anchored_store_dir_sync(store_root, parent);
+                        }
+                        for dir in ancestors {
+                            defer_anchored_store_dir_sync(store_root, &dir);
+                        }
+                    } else {
+                        sync_store_dir(store_root, parent)?;
+                        for dir in ancestors {
+                            sync_store_dir(store_root, &dir)?;
+                        }
                     }
                 }
                 return Ok((meta.ino() as i64, len as i64));
@@ -10811,6 +11037,99 @@ mod tests {
     }
 
     #[test]
+    fn test_dir_sync_batch_build_local_isolation_and_enoent_policy() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("turbo_lean_dirsync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let build = base.join("build");
+        let gone = base.join("build_vanished");
+        fs::create_dir_all(&build)?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        set_durability_recorder(log.clone());
+        let take_log = || -> Vec<String> { std::mem::take(&mut *log.lock().unwrap()) };
+        let count = |evs: &[String], label: &str| evs.iter().filter(|e| *e == label).count();
+
+        // No open batch on this thread: deferral refuses and callers keep immediate semantics.
+        assert!(!dir_sync_batch_active() && !defer_build_output_dir_sync(&build));
+        sync_dir(&build)?;
+        assert_eq!(take_log().len(), 1, "a refused deferral must barrier immediately");
+
+        // Build-local isolation: two concurrent threads each bind their own batch instance and
+        // flush exactly their own entries — neither drains, closes, nor observes the other's.
+        std::thread::scope(|s| {
+            for tag in ["a", "b"] {
+                let base = base.clone();
+                s.spawn(move || {
+                    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                    set_durability_recorder(log.clone());
+                    let take = || std::mem::take(&mut *log.lock().unwrap());
+                    let scope = DirSyncBatchScope::new();
+                    let (own, label) = (base.join(format!("build_{tag}")), format!("dir:build_{tag}"));
+                    fs::create_dir_all(&own).unwrap();
+                    assert!(defer_build_output_dir_sync(&own) && defer_build_output_dir_sync(&own));
+                    assert!(take().is_empty(), "deferred barriers must not flush immediately");
+                    let retained = DirSyncBatchScope::bind(scope.batch.clone());
+                    scope.finish().unwrap();
+                    let evs = take();
+                    assert_eq!(count(&evs, &label), 1, "duplicate deferrals must dedupe, isolated per build: {evs:?}");
+                    assert!(!evs.iter().any(|e| e.starts_with("dir:build_") && *e != label), "{evs:?}");
+                    // Closed synchronization: even while a worker binding still holds the finished
+                    // batch on this thread, closed=true refuses deferrals so fallback barriers run.
+                    assert!(!dir_sync_batch_active() && !defer_build_output_dir_sync(&base.join("build_late")));
+                    drop(retained);
+                    sync_dir(&own).unwrap();
+                    assert_eq!(take().len(), 1, "post-finish deferral must barrier immediately");
+                    clear_durability_recorder();
+                });
+            }
+        });
+
+        // Nested scopes: the inner finish flushes only the inner batch and closes only it; the
+        // outer batch keeps collecting and flushes (deduped) at its own finish.
+        let outer = DirSyncBatchScope::new();
+        assert!(defer_build_output_dir_sync(&build));
+        {
+            let inner_dir = base.join("build_inner");
+            fs::create_dir_all(&inner_dir)?;
+            let inner = DirSyncBatchScope::new();
+            assert!(defer_build_output_dir_sync(&inner_dir));
+            inner.finish()?;
+            let evs = take_log();
+            assert_eq!(count(&evs, "dir:build_inner"), 1, "{evs:?}");
+            assert!(!evs.iter().any(|e| *e == "dir:build") && defer_build_output_dir_sync(&inner_dir), "an inner finish must neither drain nor close the outer batch: {evs:?}");
+        }
+        assert!(defer_build_output_dir_sync(&build), "outer batch must still be open");
+        outer.finish()?;
+        let evs = take_log();
+        assert_eq!((count(&evs, "dir:build"), count(&evs, "dir:build_inner")), (1, 1), "outer entries dedupe and flush at the outer finish: {evs:?}");
+
+        // ENOENT policy split: a vanished build-output dir (rollback / stale-artifact cleanup
+        // after its publish deferred the barrier) is skipped, while a store path that cannot be
+        // opened fails the flush closed.
+        let scope = DirSyncBatchScope::new();
+        assert!(defer_build_output_dir_sync(&gone));
+        scope.finish().expect("a vanished BuildOutputDir must be skipped, not fail closed");
+
+        // finish() continues past an error: every remaining entry is still barriered and the
+        // first error is surfaced (BTreeSet order puts the failing AnchoredStore first).
+        {
+            let store_dir = base.join("store");
+            fs::create_dir_all(&store_dir)?;
+            let scope = DirSyncBatchScope::new();
+            assert!(defer_anchored_store_dir_sync(&store_dir, &store_dir.join("missing_locks")) && defer_build_output_dir_sync(&gone) && defer_build_output_dir_sync(&build));
+            let err = scope.finish().expect_err("missing AnchoredStore subdir must fail closed (ENOENT)");
+            assert!(err.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)), "{err:#}");
+            let evs = take_log();
+            assert_eq!(count(&evs, "dir:build"), 1, "finish must still flush entries after the failure: {evs:?}");
+            assert_eq!(count(&evs, "dir:build_vanished"), 0, "vanished BuildOutputDir must not barrier");
+        }
+        assert!(!dir_sync_batch_active());
+
+        clear_durability_recorder();
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
     fn test_staging_collision_retries_and_preserves_preexisting_leftovers() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "turbo_lean_staging_collision_{}",
@@ -11822,6 +12141,7 @@ mod tests {
                     Some(&orig_hash),
                     &blocking_dest_dir,
                     &[],
+                    false,
                     |f| f.write_all(&orig_b),
                     |f, staging_p, dst_p| {
                         let m = f.metadata()?;
