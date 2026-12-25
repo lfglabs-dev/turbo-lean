@@ -6103,6 +6103,144 @@ impl Drop for NativeBuildHeartbeatGuard {
     }
 }
 
+// ─── W2-RSS: calibrated resource-aware compile admission ────────────────────────────────
+/// Estimated private (anonymous) peak RSS (MiB) of a compile worker on an unseen module: the
+/// measured cross-cone median (~450-512 MiB), not a fixed 4 GiB per-module guess that stalls
+/// an 8 GiB host at 1-2 workers while risking OOM on heavy modules.
+const W2_RSS_UNKNOWN_MODULE_ESTIMATE_MB: u64 = 512;
+/// `some avg10` (percent) of `/proc/pressure/memory` at or above which further compile
+/// dispatches are deferred while at least one worker is active (`TURBO_LEAN_RSS_PSI_VETO_AVG10`).
+const W2_RSS_PSI_VETO_AVG10: f32 = 25.0;
+
+/// R-16 page-cache headroom: the share of the effective memory budget compile workers may
+/// reserve as private anonymous memory; the rest stays page cache for the shared, mmapped
+/// `.olean` closure they all read (mirrors `replay_anon_budget_pct`;
+/// `TURBO_LEAN_COMPILE_ANON_BUDGET_PCT`). This is also the CoW-shared vs private accounting:
+/// shared parent / file-backed pages are charged once to the headroom, never per worker.
+fn w2_rss_anon_budget_mb(effective_budget_mb: u64) -> u64 {
+    let pct = std::env::var("TURBO_LEAN_COMPILE_ANON_BUDGET_PCT").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&p| (1..=100).contains(&p)).unwrap_or(50);
+    (effective_budget_mb.saturating_mul(pct) / 100).max(1)
+}
+
+fn w2_rss_psi_veto_avg10() -> f32 { std::env::var("TURBO_LEAN_RSS_PSI_VETO_AVG10").ok().and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(W2_RSS_PSI_VETO_AVG10) }
+
+/// W2-RSS P1#1: the explicit `--max-memory-mb` / `TURBO_LEAN_MAX_MEMORY_MB` budget and the
+/// cgroup-derived cap intersect via `min` — an explicit budget larger than the cgroup limit
+/// must not override it (OOM), and a smaller explicit budget still tightens the cgroup cap.
+fn w2_rss_intersect_budgets(e: Option<u64>, c: Option<u64>) -> Option<u64> {
+    match (e, c) { (Some(e), Some(c)) => Some(e.min(c)), (Some(e), None) => Some(e), (None, Some(c)) => Some(c), (None, None) => None }
+}
+
+/// Astra fix 1: BOTH explicit budget env vars are honored — the tighter of
+/// `TURBO_LEAN_MEM_BUDGET_MB` and `TURBO_LEAN_MAX_MEMORY_MB` (a budget supplied only via
+/// `TURBO_LEAN_MEM_BUDGET_MB` must constrain admission just like `TURBO_LEAN_MAX_MEMORY_MB`).
+fn w2_rss_explicit_budget_mb() -> Option<u64> {
+    let parse = |k: &str| std::env::var(k).ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&mb| mb > 0);
+    w2_rss_intersect_budgets(parse("TURBO_LEAN_MEM_BUDGET_MB"), parse("TURBO_LEAN_MAX_MEMORY_MB"))
+}
+
+/// Live memory signal for the admission check: the cgroup `memory.current` of this process'
+/// cgroup when readable, else this process' own RSS (MiB); `None` when neither is measurable.
+fn w2_rss_live_memory_mb() -> Option<u64> {
+    crate::shm_cache::current_cgroup_memory_current_mb().or_else(|| { let mb = crate::zygote::measure_process_rss_mb(std::process::id()); (mb > 0).then_some(mb) })
+}
+
+/// Reservation ledger + online estimator for the W2-RSS compile admission.
+#[derive(Debug, Default)]
+struct RssAdmissionState {
+    /// Non-compile resident baseline (scheduler + everything else), MiB, sampled pre-build.
+    baseline_mb: u64,
+    /// In-flight reservations: `(module, epoch)` -> (private-anon estimate MiB, estimate came
+    /// from a historical peak-RSS receipt rather than the unknown-module estimator). Keyed by
+    /// generation so a stale-epoch completion can never clobber a newer epoch's reservation.
+    reserved: HashMap<(String, u64), (u64, bool)>,
+    /// Online calibration of the unknown estimate: (sum MiB, count) of measured peak RSS of
+    /// modules that finished without a historical receipt, so the estimate tracks this
+    /// build's measured median instead of a fixed universal constant.
+    online: (u64, u64),
+}
+
+impl RssAdmissionState {
+    fn new(baseline_mb: u64) -> Self { Self { baseline_mb, ..Default::default() } }
+
+    /// Calibrated estimate (MiB) for a module with no historical peak-RSS receipt: the
+    /// measured median (online mean once this build has measured unknowns), scaled modestly
+    /// by source size (+2 MiB per MiB) and direct-import count (+8 MiB each), at most 2x the
+    /// calibrated base.
+    fn unknown_estimate_mb(&self, src_bytes: u64, direct_imports: usize) -> u64 {
+        let base = if self.online.1 > 0 { (self.online.0 + self.online.1 / 2) / self.online.1 } else { W2_RSS_UNKNOWN_MODULE_ESTIMATE_MB };
+        base.saturating_add((src_bytes / (1024 * 1024)).saturating_mul(2)).saturating_add((direct_imports.min(64) as u64).saturating_mul(8)).min(base.saturating_mul(2))
+    }
+
+    /// Estimate (MiB) for dispatching `mod_name`: the historical measured peak when known,
+    /// else the calibrated unknown estimate from the module's source and import shape.
+    fn module_estimate_mb(&self, historical_mb: Option<u64>, src_bytes: u64, direct_imports: usize) -> u64 { historical_mb.unwrap_or_else(|| self.unknown_estimate_mb(src_bytes, direct_imports)) }
+
+    /// Sum of the outstanding in-flight reservation estimates (MiB).
+    fn reserved_total_mb(&self) -> u64 { self.reserved.values().map(|(est, _)| *est).sum() }
+
+    /// Predicted peak private-anon usage of the live compile set: the in-flight reservations,
+    /// unless the live signal already shows the set holding more than reserved (estimates too
+    /// low) — then the measured usage. Both exclude the non-compile baseline.
+    fn committed_mb(&self, live_mb: Option<u64>) -> u64 { self.reserved_total_mb().max(live_mb.map_or(0, |live| live.saturating_sub(self.baseline_mb))) }
+
+    /// Admission decision for one more compile job. The first job (`active_compiles == 0`) is
+    /// ALWAYS admitted — zero deadlock, guaranteed forward progress. Otherwise defers on the
+    /// PSI pressure veto, on absolute cgroup capacity below the next estimate (pre-existing
+    /// cgroup pressure must never be hidden by the baseline subtraction), or when the
+    /// reservation budget cannot hold the next estimate; with no budget known (D1: unbounded
+    /// hosts stay unbounded) the PSI and cgroup-capacity vetoes are the only gates.
+    fn admit(&self, active_compiles: usize, next_est_mb: u64, live_mb: Option<u64>, psi_some_avg10: Option<f32>, anon_budget_mb: Option<u64>, cgroup_remaining_mb: Option<u64>) -> bool {
+        if active_compiles == 0 { return true; }
+        if psi_some_avg10.is_some_and(|psi| psi >= w2_rss_psi_veto_avg10()) { return false; }
+        // Astra fix 3 (v3): charge FULL outstanding reservations against live cgroup headroom —
+        // unattributed memory growth (`live_mb - baseline_mb`) may come from unrelated processes
+        // or sibling cgroup activity rather than our reserved workers, so subtracting it would
+        // oversubscribe the remaining window. Zero-active forward progress (`active_compiles == 0`)
+        // above still guarantees no deadlock even when remaining headroom is tight.
+        if let Some(remaining) = cgroup_remaining_mb {
+            if self.reserved_total_mb().saturating_add(next_est_mb) > remaining { return false; }
+        }
+        match anon_budget_mb { None => true, Some(budget) => self.committed_mb(live_mb).saturating_add(next_est_mb) <= budget }
+    }
+
+    fn reserve(&mut self, mod_name: &str, epoch: u64, est_mb: u64, from_history: bool) { self.reserved.insert((mod_name.to_string(), epoch), (est_mb, from_history)); }
+
+    /// Unconditionally release the reservation of the finished generation `(mod_name, epoch)`;
+    /// returns `Some(estimate_came_from_history)` when a matching reservation existed, `None`
+    /// for a stale or duplicate completion — which can then neither release nor clobber a
+    /// newer generation's reservation (P1#3).
+    fn retire(&mut self, mod_name: &str, epoch: u64) -> Option<bool> {
+        self.reserved.remove(&(mod_name.to_string(), epoch)).map(|(_, h)| h)
+    }
+
+    /// Fold one measured peak (MiB) into the online unknown-class estimator (P2#2: separate
+    /// from [`RssAdmissionState::retire`]; the call site gates this on `res.is_ok() &&
+    /// !fatal && epoch_matches && had_reservation`). Historical-receipt modules (`from_history`)
+    /// never feed it — their peak is module-specific, not unknown-class.
+    fn record_measured_peak(&mut self, peak_mb: u64, from_history: bool) {
+        if peak_mb > 0 && !from_history { self.online.0 = self.online.0.saturating_add(peak_mb); self.online.1 = self.online.1.saturating_add(1); }
+    }
+
+    /// Astra fix 4: fold ONE compile completion into the admission state. The reservation is
+    /// retired unconditionally (a rolled-back generation must still release its budget), then
+    /// the peak is folded into calibration ONLY when the completion is successful and
+    /// EPOCH-CURRENT — a rolled-back generation finishing successfully must never contaminate
+    /// the online estimator. Returns the measured peak (KiB) to persist as the advisory
+    /// historical receipt, if any (same epoch-validity gate).
+    fn complete_result(&mut self, mod_name: &str, epoch: u64, epoch_current: bool, res_ok: bool, peak_rss_kib: Option<u64>) -> Option<u64> {
+        let retired = self.retire(mod_name, epoch);
+        if res_ok && epoch_current && retired.is_some() { return peak_rss_kib.map(|kib| { self.record_measured_peak(kib / 1024, retired != Some(false)); kib }); }
+        None
+    }
+}
+
+/// W2-RSS P1#2: run one dequeued compile job; a worker panic becomes exactly ONE failed
+/// completion result — the caller below sends `res: Err("compile worker panicked")` (with no
+/// peak sample) instead of the event being lost, so `in_flight_compiles` and the module's RSS
+/// reservation are always released and the scheduler can never deadlock.
+fn w2_rss_catch_job_panic<T>(body: impl FnOnce() -> T) -> Result<T, anyhow::Error> { std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).map_err(|_| anyhow::anyhow!("compile worker panicked")) }
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_project_modules_native_with_options(
     store: &mut TurboStore,
@@ -6643,6 +6781,8 @@ fn build_project_modules_native_inner(
             mod_key: String,
             epoch: u64,
             res: Result<StagedModuleCompileOutput>,
+            /// W2-RSS: the compile child's sampled peak RSS (KiB), when measured locally.
+            peak_rss_kib: Option<u64>,
         },
         AuditBatchFinished {
             batch_mods: Vec<(String, u64)>,
@@ -6810,6 +6950,18 @@ fn build_project_modules_native_inner(
     };
 
     let compile_pool_size = max_jobs.min(dag.nodes.len()).max(1);
+    // W2-RSS: resource-aware compile admission (kill switch `TURBO_LEAN_RSS_SCHED=0` for A/B).
+    // Effective budget = min(`TURBO_LEAN_MEM_BUDGET_MB`, `TURBO_LEAN_MAX_MEMORY_MB`,
+    // `--max-memory-mb`), capped by the cgroup/meminfo budget (D1); none known -> unbounded.
+    let rss_sched = crate::shm_cache::rss_sched_enabled();
+    let rss_anon_budget_mb = if rss_sched {
+        // P1#1: intersect BOTH explicit env budgets (`TURBO_LEAN_MEM_BUDGET_MB`,
+        // `TURBO_LEAN_MAX_MEMORY_MB`) with each other and with the cgroup/meminfo-derived cap
+        // (never an `or_else` override — the tightest budget wins), then scale to the R-16
+        // anon share. None known -> unbounded hosts stay unbounded (D1).
+        w2_rss_intersect_budgets(w2_rss_explicit_budget_mb(), crate::shm_cache::cgroup_capped_budget_mb()).map(w2_rss_anon_budget_mb)
+    } else { None };
+    let mut rss_admission = RssAdmissionState::new(if rss_anon_budget_mb.is_some() { w2_rss_live_memory_mb().unwrap_or(0) } else { 0 });
     let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, u64)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
@@ -6890,14 +7042,17 @@ fn build_project_modules_native_inner(
                         mod_name,
                         mod_key,
                         epoch,
-                        res: Err(anyhow::anyhow!(
-                            "Compilation cancelled after ancestor audit or build failure"
-                        )),
+                        res: Err(anyhow::anyhow!("Compilation cancelled after ancestor audit or build failure")),
+                        peak_rss_kib: None,
                     });
                     continue;
                 }
+                // W2-RSS P1#2: a panicking compile worker still yields exactly ONE failed
+                // completion (no peak sample) below, so `in_flight_compiles` and the module's
+                // RSS reservation are always released and the scheduler cannot deadlock.
                 // W1.5-WARM-A census: compile spawn→exit (RBE attempt and local fallback incl.).
                 let census_compile_t = Instant::now();
+                let (res, peak_rss_kib) = w2_rss_catch_job_panic(|| {
                 let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
                 let preserve_lake =
                     preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
@@ -6947,8 +7102,8 @@ fn build_project_modules_native_inner(
                         }
                     }
                 }
-                let res = match rbe_res {
-                    Some(done) => done,
+                let (res, peak_rss_kib) = match rbe_res {
+                    Some(done) => (done, None),
                     None => {
                         // `R-14`: force `LEAN_NUM_THREADS=1` (`usize::MAX / 2` active workers)
                         // whenever `--remote` / `TURBO_LEAN_RBE_URL` falls back locally.
@@ -6957,7 +7112,7 @@ fn build_project_modules_native_inner(
                         } else {
                             active_workers
                         };
-                        compile_single_module_staged_with_priority(
+                        let compiled = compile_single_module_staged_with_priority(
                             cfg_ref,
                             dag_ref,
                             node,
@@ -6975,15 +7130,21 @@ fn build_project_modules_native_inner(
                             // `local_policy_child_env` and the only class proven
                             // `mask_is_policy_only` (zero host-read/elab-effect bits).
                             local_reuse_mask(cache_eligibility_ref, &mod_name).is_some(),
-                        )
+                        );
+                        // W2-RSS: take this thread's sampled per-child peak RSS for the
+                        // online estimator and the advisory per-module peak-RSS receipt.
+                        (compiled, crate::shm_cache::take_last_child_peak_rss_kib())
                     }
                 };
                 census_us(&mod_name, "compile_us", census_compile_t);
+                (res, peak_rss_kib)
+                }).unwrap_or_else(|_| (Err(anyhow::anyhow!("compile worker panicked")), None));
                 let _ = tx.send(SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
                     epoch,
                     res,
+                    peak_rss_kib,
                 });
             });
         }
@@ -7807,6 +7968,24 @@ fn build_project_modules_native_inner(
 
             if fatal_err.is_none() {
                 while in_flight_compiles < max_jobs {
+                    // W2-RSS: resource-aware admission — gate each dispatch on the calibrated
+                    // anon reservation budget, the PSI pressure veto and the absolute remaining
+                    // cgroup capacity before popping. The first job (`active == 0`) is always
+                    // admitted, so a deferral can never deadlock the build: a finishing worker
+                    // re-runs this loop. Kill-switched entirely: `TURBO_LEAN_RSS_SCHED=0`
+                    // performs zero estimation work (no metadata reads, no /proc probes).
+                    let (mut next_est_mb, mut next_from_history) = (0, false);
+                    if rss_sched {
+                        let next_mod = match ready_compile_heap.peek() { Some((_, Reverse(m))) => m.clone(), None => break };
+                        let historical_mb = crate::shm_cache::read_module_peak_rss_mb(&canon_dir, &next_mod);
+                        let (src_bytes, imports) = dag.nodes.get(&next_mod).map_or((0, 0), |n| (fs::metadata(&n.src_path).map(|m| m.len()).unwrap_or(0), n.direct_dag_deps.len()));
+                        next_est_mb = rss_admission.module_estimate_mb(historical_mb, src_bytes, imports);
+                        next_from_history = historical_mb.is_some();
+                        let (live_mb, psi) = (rss_anon_budget_mb.is_some().then(w2_rss_live_memory_mb).flatten(), rss_sched.then(crate::zygote::memory_pressure_some_avg10).flatten());
+                        // Astra fix 2: hierarchical headroom — min(memory.max_i - memory.current_i)
+                        // across EVERY bounded ancestor, not the leaf current under the tightest max.
+                        if !rss_admission.admit(in_flight_compiles, next_est_mb, live_mb, psi, rss_anon_budget_mb, crate::shm_cache::cgroup_hierarchical_memory_remaining_mb()) { break; }
+                    }
                     let Some((prio, Reverse(mod_name))) = ready_compile_heap.pop() else {
                         break;
                     };
@@ -7866,6 +8045,9 @@ fn build_project_modules_native_inner(
                         guard.push_front(AuditWorkerJob::PrewarmZygote);
                         drop(guard);
                         audit_work_cv.notify_one();
+                    }
+                    if rss_sched {
+                        rss_admission.reserve(&mod_name, epoch, next_est_mb, next_from_history);
                     }
                     {
                         let mut guard =
@@ -8106,6 +8288,7 @@ fn build_project_modules_native_inner(
                 compile_keys.clear();
                 pre_compile_local_pairs.clear();
                 pending_audit_queue.clear();
+                rss_admission.reserved.clear();
                 {
                     let mut guard = compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
                     let dropped = guard.len();
@@ -8153,8 +8336,22 @@ fn build_project_modules_native_inner(
                     mod_key,
                     epoch,
                     res,
+                    peak_rss_kib,
                 } => {
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
+                    if rss_sched {
+                        // W2-RSS P1#3/P2#2 (Astra fix 4): unconditionally release THIS
+                        // generation's reservation — a stale-epoch or duplicate completion can
+                        // neither release nor clobber a newer epoch's reservation, and a
+                        // ROLLED-BACK generation finishing successfully retires without
+                        // touching calibration — then fold the peak into the online estimator
+                        // and persist the advisory receipt ONLY for a successful, non-fatal,
+                        // current-epoch, reserved completion.
+                        let epoch_current = module_epoch.get(&mod_name).copied().unwrap_or(0) == epoch;
+                        if let Some(kib) = rss_admission.complete_result(&mod_name, epoch, epoch_current, res.is_ok() && fatal_err.is_none(), peak_rss_kib) {
+                            crate::shm_cache::record_module_peak_rss_kib(&canon_dir, &mod_name, kib);
+                        }
+                    }
                     if fatal_err.is_some() {
                         continue;
                     }
@@ -9874,4 +10071,187 @@ pub(crate) fn census_emit_summary(build_ms: u64, link_us: Option<u64>) {
     if let Some(link) = link_us { s.insert("link_us".into(), serde_json::json!(link)); }
     st.last_summary = Some(s.clone());
     if let Ok(line) = serde_json::to_string(&s) { eprintln!("{line}"); }
+}
+
+#[cfg(test)]
+mod w2_rss_tests {
+    use super::*;
+
+    /// Pin the ambient env these tests depend on: they explicitly set the anon-budget
+    /// percentage and the PSI veto threshold instead of trusting ambient values.
+    fn w2_rss_test_env() { std::env::set_var("TURBO_LEAN_COMPILE_ANON_BUDGET_PCT", "50"); std::env::set_var("TURBO_LEAN_RSS_PSI_VETO_AVG10", "25"); }
+    fn w2_rss_restore_env(k: &str, v: Option<std::ffi::OsString>) { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
+
+    #[test] fn w2_rss_calibrated_admission_8gib_vs_16gib() {
+        w2_rss_test_env();
+        // R-16 page-cache headroom: only half of the effective budget is reservable as private
+        // anon; the rest stays page cache for the shared, mmapped `.olean` closure.
+        assert_eq!(w2_rss_anon_budget_mb(8192), 4096);
+        assert_eq!(w2_rss_anon_budget_mb(16_384), 8192);
+        // Calibrated unknown-module estimate: the measured ~450-512 MiB median scaled modestly
+        // by source/imports — never a fixed 4 GiB per-module assumption.
+        let st = RssAdmissionState::new(0);
+        let est = st.unknown_estimate_mb(200_000, 10);
+        assert!((512..=1024).contains(&est), "calibrated estimate {est} MiB in the measured band");
+        assert_eq!(st.module_estimate_mb(Some(3072), 0, 0), 3072, "historical receipt wins");
+        let admit_all = |budget_mb: u64| {
+            let (mut sim, mut n) = (RssAdmissionState::new(0), 0usize);
+            while n < 16 {
+                let next = sim.unknown_estimate_mb(200_000, 10);
+                if !sim.admit(n, next, None, None, Some(budget_mb), None) { break; }
+                sim.reserve(&format!("M{n}"), 0, next, false); n += 1;
+            }
+            n
+        };
+        let admitted8 = admit_all(w2_rss_anon_budget_mb(8192));
+        let admitted16 = admit_all(w2_rss_anon_budget_mb(16_384));
+        assert!(admitted8 > 2, "8 GiB cap admits >2 calibrated unknown workers, got {admitted8}");
+        assert!(admitted16 > admitted8, "16 GiB admits strictly more than 8 GiB");
+        // Heavy module with a 3 GiB historical peak: one fits under 8 GiB, two are capped
+        // (6144 > 4096 MiB anon) to prevent OOM — while both fit a 16 GiB budget.
+        let heavy = st.module_estimate_mb(Some(3072), 0, 0);
+        assert!(st.admit(0, heavy, None, Some(90.0), Some(4096), None), "first job always admitted");
+        let mut one_heavy = RssAdmissionState::new(0); one_heavy.reserve("Heavy", 0, heavy, true);
+        assert!(!one_heavy.admit(1, heavy, None, None, Some(4096), None), "second 3 GiB worker must be capped under 8 GiB");
+        assert!(one_heavy.admit(1, heavy, None, None, Some(8192), None), "two 3 GiB workers fit 16 GiB");
+        // P1#4 (Astra fix 3): absolute remaining cgroup capacity vetoes a dispatch that fits the
+        // reservation budget but not the live cgroup headroom (pre-existing pressure respected).
+        let plain = RssAdmissionState::new(0);
+        assert!(!plain.admit(1, 512, None, None, Some(4096), Some(511)));
+        assert!(plain.admit(1, 512, None, None, Some(4096), Some(512)));
+        // Live-signal guard: measured usage above the reservation ledger overrides it, so
+        // estimates that turned out too low still defer dispatches before an OOM.
+        let mut drifted = RssAdmissionState::new(1000); drifted.reserve("A", 0, 512, false);
+        assert!(!drifted.admit(1, 512, Some(4600), None, Some(4096), None));
+        assert!(drifted.admit(1, 512, Some(1500), None, Some(4096), None));
+    }
+
+    #[test] fn w2_rss_burst_dispatch_reservations_veto_cgroup_headroom() {
+        w2_rss_test_env();
+        // Astra fix 3: 600 MiB of cgroup headroom cannot hold a burst of 512 MiB dispatches all
+        // issued before any worker allocated RSS — outstanding reservations count against it.
+        let (mut sim, mut dispatched) = (RssAdmissionState::new(0), 0);
+        for i in 0..4 {
+            if sim.admit(i, 512, None, None, Some(4096), Some(600)) { sim.reserve(&format!("B{i}"), 0, 512, false); dispatched += 1; }
+        }
+        assert_eq!(dispatched, 1, "600 MiB holds exactly one 512 MiB burst dispatch, got {dispatched}");
+        // Unrelated memory growth in `live_mb` (512 MiB above baseline) must NOT discount
+        // outstanding reservations: 512 reserved + 512 candidate = 1024 > 600 remaining => veto.
+        let mut part = RssAdmissionState::new(0); part.reserve("P", 0, 512, false);
+        assert!(!part.admit(1, 512, Some(512), None, Some(4096), Some(600)), "unrelated 512 MiB growth must not waive 512 reserved + 512 est > 600 remaining");
+        assert!(part.admit(1, 512, Some(512), None, Some(4096), Some(1024)), "1024 remaining covers 512 reserved + 512 candidate");
+        assert!(part.admit(0, 512, Some(512), None, Some(4096), Some(600)), "zero active workers still admit for forward progress");
+        // Finishing workers retire their reservation and re-open the window (no deadlock).
+        assert_eq!(part.retire("P", 0), Some(false));
+        assert!(part.admit(1, 512, None, None, Some(4096), Some(512)));
+    }
+
+    #[test] fn w2_rss_psi_veto_defers_but_never_deadlocks() {
+        w2_rss_test_env();
+        let st = RssAdmissionState::new(0);
+        // Elevated PSI with an active worker defers further dispatches; sub-threshold or
+        // unreadable PSI admits; zero active workers ALWAYS admit — never a deadlock.
+        assert!(!st.admit(1, 512, None, Some(60.0), Some(4096), None) && st.admit(1, 512, None, Some(24.9), Some(4096), None) && st.admit(1, 512, None, None, Some(4096), None));
+        assert!(st.admit(0, 512, None, Some(99.0), Some(0), None) && st.admit(0, 512, None, Some(99.0), None, None));
+        // Simulation: PSI stuck high defers while a worker is active, but finishing workers
+        // drain the active set to zero, at which point admission always resumes.
+        let mut sim = RssAdmissionState::new(0); sim.reserve("A", 0, 512, false);
+        let mut queue: std::collections::VecDeque<String> = ["B", "C", "D", "E"].iter().map(|s| s.to_string()).collect();
+        let (mut active, mut tick) = (1usize, 0);
+        while (!queue.is_empty() || active > 0) && tick < 64 {
+            tick += 1;
+            if let Some(m) = queue.front().cloned() {
+                if sim.admit(active, 512, None, Some(90.0), Some(4096), None) { sim.reserve(&m, 0, 512, false); queue.pop_front(); active += 1; }
+            }
+            if active > 0 {
+                active -= 1;
+                if let Some((m, ep)) = sim.reserved.keys().next().cloned() { assert_eq!(sim.retire(&m, ep), Some(false), "reserved generation retires"); }
+            }
+        }
+        assert!(queue.is_empty() && active == 0, "PSI veto defers, never deadlocks: queue={queue:?} active={active}");
+    }
+
+    #[test] fn w2_rss_online_calibration_updates_unknown_estimate() {
+        w2_rss_test_env();
+        let mut st = RssAdmissionState::new(0);
+        assert_eq!(st.unknown_estimate_mb(0, 0), 512, "calibrated prior before measurements");
+        // P2#2: only a successful, reserved, current-epoch completion reaches record_measured_peak.
+        st.record_measured_peak(450, false); assert_eq!(st.unknown_estimate_mb(0, 0), 450);
+        st.record_measured_peak(550, false); assert_eq!(st.unknown_estimate_mb(0, 0), 500, "running mean of measured peaks");
+        // Historical-receipt modules never feed the unknown-class estimator.
+        st.reserve("H", 0, 3000, true); assert_eq!(st.retire("H", 0), Some(true));
+        st.record_measured_peak(4000, true); assert_eq!(st.unknown_estimate_mb(0, 0), 500);
+        // Scaling stays modest, capped at 2x the calibrated base.
+        assert_eq!(st.unknown_estimate_mb(64 * 1024 * 1024, 64), 1000);
+        assert!(st.unknown_estimate_mb(u64::MAX, 64) <= 1000);
+        // Retiring frees the reserved budget for the next dispatch.
+        let mut sim = RssAdmissionState::new(0); sim.reserve("D", 0, 512, false);
+        assert!(!sim.admit(1, 512, None, None, Some(512), None));
+        assert!(sim.retire("D", 0).is_some(), "reservation released");
+        assert!(sim.admit(1, 512, None, None, Some(512), None));
+    }
+
+    #[test] fn w2_rss_explicit_budget_intersects_cgroup_cap_both_directions() {
+        w2_rss_test_env();
+        // P1#1: the explicit budget and the cgroup cap intersect via min() — in BOTH directions:
+        // a cgroup cap tighter than the explicit budget wins, and vice versa.
+        assert_eq!(w2_rss_intersect_budgets(Some(16_384), Some(4_096)), Some(4_096), "cgroup cap wins when tighter"); assert_eq!(w2_rss_intersect_budgets(Some(2_048), Some(8_192)), Some(2_048), "explicit budget wins when tighter");
+        assert_eq!(w2_rss_intersect_budgets(Some(2_048), None), Some(2_048), "explicit-only keeps the explicit budget"); assert_eq!(w2_rss_intersect_budgets(None, Some(8_192)), Some(8_192), "cgroup-only keeps the cgroup cap");
+        assert_eq!(w2_rss_intersect_budgets(None, None), None, "no budgets -> unbounded (D1)"); assert_eq!(w2_rss_intersect_budgets(Some(8_192), None).map(w2_rss_anon_budget_mb), Some(4_096), "R-16 anon share applies AFTER the intersection");
+    }
+
+    #[test] fn w2_rss_stale_epoch_and_failed_completions_never_clobber_or_contaminate() {
+        w2_rss_test_env();
+        // P1#3: reservations are keyed (module, epoch); a stale-epoch completion can neither
+        // release nor clobber the newer generation's reservation.
+        let mut st = RssAdmissionState::new(0); st.reserve("M", 3, 512, false);
+        assert_eq!(st.retire("M", 2), None, "stale-epoch completion matches nothing"); assert_eq!(st.committed_mb(None), 512, "epoch-3 reservation intact");
+        assert!(!st.admit(1, 512, None, None, Some(512), None), "stale completion must not free budget");
+        assert_eq!(st.retire("M", 3), Some(false), "current generation retires"); assert_eq!(st.retire("M", 3), None, "duplicate completion releases nothing");
+        assert_eq!(st.committed_mb(None), 0); assert!(st.admit(1, 512, None, None, Some(512), None), "budget freed after the real retire");
+        // P2#2: a FAILED compile releases its reservation but never feeds the online estimator
+        // (record_measured_peak is only reached on success) — no contamination.
+        let mut failed = RssAdmissionState::new(0); failed.reserve("F", 1, 512, false);
+        assert!(failed.retire("F", 1).is_some(), "failed completion still releases the reservation");
+        assert_eq!(failed.unknown_estimate_mb(0, 0), 512, "failed compile did not contaminate calibration"); assert_eq!(failed.committed_mb(None), 0, "failed completion freed its reservation");
+    }
+
+    #[test] fn w2_rss_stale_epoch_success_retires_without_contaminating_estimates() {
+        w2_rss_test_env();
+        // Astra fix 4: a rolled-back generation finishing successfully releases its reservation
+        // but must NOT fold its peak into the online estimator nor persist a receipt.
+        let mut st = RssAdmissionState::new(0); st.reserve("R", 1, 512, false);
+        assert_eq!(st.complete_result("R", 1, false, true, Some(600 * 1024)), None, "stale-epoch success persists nothing");
+        assert_eq!(st.unknown_estimate_mb(0, 0), 512, "estimator uncontaminated by the stale generation"); assert_eq!(st.committed_mb(None), 0, "stale reservation still released (no budget leak)");
+        st.reserve("R", 2, 512, false); assert_eq!(st.complete_result("R", 2, true, true, Some(450 * 1024)), Some(450 * 1024), "current-epoch success records + persists");
+        assert_eq!(st.unknown_estimate_mb(0, 0), 450, "current-epoch peak calibrated");
+        // Failed (or fatal) completions persist nothing even in the current epoch.
+        st.reserve("R", 3, 512, false); assert_eq!(st.complete_result("R", 3, true, false, Some(900 * 1024)), None, "failed completion persists nothing");
+        assert_eq!(st.unknown_estimate_mb(0, 0), 450); assert_eq!(st.committed_mb(None), 0, "failed completion released its reservation");
+        // Historical-receipt reservations persist their peak but never feed the estimator.
+        st.reserve("H", 5, 3000, true); assert_eq!(st.complete_result("H", 5, true, true, Some(4000 * 1024)), Some(4000 * 1024), "historical peak persists");
+        assert_eq!(st.unknown_estimate_mb(0, 0), 450, "historical-class peak never feeds the unknown estimator");
+    }
+
+    #[test] fn w2_rss_mem_budget_env_var_intersects_tighter_wins() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        w2_rss_test_env();
+        let (prev_b, prev_m) = (std::env::var_os("TURBO_LEAN_MEM_BUDGET_MB"), std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB"));
+        // Astra fix 1: a budget supplied via TURBO_LEAN_MEM_BUDGET_MB tighter than BOTH the other
+        // env var and the cgroup cap must be honored end to end.
+        std::env::set_var("TURBO_LEAN_MEM_BUDGET_MB", "1024"); std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "8192");
+        assert_eq!(w2_rss_explicit_budget_mb(), Some(1024), "tighter TURBO_LEAN_MEM_BUDGET_MB wins over TURBO_LEAN_MAX_MEMORY_MB");
+        assert_eq!(w2_rss_intersect_budgets(w2_rss_explicit_budget_mb(), Some(2048)).map(w2_rss_anon_budget_mb), Some(512), "env budget x cgroup cap, then R-16 anon share");
+        std::env::remove_var("TURBO_LEAN_MEM_BUDGET_MB"); assert_eq!(w2_rss_explicit_budget_mb(), Some(8192), "TURBO_LEAN_MAX_MEMORY_MB alone still honored");
+        std::env::remove_var("TURBO_LEAN_MAX_MEMORY_MB"); assert_eq!(w2_rss_explicit_budget_mb(), None, "no env budgets -> cgroup/meminfo only");
+        w2_rss_restore_env("TURBO_LEAN_MEM_BUDGET_MB", prev_b); w2_rss_restore_env("TURBO_LEAN_MAX_MEMORY_MB", prev_m);
+    }
+
+    #[test] fn w2_rss_catch_job_panic_maps_panic_to_one_failed_completion() {
+        // P1#2: a panicking worker body maps to exactly ONE Err("compile worker panicked")
+        // (sent as CompileFinished { res: Err(..), peak_rss_kib: None } — reservation released,
+        // no deadlock); a non-panicking body passes its value through unchanged.
+        assert_eq!(w2_rss_catch_job_panic(|| -> u64 { panic!("boom") }).unwrap_err().to_string(), "compile worker panicked");
+        assert_eq!(w2_rss_catch_job_panic(|| 7_u64).unwrap(), 7, "happy path passes through");
+    }
 }

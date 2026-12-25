@@ -64,6 +64,24 @@ pub fn measure_process_rss_mb(pid: u32) -> u64 {
     0
 }
 
+/// `some avg10` stall percentage parsed from `/proc/pressure/memory` text (`None` when absent,
+/// malformed or negative — PSI percentages are `0.0..=100.0+`).
+pub fn parse_memory_pressure_some_avg10(text: &str) -> Option<f32> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    let raw = line.split_whitespace().find_map(|f| f.strip_prefix("avg10="))?;
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Live `some avg10` memory-pressure stall percentage of this host (`None` off-Linux or when
+/// `/proc/pressure/memory` is unavailable — kernels without CONFIG_PSI or `psi=0`).
+#[cfg(target_os = "linux")]
+pub fn memory_pressure_some_avg10() -> Option<f32> {
+    fs::read_to_string("/proc/pressure/memory").ok().and_then(|text| parse_memory_pressure_some_avg10(&text))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn memory_pressure_some_avg10() -> Option<f32> { None }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ZygoteLruEntry {
     pub(super) pid: u32,

@@ -1295,11 +1295,16 @@ pub(crate) fn persistent_store_private_subdir(subdir: &str, create: bool) -> Opt
 /// returns `None` if root/subdir/file is missing, symlinked, foreign-owned, group/other readable,
 /// or multiply linked (`nlink != 1`).
 pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) -> Option<Vec<u8>> {
+    read_verified_private_store_file_bounded(subdir, file_name, usize::MAX)
+}
+
+/// Like [`read_verified_private_store_file`], but the read is bounded to `max_bytes` — `None`
+/// beyond the cap, never an unbounded `read_to_end` on a cache-controlled file.
+pub(crate) fn read_verified_private_store_file_bounded(subdir: &str, file_name: &str, max_bytes: usize) -> Option<Vec<u8>> {
     if !is_safe_single_shm_segment(subdir) || !is_safe_single_shm_segment(file_name) {
         return None;
     }
-    let dir = persistent_store_private_subdir(subdir, false)?;
-    let file_path = dir.join(file_name);
+    let file_path = persistent_store_private_subdir(subdir, false)?.join(file_name);
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -1309,9 +1314,7 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
             return None;
         }
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&file_path).ok()?;
+        let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&file_path).ok()?;
         let meta = f.metadata().ok()?;
         let euid = unsafe { libc::geteuid() };
         // Reject hardlinks (`nlink > 1`); allow `nlink == 0` when a concurrent atomic `rename`
@@ -1323,14 +1326,12 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
         {
             return None;
         }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+        f.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf).ok()?;
+        (buf.len() <= max_bytes).then_some(buf)
     }
     #[cfg(not(unix))]
-    {
-        fs::read(&file_path).ok()
-    }
+    fs::read(&file_path).ok().filter(|b| b.len() <= max_bytes)
 }
 
 /// Bounded (`<= [`BURNED_ENTRY_MAX_BYTES`]`) `O_NOFOLLOW` read of one burned-path cache
@@ -2744,6 +2745,128 @@ pub fn resolve_historical_peak_rss_mb(
             .and_then(read_receipt_peak_rss_mb)
             .max(project_dir.and_then(read_project_peak_rss_mb))
     })
+}
+
+/// Bounded read cap for one peak-RSS receipt (a `{"peak_rss_kib": <n>}` JSON object).
+const W2_RSS_RECEIPT_MAX_BYTES: usize = 4096;
+
+/// Per-module peak-RSS receipt leaf under `peak_rss/`: `<proj16>_mod_<module>.json`.
+fn module_peak_rss_cache_leaf(project_dir: &Path, mod_name: &str) -> String {
+    let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let proj = &blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex().to_string()[..16];
+    let safe: String = mod_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{proj}_mod_{safe}.json")
+}
+
+/// Read the persisted historical peak RSS (MiB) a module previously measured in `project_dir`:
+/// a bounded (4096 bytes) verified-private read — `None` unless the receipt is a regular,
+/// `euid`-owned, non-symlink, non-world-readable file under the verified `0o700` `peak_rss/`
+/// dir (never the shared `/tmp/.cache/turbo-lean` fallback).
+pub fn read_module_peak_rss_mb(project_dir: &Path, mod_name: &str) -> Option<u64> {
+    let raw = read_verified_private_store_file_bounded("peak_rss", &module_peak_rss_cache_leaf(project_dir, mod_name), W2_RSS_RECEIPT_MAX_BYTES)?;
+    let rec: PersistedPeakRss = serde_json::from_slice(&raw).ok()?;
+    let mb = rec.peak_rss_kib / 1024;
+    (mb > 0).then_some(mb)
+}
+
+/// Best-effort persistence of one module's measured peak RSS (KiB), keyed by module name: a
+/// smaller later run never lowers a previously recorded peak. Concurrent writers race
+/// last-write-wins on the atomic rename, so the max update is advisory telemetry only — a lost
+/// update merely re-learns the peak on the next build (same contract as
+/// [`record_project_peak_rss_kib`], no durability barriers). Written `0o600` into the
+/// verified-private `peak_rss/` dir; the shared `/tmp` fallback is refused (fail-closed).
+pub fn record_module_peak_rss_kib(project_dir: &Path, mod_name: &str, peak_rss_kib: u64) {
+    let leaf = module_peak_rss_cache_leaf(project_dir, mod_name);
+    let existing = read_verified_private_store_file_bounded("peak_rss", &leaf, W2_RSS_RECEIPT_MAX_BYTES)
+        .and_then(|raw| serde_json::from_slice::<PersistedPeakRss>(&raw).ok())
+        .map_or(0, |r| r.peak_rss_kib);
+    if peak_rss_kib <= existing {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(&PersistedPeakRss { peak_rss_kib }) {
+        let _ = write_verified_private_store_file("peak_rss", &leaf, &bytes);
+    }
+}
+
+thread_local! {
+    /// W2-RSS: private anonymous peak RSS (KiB) observed for the child most recently run on
+    /// this thread by `run_command_with_timeout*`, sampled from `/proc/<pid>` between wait polls.
+    static LAST_CHILD_PEAK_RSS_KIB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// W2-RSS kill switch: `TURBO_LEAN_RSS_SCHED=0` must perform zero extra sampling work (enabled
+/// by default).
+pub(crate) fn rss_sched_enabled() -> bool {
+    std::env::var("TURBO_LEAN_RSS_SCHED").ok().map_or(true, |v| v.trim() != "0")
+}
+
+/// Begin a fresh per-child peak-RSS sampling window on this thread (no-op under the
+/// `TURBO_LEAN_RSS_SCHED=0` kill switch).
+pub fn reset_last_child_peak_rss_kib() {
+    if !rss_sched_enabled() { return; }
+    LAST_CHILD_PEAK_RSS_KIB.with(|c| c.set(0));
+}
+
+/// Fold one live private-anon RSS sample of child `pid` into this thread's peak window (no-op
+/// when `/proc/<pid>` is unreadable, e.g. off-Linux, or under the kill switch).
+pub fn note_child_rss_sample_kib(pid: u32) {
+    if !rss_sched_enabled() { return; }
+    if let Some(kib) = proc_child_private_rss_kib(pid) {
+        LAST_CHILD_PEAK_RSS_KIB.with(|c| c.set(c.get().max(kib)));
+    }
+}
+
+/// Take the peak RSS (KiB) sampled since the last [`reset_last_child_peak_rss_kib`] on this
+/// thread (`None` when no sample was ever seen).
+pub fn take_last_child_peak_rss_kib() -> Option<u64> {
+    let kib = LAST_CHILD_PEAK_RSS_KIB.with(|c| c.get());
+    (kib > 0).then_some(kib)
+}
+
+/// Private anonymous RSS (KiB) of `pid`: `RssAnon:` from `/proc/<pid>/status` when the kernel
+/// exposes it, else `(resident - shared) * page_size` from `/proc/<pid>/statm` — shared
+/// `.olean` file mappings must not be double-counted as private per-worker memory.
+fn proc_child_private_rss_kib(pid: u32) -> Option<u64> {
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+        if let Some(kib) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")?.split_whitespace().next()?.parse::<u64>().ok()) { return Some(kib); }
+    }
+    let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let mut fields = text.split_whitespace();
+    let (resident_pages, shared_pages) = (fields.nth(1)?.parse::<u64>().ok()?, fields.next()?.parse::<u64>().ok()?);
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_kib = if page > 0 { page as u64 / 1024 } else { 4 };
+    Some(resident_pages.saturating_sub(shared_pages).saturating_mul(page_kib.max(1)))
+}
+
+/// Current total memory usage (`memory.current`) of this process' own cgroup v2, MiB.
+pub fn current_cgroup_memory_current_mb() -> Option<u64> {
+    let rel = current_cgroup_v2_rel_path()?;
+    let dir = cgroup_v2_ancestor_dirs(Path::new(CGROUP_V2_ROOT), &rel).into_iter().next()?;
+    let bytes = parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.current")).ok()?)?;
+    (bytes > 0).then(|| bytes / (1024 * 1024))
+}
+
+/// W2-RSS P1#2: hierarchical cgroup v2 memory headroom in bytes under `(cgroup_root, rel)`:
+/// for EVERY ancestor cgroup with a finite `memory.max` AND a readable `memory.current`, the
+/// free headroom `max_i - current_i`; the tightest (minimum) wins. `None` when no ancestor
+/// bounds memory. Combining an ancestor `memory.max` with the leaf `memory.current` alone
+/// ignores sibling usage counted in the ancestor's own `memory.current` and overstates the
+/// room a compile worker really has.
+pub fn cgroup_hierarchical_memory_remaining_bytes_at(cgroup_root: &Path, rel: &str) -> Option<u64> {
+    cgroup_v2_ancestor_dirs(cgroup_root, rel).into_iter().filter_map(|dir| {
+        let (max, current) = (parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.max")).ok()?)?, fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<u64>().ok()?);
+        Some(max.saturating_sub(current))
+    }).min()
+}
+
+/// Hierarchical cgroup v2 memory headroom (MiB) of this process' own cgroup — see
+/// [`cgroup_hierarchical_memory_remaining_bytes_at`].
+pub fn cgroup_hierarchical_memory_remaining_mb() -> Option<u64> {
+    cgroup_hierarchical_memory_remaining_bytes_at(Path::new(CGROUP_V2_ROOT), &current_cgroup_v2_rel_path()?)
+        .map(|bytes| bytes / (1024 * 1024))
 }
 
 /// Live pre-flight guard: `TURBO_LEAN_MAX_MEMORY_MB` (`--max-memory-mb`) and the optional
@@ -5615,6 +5738,75 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&v2_root_only);
         let _ = fs::remove_dir_all(&v1_root);
+    }
+
+    /// W2-RSS P2#1: `TURBO_LEAN_RSS_SCHED=0` must skip per-child `/proc` sampling entirely.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_rss_kill_switch_disables_child_rss_sampling() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_RSS_SCHED");
+        std::env::set_var("TURBO_LEAN_RSS_SCHED", "0");
+        assert!(!rss_sched_enabled());
+        reset_last_child_peak_rss_kib();
+        note_child_rss_sample_kib(std::process::id());
+        assert_eq!(take_last_child_peak_rss_kib(), None, "kill switch must skip sampling");
+        // Enabled (default): a live self-sample is taken (private anon RSS of this process).
+        std::env::set_var("TURBO_LEAN_RSS_SCHED", "1");
+        assert!(rss_sched_enabled());
+        reset_last_child_peak_rss_kib();
+        note_child_rss_sample_kib(std::process::id());
+        assert!(take_last_child_peak_rss_kib().is_some(), "live self-sample when enabled");
+        match prev { Some(v) => std::env::set_var("TURBO_LEAN_RSS_SCHED", v), None => std::env::remove_var("TURBO_LEAN_RSS_SCHED") }
+    }
+
+    /// W2-RSS P1#5: module peak-RSS receipts live under a verified-private `0o700` dir, are
+    /// written `0o600`, are read bounded, and never lower a previously recorded peak.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_rss_module_peak_rss_receipt_is_private_0600_and_max_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_HOME");
+        let dir = cgroup_fixture_root("mod_peak_rss");
+        let project = dir.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        std::env::set_var("TURBO_LEAN_HOME", dir.join("home"));
+        // No receipt yet; without a private cache root there is no shared-/tmp fallback.
+        assert_eq!(read_module_peak_rss_mb(&project, "Mod"), None);
+        record_module_peak_rss_kib(&project, "Mod", 2048);
+        record_module_peak_rss_kib(&project, "Mod", 1024); // advisory max: never lowers
+        assert_eq!(read_module_peak_rss_mb(&project, "Mod"), Some(2));
+        let leaf = module_peak_rss_cache_leaf(&project, "Mod");
+        let dir_path = persistent_store_private_subdir("peak_rss", false).expect("private peak_rss dir");
+        assert_eq!(fs::metadata(dir_path.join(&leaf)).unwrap().permissions().mode() & 0o777, 0o600, "receipt file must be 0o600");
+        assert_eq!(fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777, 0o700, "receipt dir must be 0o700");
+        let _ = fs::remove_dir_all(&dir);
+        match prev { Some(v) => std::env::set_var("TURBO_LEAN_HOME", v), None => std::env::remove_var("TURBO_LEAN_HOME") }
+    }
+
+    /// W2-RSS P1#2: hierarchical headroom is `min(memory.max_i - memory.current_i)` across
+    /// EVERY bounded ancestor — a nearly-full tight ancestor binds even when the leaf looks
+    /// free; unlimited (`max`) ancestors and levels with unreadable `memory.current` are skipped.
+    #[test]
+    fn w2_rss_hierarchical_cgroup_headroom_binds_tight_ancestor() {
+        let root = cgroup_fixture_root("hier_headroom");
+        let leaf = root.join("user.slice/app.slice/job.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        let (mid, mib) = (root.join("user.slice/app.slice"), |v: u64| format!("{}", v * 1024 * 1024));
+        let write = |dir: &Path, file: &str, v: String| fs::write(dir.join(file), v).unwrap();
+        write(&root, "memory.max", mib(2048)); write(&root, "memory.current", mib(2048 - 128)); // ancestor tight: 128 MiB free
+        write(&leaf, "memory.max", mib(8192)); write(&leaf, "memory.current", mib(100)); // leaf small limit, plenty of room
+        let rel = "/user.slice/app.slice/job.scope";
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "tight nearly-full ancestor binds; leaf headroom alone overstates the room");
+        write(&mid, "memory.max", "max".into()); write(&mid, "memory.current", mib(1024)); // unlimited mid level imposes nothing
+        fs::write(root.join("user.slice/memory.max"), mib(512)).unwrap(); // finite max but NO readable current -> skipped
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024));
+        write(&mid, "memory.max", mib(256)); // 256 MiB max with 1024 MiB current saturates to zero headroom
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(0));
+        for dir in [&root, &mid, &leaf] { write(dir, "memory.max", "max".into()); } // all unlimited -> None (D1)
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

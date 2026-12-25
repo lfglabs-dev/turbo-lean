@@ -1187,6 +1187,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     }
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // W2-RSS: begin a fresh per-child peak-RSS sampling window for this command (internally
+    // kill-switched; a no-op without extra syscalls when `TURBO_LEAN_RSS_SCHED=0`).
+    crate::shm_cache::reset_last_child_peak_rss_kib();
     let mut child = cmd.spawn()?;
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
@@ -1209,6 +1212,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     let start = Instant::now();
     let mut poll_iter = 0u32;
     loop {
+        // W2-RSS: fold a live RSS sample into this thread's per-child peak window (the call
+        // site gate keeps `TURBO_LEAN_RSS_SCHED=0` at zero /proc reads).
+        if crate::shm_cache::rss_sched_enabled() { crate::shm_cache::note_child_rss_sample_kib(child.id()); }
         if let Some(status) = child.try_wait()? {
             if !status.success() {
                 crate::shm_cache::record_child_exit_status(status);
