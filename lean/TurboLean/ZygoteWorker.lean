@@ -143,6 +143,25 @@ local elab "#emit_zygote_toolchain_shims" : command => do
       | _ => none)
     else
     `(command| def originatingMessage? (_ : MessageData) : Option MessageData := none))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.runModuleLintersAsync then
+    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
+      Command.runModuleLintersAsync cmds)
+    else if env.contains `Lean.Elab.Command.runModuleLinters then
+    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
+      Command.runModuleLinters cmds)
+    else
+    `(command| def buildModuleRunLinters (_cmds : Array Syntax) : Command.CommandElabM Unit := pure ()))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.State.codeQualityEntryTasks then
+    `(command| def buildModuleRecordLints (fileMap : FileMap) (st : Command.State)
+        (lints : Array (Option Syntax × MessageLog)) : BaseIO Environment := do
+      let mut fenv := st.env
+      for task in st.codeQualityEntryTasks do
+        fenv := Lean.Linter.codeQualityLogExt.modifyState fenv (fun entries => entries ++ task.get)
+      Linter.recordLints fileMap fenv lints)
+    else
+    `(command| def buildModuleRecordLints (_fileMap : FileMap) (st : Command.State)
+        (_lints : Array (Option Syntax × MessageLog)) : BaseIO Environment :=
+      Linter.recordLints st.env st.messages))
 
 #emit_zygote_toolchain_shims
 
@@ -4497,7 +4516,7 @@ partial def buildModuleProcessCommands (header : HeaderSyntax) (hdrMsgs : Messag
     unless captured.isEmpty do
       modify fun s => { s with commandState := { s.commandState with
         messages := s.commandState.messages.add { fileName := inputCtx.fileName, severity := MessageSeverity.information, pos := fileMap.toPosition beginPos, data := captured } } }
-    let stNow ← get; if done && !stNow.commands.isEmpty then Frontend.runCommandElabM (Command.runModuleLintersAsync stNow.commands)
+    let stNow ← get; if done && !stNow.commands.isEmpty then Frontend.runCommandElabM (buildModuleRunLinters stNow.commands)
     let stFin ← get; let delta := stFin.commandState.messages.toList.drop preCount
     for msg in delta do
       unless msg.isSilent do IO.println (← msg.toJson).compress
@@ -4557,9 +4576,7 @@ def buildModuleParentMain (bootPath : String) : IO UInt32 := do
             let (outStr, ok) ← IO.FS.withIsolatedStreams (isolateStderr := false) do
               let ((lints, infoTrees), st) ← (buildModuleProcessCommands header hdrMsgs hdrImports modName childOpts { inputCtx }).run
                 { commandState := cmdState, parserState := parserState, cmdPos := parserState.pos }
-              let mut fenv := st.commandState.env
-              for task in st.commandState.codeQualityEntryTasks do fenv := Lean.Linter.codeQualityLogExt.modifyState fenv (fun entries => entries ++ task.get)
-              let lintEnv ← Linter.recordLints inputCtx.fileMap fenv lints; if st.commandState.messages.hasErrors then return false
+              let lintEnv ← buildModuleRecordLints inputCtx.fileMap st.commandState lints; if st.commandState.messages.hasErrors then return false
               let oleanPath := System.FilePath.mk oleanPathStr; if let some parent := oleanPath.parent then IO.FS.createDirAll parent
               let cpid ← IO.Process.getPID; let ts ← IO.monoNanosNow
               let tmpBase := oleanPath.withExtension s!"zygote_tmp_{cpid}_{ts}.olean"

@@ -28,6 +28,8 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
   `TurboLean.ZygoteWorker.originatingMessage?,
+  `TurboLean.ZygoteWorker.buildModuleRunLinters,
+  `TurboLean.ZygoteWorker.buildModuleRecordLints,
   `TurboLean.ZygoteWorker.hexDigitVal,
   `TurboLean.ZygoteWorker.decodeHexToString,
   `TurboLean.ZygoteWorker.encodeStringToHex,
@@ -535,7 +537,9 @@ def rootResidentShimPublics : List Name := [
   `TurboLean.ZygoteWorker.publicImportArtifacts,
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
-  `TurboLean.ZygoteWorker.originatingMessage?
+  `TurboLean.ZygoteWorker.originatingMessage?,
+  `TurboLean.ZygoteWorker.buildModuleRunLinters,
+  `TurboLean.ZygoteWorker.buildModuleRecordLints
 ]
 
 /-- The only ZygoteWorker-family submodules permitted by the revised decomposition. -/
