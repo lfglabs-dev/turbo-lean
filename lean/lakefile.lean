@@ -7,7 +7,7 @@ package «turbo-lean-proofs» where
   ]
 
 require «lean-sys» from git
-  "https://github.com/Th0rgal/lean-sys.git" @ "077775ba387f1eeb2976cb8763b4633b8d5ce313"
+  "https://github.com/Th0rgal/lean-sys.git" @ "b90a82f2842152d48eb4f1d6680f7b865e6288a6"
 
 @[default_target]
 lean_lib «TurboLean» where
