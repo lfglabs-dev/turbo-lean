@@ -7203,9 +7203,22 @@ root = "ExeB"
         let fake_opt_dir = root.join(".lake/build/fake_opt_dir");
         fs::create_dir_all(&fake_opt_dir)?;
         fs::remove_file(root.join(".lake/build/.turbo_noop_v1.json")).ok();
-        write_noop_fastpath_receipt(&root, tc, &[], 2, "cfg", &[], &[], &[(fake_opt_dir.clone(), false)], &[]);
+        write_noop_fastpath_receipt(&root, tc, &[], 2, "cfg", &noop_fastpath_env_digest(), &[], &[], &[(fake_opt_dir.clone(), false)], &[]);
+        assert!(!root.join(".lake/build/.turbo_noop_v1.json").exists(), "dir at optional artifact path must not publish receipt");
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dir at optional artifact path must refuse receipt");
         fs::remove_dir(&fake_opt_dir)?;
+        // 8b. Ignored external regular-file symlink hits while target is a regular file, then
+        // invalidates when external target disappears or becomes a directory.
+        let ext_target = dir.join("ext_doc.md");
+        fs::write(&ext_target, "doc")?;
+        std::os::unix::fs::symlink(&ext_target, root.join("README_LINK.md"))?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "regular-file non-lean symlink must allow receipt");
+        fs::remove_file(&ext_target)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "broken external symlink must invalidate receipt");
+        fs::create_dir_all(&ext_target)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "directory external symlink target must invalidate receipt");
+        fs::remove_file(root.join("README_LINK.md"))?;
         // 9. A module using `include_str` refuses receipt publication (B2).
         fs::write(root.join("App/A.lean"), "def a : String := include_str \"../lean-toolchain\"\n")?;
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;

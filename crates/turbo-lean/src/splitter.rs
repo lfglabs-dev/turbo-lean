@@ -5757,6 +5757,162 @@ pub(crate) fn source_host_read_is_binding_only(src: &str) -> bool {
     true
 }
 
+/// V3-LOCAL-POLICY-CLEAN: returns `Some(uses_unsafe_cast)` iff a root-package module with
+/// deterministic pure-unsafe primitives (`lcProof` and/or `unsafeCast`) has ZERO host reads,
+/// ZERO non-deterministic/unsafe-IO features (`ptrAddrUnsafe`, `unsafeIO`, `unsafeBaseIO`,
+/// `unsafePerformIO`, `@[extern]`), ZERO top-level `#<ident>` command invocations, and ZERO
+/// elaboration-execution triggers other than:
+///   1. exact pure `initialize <id> : EnvExtension <ty> ← registerEnvExtension (pure {})`,
+///   2. mandatory leading `#<ident>` `: command =>` elaborator definitions, or
+///   3. `@[command_elab ...]` attribute definitions (whose only `#<ident>` tokens, if any, appear
+///      inside `` `(#... `` syntax quotations — never as top-level command invocations).
+pub(crate) fn source_unsafe_pure_is_binding_only(src: &str) -> Option<bool> {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let has_unsafe_cast = contains_lean_ident_segment(&unquoted, "unsafeCast");
+    let has_lc_proof = contains_lean_ident_segment(&unquoted, "lcProof");
+    if has_unterminated_guillemet
+        || !(has_unsafe_cast || has_lc_proof)
+        || source_may_read_host_state(src)
+        || include_escapes_package(&comment_free, &unquoted)
+        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["extern", "macro", "macro_rules"])
+        || ["macro", "macro_rules"].iter().any(|w| contains_lean_word(&unquoted, w))
+    {
+        return None;
+    }
+    let cf_chunks = top_level_command_chunks(&comment_free);
+    let unq_chunks = top_level_command_chunks(&unquoted);
+    if cf_chunks.len() != unq_chunks.len() {
+        return None;
+    }
+    // When `@[command_elab ...]` is present, fail closed if the file contains guillemets, ANY
+    // `end` keyword, more than one `namespace` keyword, a `namespace` after any `syntax`/
+    // `command_elab`, or ANY `syntax` keyword occurrence that is not a unique, unindented,
+    // single-line `syntax (name := <id>) "#<ident>..." : command` declaration. With at most one
+    // leading `namespace` and zero `end`s, every `syntax` and `@[command_elab]` shares the exact
+    // same current namespace, so Lean name resolution guarantees an unqualified local `<id>`
+    // resolves to that local hash-prefixed syntax (never an imported non-hash syntax).
+    let mut hash_syntax_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if contains_lean_attribute_word(&unquoted, &["command_elab"]) {
+        if comment_free.contains('«') || comment_free.contains('»') || contains_lean_word(&unquoted, "end") {
+            return None;
+        }
+        let (mut ns_count, mut seen_syntax_or_elab) = (0usize, false);
+        for line in comment_free.lines() {
+            if contains_lean_word(line, "namespace") {
+                if seen_syntax_or_elab || ns_count > 0 || !line.starts_with("namespace ") || contains_lean_word(&line["namespace ".len()..], "namespace") {
+                    return None;
+                }
+                ns_count += 1;
+            }
+            if contains_lean_word(line, "command_elab") {
+                seen_syntax_or_elab = true;
+                for (pos, _) in line.match_indices("command_elab") {
+                    let before_ok = pos == 0 || !line[..pos].chars().next_back().is_some_and(is_lean_id_rest);
+                    let after = &line[pos + "command_elab".len()..];
+                    if !before_ok || after.chars().next().is_some_and(is_lean_id_rest) { continue; }
+                    if !after.starts_with(char::is_whitespace)
+                        || !after.split(|c: char| c.is_whitespace() || c == ',' || c == ']').find(|s| !s.is_empty()).is_some_and(|n| hash_syntax_names.contains(n))
+                    {
+                        return None;
+                    }
+                }
+            }
+            if !contains_lean_word(line, "syntax") {
+                continue;
+            }
+            seen_syntax_or_elab = true;
+            let Some(rest) = line.strip_prefix("syntax").filter(|r| r.starts_with(char::is_whitespace)) else {
+                return None;
+            };
+            if contains_lean_word(rest, "syntax") {
+                return None;
+            }
+            let Some(after_name) = rest.trim_start().strip_prefix('(').and_then(|s| s.trim_start().strip_prefix("name")).and_then(|s| s.trim_start().strip_prefix(":=")) else {
+                return None;
+            };
+            let Some((name_part, after_paren)) = after_name.split_once(')') else {
+                return None;
+            };
+            let name = name_part.trim();
+            if name.is_empty() || !name.chars().all(is_lean_id_rest) {
+                return None;
+            }
+            let after_paren = after_paren.trim_start();
+            let is_valid_hash_cmd = after_paren.strip_prefix("\"#").and_then(|lit_tail| lit_tail.split_once('"')).is_some_and(|(cmd_lit, after_quote)| {
+                let cmd_id = cmd_lit.trim_end();
+                let cmd_core = cmd_id.strip_suffix('!').unwrap_or(cmd_id);
+                let valid_cmd = !cmd_core.is_empty()
+                    && cmd_core.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && cmd_core.chars().all(is_lean_id_rest);
+                let next_ch = after_quote.trim_start().chars().next();
+                valid_cmd
+                    && !matches!(next_ch, Some('?' | '*' | '<'))
+                    && !after_quote.contains('"')
+                    && !after_quote.contains(';')
+                    && after_quote.trim_end().ends_with(": command")
+            });
+            if !is_valid_hash_cmd || !hash_syntax_names.insert(name) {
+                return None;
+            }
+        }
+    }
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        let (mut cmd_elab_any, mut cmd_elab_all_hash) = (false, true);
+        for (pos, _) in chunk.match_indices("command_elab") {
+            let before_ok = pos == 0 || !chunk[..pos].chars().next_back().is_some_and(is_lean_id_rest);
+            let after = &chunk[pos + "command_elab".len()..];
+            if !before_ok || !after.starts_with(char::is_whitespace) { continue; }
+            cmd_elab_any = true;
+            let target_ok = after
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ']')
+                .find(|s| !s.is_empty())
+                .is_some_and(|name| hash_syntax_names.contains(name));
+            if !target_ok { cmd_elab_all_hash = false; break; }
+        }
+        let is_cmd_elab_attr_only = contains_lean_attribute_word(chunk, &["command_elab"])
+            && cmd_elab_any
+            && cmd_elab_all_hash
+            && !ELAB_IO_WORDS.iter().any(|w| contains_lean_word(chunk, w))
+            && !ELAB_EXEC_SEGMENTS.iter().any(|w| contains_lean_ident_segment(chunk, w))
+            && !contains_lean_attribute_word(
+                chunk,
+                &["term_elab", "app_elab", "tactic", "init", "builtin_init", "env_linter", "package_check", "cpass", "user_attr", "env_extension", "builtin_env_extension"],
+            );
+        // Reject any `#<ident>` command invocation; Lean's `#v[...]` vector literal and
+        // `` `(#... `` syntax quotations are not top-level command invocations.
+        let chunk_for_hash_check = chunk.replace("`(#", "`(_").replace("#v[", "_v[");
+        if has_hash_command_token(&chunk_for_hash_check) {
+            return None;
+        }
+        if !unquoted_has_elab_exec_trigger(chunk) {
+            continue;
+        }
+        let is_pure_env_ext = {
+            let toks: Vec<&str> = chunk.split_whitespace().collect();
+            toks.len() == 9
+                && toks[0] == "initialize"
+                && toks[1].chars().all(is_lean_id_rest)
+                && toks[2] == ":"
+                && toks[3] == "EnvExtension"
+                && toks[4].split('.').all(|s| !s.is_empty() && s.chars().all(is_lean_id_rest))
+                && toks[5] == "←"
+                && toks[6] == "registerEnvExtension"
+                && toks[7] == "(pure"
+                && toks[8] == "{})"
+        };
+        let is_hash_cmd_elab = elab_chunk_is_hash_prefixed_command(&cf_chunks[i], chunk);
+        if !(is_pure_env_ext || is_hash_cmd_elab || is_cmd_elab_attr_only) {
+            return None;
+        }
+    }
+    Some(has_unsafe_cast)
+}
+
 /// V3-WARM-9MODS: returns `true` if `src` could invoke an imported host-reading helper or
 /// `#`-prefixed custom command during its own elaboration (any elab trigger, `#<ident>` command,
 /// or unsafe IO primitive). Pure import-only umbrella modules and pure runtime `def`s return `false`.

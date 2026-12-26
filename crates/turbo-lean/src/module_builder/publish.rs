@@ -5171,10 +5171,11 @@ pub(super) fn try_collect_local_policy_identity(
 ) -> Option<LocalPolicyIdentity> {
     // Posture evidence: 2 = observed non-empty closure, 1 = observed empty, 0 = unavailable.
     // Observed empty ≠ unavailable, and coverage is per-dependency (DAG and external `.olean`
-    // edges alike). W1.5-WARM-C: state `0` (unavailable/partial posture) relies on the spec's
-    // second evidence channel: every dep's complete artifact bytes (public + private/server/IR
-    // companions) plus loaded extension-bearing artifacts and loader/toolchain identity are bound
-    // below; partial observation stays state `0`, never promoted to `2`.
+    // edges alike). W1.5-WARM-C + V3-LOCAL-POLICY-CLEAN: state `0` binds every loaded artifact
+    // byte of each dependency (for `module`-mode importers under `PublicExport`/`MetaExport`, Lean
+    // loads only `.olean` + `.ir` + `.ir.sig` and never `.olean.private`/`.olean.server`/`.ilean`,
+    // while `All` and non-module imports bind the complete companion set) plus loaded
+    // extension-bearing plugins and loader/toolchain identity; partial observation stays state `0`.
     let posture_state = if !posture_observed { 0u8 } else if dep_csimp_posture.is_some() { 2u8 } else { 1u8 };
     let mut resolved: Vec<(&'static [u8], Vec<u8>)> = lean_path_env.split(':').map(|d| (&b"lean_path_entry"[..], d.as_bytes().to_vec())).collect();
     match std::env::var_os("LEAN_SRC_PATH") { Some(v) => resolved.push((b"lean_src_path", v.to_string_lossy().into_owned().into_bytes())), None => resolved.push((b"lean_src_path_absent", Vec::new())) }
@@ -5192,13 +5193,16 @@ pub(super) fn try_collect_local_policy_identity(
     let plugins = dynlibs.into_iter().chain(load_plugins)
         .map(|p| fs::read(&p).ok().map(|content| (local_policy_path_bytes(&p), *blake3::hash(&content).as_bytes()))).collect::<Option<Vec<_>>>()?;
     let child_env = local_policy_child_env(&cfg.lean_bin, lean_path_env, ld_library_path_env);
+    let (vis_map, _) = compute_node_dep_visibility_map(cfg, dag, node);
     let mut imports = Vec::new();
     // DAG deps carry their node's `is_module` (the writer emits `.olean.server`/`.olean.private`
     // exactly for module headers); external `.olean` deps have no node and stay `None`.
     let dag_dep_iter = node.direct_dag_deps.iter().filter_map(|d| dag.nodes.get(d).map(|n| (d, n.olean_path.clone(), Some(n.is_module))));
     let ext_dep_iter = node.external_olean_deps.iter().map(|(m, p)| (m, p.clone(), None));
     for (dep, origin, dep_is_module) in dag_dep_iter.chain(ext_dep_iter) {
-        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone(); let artifact_set_digest = local_policy_import_set_digest_presence_bound(&origin, dep_is_module)?;
+        let recursive_inputs = dep_digests.iter().find(|(m, _)| m == dep)?.1.clone();
+        let vis = vis_map.get(dep.as_str()).copied().unwrap_or(DepImportVisibility::All);
+        let artifact_set_digest = local_policy_import_set_digest_presence_bound(&origin, dep_is_module, vis, node.is_module)?;
         imports.push(LocalPolicyImport { name: dep.clone(), origin: local_policy_path_bytes(&origin), artifact_set_digest, recursive_inputs });
     }
     let src = fs::read(&node.src_path).ok()?;
@@ -5235,10 +5239,42 @@ pub(super) fn try_collect_local_policy_identity(
 /// from `dep_node.is_module`) additionally requires its `.olean.server`/`.olean.private`
 /// companions. An external dep of unknown provenance with a torn module set (exactly one of the
 /// two module companions present) refuses rather than binding a half-written set.
-pub(super) fn local_policy_import_set_digest_presence_bound(olean_path: &Path, dep_is_module: Option<bool>) -> Option<String> {
+pub(super) fn local_policy_import_set_digest_presence_bound(
+    olean_path: &Path, dep_is_module: Option<bool>, vis: DepImportVisibility, importer_is_module: bool,
+) -> Option<String> {
     let comp_paths = crate::lake_build::single_olean_companion_paths(olean_path);
     for p in std::iter::once(olean_path).chain(comp_paths.iter().map(|p| p.as_path())) {
         if let Ok(md) = fs::symlink_metadata(p) { if !md.is_file() { return None; } }
+    }
+    let vis_tag: Option<u8> = if importer_is_module && dep_is_module == Some(true) {
+        match vis {
+            DepImportVisibility::PublicExport => Some(1),
+            DepImportVisibility::MetaExport => Some(2),
+            DepImportVisibility::All => None,
+        }
+    } else {
+        None
+    };
+    if let Some(vtag) = vis_tag {
+        // Verify required module companions exist as regular files (fail closed on torn module
+        // sets), while hashing only the public-export / meta-export surface (`.olean` + `.ir` +
+        // `.ir.sig`), matching `ModuleArtifactTierDigests::for_visibility` so proof-body edits in
+        // `.olean.private` do not invalidate downstream `LocalOnly` public/meta importers.
+        for req in [&comp_paths[0], &comp_paths[1], &comp_paths[2]] {
+            if !fs::symlink_metadata(req).is_ok_and(|m| m.is_file()) { return None; }
+        }
+        let bytes = fs::read(olean_path).ok()?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"local-import-set-vis-v2"); h.update(&[vtag]);
+        h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes());
+        for p in [&comp_paths[3], &comp_paths[4]] {
+            match fs::read(p) {
+                Ok(b) => { h.update(&[1u8]); h.update(&(b.len() as u64).to_le_bytes()); h.update(blake3::hash(&b).as_bytes()); }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { h.update(&[0u8]); }
+                Err(_) => return None,
+            }
+        }
+        return Some(format!("vis{vtag}:{}", h.finalize().to_hex()));
     }
     if let Some(dig) = crate::lake_build::local_policy_import_artifact_set_digest(olean_path) { return Some(format!("full:{dig}")); }
     let bytes = fs::read(olean_path).ok()?;
