@@ -1215,8 +1215,12 @@ pub(crate) fn csimp_closures(src: &str) -> Vec<CsimpClosure> {
         return Vec::new();
     }
     let span_has_sorry = |text: &str| {
-        text.lines().any(|l| ["sorry", "sorryAx"].iter().any(|w| contains_word(l.trim(), w))
-            || contains_admit_tactic(l.trim()))
+        text.lines().any(|l| {
+            let t = l.trim();
+            contains_word(t, "sorry")
+                || contains_sorry_ax_invocation(t, src)
+                || contains_admit_tactic(t)
+        })
     };
     let csimp_entry = |entry: &[&str]| entry.split(|w| *w == ",").any(|item| item.iter().filter(|w| !matches!(**w, "local" | "scoped")).eq(["csimp"].iter()));
     let last = |name: &str| {
@@ -3853,9 +3857,8 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         if trimmed.is_empty() {
             continue;
         }
-        if ["sorry", "sorryAx"]
-            .iter()
-            .any(|w| contains_word(trimmed, w))
+        if contains_word(trimmed, "sorry")
+            || contains_sorry_ax_invocation(trimmed, clean_src)
             || contains_admit_tactic(trimmed)
         {
             report.has_sorry = true;
@@ -5781,6 +5784,104 @@ fn contains_word(haystack: &str, word: &str) -> bool {
             || !haystack.as_bytes()[end].is_ascii_alphanumeric()
                 && haystack.as_bytes()[end] != b'_';
         if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `line` references `sorryAx` outside a positively recognized read-only `Lean.Name`
+/// membership/equality check (e.g. `if axioms.contains ``sorryAx then` as in
+/// `Batteries/Util/Eval.lean`, or `n == ``sorryAx` / `if ``sorryAx ∈ axioms`). Fails closed on
+/// function applications with trailing comparisons (`mkConst ``sorryAx == e`), bare/locally-defined
+/// `contains`/`elem` functions, variable bindings (`def n := ``sorryAx`), arrays, syntax
+/// quotations `` `(sorryAx) ``, and direct invocations.
+fn contains_sorry_ax_invocation(line: &str, module_src: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let local_defines_method = |m: &str| {
+        module_src.lines().any(|l| {
+            let t = strip_decl_prefixes(l.trim_start());
+            ["def ", "abbrev ", "opaque ", "theorem ", "lemma ", "macro ", "elab ", "instance "]
+                .iter()
+                .any(|kw| {
+                    t.strip_prefix(kw).is_some_and(|rest| {
+                        let name = rest.split_whitespace().next().unwrap_or("");
+                        name == m || name.rsplit('.').next() == Some(m)
+                    })
+                })
+        })
+    };
+    for (idx, _) in line.match_indices("sorryAx") {
+        let prev_ok = idx == 0
+            || !line[..idx].chars().next_back().is_some_and(is_ident_char);
+        let end = idx + "sorryAx".len();
+        let next_ok = end >= bytes.len()
+            || !line[end..].chars().next().is_some_and(is_ident_char);
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        // Require a Lean Name literal (`sorryAx or ``sorryAx) — never `(sorryAx).
+        let mut tick_start = idx;
+        while tick_start > 0 && bytes[tick_start - 1] == b'`' {
+            tick_start -= 1;
+        }
+        if tick_start == idx || idx - tick_start > 2 {
+            return true;
+        }
+        let before = line[..tick_start].trim_end();
+        let after = line[end..].trim_start();
+        // Leading operand context for trailing `==`/`!=`/`≠`/`∈`/`∉`: must be a non-empty
+        // delimiter or keyword boundary, NEVER an empty line prefix (multiline application) or
+        // a function application head like `mkConst ``sorryAx == e` or `mkConst! ``sorryAx == e`.
+        let before_is_bang = before
+            .strip_suffix('!')
+            .is_some_and(|p| p.is_empty() || !p.chars().next_back().is_some_and(is_ident_char));
+        let before_is_delim = before.ends_with(['(', '[', '{', ',', ';', '|', '¬'])
+            || before_is_bang
+            || before.ends_with(":=")
+            || before.ends_with("=>")
+            || before.ends_with("&&")
+            || before.ends_with("||")
+            || ["if", "then", "else", "return", "let", "where", "do"]
+                .iter()
+                .any(|kw| {
+                    before.strip_suffix(kw).is_some_and(|p| {
+                        p.is_empty() || !p.chars().next_back().is_some_and(is_ident_char)
+                    })
+                });
+        let after_is_cmp = after.starts_with("==")
+            || after.starts_with("!=")
+            || after.starts_with('≠')
+            || after.starts_with('∈')
+            || after.starts_with('∉');
+        let after_ends_arg = after.is_empty()
+            || after.starts_with([')', ']', '}', ',', ';'])
+            || after.starts_with("&&")
+            || after.starts_with("||")
+            || ["then", "else", "do"].iter().any(|kw| {
+                after.strip_prefix(kw).is_some_and(|r| {
+                    r.is_empty() || !r.chars().next().is_some_and(is_ident_char)
+                })
+            });
+        // Check `<receiver>.contains` / `<receiver>.elem` (dot-projected, Unicode-safe, not
+        // locally redefined in this module, and no trailing extra arguments).
+        let dot_method_ok = before.rsplit(|c: char| !(is_ident_char(c) || c == '.')).next()
+            .and_then(|tok| tok.rsplit_once('.'))
+            .is_some_and(|(recv, method)| {
+                !recv.is_empty()
+                    && matches!(method, "contains" | "elem")
+                    && after_ends_arg
+                    && !local_defines_method(method)
+            });
+        let before_is_cmp = before.ends_with("==")
+            || before.ends_with("!=")
+            || before.ends_with('≠')
+            || before.ends_with('∈')
+            || before.ends_with('∉');
+        let readonly_rhs = (before_is_cmp && after_ends_arg) || dot_method_ok;
+        let readonly_lhs = before_is_delim && after_is_cmp;
+        if !(readonly_rhs || readonly_lhs) {
             return true;
         }
     }
@@ -16052,6 +16153,45 @@ mod tests {
             "theorem bad1 : False := sorry\ntheorem bad2 : True := by native_decide\n",
         ));
         assert!(!rep.is_clean_for_certification() && rep.has_sorry && rep.has_native_decide);
+    }
+
+    #[test]
+    fn test_v3_hygiene_exempts_readonly_sorry_ax_name_literal_only() {
+        // Real Batteries/Util/Eval.lean L52 pattern: read-only membership/equality checks are clean.
+        for clean in [
+            "def checkAxioms (axioms : Array Name) : Bool := axioms.contains ``sorryAx\n",
+            "def isSorry (n : Name) : Bool := n == `sorryAx\n",
+            "def notSorry (n : Name) : Bool := ``sorryAx != n\n",
+            "def hasSorry (axioms : List Name) : Prop := ``sorryAx ∈ axioms\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(clean));
+            assert!(!rep.has_sorry, "read-only Name check must not trigger has_sorry: {clean}");
+        }
+        // Direct invocations, syntax quotations, variable bindings, application precedence,
+        // bare/locally-defined `contains`/`elem`, and synthesis ALL fail closed.
+        for dirty in [
+            "theorem t : False := sorryAx False false\n",
+            "theorem t : False := @sorryAx False false\n",
+            "macro \"m\" : term => `(sorryAx False false)\n",
+            "def n := ``sorryAx\n",
+            "def arr := #[``sorryAx]\n",
+            "def e := mkConst ``sorryAx [0]\n",
+            "def e := Expr.const ``sorryAx []\n",
+            "def e := .const ``sorryAx []\n",
+            "def e := mkConstWithLevelParams ``sorryAx\n",
+            "def e := mkConst ``sorryAx == target\n",
+            "def e := mkConst!\n  ``sorryAx == target\n",
+            "def e := mkConst! ``sorryAx == target\n",
+            "def e := contains ``sorryAx\n",
+            "def e := x.αcontains ``sorryAx\n",
+            "def contains (n : Name) := n\ndef e := x.contains ``sorryAx\n",
+            "private def Nat.contains (n : Name) := n\ndef e := x.contains ``sorryAx\n",
+            "theorem t : False := sorry\n",
+            "theorem t : False := by admit\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(dirty));
+            assert!(rep.has_sorry, "must fail closed with has_sorry: {dirty}");
+        }
     }
 
     #[test]
