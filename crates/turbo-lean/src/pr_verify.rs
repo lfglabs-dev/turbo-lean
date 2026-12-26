@@ -2114,6 +2114,17 @@ fn find_pinned_git_dep_for_pkg<'a, V>(
     })
 }
 
+/// Whether every Lake input `dep` declares was read like Lake reads it. A recipe body the static
+/// reader cannot follow (`unsupported` with `output_dirs_known`) cannot declare or redirect an
+/// input, so it does not hide any. Callers must also prove `dep` is a pinned git dependency.
+fn dep_input_provenance_known(
+    dep: &crate::module_builder::PackageConfig,
+    is_untrusted: bool,
+) -> bool {
+    (dep.unsupported.is_none() || (dep.output_dirs_known && !is_untrusted))
+        && dep.inputs.iter().all(|i| i.unsupported.is_none())
+}
+
 fn strip_materialized_recipe_inputs(
     root_pkg_root: &Path,
     pkg: &crate::module_builder::PackageConfig,
@@ -2298,14 +2309,22 @@ fn lake_input_files_changed_since_base(
             }
         }
     };
-    let pinned_git_deps = if dep_pkgs.iter().any(|d| !d.inputs.is_empty()) {
+    let pinned_git_deps = if dep_pkgs
+        .iter()
+        .any(|d| !d.inputs.is_empty() || d.unsupported.is_some())
+    {
         pinned_manifest_git_dep_revs(&canon_repo_root, proj_prefix, &canon_proj_dir, base_ref)
     } else {
         std::collections::HashMap::new()
     };
 
     for (is_root, p) in all_pkgs {
-        if p.unsupported.is_some() || p.inputs.iter().any(|i| i.unsupported.is_some()) {
+        let recipe_only_unsupported = !is_root
+            && dep_input_provenance_known(p, false)
+            && find_pinned_git_dep_for_pkg(&pinned_git_deps, p).is_some();
+        if (p.unsupported.is_some() && !recipe_only_unsupported)
+            || p.inputs.iter().any(|i| i.unsupported.is_some())
+        {
             eprintln!(
                 "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:unsupported_inputs (pkg={})",
                 p.name
@@ -3018,9 +3037,7 @@ fn resolve_base_lake_inputs_tag_with_diag(
                 let dep_rev = mp.rev.as_deref().unwrap();
                 let (dep_git_dir, _) = cur_manifest_revs.get(&mp.name).unwrap();
                 if let Some(cur_dep) = find_cur_dep_for_manifest_name(cur_dep_pkgs, &mp.name) {
-                    if cur_dep.unsupported.is_some()
-                        || cur_dep.inputs.iter().any(|i| i.unsupported.is_some())
-                    {
+                    if !dep_input_provenance_known(cur_dep, is_untrusted) {
                         return unresolved(
                             "base-git-dep-unsupported-inputs",
                             &format!("dep={}", mp.name),
@@ -3061,14 +3078,15 @@ fn resolve_base_lake_inputs_tag_with_diag(
                             );
                         }
                         base_dep.pkg_root = canon_dep_pkg_root;
-                        if !base_dep.inputs.is_empty()
-                            && hash_package_inputs_from_git_tree(
-                                &canon_dep_git_root,
-                                dep_rev,
-                                &mut base_dep,
-                            )
-                            .is_none()
-                        {
+                        // `dep_input_provenance_known` already accepted an unreadable recipe body.
+                        let recipe_unsupported = base_dep.unsupported.take();
+                        let inputs_hashed = hash_package_inputs_from_git_tree(
+                            &canon_dep_git_root,
+                            dep_rev,
+                            &mut base_dep,
+                        );
+                        base_dep.unsupported = recipe_unsupported;
+                        if inputs_hashed.is_none() {
                             return unresolved(
                                 "base-git-dep-inputs-unresolvable",
                                 &format!("dep={}, rev={dep_rev}", mp.name),
@@ -3397,7 +3415,11 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                     &cfg.root_pkg,
                     &cfg.dep_pkgs,
                     base_ref,
-                )
+                ) || (is_untrusted
+                    && cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
+                    && std::iter::once(&cfg.root_pkg)
+                        .chain(&cfg.dep_pkgs)
+                        .any(|p| !p.inputs.is_empty()))
             });
     let lake_inputs_unresolved_cfg = !lake_inputs_tag_mismatch
         && !lake_input_files_changed
@@ -5644,6 +5666,9 @@ struct StatementPolicy {
     /// with CLI `--exclude` or HEAD config). Used by `statement_inputs_identical` to evaluate the
     /// F4-safe untracked base-excluded `.lean` exemption.
     base_config_excludes: Vec<String>,
+    /// The live (HEAD) `[project] exclude` patterns. Only ever intersected with
+    /// `base_config_excludes`, so a PR's own config can never widen an exemption.
+    head_config_excludes: Vec<String>,
     host_effects: Vec<String>,
     trust_pure_elab: Vec<String>,
     allow_macro_cmd: bool,
@@ -5659,13 +5684,23 @@ impl StatementPolicy {
             .unwrap_or_default();
         let cfg_excludes = crate::shm_cache::toml_string_array(&config, "project", "exclude")
             .unwrap_or_default();
-        let mut base_config_excludes: Vec<String> = cfg_excludes
-            .iter()
-            .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        base_config_excludes.sort();
-        base_config_excludes.dedup();
+        let normalized = |raw: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = raw
+                .iter()
+                .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        let base_config_excludes = normalized(&cfg_excludes);
+        let head_config_excludes = splitter::read_project_config(project, None)
+            .ok()
+            .flatten()
+            .and_then(|c| crate::shm_cache::toml_string_array(&c, "project", "exclude"))
+            .map(|v| normalized(&v))
+            .unwrap_or_default();
         Self {
             axioms: splitter::allowed_axioms_with_extra(
                 &crate::shm_cache::toml_string_array(&config, "axioms", "allow")
@@ -5683,6 +5718,7 @@ impl StatementPolicy {
             .unwrap_or_default(),
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
             base_config_excludes,
+            head_config_excludes,
             host_effects: crate::shm_cache::toml_string_array(&config, "host_effects", "trust")
                 .unwrap_or_default(),
             trust_pure_elab: crate::shm_cache::toml_string_array(
@@ -5706,6 +5742,22 @@ impl StatementPolicy {
             policy.allow_macro_cmd = false;
         }
         policy
+    }
+
+    /// Whether the project-relative `rel` is outside the verification scope of both `--base` and
+    /// HEAD: excluded by both configs, or by the operator's CLI `--exclude` when both configs
+    /// exclude the same paths (callers have already required an unchanged lakefile). A
+    /// `lakefile.lean` always stays in scope.
+    fn excludes_at_base_and_head(&self, project: &Path, rel: &str) -> bool {
+        let hit = |patterns: &[String]| {
+            patterns
+                .iter()
+                .any(|p| splitter::exclude_pattern_matches_rel_path(p, rel))
+        };
+        rel.rsplit('/').next() != Some("lakefile.lean")
+            && ((hit(&self.base_config_excludes) && hit(&self.head_config_excludes))
+                || (self.base_config_excludes == self.head_config_excludes
+                    && crate::module_builder::rel_path_excluded_by_cli_under(project, rel)))
     }
 
     fn normalized_host_effects(&self) -> Vec<String> {
@@ -10832,6 +10884,85 @@ fn hash_deterministic_file_tree_with_policy(
     Ok(())
 }
 
+/// Whether a Git-tracked symlink `rel -> target` cannot make any `.lean` source of the same tree
+/// importable under a second path: its target resolves lexically to an entry of the tree with no
+/// `.lean` file, symlink, or submodule at or below it, and no symlink above it.
+fn tree_symlink_is_inert(rel: &str, target: &str, tree: &[(String, bool)]) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let mut segs: Vec<&str> = rel.split('/').collect();
+    segs.pop();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segs.pop().is_none() {
+                    return false;
+                }
+            }
+            s => segs.push(s),
+        }
+    }
+    let resolved = segs.join("/");
+    let within = |p: &str, dir: &str| {
+        p.strip_prefix(dir)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    if resolved.is_empty() || resolved.split('/').any(|s| s == ".lake") {
+        return false;
+    }
+    let mut exists = false;
+    for (path, opaque) in tree {
+        if within(path, &resolved) {
+            if *opaque || path.ends_with(".lean") {
+                return false;
+            }
+            exists = true;
+        } else if *opaque && within(&resolved, path) {
+            return false;
+        }
+    }
+    exists
+}
+
+/// Indices into `excluded` (`(tree path, source)`) that some in-scope source reaches through
+/// imports. An import reaches every excluded file whose path ends with the module's path, so a
+/// module is found under any source root. `Err` when an involved header cannot be parsed.
+fn excluded_sources_reached_by_imports(
+    excluded: &[(String, String)],
+    in_scope_imports: std::collections::HashSet<String>,
+) -> std::result::Result<std::collections::BTreeSet<usize>, String> {
+    let mut by_suffix: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, (rel, _)) in excluded.iter().enumerate() {
+        let stem = rel.strip_suffix(".lean").unwrap_or(rel);
+        by_suffix.entry(stem).or_default().push(i);
+        for (slash, _) in stem.match_indices('/') {
+            by_suffix.entry(&stem[slash + 1..]).or_default().push(i);
+        }
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    let mut work: Vec<String> = in_scope_imports.into_iter().collect();
+    while let Some(imp) = work.pop() {
+        let rel = crate::module_builder::module_name_to_rel_slash(&imp);
+        for &i in by_suffix.get(rel.as_str()).into_iter().flatten() {
+            if reached.insert(i) {
+                let header = crate::module_builder::parse_header_info(&excluded[i].1);
+                if header.header_error.is_some() {
+                    return Err(format!("header_error({})", excluded[i].0));
+                }
+                work.extend(header.imports);
+            }
+        }
+    }
+    Ok(reached)
+}
+
+/// Scan every tracked `.lean` source of a project tree for elaboration host effects. With `cfg`
+/// and `policy`, a source excluded at both `--base` and HEAD is skipped unless an in-scope source
+/// of the tree imports it, directly or transitively. If that import graph cannot be decided (an
+/// unparsable header, or a tracked symlink that could alias a source), nothing is skipped.
 fn git_tree_has_no_elab_host_effects_inner(
     repo: &Path,
     tree_oid: &str,
@@ -10850,7 +10981,15 @@ fn git_tree_has_no_elab_host_effects_inner(
     if !ls.status.success() {
         return Err("git_ls_tree_failed".to_string());
     }
+    let out_of_scope = |rel: &str| {
+        cfg.zip(policy)
+            .filter(|(c, _)| !c.is_untrusted)
+            .is_some_and(|(c, p)| p.excludes_at_base_and_head(&c.root_pkg.pkg_root, rel))
+    };
     let mut entries: Vec<(String, String)> = Vec::new();
+    // Tracked symlinks, and every tree path with whether it is a symlink or submodule.
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut tree: Vec<(String, bool)> = Vec::new();
     for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
             return Err("git_ls_tree_malformed_entry".to_string());
@@ -10858,7 +10997,9 @@ fn git_tree_has_no_elab_host_effects_inner(
         let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
             return Err("git_ls_tree_non_utf8_path".to_string());
         };
-        if !rel.ends_with(".lean")
+        let is_symlink = entry.starts_with(b"120000 ");
+        tree.push((rel.to_owned(), is_symlink || entry.starts_with(b"160000 ")));
+        if (!is_symlink && !rel.ends_with(".lean"))
             || rel.starts_with(".lake/build/")
             || rel.starts_with(".lake/packages/")
         {
@@ -10880,13 +11021,20 @@ fn git_tree_has_no_elab_host_effects_inner(
         if fields.next().is_some() {
             return Err("git_ls_tree_extra_header_field".to_string());
         }
-        if kind == "blob" {
+        if kind == "blob" && rel.ends_with(".lean") {
             entries.push((rel.to_owned(), oid.to_owned()));
+        }
+        if is_symlink {
+            symlinks.push((rel.to_owned(), oid.to_owned()));
         }
     }
     if entries.is_empty() {
         return Ok(());
     }
+    // Symlink targets are only needed to decide a skip; they are requested first.
+    let any_out_of_scope = entries.iter().any(|(rel, _)| out_of_scope(rel));
+    let n_links = if any_out_of_scope { symlinks.len() } else { 0 };
+    entries.splice(0..0, symlinks.into_iter().take(n_links));
     let mut git = crate::trusted_tools::git(repo).map_err(|e| format!("git_tool_err({e})"))?;
     let mut child = git
         .arg("-C")
@@ -10907,7 +11055,18 @@ fn git_tree_has_no_elab_host_effects_inner(
             return Err("git_cat_file_no_stdout".to_string());
         };
         let mut output = BufReader::new(stdout);
-        for (rel, oid) in &entries {
+        let scan = |rel: &str, src: &str| -> std::result::Result<(), String> {
+            let mod_name =
+                cfg.and_then(|c| resolve_lean_module_name_in_git_tree(c, Path::new(rel)));
+            match source_disallowed_for_elab_gate(src, mod_name.as_deref(), allow_csimp, policy) {
+                Some(kind) => Err(format!("{kind}(first_offending_file={rel})")),
+                None => Ok(()),
+            }
+        };
+        let mut may_skip = any_out_of_scope;
+        let mut excluded: Vec<(String, String)> = Vec::new();
+        let mut in_scope_imports = std::collections::HashSet::new();
+        for (i, (rel, oid)) in entries.iter().enumerate() {
             let mut header = String::new();
             output
                 .read_line(&mut header)
@@ -10931,12 +11090,29 @@ fn git_tree_has_no_elab_host_effects_inner(
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 return Err(format!("non_utf8_lean_blob(first_offending_file={rel})"));
             };
-            let mod_name =
-                cfg.and_then(|c| resolve_lean_module_name_in_git_tree(c, Path::new(rel)));
-            if let Some(kind) =
-                source_disallowed_for_elab_gate(src, mod_name.as_deref(), allow_csimp, policy)
-            {
-                return Err(format!("{kind}(first_offending_file={rel})"));
+            if i < n_links {
+                may_skip &= tree_symlink_is_inert(rel, src, &tree);
+                continue;
+            }
+            if may_skip && out_of_scope(rel) {
+                excluded.push((rel.clone(), src.to_owned()));
+                continue;
+            }
+            scan(rel, src)?;
+            if may_skip {
+                let header = crate::module_builder::parse_header_info(src);
+                may_skip = header.header_error.is_none();
+                in_scope_imports.extend(header.imports);
+            }
+        }
+        let reached = if may_skip {
+            excluded_sources_reached_by_imports(&excluded, in_scope_imports).ok()
+        } else {
+            None
+        };
+        for (i, (rel, src)) in excluded.iter().enumerate() {
+            if reached.as_ref().is_none_or(|r| r.contains(&i)) {
+                scan(rel, src)?;
             }
         }
         Ok(())
@@ -12316,7 +12492,9 @@ fn statement_inputs_identical_with_policy_and_diag(
         return (Some(false), Some("invalid_base_ref".to_string()));
     }
     if cur_cfg.root_pkg.unsupported.is_some()
-        || cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
+        || cur_cfg.dep_pkgs.iter().any(|d| {
+            d.unsupported.is_some() && !dep_input_provenance_known(d, cur_cfg.is_untrusted)
+        })
     {
         return (Some(false), Some("unsupported_pkg_config".to_string()));
     }
@@ -12333,6 +12511,16 @@ fn statement_inputs_identical_with_policy_and_diag(
         return (None, Some("project_outside_repo".to_string()));
     };
     let proj_prefix = proj_rel.to_string_lossy().replace('\\', "/");
+    if cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some()) {
+        let pinned = pinned_manifest_git_dep_revs(&canon_repo, &proj_prefix, &canon_project, base);
+        if cur_cfg
+            .dep_pkgs
+            .iter()
+            .any(|d| d.unsupported.is_some() && find_pinned_git_dep_for_pkg(&pinned, d).is_none())
+        {
+            return (Some(false), Some("unsupported_pkg_config".to_string()));
+        }
+    }
 
     // Guard (a): Lake inputs unchanged and workspace_lake_inputs_digest matches base.
     let Ok(base_pkg_cfg) = base_revision_package_config(store, &canon_repo, &canon_project, base)
@@ -17588,6 +17776,7 @@ end Fixture
             implemented_by: vec!["*".into()],
             excludes: Vec::new(),
             base_config_excludes: Vec::new(),
+            head_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
@@ -18790,6 +18979,59 @@ allow = [
             classify()?.modified_files.is_empty(),
             "clean materialized git dependency must not mark root modules modified"
         );
+
+        // An unreadable recipe body (`unsupported` with `output_dirs_known`) hides no input of the
+        // pinned git dependency. Unknown output directories, an unreadable input, an unsupported
+        // root, a `path` dependency and `--mode untrusted` all stay fail-closed.
+        {
+            type Cfg = crate::module_builder::ProjectConfig;
+            let check = |edit: &dyn Fn(&mut Cfg), is_untrusted: bool| -> Result<(bool, bool, bool)> {
+                let mut cfg = cfg_pw.clone();
+                cfg.dep_pkgs[0].unsupported = Some("recipe body".to_string());
+                cfg.dep_pkgs[0].output_dirs_known = true;
+                edit(&mut cfg);
+                let changed = lake_input_files_changed_since_base(
+                    &canon_dir,
+                    "",
+                    &cfg.root_pkg,
+                    &cfg.dep_pkgs,
+                    "HEAD",
+                );
+                let tag = resolve_base_lake_inputs_tag(
+                    &store,
+                    &canon_dir,
+                    &canon_dir,
+                    "HEAD",
+                    Some(&cfg_pw.root_pkg),
+                    Some(&cfg),
+                    is_untrusted,
+                )?;
+                let policy = StatementPolicy::at(&canon_dir, "HEAD");
+                let (_, why) = statement_inputs_identical_with_policy_and_diag(
+                    &store, &canon_dir, &canon_dir, "HEAD", &cfg, &policy,
+                );
+                Ok((
+                    !changed,
+                    tag.is_some_and(|t| !t.starts_with("\u{0}lake-inputs-uncacheable:")),
+                    why.as_deref() != Some("unsupported_pkg_config"),
+                ))
+            };
+            assert_eq!(check(&|_| {}, false)?, (true, true, true));
+            assert!(!check(&|_| {}, true)?.1, "untrusted must not resolve");
+            let refused = (false, false, false);
+            assert_eq!(check(&|c| c.dep_pkgs[0].output_dirs_known = false, false)?, refused);
+            assert_eq!(
+                check(&|c| c.dep_pkgs[0].inputs[0].unsupported = Some("x".into()), false)?,
+                refused
+            );
+            let root = check(&|c| c.root_pkg.unsupported = Some("x".into()), false)?;
+            assert!(!root.0 && !root.2, "unsupported root must fail closed: {root:?}");
+            // Not named by the manifest as a pinned git package: same treatment as a `path` one.
+            let unpinned = |c: &mut Cfg| {
+                (c.dep_pkgs[0].name, c.dep_pkgs[0].base_name) = ("other".into(), "other".into());
+            };
+            assert_eq!(check(&unpinned, false)?, refused);
+        }
 
         // Dirtying a tracked file inside `.lake/packages/pw_dep/widget/src` without changing
         // `lake-manifest.json` must fail closed (`changed == true`, root modules re-verified).
@@ -29846,6 +30088,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 implemented_by: Vec::new(),
                 excludes: Vec::new(),
                 base_config_excludes: Vec::new(),
+                head_config_excludes: Vec::new(),
                 host_effects: Vec::new(),
                 trust_pure_elab: vec!["Verity.Macro.*".into()],
                 allow_macro_cmd: false,
@@ -30428,6 +30671,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             implemented_by: Vec::new(),
             excludes: Vec::new(),
             base_config_excludes: Vec::new(),
+            head_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
@@ -30956,6 +31200,112 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             )
             .expect_err("untrusted mode must catch out-of-cone dep #eval");
             assert_eq!(err.first_offending_file, "DepPkg/UnusedEval.lean");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn git_tree_scan_skips_only_unimported_files_excluded_at_base_and_head() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tl_tree_excl_{}", pack::next_tmp_id()));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("scripts/fixtures/data"))?;
+        let put = |rel: &str, src: &str| fs::write(proj.join(rel), src);
+        put("lean-toolchain", "leanprover/lean4:v4.36.0\n")?;
+        put(
+            "lakefile.toml",
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let excluded_cfg = "[project]\nexclude = [\"scripts/fixtures\"]\n";
+        put("turbo-lean.toml", excluded_cfg)?;
+        put("App.lean", "theorem ok : True := trivial\n")?;
+        let bad = "scripts/fixtures/Bad.lean";
+        put(bad, "import Lean\n#eval IO.println \"fixture\"\n")?;
+        put("scripts/fixtures/Mid.lean", "import fixtures.Bad\n")?;
+        put("scripts/fixtures/data/a.txt", "data\n")?;
+        git_init_and_commit(&proj, "base")?;
+        let run = || -> Result<()> {
+            let proj = proj.canonicalize()?;
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let scan = |cfg: &crate::module_builder::ProjectConfig, policy: &StatementPolicy| {
+                git_tree_has_no_elab_host_effects_inner(
+                    &proj,
+                    "HEAD^{tree}",
+                    false,
+                    Some(cfg),
+                    Some(policy),
+                )
+            };
+            let refused = |res: std::result::Result<(), String>, why: &str| {
+                let err = res.expect_err(why);
+                assert!(err.contains(bad), "{why}: {err}");
+            };
+            let policy = StatementPolicy::at(&proj, "HEAD");
+            assert_eq!(policy.head_config_excludes, ["scripts/fixtures"]);
+            assert_eq!(scan(&cfg, &policy), Ok(()), "unimported excluded fixture");
+            refused(
+                git_tree_has_no_elab_host_effects_inner(
+                    &proj,
+                    "HEAD^{tree}",
+                    false,
+                    Some(&cfg),
+                    None,
+                ),
+                "no policy, no exemption",
+            );
+            cfg.is_untrusted = true;
+            refused(scan(&cfg, &policy), "untrusted mode never skips");
+            cfg.is_untrusted = false;
+
+            // One side alone never exempts a file, whichever side it is.
+            put("turbo-lean.toml", "[project]\nexclude = []\n")?;
+            let base_only = StatementPolicy::at(&proj, "HEAD");
+            refused(scan(&cfg, &base_only), "excluded at base only");
+            let head_only = StatementPolicy {
+                base_config_excludes: Vec::new(),
+                head_config_excludes: policy.head_config_excludes.clone(),
+                ..policy.clone()
+            };
+            refused(scan(&cfg, &head_only), "excluded at HEAD only");
+            // A CLI exclude counts only while both configs exclude the same paths.
+            let neither = StatementPolicy {
+                head_config_excludes: Vec::new(),
+                ..head_only.clone()
+            };
+            let saved = std::env::var(splitter::CLI_EXCLUDE_ENV).ok();
+            std::env::set_var(splitter::CLI_EXCLUDE_ENV, "scripts/fixtures");
+            let (cli_same, cli_drift) = (scan(&cfg, &neither), scan(&cfg, &head_only));
+            match saved {
+                Some(v) => std::env::set_var(splitter::CLI_EXCLUDE_ENV, v),
+                None => std::env::remove_var(splitter::CLI_EXCLUDE_ENV),
+            }
+            assert_eq!(cli_same, Ok(()), "CLI exclude with unchanged config");
+            refused(cli_drift, "CLI exclude with a changed config");
+            put("turbo-lean.toml", excluded_cfg)?;
+
+            // A symlink to plain data is inert; one that can alias a source disables skipping.
+            #[cfg(unix)]
+            {
+                let link = proj.join("scripts/fixtures/link");
+                std::os::unix::fs::symlink("data", &link)?;
+                git_commit_all(&proj, "data symlink")?;
+                assert_eq!(scan(&cfg, &policy), Ok(()), "symlink to non-Lean data");
+                fs::remove_file(&link)?;
+                std::os::unix::fs::symlink("scripts/fixtures", proj.join("Alias"))?;
+                git_commit_all(&proj, "aliasing symlink")?;
+                refused(scan(&cfg, &policy), "symlink aliasing an excluded source");
+                fs::remove_file(proj.join("Alias"))?;
+            }
+
+            // Reached from an in-scope module through another excluded module.
+            put("App.lean", "import fixtures.Mid\ntheorem ok : True := trivial\n")?;
+            git_commit_all(&proj, "import the fixture")?;
+            refused(scan(&cfg, &policy), "transitively imported excluded file");
             Ok(())
         };
         let res = run();

@@ -153,7 +153,7 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
         ));
     }
     let dst_dag = build_module_dag_for_trusted_statement(&dst_cfg, targets)?;
-    let tainted_mods = compute_tainted_elab_host_effect_modules(&dst_cfg, &dst_dag);
+    let tainted_mods = compute_executed_elab_host_effect_modules(&dst_cfg, &dst_dag);
     let (src_root_lib, src_root_ir) = root_output_dirs(src_cfg);
     let (dst_root_lib, dst_root_ir) = root_output_dirs(&dst_cfg);
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
@@ -207,8 +207,9 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                 dirty_mods.insert(mod_name.clone());
                 continue;
             }
+            // The taint set judged the DAG-keyed bytes; bytes that changed since are unjudged.
             if tainted_mods.contains(mod_name)
-                || node_source_has_disallowed_elab_host_effects(&dst_cfg, node, &dst_src_raw)
+                || blake3::hash(dst_src_raw.as_bytes()).to_hex().as_str() != node.src_blake3
             {
                 note_skip(mod_name, "tainted_elab_host_effects".to_string());
                 dirty_mods.insert(mod_name.clone());
@@ -5786,6 +5787,51 @@ pub fn hydrate_project_traces(project_dir: &Path) -> Result<HydrateTracesReport>
     hydrate_project_traces_with_store(project_dir, None)
 }
 
+/// Kernel-audited root-package entries of `existing` that hydration did not re-insert (`written`)
+/// and that still describe the disk: same workspace headers and Lake inputs, the `.lean` source and
+/// `.olean` artifact set hash to the entry, and `store` still holds the audit of that `.olean`.
+pub(crate) fn preserved_audited_root_entries(
+    store: &TurboStore,
+    cfg: &ProjectConfig,
+    existing: &VerifiedDepManifest,
+    root_specs: &[DiscoveredModuleSpec],
+    written: &[(String, VerifiedDepModuleEntry)],
+    lake_inputs: &str,
+) -> Vec<(String, VerifiedDepModuleEntry)> {
+    if existing.toolchain != cfg.toolchain
+        || existing.lean_githash != cfg.lean_githash
+        || existing.pkg_config_digest != cfg.root_pkg.config_digest
+        || existing.workspace_config_digest != cfg.canonical_config_digest
+        || existing.allowed_axioms != crate::splitter::allowed_axioms()
+        || existing.kernel_policy_digest != crate::splitter::current_policy_identity()
+    {
+        return Vec::new();
+    }
+    let written: HashSet<&str> = written.iter().map(|(rel, _)| rel.as_str()).collect();
+    let (lp, _) = build_lean_search_path(cfg, false);
+    let mut batch = ReplayLookupBatchCache::new(store, cfg, &lp);
+    let mut out = Vec::new();
+    for spec in root_specs {
+        let rel_src = spec_rel_src(spec);
+        let Some(entry) = existing.modules.get(&rel_src) else {
+            continue;
+        };
+        let olean = spec_olean_path(spec);
+        if !written.contains(rel_src.as_str())
+            && entry.kernel_audited
+            && entry.lake_inputs_digest == lake_inputs
+            && fs::read(&spec.src_path)
+                .is_ok_and(|raw| blake3::hash(&raw).to_hex().as_str() == entry.src_blake3)
+            && compute_olean_artifact_set_digest_with_policy(&olean, true)
+                .is_ok_and(|dig| dig == entry.olean_artifact_digest)
+            && batch.is_audited_in_store(store, cfg, &lp, &spec.module_name, &olean)
+        {
+            out.push((rel_src, entry.clone()));
+        }
+    }
+    out
+}
+
 pub(crate) fn hydrate_project_traces_with_store(
     project_dir: &Path,
     store_opt: Option<&TurboStore>,
@@ -5820,6 +5866,7 @@ pub(crate) fn hydrate_project_traces_with_store(
 
     let mut report = HydrateTracesReport::default();
     let mut scanned_pkgs: Vec<&PackageConfig> = Vec::new();
+    let mut root_specs: Vec<DiscoveredModuleSpec> = Vec::new();
     let mut pkg_specs: Vec<(&PackageConfig, bool, Vec<DiscoveredModuleSpec>)> = Vec::new();
     for (is_root, pkg) in
         std::iter::once((true, &cfg.root_pkg)).chain(cfg.dep_pkgs.iter().map(|dp| (false, dp)))
@@ -5835,6 +5882,9 @@ pub(crate) fn hydrate_project_traces_with_store(
             TrustedAssuranceSurface::default()
         };
         let specs = discover_all_package_module_specs(pkg, is_root);
+        if is_root {
+            root_specs.clone_from(&specs);
+        }
         let built_specs: Vec<DiscoveredModuleSpec> = specs
             .into_iter()
             .filter(|s| {
@@ -5847,14 +5897,53 @@ pub(crate) fn hydrate_project_traces_with_store(
         }
     }
 
-    let write_empty_manifests_with_root_inputs = |pkgs: &[&PackageConfig]| -> Result<()> {
+    // Load existing package manifests to reuse stat-fingerprinted artifact digests in O(1) stat time
+    // and to keep root-package kernel audits this run does not re-verify.
+    let mut existing_manifests: HashMap<PathBuf, VerifiedDepManifest> = HashMap::new();
+    for pkg in &scanned_pkgs {
+        let mpath = pkg
+            .pkg_root
+            .join(".lake/build/.turbo_verified_sources.json");
+        if let Ok(bytes) = fs::read(&mpath) {
+            if let Ok(m) = serde_json::from_slice::<VerifiedDepManifest>(&bytes) {
+                if m.pkg_name == pkg.name
+                    && m.toolchain == cfg.toolchain
+                    && m.lean_githash == cfg.lean_githash
+                    && m.pkg_config_digest == pkg.config_digest
+                {
+                    existing_manifests.insert(pkg.pkg_root.clone(), m);
+                }
+            }
+        }
+    }
+
+    // Only root-package entries ever carry `kernel_audited`. Without a store nothing confirms them.
+    let preserved_root_entries = |written: &[(String, VerifiedDepModuleEntry)]| match (
+        store_opt,
+        existing_manifests.get(&cfg.root_pkg.pkg_root),
+    ) {
+        (Some(st), Some(m)) => {
+            preserved_audited_root_entries(st, &cfg, m, &root_specs, written, &expected_lake_inputs)
+        }
+        _ => Vec::new(),
+    };
+
+    let write_manifests_without_verified_modules = |pkgs: &[&PackageConfig]| -> Result<usize> {
+        let mut preserved_count = 0usize;
         for pkg in pkgs {
             if package_is_read_only(&canon_dir, &pkg.pkg_root) {
                 continue;
             }
             let build_dir = pkg.pkg_root.join(".lake/build");
             let manifest_path = build_dir.join(".turbo_verified_sources.json");
-            if pkg.pkg_root == cfg.root_pkg.pkg_root && !expected_lake_inputs.is_empty() {
+            let is_root = pkg.pkg_root == cfg.root_pkg.pkg_root;
+            let preserved = if is_root {
+                preserved_root_entries(&[])
+            } else {
+                Vec::new()
+            };
+            if is_root && (!expected_lake_inputs.is_empty() || !preserved.is_empty()) {
+                preserved_count += preserved.len();
                 let _ = fs::create_dir_all(&build_dir);
                 let manifest = VerifiedDepManifest {
                     pkg_name: pkg.name.clone(),
@@ -5865,7 +5954,7 @@ pub(crate) fn hydrate_project_traces_with_store(
                     workspace_config_digest: cfg.canonical_config_digest.clone(),
                     allowed_axioms: allowed_axioms.clone(),
                     kernel_policy_digest: kernel_policy_digest.clone(),
-                    modules: BTreeMap::new(),
+                    modules: preserved.into_iter().collect(),
                     cfg: None,
                     dep_import_memo: DepImportMemo::default(),
                 };
@@ -5881,11 +5970,11 @@ pub(crate) fn hydrate_project_traces_with_store(
                 let _ = fs::remove_file(&manifest_path);
             }
         }
-        Ok(())
+        Ok(preserved_count)
     };
 
     if pkg_specs.is_empty() {
-        write_empty_manifests_with_root_inputs(&scanned_pkgs)?;
+        report.entries_written = write_manifests_without_verified_modules(&scanned_pkgs)?;
         report.elapsed_ms = t0.elapsed().as_millis();
         return Ok(report);
     }
@@ -5908,28 +5997,9 @@ pub(crate) fn hydrate_project_traces_with_store(
     }
 
     if verified_specs.is_empty() {
-        write_empty_manifests_with_root_inputs(&scanned_pkgs)?;
+        report.entries_written = write_manifests_without_verified_modules(&scanned_pkgs)?;
         report.elapsed_ms = t0.elapsed().as_millis();
         return Ok(report);
-    }
-
-    // Load existing package manifests to reuse stat-fingerprinted artifact digests in O(1) stat time.
-    let mut existing_manifests: HashMap<PathBuf, VerifiedDepManifest> = HashMap::new();
-    for (pkg, _, _) in &pkg_specs {
-        let mpath = pkg
-            .pkg_root
-            .join(".lake/build/.turbo_verified_sources.json");
-        if let Ok(bytes) = fs::read(&mpath) {
-            if let Ok(m) = serde_json::from_slice::<VerifiedDepManifest>(&bytes) {
-                if m.pkg_name == pkg.name
-                    && m.toolchain == cfg.toolchain
-                    && m.lean_githash == cfg.lean_githash
-                    && m.pkg_config_digest == pkg.config_digest
-                {
-                    existing_manifests.insert(pkg.pkg_root.clone(), m);
-                }
-            }
-        }
     }
 
     // Compute (src_blake3, imports, olean_artifact_digest, stat_fp) in parallel across verified modules.
@@ -6135,16 +6205,16 @@ pub(crate) fn hydrate_project_traces_with_store(
         }
         let build_dir = pkg.pkg_root.join(".lake/build");
         let manifest_path = build_dir.join(".turbo_verified_sources.json");
-        let keep_empty_root_inputs =
-            pkg.pkg_root == cfg.root_pkg.pkg_root && !expected_lake_inputs.is_empty();
-        let entries = match updates_by_pkg.remove(&pkg.pkg_root) {
-            Some(v) if !v.is_empty() || keep_empty_root_inputs => v,
-            _ if keep_empty_root_inputs => Vec::new(),
-            _ => {
-                let _ = fs::remove_file(&manifest_path);
-                continue;
-            }
-        };
+        let is_root = pkg.pkg_root == cfg.root_pkg.pkg_root;
+        let mut entries = updates_by_pkg.remove(&pkg.pkg_root).unwrap_or_default();
+        if is_root {
+            let preserved = preserved_root_entries(&entries);
+            entries.extend(preserved);
+        }
+        if entries.is_empty() && !(is_root && !expected_lake_inputs.is_empty()) {
+            let _ = fs::remove_file(&manifest_path);
+            continue;
+        }
         let _ = fs::create_dir_all(&build_dir);
         let mut manifest = VerifiedDepManifest {
             pkg_name: pkg.name.clone(),

@@ -3374,6 +3374,56 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
     compute_cache_exclusions(cfg, dag, true)
 }
 
+/// Host-effect taint for same-run seeding of a closed-DAG disposable snapshot
+/// (`seed_verified_fresh_modules_into_disposable_snapshot_with_diag`) only; never a cache
+/// authority. Two bits per module, in topological order:
+/// - *binding*: only defines a host reader (`self_refusal_reason_mask` is exactly
+///   `LR_LOCAL_HOST_BINDING`), or imports such a module. Nothing read the host while its `.olean`
+///   was elaborated, so byte-identical sources in the same run may reuse it.
+/// - *tainted* (returned): elaboration may have executed a host effect. Every other refusal of
+///   [`compute_cache_exclusions`], a refused external provenance, an importer of a binding that may
+///   invoke it (or whose analysis is unavailable or stale), and every descendant of these.
+pub(super) fn compute_executed_elab_host_effect_modules(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+) -> HashSet<String> {
+    let mut ext_memo: HashMap<&Path, bool> = HashMap::new();
+    let mut binding: HashSet<&str> = HashSet::new();
+    let mut tainted: HashSet<String> = HashSet::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            tainted.insert(mod_name.clone());
+            continue;
+        };
+        let refused = node_source_has_disallowed_elab_host_effects_cached(cfg, node);
+        let self_binding = refused && self_refusal_reason_mask(cfg, node) == LR_LOCAL_HOST_BINDING;
+        let dep_binding = node
+            .direct_dag_deps
+            .iter()
+            .any(|d| binding.contains(d.as_str()));
+        let may_invoke = || {
+            load_source_analysis_cached(&node.src_path)
+                .ok()
+                .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+                .is_none_or(|an| an.may_invoke_imported_host_reader)
+        };
+        if (refused && !self_binding)
+            || node.direct_dag_deps.iter().any(|d| tainted.contains(d))
+            || node.external_olean_deps.iter().any(|(_, p)| {
+                *ext_memo.entry(p.as_path()).or_insert_with(|| {
+                    ext_cache_eligibility(cfg, true, p) != CacheEligibility::Normal
+                })
+            })
+            || (dep_binding && may_invoke())
+        {
+            tainted.insert(mod_name.clone());
+        } else if self_binding || dep_binding {
+            binding.insert(mod_name.as_str());
+        }
+    }
+    tainted
+}
+
 /// Modules whose artifacts must never be reused or published, with every importer: host-effect
 /// taint under `kernel_audit`, plus [`node_cache_excluded_for_mode`]'s fast-local exclusions.
 /// Census-only: an importer of policy-only taint (unallowlisted `@[csimp]`/`@[implemented_by]`,

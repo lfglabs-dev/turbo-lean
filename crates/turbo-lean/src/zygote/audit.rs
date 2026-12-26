@@ -981,6 +981,32 @@ pub(crate) fn audit_compiled_modules_with_zygote_options(
     Ok(())
 }
 
+/// Modules of `mod_names` whose `.olean` sealed in `snap` lacks kernel-replay authority in `store`.
+/// A module missing from the snapshot always needs replay.
+pub(crate) fn modules_needing_kernel_replay(
+    store: &TurboStore,
+    cfg: &crate::module_builder::ProjectConfig,
+    snap: &ClosureSnapshot,
+    parent_snap_lp: &str,
+    live_lean_path_env: &str,
+    mod_names: &[String],
+) -> Vec<String> {
+    use crate::module_builder::ReplayLookupBatchCache;
+    let live_batch = ReplayLookupBatchCache::new(store, cfg, live_lean_path_env);
+    let mut snap_batch = ReplayLookupBatchCache::new(store, cfg, parent_snap_lp);
+    let mut replayed = |m: &str| -> bool {
+        let Some(snap_olean) = snap_batch.resolve_module_olean(m) else {
+            return false;
+        };
+        let Some((orig_olean, _)) = snap.entries.get(m).and_then(|e| e.as_ref()) else {
+            return false;
+        };
+        let binds_policy = live_batch.is_root_module_olean(orig_olean);
+        snap_batch.is_replayed_in_store_with_binds_policy(store, cfg, m, &snap_olean, binds_policy)
+    };
+    mod_names.iter().filter(|m| !replayed(m)).cloned().collect()
+}
+
 pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
     store: &TurboStore,
     cfg: &crate::module_builder::ProjectConfig,
@@ -1013,8 +1039,16 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
     };
     // Pre-replay multi-module batches via topological `--kernel-replay-closure` slices against
     // the sealed snapshot `LEAN_PATH` so `--audit-modules --skip-child-replay` and authority
-    // recording read the exact same immutable bytes.
-    let pre_replayed = if sorted.len() > 1 {
+    // recording read the exact same immutable bytes. Modules whose sealed bytes `store` already
+    // records as kernel-replayed are not replayed again; the policy audit below covers them all.
+    let need_replay = if is_untrusted {
+        sorted.clone()
+    } else {
+        modules_needing_kernel_replay(store, cfg, &snap, &parent_snap_lp, lean_path_env, &sorted)
+    };
+    let pre_replayed = if need_replay.is_empty() {
+        true
+    } else if sorted.len() > 1 {
         let replay_lp = if is_untrusted {
             &snap_lp
         } else {
@@ -1023,7 +1057,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
         kernel_replay_modules_exec_pinned(
             &store.root,
             cfg,
-            &sorted,
+            &need_replay,
             replay_lp,
             &snap_binds,
             is_untrusted,
@@ -3090,7 +3124,7 @@ fn trace_is_non_synthetic_with_inputs(olean_path: &Path) -> bool {
 /// effects, backed only by a synthetic `.trace`, or living in a repo with git-tracked `.lake`/build
 /// artifacts — so `compute_project_transitive_csimp_posture_digest` never attests stale, partial,
 /// or forged `.olean`s on disk.
-fn find_stale_or_missing_posture_modules(
+pub(crate) fn find_stale_or_missing_posture_modules(
     cfg: &crate::module_builder::ProjectConfig,
     dag: &crate::module_builder::ModuleDag,
     canon_dir: &Path,
@@ -3107,7 +3141,7 @@ fn find_stale_or_missing_posture_modules(
         std::collections::HashSet::new();
     let mut manifest_mismatched: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    if !crate::lake_build::lake_inputs_changed_since_manifest(canon_dir) {
+    if !cfg.is_untrusted && !crate::lake_build::lake_inputs_changed_since_manifest(canon_dir) {
         if let Some(manifest) = crate::lake_build::load_verified_project_manifest(canon_dir) {
             let mut closure_cache = crate::module_builder::LakeClosureCache::for_project(cfg);
             let mut replay_batch =
@@ -3119,10 +3153,6 @@ fn find_stale_or_missing_posture_modules(
                 if !node.is_root_pkg {
                     continue;
                 }
-                let upstream_bad = node
-                    .direct_dag_deps
-                    .iter()
-                    .any(|imp| !manifest_and_store_fresh.contains(imp));
                 let rel_src = node
                     .src_path
                     .strip_prefix(canon_dir)
@@ -3134,8 +3164,10 @@ fn find_stale_or_missing_posture_modules(
                 let Some(entry) = manifest.modules.get(&rel_src) else {
                     continue;
                 };
-                let entry_fresh = !upstream_bad
-                    && entry.kernel_audited
+                // This judges the module's own artifact. A stale import, including one of a
+                // dependency package (never recorded in this manifest), makes the module dirty in
+                // the topological cascade below.
+                let entry_fresh = entry.kernel_audited
                     && entry.src_blake3 == node.src_blake3
                     && entry.lake_inputs_digest == manifest.lake_inputs_digest
                     && node.olean_path.is_file()
@@ -3163,7 +3195,19 @@ fn find_stale_or_missing_posture_modules(
                                     entry,
                                     &hdr,
                                     |imp, pin_spec| {
-                                        crate::module_builder::import_pin_current_with_policy(
+                                        // An import already proven here (visited earlier, with no
+                                        // Lake trace needed) only has to match the recorded pin.
+                                        let proven = manifest_and_store_fresh.contains(imp)
+                                            && dag.nodes.get(imp).zip(pin_spec.as_ref()).is_some_and(
+                                                |(dep, pin)| {
+                                                    crate::module_builder::olean_digest_is(
+                                                        cfg,
+                                                        &dep.olean_path,
+                                                        pin.full_pin,
+                                                    )
+                                                },
+                                            );
+                                        proven || crate::module_builder::import_pin_current_with_policy(
                                             cfg,
                                             &manifest.dep_import_memo,
                                             &mut closure_cache,
