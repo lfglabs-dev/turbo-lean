@@ -32,6 +32,15 @@ pub struct NativeBuildReport {
     /// Root-package modules of the built cone with their `.olean` paths (diagnostics report).
     #[serde(skip)]
     pub root_modules: Vec<(String, PathBuf)>,
+    /// V3-NOOP-FASTPATH: true if any module in the DAG was classified `CacheEligibility::Never`.
+    #[serde(skip)]
+    pub has_never_cache_modules: bool,
+    /// V3-NOOP-FASTPATH: true if any module in the DAG uses `include_str`/`include_bin` (or has unavailable analysis).
+    #[serde(skip)]
+    pub has_include_str_modules: bool,
+    /// V3-NOOP-FASTPATH: `(path, required)` materialized artifact paths for stat-based no-op validation.
+    #[serde(skip)]
+    pub noop_artifact_paths: Vec<(PathBuf, bool)>,
 }
 
 pub fn run_seed_oleans_command(
@@ -6498,6 +6507,9 @@ fn build_project_modules_native_inner(
             .filter(|n| n.is_root_pkg)
             .map(|n| (n.module_name.clone(), n.olean_path.clone()))
             .collect(),
+        has_never_cache_modules: false,
+        has_include_str_modules: false,
+        noop_artifact_paths: Vec::new(),
     };
     // W1.5-WARM-A census: one record per scheduled module from DAG classification onward, keeping
     // sorted predecessor/root module IDs for DAG and external edges.
@@ -6872,6 +6884,7 @@ fn build_project_modules_native_inner(
     // trusted-workspace fast-local builds an eligible `LocalOnly` module may look up, restore, and
     // publish the `local_unaudited` CAS under its wrapped key (never in audit/untrusted modes).
     let cache_eligibility = compute_cache_eligibility(&cfg, &dag, kernel_audit);
+    report.has_never_cache_modules = cache_eligibility.values().any(|e| matches!(e, CacheEligibility::Never(_)));
     let local_reuse = super::freshness::local_reuse_active(kernel_audit, trust_domain);
     let cache_eligibility_ref = &cache_eligibility;
     let cache_excluded_mods: HashSet<String> = cache_eligibility.iter()
@@ -9975,6 +9988,37 @@ fn build_project_modules_native_inner(
         }
     }
     validate_materialized_artifacts(&cfg)?;
+    if !report.has_never_cache_modules && !kernel_audit && !is_untrusted {
+        report.has_include_str_modules = dag.nodes.values().any(|node| {
+            load_source_analysis_cached(&node.src_path)
+                .map(|an| an.uses_include_str)
+                .unwrap_or(true)
+        });
+        if !report.has_include_str_modules {
+            let mut art_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
+            let mut add = |p: PathBuf, req: bool, with_hash: bool| {
+                if with_hash {
+                    art_map.entry(PathBuf::from(format!("{}.hash", p.display()))).and_modify(|r| *r |= req).or_insert(req);
+                }
+                art_map.entry(p).and_modify(|r| *r |= req).or_insert(req);
+            };
+            for node in dag.nodes.values() {
+                add(node.olean_path.clone(), true, true);
+                add(node.ilean_path.clone(), true, true);
+                add(node.olean_path.with_extension("trace"), true, false);
+                add(module_setup_json_path(node), false, false);
+                add(PathBuf::from(format!("{}.server", node.olean_path.display())), node.is_module, true);
+                add(PathBuf::from(format!("{}.private", node.olean_path.display())), node.is_module, true);
+                add(node.olean_path.with_extension("ir"), node.is_module, true);
+                add(node.olean_path.with_extension("ir.sig"), node.is_module, true);
+                add(node.c_path.clone(), node.needs_c, true);
+                for (_, ext_p) in &node.external_olean_deps {
+                    add(ext_p.clone(), true, false);
+                }
+            }
+            report.noop_artifact_paths = art_map.into_iter().collect();
+        }
+    }
     report.rbe_remote_hits = rbe_hits_counter.load(Ordering::Relaxed);
     report.rbe_local_fallbacks = rbe_fallbacks_counter.load(Ordering::Relaxed);
     if profile_phases {

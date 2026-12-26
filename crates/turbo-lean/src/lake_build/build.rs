@@ -2219,6 +2219,248 @@ impl BuildCoverage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum NoopEntryKind { Missing, File, Dir }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct NoopStatEntry {
+    path: PathBuf, kind: NoopEntryKind, dev: u64, ino: u64, size: u64,
+    mtime_sec: i64, mtime_nsec: i64, ctime_sec: i64, ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct NoopBuildReceipt {
+    version: u32, epoch: String, workspace_root: PathBuf, workspace_dev: u64, workspace_ino: u64,
+    toolchain: String, targets: Vec<String>, native_link: bool, env_digest: String,
+    pub(super) modules_total: usize, config_digest: String, recorded_at_sec: i64, entries: Vec<NoopStatEntry>,
+}
+
+fn noop_receipt_path(canon_dir: &Path) -> PathBuf { canon_dir.join(".lake/build/.turbo_noop_v1.json") }
+
+fn noop_fastpath_disabled() -> bool {
+    cfg!(not(unix)) || std::env::var_os("TURBO_LEAN_NO_NOOP_FASTPATH").is_some() || std::env::var_os("TURBO_LEAN_REFUSAL_CENSUS").is_some()
+}
+
+fn noop_fastpath_env_digest() -> String {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    let mut vars: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let ks = k.to_string_lossy();
+            let relevant = ks.starts_with("TURBO_LEAN_")
+                || ks.starts_with("LEAN_")
+                || ks.starts_with("LAKE_")
+                || ks.starts_with("ELAN_")
+                || matches!(ks.as_ref(), "PATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH" | "CC" | "CXX" | "CFLAGS" | "LDFLAGS");
+            if !relevant { return None; }
+            #[cfg(unix)]
+            { Some((k.as_bytes().to_vec(), v.as_bytes().to_vec())) }
+            #[cfg(not(unix))]
+            { Some((ks.as_bytes().to_vec(), v.to_string_lossy().as_bytes().to_vec())) }
+        })
+        .collect();
+    vars.sort();
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-noop-env-v2\n");
+    for (k, v) in vars {
+        h.update(&(k.len() as u64).to_le_bytes());
+        h.update(&k);
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(&v);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(NoopStatEntry {
+            path: path.to_path_buf(), kind: NoopEntryKind::Missing,
+            dev: 0, ino: 0, size: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0,
+        }),
+        Err(_) => None,
+        Ok(md) => {
+            if md.file_type().is_symlink() { return None; }
+            let kind = if md.is_dir() { NoopEntryKind::Dir } else if md.is_file() { NoopEntryKind::File } else { return None; };
+            #[cfg(unix)]
+            let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = {
+                use std::os::unix::fs::MetadataExt;
+                (md.dev(), md.ino(), md.len(), md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec())
+            };
+            #[cfg(not(unix))]
+            let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = (0, 0, md.len(), 0, 0, 0, 0);
+            Some(NoopStatEntry { path: path.to_path_buf(), kind, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec })
+        }
+    }
+}
+
+const NOOP_ROOT_CONFIG_FILES: [&str; 6] = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json", "turbo-lean.toml", "turbo-lean.local.toml"];
+
+fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopStatEntry>> {
+    if noop_fastpath_disabled() { return None; }
+    NOOP_ROOT_CONFIG_FILES.iter().map(|n| stat_noop_entry(&canon_dir.join(n))).collect()
+}
+
+/// Snapshot all inputs BEFORE compilation/materialization (F1–F5, F8–F9). Returns `None`
+/// (refusing receipt creation) if the workspace has external deps, `extern_lib`s, unsupported link
+/// configs, trusted extra search paths, symlinks, walk errors, or root config mutations since
+/// `pre_cfg_stats` was captured before `resolve_output_config`.
+fn snapshot_noop_inputs(
+    canon_dir: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    resolved_exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
+    pre_cfg_stats: &[NoopStatEntry],
+) -> Option<Vec<NoopStatEntry>> {
+    if noop_fastpath_disabled()
+        || !cfg.dep_pkgs.is_empty()
+        || !cfg.root_pkg.inputs.is_empty()
+        || has_out_of_tree_dep_build_dir(canon_dir)
+        || !cfg.root_pkg.extern_libs.is_empty()
+        || cfg.root_pkg.link_unsupported.is_some()
+        || cfg.root_pkg.libs.iter().any(|l| l.link_unsupported.is_some())
+        || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()))
+        || !crate::module_builder::try_trusted_lean_path_dirs(cfg).ok()?.is_empty()
+    {
+        return None;
+    }
+    let mut entries: Vec<NoopStatEntry> = Vec::with_capacity(pre_cfg_stats.len() + 32);
+    let mut seen_walk: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for pre in pre_cfg_stats {
+        if stat_noop_entry(&pre.path).as_ref() != Some(pre) { return None; }
+        seen_walk.insert(pre.path.clone());
+        entries.push(pre.clone());
+    }
+    let lean_canon = cfg.lean_bin.canonicalize().ok()?;
+    if seen_walk.insert(lean_canon.clone()) {
+        entries.push(stat_noop_entry(&lean_canon)?);
+    }
+    // Stat each directory BEFORE reading its entries so a concurrent file creation in that
+    // directory always invalidates the directory's pre-read stat at publication time.
+    let mut stack = vec![cfg.root_pkg.pkg_root.clone()];
+    if cfg.root_pkg.pkg_root != canon_dir && seen_walk.insert(canon_dir.to_path_buf()) {
+        entries.push(stat_noop_entry(canon_dir)?);
+    }
+    while let Some(dir) = stack.pop() {
+        if seen_walk.insert(dir.clone()) {
+            let st = stat_noop_entry(&dir)?;
+            if st.kind != NoopEntryKind::Dir { return None; }
+            entries.push(st);
+        }
+        for ent in fs::read_dir(&dir).ok()? {
+            let ent = ent.ok()?;
+            if matches!(ent.file_name().to_str(), Some(".lake" | ".git")) { continue; }
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() { return None; }
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("lean") && seen_walk.insert(p.clone()) {
+                let st = stat_noop_entry(&p)?;
+                if st.kind != NoopEntryKind::File { return None; }
+                entries.push(st);
+            }
+        }
+    }
+    Some(entries)
+}
+
+pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> Option<NoopBuildReceipt> {
+    if noop_fastpath_disabled() { return None; }
+    let ws_st = stat_noop_entry(canon_dir)?;
+    if ws_st.kind != NoopEntryKind::Dir { return None; }
+    let rec: NoopBuildReceipt = serde_json::from_slice(&fs::read(noop_receipt_path(canon_dir)).ok()?).ok()?;
+    if rec.version != 2 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
+        || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
+        || rec.toolchain != toolchain || rec.targets != targets
+        || rec.native_link != super::native_link::native_link_enabled()
+        || rec.env_digest != noop_fastpath_env_digest() || rec.entries.is_empty()
+    {
+        return None;
+    }
+    for expected in &rec.entries {
+        if stat_noop_entry(&expected.path)? != *expected { return None; }
+        if expected.kind != NoopEntryKind::Missing && expected.mtime_nsec == 0 && expected.ctime_nsec == 0
+            && expected.mtime_sec >= rec.recorded_at_sec.saturating_sub(1)
+        {
+            return None;
+        }
+    }
+    Some(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_noop_fastpath_receipt(
+    canon_dir: &Path,
+    toolchain: &str,
+    targets: &[String],
+    modules_total: usize,
+    config_digest: &str,
+    pre_inputs: &[NoopStatEntry],
+    cone_src_paths: &[PathBuf],
+    artifact_paths: &[(PathBuf, bool)],
+    exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
+) {
+    if noop_fastpath_disabled() || modules_total == 0 {
+        let _ = fs::remove_file(noop_receipt_path(canon_dir));
+        return;
+    }
+    let Some(ws_st) = stat_noop_entry(canon_dir) else { return; };
+    if ws_st.kind != NoopEntryKind::Dir { return; }
+    // Every built cone source must be represented by a pre-build File entry in `pre_inputs`.
+    let pre_files: std::collections::HashSet<&Path> = pre_inputs.iter()
+        .filter(|e| e.kind == NoopEntryKind::File)
+        .map(|e| e.path.as_path())
+        .collect();
+    if !cone_src_paths.iter().all(|p| pre_files.contains(p.as_path())) {
+        let _ = fs::remove_file(noop_receipt_path(canon_dir));
+        return;
+    }
+    // F1 coherence gate: re-verify EVERY pre-build input stat BEFORE publishing the receipt.
+    // If any source, config, directory, or compiler binary changed while the build was running,
+    // refuse publication so we can never bless stale artifacts.
+    for pre in pre_inputs {
+        if stat_noop_entry(&pre.path).as_ref() != Some(pre) {
+            let _ = fs::remove_file(noop_receipt_path(canon_dir));
+            return;
+        }
+    }
+    let mut entries = pre_inputs.to_vec();
+    let mut seen: std::collections::HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+    for (p, required) in artifact_paths {
+        if !seen.insert(p.clone()) { continue; }
+        let Some(st) = stat_noop_entry(p) else { return; };
+        if st.kind == NoopEntryKind::Dir || (*required && st.kind != NoopEntryKind::File) { return; }
+        entries.push(st);
+    }
+    for exe in exe_targets {
+        for (p, required) in [
+            (exe.binary_path.clone(), true),
+            (PathBuf::from(format!("{}.hash", exe.binary_path.display())), false),
+            (PathBuf::from(format!("{}.trace", exe.binary_path.display())), false),
+        ] {
+            if !seen.insert(p.clone()) { continue; }
+            let Some(st) = stat_noop_entry(&p) else { return; };
+            if st.kind == NoopEntryKind::Dir || (required && st.kind != NoopEntryKind::File) { return; }
+            entries.push(st);
+        }
+    }
+    let recorded_at_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let rec = NoopBuildReceipt {
+        version: 2, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
+        workspace_dev: ws_st.dev, workspace_ino: ws_st.ino, toolchain: toolchain.to_string(),
+        targets: targets.to_vec(), native_link: super::native_link::native_link_enabled(),
+        env_digest: noop_fastpath_env_digest(), modules_total, config_digest: config_digest.to_string(),
+        recorded_at_sec, entries,
+    };
+    let dst = noop_receipt_path(canon_dir);
+    let tmp = dst.with_file_name(format!(".turbo_noop_v1.tmp-{}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(&rec) {
+        if fs::write(&tmp, &bytes).is_ok() { let _ = fs::rename(&tmp, &dst); } else { let _ = fs::remove_file(&tmp); }
+    }
+}
+
 /// Builds `targets`; returns the native module builder's report when it settled them.
 #[allow(clippy::too_many_arguments)]
 fn run_build(
@@ -2250,6 +2492,40 @@ fn run_build(
     };
     let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    // V3-NOOP-FASTPATH: in fast-local builds, if a prior build with zero `Never` modules wrote a
+    // stat-verified receipt whose inputs, directory trees, config files, outputs, binaries, env,
+    // and build epoch all match 100%, return immediately (~5-15ms, zero recompilation).
+    if !effective_audit && !is_untrusted && !preserve && !seed_shards && effective_trust_domain == "local_unaudited" {
+        if let Some(rec) = try_hit_noop_fastpath(&canon_dir, &toolchain, &targets) {
+            let dur_ms = t0.elapsed().as_millis() as i64;
+            emit_build_telemetry(serde_json::json!({
+                "schema": "turbo-lean.telemetry.v1", "tool_name": "build", "command": "build", "decl_name": project_name,
+                "status": "cache_hit", "audited": false, "audit_mode": audit_mode, "cache_hit": true, "accepted": true,
+                "noop_fastpath": true, "modules_total": rec.modules_total, "modules_up_to_date_reused": rec.modules_total,
+                "modules_compiled": 0, "modules_cached": 0, "elapsed_ms": dur_ms,
+            }));
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "cache_hit", "audited": false, "audit_mode": audit_mode, "build_engine": "noop_fastpath",
+                    "trust_domain": &effective_trust_domain, "noop_fastpath": true,
+                    "modules_total": rec.modules_total, "modules_up_to_date_reused": rec.modules_total,
+                    "modules_compiled": 0, "modules_cached": 0, "executables_restored": 0,
+                    "config_digest": rec.config_digest, "elapsed_ms": dur_ms,
+                }))?);
+            } else {
+                println!("[turbo-lean] UP-TO-DATE {} ({} modules, {} ms)", project_name, rec.modules_total, dur_ms);
+            }
+            return Ok(None);
+        }
+        let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+    }
+    // Capture root config file stats BEFORE `resolve_output_config` so any concurrent edit to
+    // `lakefile.*` / `lean-toolchain` / `turbo-lean*.toml` during config resolution is caught.
+    let noop_pre_cfg_stats = if !effective_audit && !is_untrusted && !preserve && !seed_shards && effective_trust_domain == "local_unaudited" {
+        snapshot_noop_root_configs(&canon_dir)
+    } else {
+        None
+    };
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
     if has_lake_config(&canon_dir) {
         let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &targets)
@@ -2328,6 +2604,15 @@ fn run_build(
         workspace_cfg_opt = Some(cfg);
     }
     let cfg = workspace_cfg_opt.as_ref().context("missing Lake configuration for full build")?;
+    // B1 (F1): snapshot all workspace inputs BEFORE cache-key computation and singleflight
+    // acquisition so any edit during key hashing or singleflight wait is caught by the post-build
+    // coherence check and can never bless stale artifacts.
+    let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
+        let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
+        snapshot_noop_inputs(&canon_dir, cfg, &resolved_exe_targets, pre_cfg_stats)
+    } else {
+        None
+    };
     let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets, effective_audit, trusted_audit)?;
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
     let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
@@ -2480,6 +2765,27 @@ fn run_build(
                 }))?);
             } else {
                 println!("[turbo-lean] CACHE HIT (coalesced={}) for {} ({} artifacts linked in {} ms)", coalesced, project_name, linked, elapsed_ms);
+            }
+            if let Some(ref pre_inputs) = noop_pre_inputs {
+                let any_include_str = file_hashes.keys().any(|rel| {
+                    crate::module_builder::load_source_analysis_cached(&canon_dir.join(rel))
+                        .map(|an| an.uses_include_str)
+                        .unwrap_or(true)
+                });
+                if !any_include_str {
+                    if let Ok((_, cone)) = collect_workspace_target_cone(cfg, &module_prep_targets, &resolved_exe_targets) {
+                        let cone_srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
+                        let mut art_paths: Vec<(PathBuf, bool)> = outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")).map(|o| (canon_dir.join(&o.rel_path), true)).collect();
+                        for p in cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, cfg, s, true)) {
+                            art_paths.push((p, false));
+                        }
+                        let mod_count = outputs.iter().filter(|o| o.rel_path.ends_with(".olean")).count();
+                        write_noop_fastpath_receipt(
+                            &canon_dir, &toolchain, &targets, mod_count, &cfg.canonical_config_digest,
+                            pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
+                        );
+                    }
+                }
             }
             crate::module_builder::census_whole_build_hit(elapsed_ms, linked);
             crate::module_builder::census_emit_summary(elapsed_ms as u64, None);
@@ -2703,6 +3009,26 @@ fn run_build(
                 println!("[turbo-lean] BUILT {} (full action not cached)", project_name);
             } else {
                 println!("[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)", project_name, linked, &interface_hash[..12], dur_ms);
+            }
+            // F6: publish the no-op receipt ONLY at final build completion (after `coverage.prepared`,
+            // `resolve_or_share_lake_env`, and all fallible validations succeed), and only when zero
+            // `Never` or `include_str` modules exist and pre-build inputs stayed coherent.
+            if let Some(ref pre_inputs) = noop_pre_inputs {
+                if !build_report.has_never_cache_modules && !build_report.has_include_str_modules && has_cone {
+                    if let Ok((_, cone)) = collect_workspace_target_cone(cfg, &module_prep_targets, &resolved_exe_targets) {
+                        let cone_srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
+                        let mut art_paths = build_report.noop_artifact_paths.clone();
+                        for p in cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, cfg, s, true)) {
+                            art_paths.push((p, false));
+                        }
+                        write_noop_fastpath_receipt(
+                            &canon_dir, &toolchain, &targets, build_report.modules_total, &build_report.config_digest,
+                            pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
+                        );
+                    }
+                } else {
+                    let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+                }
             }
             // `link_us` carries microseconds (1000× `link_ms`, which stays in the ms log line).
             crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, Some(t_link.elapsed().as_micros() as u64));

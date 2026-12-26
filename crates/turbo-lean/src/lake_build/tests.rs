@@ -7140,3 +7140,76 @@ root = "ExeB"
         let _ = fs::remove_dir_all(&dir);
         res
     }
+
+    #[test]
+    fn noop_fastpath_hits_unchanged_and_invalidates_on_any_mutation() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("noop-fp-{}-{}", std::process::id(), pack::next_tmp_id()));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("App"))?;
+        let root = proj.canonicalize()?;
+        let tc = "leanprover/lean4:v4.36.0";
+        fs::write(root.join("lean-toolchain"), format!("{tc}\n"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(root.join("App/A.lean"), "def a : Nat := 1\n")?;
+        fs::write(root.join("App.lean"), "import App.A\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // 1. Cold build writes receipt.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        let hit = try_hit_noop_fastpath(&root, tc, &[]);
+        assert!(hit.is_some(), "unchanged tree must hit noop fastpath");
+        assert_eq!(hit.unwrap().modules_total, 2);
+        // 2. Env var changes (policy + CC) invalidate.
+        std::env::set_var("TURBO_LEAN_ALLOWED_AXIOMS", "foo");
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "policy env change must invalidate");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_AXIOMS");
+        let prev_cc = std::env::var_os("CC");
+        std::env::set_var("CC", "/nonexistent/cc-override");
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "CC env change must invalidate");
+        match prev_cc { Some(v) => std::env::set_var("CC", v), None => std::env::remove_var("CC") }
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "restoring env restores hit");
+        // 2b. Copying `.lake/build` into a second workspace must NOT hit the original receipt (F8).
+        let copied = dir.join("proj_copy");
+        fs::create_dir_all(copied.join(".lake/build"))?;
+        fs::copy(root.join(".lake/build/.turbo_noop_v1.json"), copied.join(".lake/build/.turbo_noop_v1.json"))?;
+        let copied_canon = copied.canonicalize()?;
+        assert!(try_hit_noop_fastpath(&copied_canon, tc, &[]).is_none(), "copied receipt must not match different workspace");
+        // 3. Creating absent optional config (`turbo-lean.toml`) invalidates.
+        fs::write(root.join("turbo-lean.toml"), "[axioms]\nallow = []\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "new turbo-lean.toml must invalidate");
+        fs::remove_file(root.join("turbo-lean.toml"))?;
+        // 4. Rebuild, then edit `.lean` source -> invalidates.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
+        fs::write(root.join("App/A.lean"), "def a : Nat := 2\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "edited source must invalidate");
+        // 5. Rebuild, then add a new `.lean` file in `App/` -> dir mtime invalidates.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
+        fs::write(root.join("App/B.lean"), "def b : Nat := 3\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "added file in watched dir must invalidate");
+        fs::remove_file(root.join("App/B.lean"))?;
+        // 6. Rebuild, then delete a required `.olean.hash` companion -> invalidates (B3).
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
+        fs::remove_file(root.join(".lake/build/lib/lean/App/A.olean.hash"))?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "deleted .olean.hash companion must invalidate");
+        // 7. Rebuild, then delete an `.olean` output -> invalidates.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
+        fs::remove_file(root.join(".lake/build/lib/lean/App/A.olean"))?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "deleted output must invalidate");
+        // 8. Substituting a directory for an optional artifact refuses receipt publication (B3).
+        let fake_opt_dir = root.join(".lake/build/fake_opt_dir");
+        fs::create_dir_all(&fake_opt_dir)?;
+        fs::remove_file(root.join(".lake/build/.turbo_noop_v1.json")).ok();
+        write_noop_fastpath_receipt(&root, tc, &[], 2, "cfg", &[], &[], &[(fake_opt_dir.clone(), false)], &[]);
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dir at optional artifact path must refuse receipt");
+        fs::remove_dir(&fake_opt_dir)?;
+        // 9. A module using `include_str` refuses receipt publication (B2).
+        fs::write(root.join("App/A.lean"), "def a : String := include_str \"../lean-toolchain\"\n")?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "include_str module must refuse receipt");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
