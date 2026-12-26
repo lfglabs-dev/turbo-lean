@@ -1689,15 +1689,48 @@ pub(super) fn executable_link_cache_key(
     let Some(stamps) = toolchain_native_stamps(tc_root)? else { return Ok(None) };
     put(tc_root.to_string_lossy().as_bytes());
     for st in stamps { put(st.as_bytes()); }
-    for (object, c_file) in &closure {
-        let Ok(rel) = object.strip_prefix(project) else { return Ok(None) };
-        match fs::symlink_metadata(c_file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(m) => anyhow::ensure!(m.is_file(), "ambiguous executable link input {}", c_file.display()),
+    let hash_chunk = |chunk: &[(PathBuf, PathBuf)]| -> Result<Option<Vec<(String, [u8; 32])>>> {
+        let mut items = Vec::with_capacity(chunk.len());
+        for (object, c_file) in chunk {
+            let Ok(rel) = object.strip_prefix(project) else { return Ok(None); };
+            match fs::symlink_metadata(c_file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(m) => anyhow::ensure!(m.is_file(), "ambiguous executable link input {}", c_file.display()),
+            }
+            let b3 = crate::module_builder::hash_single_artifact_file_cached(c_file, false, true)?.blake3;
+            items.push((rel.to_string_lossy().into_owned(), b3));
         }
-        put(rel.to_string_lossy().as_bytes());
-        put(&crate::module_builder::hash_single_artifact_file_cached(c_file, false, true)?.blake3);
+        Ok(Some(items))
+    };
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8).min(closure.len().max(1));
+    let chunk_size = closure.len().div_ceil(workers).max(1);
+    let hashed_chunks: Vec<Result<Option<Vec<(String, [u8; 32])>>>> = if workers <= 1 || closure.len() < 16 {
+        vec![hash_chunk(&closure)]
+    } else {
+        std::thread::scope(|s| {
+            enum ChunkWork<'a> {
+                Spawned(std::thread::ScopedJoinHandle<'a, Result<Option<Vec<(String, [u8; 32])>>>>),
+                Inline(Result<Option<Vec<(String, [u8; 32])>>>),
+            }
+            let work: Vec<ChunkWork<'_>> = closure.chunks(chunk_size).map(|chunk| {
+                match std::thread::Builder::new().spawn_scoped(s, move || hash_chunk(chunk)) {
+                    Ok(jh) => ChunkWork::Spawned(jh),
+                    Err(_) => ChunkWork::Inline(hash_chunk(chunk)),
+                }
+            }).collect();
+            work.into_iter().map(|w| match w {
+                ChunkWork::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                ChunkWork::Inline(res) => res,
+            }).collect()
+        })
+    };
+    for chunk_res in hashed_chunks {
+        let Some(items) = chunk_res? else { return Ok(None); };
+        for (rel, b3) in items {
+            put(rel.as_bytes());
+            put(&b3);
+        }
     }
     Ok(Some(h.finalize().to_hex().to_string()))
 }
