@@ -4901,6 +4901,98 @@ pub(super) fn compute_dag_schedule_edges(
 
 pub(super) type ModuleDepAndDynlibDigests = (Vec<(String, String)>, Vec<PathBuf>, Vec<(String, String)>);
 
+type DepVisOleanVal = (Vec<ParsedImport>, bool);
+type DepVisOleanKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+
+thread_local! {
+    static DEP_VIS_OLEAN_MEMO: std::cell::RefCell<Option<HashMap<DepVisOleanKey, DepVisOleanVal>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct DepVisSpecMemoGuard(
+    Option<HashMap<DepVisOleanKey, DepVisOleanVal>>,
+    std::marker::PhantomData<*const ()>,
+);
+impl DepVisSpecMemoGuard {
+    fn enter() -> Self {
+        let prev = DEP_VIS_OLEAN_MEMO.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self(prev, std::marker::PhantomData)
+    }
+}
+impl Drop for DepVisSpecMemoGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        DEP_VIS_OLEAN_MEMO.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// Open `op` without following the final symlink (`O_NOFOLLOW`), derive metadata from the opened
+/// fd, read/parse `.olean` binary imports through that same fd, and verify fd metadata + pathname
+/// `(dev, ino)` remained stable before admitting to the per-build memo. Respects
+/// `LOCAL_POLICY_HASH_MEMO_BYPASS` so authoritative post-lock revalidation always reads fresh.
+fn parse_olean_binary_imports_memoized(op: &Path) -> Option<DepVisOleanVal> {
+    use std::io::Read;
+    let bypass = LOCAL_POLICY_HASH_MEMO_BYPASS.with(|c| c.get());
+    let memo_active = !bypass && DEP_VIS_OLEAN_MEMO.with(|c| c.borrow().is_some());
+    if !memo_active {
+        return fs::read(op).ok().and_then(|bytes| parse_olean_binary_imports(&bytes));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut f) = opts.open(op) else {
+        // Preserve symlink fallback without memoizing when final component is a symlink.
+        return fs::read(op).ok().and_then(|bytes| parse_olean_binary_imports(&bytes));
+    };
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let key_opt = {
+        use std::os::unix::fs::MetadataExt;
+        let sig = crate::zygote::OleanFileStatSig::from_meta(&md);
+        let eligible = crate::zygote::dev_records_subsecond_timestamps(&sig)
+            && olean_stat_sig_trusted_at(&sig, crate::zygote::wall_clock_ns())
+            && crate::shm_cache::path_is_on_local_fs(op);
+        eligible.then(|| (op.to_path_buf(), md.dev(), md.ino(), md.len(), md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let key_opt: Option<DepVisOleanKey> = None;
+    if let Some(ref k) = key_opt {
+        if let Some(hit) = DEP_VIS_OLEAN_MEMO.with(|c| c.borrow().as_ref().and_then(|m| m.get(k).cloned())) {
+            return Some(hit);
+        }
+    }
+    let mut bytes = Vec::new();
+    let len = usize::try_from(md.len()).ok()?;
+    bytes.try_reserve_exact(len).ok()?;
+    f.read_to_end(&mut bytes).ok()?;
+    let parsed = parse_olean_binary_imports(&bytes)?;
+    #[cfg(unix)]
+    if let Some(k) = key_opt {
+        use std::os::unix::fs::MetadataExt;
+        let post_fd = f.metadata().ok();
+        let post_path = fs::symlink_metadata(op).ok();
+        let stable = post_fd.is_some_and(|m| {
+            m.dev() == k.1 && m.ino() == k.2 && m.len() == k.3 && m.len() == bytes.len() as u64
+                && m.mtime() == k.4 && m.mtime_nsec() == k.5 && m.ctime() == k.6 && m.ctime_nsec() == k.7
+        }) && post_path.is_some_and(|m| m.is_file() && m.dev() == k.1 && m.ino() == k.2);
+        if stable {
+            DEP_VIS_OLEAN_MEMO.with(|c| {
+                if let Some(m) = c.borrow_mut().as_mut() {
+                    m.insert(k, parsed.clone());
+                }
+            });
+        }
+    }
+    Some(parsed)
+}
+
 pub(super) fn resolve_dep_module_visibility_spec(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -4945,8 +5037,7 @@ pub(super) fn resolve_dep_module_visibility_spec(
         });
     if let Some((specs, is_mod)) = olean_opt
         .as_ref()
-        .and_then(|op| fs::read(op).ok())
-        .and_then(|bytes| parse_olean_binary_imports(&bytes))
+        .and_then(|op| parse_olean_binary_imports_memoized(op))
     {
         return (is_mod, Some(specs));
     }
@@ -6432,6 +6523,7 @@ pub(crate) fn build_project_modules_native_with_audit_and_dag(
     // best-effort, so no deferred barrier is stranded.
     let batch_scope = crate::db::DirSyncBatchScope::new();
     let _local_policy_hash_memo = LocalPolicyHashMemoGuard::enter();
+    let _dep_vis_spec_memo = DepVisSpecMemoGuard::enter();
     build_project_modules_native_inner(
         store,
         project_dir,
