@@ -27,6 +27,8 @@ mod regression_tests {
     use crate::splitter::split_lean_source;
     use std::process::Command;
 
+    include!("w15_cone_fresh_tests.rs.inc");
+
     #[test]
     fn test_cone_preserves_implicit_dependencies() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -2051,7 +2053,7 @@ end List.Pairwise
                 ("open NS hiding ux", "trivial", true),
                 ("", "by open NS(ux) in exact ux s", true),
                 ("open Nat NS (ux) in", "ux s", true),
-                ("alias vx := ux", "trivial", true),
+                ("alias vx := ux", "trivial", false),
                 ("", "s.ux", true),
                 ("", "s.«ux»", true),
                 ("", "s. «ux»", true),
@@ -2068,6 +2070,12 @@ end List.Pairwise
                 let cone = cone_for(&src, "target")?;
                 assert_eq!(cone == src, whole_file, "{cone}");
                 assert!(whole_file || !cone.contains("theorem ux"), "{cone}");
+                // A modeled `alias` is dropped with the dropped constant it names; a reference
+                // to the alias would keep it and its target (`w15_cone_fresh_*`).
+                assert!(
+                    whole_file || !pre.contains("alias") || !cone.contains("alias vx"),
+                    "{cone}"
+                );
             }
         }
         let neon = "structure Base where\n  ux : True := trivial\nstructure Sub extends Base\n\
@@ -3459,6 +3467,7 @@ fn cone_is_top_level_cmd_start(trimmed: &str) -> bool {
         "constant ",
         "example ",
         "alias ",
+        "alias⟨",
         "assert_not_exists ",
         "assert_not_imported",
         "library_note ",
@@ -3520,6 +3529,7 @@ fn cone_is_top_level_cmd_start(trimmed: &str) -> bool {
                 | "public"
                 | "meta"
                 | "module"
+                | "alias"
         )
 }
 
@@ -3952,6 +3962,7 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
         "opaque",
         "constant",
         "example",
+        "alias",
         "simproc_decl",
         "dsimproc_decl",
         "simproc",
@@ -3965,7 +3976,10 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
     let rest = splitter::strip_decl_prefixes(cone_skip_open_in_prefixes(clean_cmd));
     for &kw in KWS {
         if let Some(mut after) = rest.strip_prefix(kw) {
-            if after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('[')
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with('[')
+                || (kw == "alias" && after.starts_with('⟨'))
             {
                 after = after.trim_start();
                 if let (Some(("inductive" | "abbrev", r)), "class") =
@@ -4010,6 +4024,42 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
         }
     }
     None
+}
+
+/// The names a Batteries `alias` command defines: `alias X := e` defines `X`, and the iff form
+/// `alias ⟨fwd, rev⟩ := e` defines `fwd` and `rev` (`_` skips a direction). Returns `None` when
+/// the command is not a supported `alias` or any name fails to parse atomically (including
+/// guillemet identifiers containing commas), so the cone audit widens fail-closed.
+fn cone_alias_names(decl_text: &str) -> Option<Vec<String>> {
+    let rest = splitter::strip_decl_prefixes(cone_skip_open_in_prefixes(decl_text));
+    let after = rest.strip_prefix("alias")?;
+    let (lhs, rhs) = after.split_once(":=")?;
+    let (_, rhs_tail) = cone_take_leading_ident(rhs.trim_start())?;
+    if !rhs_tail.trim().is_empty() {
+        return None;
+    }
+    let lhs = lhs.trim();
+    if let Some(inner) = lhs.strip_prefix('⟨').and_then(|s| s.strip_suffix('⟩')) {
+        let mut cur = inner.trim_start();
+        let mut out = Vec::new();
+        loop {
+            let (name, tail) = cone_take_leading_ident(cur)?;
+            if name != "_" {
+                out.push(name.to_string());
+            }
+            cur = tail.trim_start();
+            if cur.is_empty() {
+                break;
+            }
+            cur = cur.strip_prefix(',')?.trim_start();
+            if cur.is_empty() {
+                return None;
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    let (name, tail) = cone_take_leading_ident(lhs)?;
+    (name != "_" && tail.trim().is_empty()).then(|| vec![name.to_string()])
 }
 
 /// Namespace Lean opens around a dotted declaration's body (`expandDeclNamespace?`), and whether
@@ -4850,6 +4900,8 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         // Whether the command registers for `grind` (`@[grind ..]`, `attribute [grind ..]`,
         // `grind_pattern`), potentially in force for a retained `grind` with no token overlap.
         grind_provider: bool,
+        // Whether the command is a Batteries `alias`, whose targets the cone models by name.
+        alias_cmd: bool,
         unclean: bool,
         text: String,
     }
@@ -4892,9 +4944,23 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             let Some((kw, raw)) = cone_classify_decl(sub.clean_text) else {
                 continue;
             };
-            let name = splitter::qualified_decl_name(&raw, &stack);
-            let def = (kw == "irreducible_def").then(|| format!("{name}_def"));
-            for name in std::iter::once(name).chain(def).filter(|_| !raw.is_empty()) {
+            let prepass_names: Vec<String> = if kw == "alias" {
+                cone_alias_names(sub.clean_text)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|n| splitter::qualified_decl_name(&n, &stack))
+                    .collect()
+            } else if raw.is_empty() {
+                Vec::new()
+            } else {
+                let name = splitter::qualified_decl_name(&raw, &stack);
+                let mut v = vec![name.clone()];
+                if kw == "irreducible_def" {
+                    v.push(format!("{name}_def"));
+                }
+                v
+            };
+            for name in prepass_names {
                 for (end, _) in name.match_indices('.') {
                     decl_prefixes.insert(name[..end].to_string());
                 }
@@ -4949,6 +5015,16 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         else {
             return;
         };
+        // An `alias` defines the name(s) before `:=`: model every name atomically, so a kept
+        // reference keeps the command and its target, an unreferenced alias is dropped, and any
+        // unsupported/partial alias form yields an empty name list that widens fail-closed.
+        let mut alias_names = Vec::new();
+        let raw_name = if kw == "alias" {
+            alias_names = cone_alias_names(decl_text).unwrap_or_default();
+            alias_names.first().cloned().unwrap_or_default()
+        } else {
+            raw_name
+        };
         let qual_name = if raw_name.is_empty() {
             String::new()
         } else {
@@ -4958,10 +5034,21 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             && sub_span.end_line >= shard.start_line
             && (qual_name == shard.qualified_name
                 || splitter::canonicalize_lean_name(&raw_name) == shard.name
-                || splitter::decl_name_matches_target(&qual_name, &shard.rooted_name()));
+                || splitter::decl_name_matches_target(&qual_name, &shard.rooted_name())
+                || alias_names.iter().any(|name| {
+                    let qualified = splitter::qualified_decl_name(name, stack);
+                    qualified == shard.qualified_name
+                        || splitter::decl_name_matches_target(&qualified, &shard.rooted_name())
+                }));
         let mut names = Vec::new();
         if !qual_name.is_empty() {
             names.push(qual_name.clone());
+        }
+        for name in &alias_names {
+            let qualified = splitter::qualified_decl_name(name, stack);
+            if !names.contains(&qualified) {
+                names.push(qualified);
+            }
         }
         if kw == "irreducible_def" && !qual_name.is_empty() {
             names.push(format!("{qual_name}_def"));
@@ -5024,6 +5111,28 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     | "macro"
             )
         });
+        if kw == "alias" {
+            let prefix = decl_text.trim_start();
+            let mut bad_attr = attributes.iter().any(|t| {
+                !matches!(t.as_str(), "deprecated" | "inherit_doc" | "doc" | "simp" | "grind")
+            });
+            let mut scan = prefix;
+            while !bad_attr {
+                let Some(idx) = scan.find("@[") else { break };
+                let after = &scan[idx + 2..];
+                let Some(end) = after.find(']') else { bad_attr = true; break };
+                for entry in after[..end].split(',') {
+                    let ok = cone_take_leading_ident(entry.trim_start()).is_some_and(|(id, _)| {
+                        matches!(id, "deprecated" | "inherit_doc" | "doc" | "simp" | "grind" | "local" | "scoped")
+                    });
+                    if !ok { bad_attr = true; break; }
+                }
+                scan = &after[end + 1..];
+            }
+            if bad_attr {
+                names.clear();
+            }
+        }
         let runtime_attachment = attributes
             .iter()
             .any(|t| matches!(t.as_str(), "implemented_by" | "csimp"));
@@ -5174,8 +5283,13 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             deps: tokens,
             grind_marked,
             grind_provider,
+            alias_cmd: kw == "alias",
             unclean: !splitter::audit_hygiene(sub_span.clean_text).is_clean_for_certification(),
-            text: sub_span.clean_text.replacen(raw_name.as_str(), "", 1),
+            text: alias_names
+                .iter()
+                .fold(sub_span.clean_text.replacen(raw_name.as_str(), "", 1), |text, name| {
+                    text.replacen(name.as_str(), "", 1)
+                }),
         });
     };
 
@@ -5395,7 +5509,13 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|&i| nodes[i].top_idx <= node.top_idx)
+                .filter(|&i| {
+                    if node.alias_cmd {
+                        nodes[i].top_idx < node.top_idx
+                    } else {
+                        nodes[i].top_idx <= node.top_idx
+                    }
+                })
                 .collect();
             if !candidates.is_empty() {
                 // Atomic names skip `protected` matches; uncertain namespaces keep looking.
@@ -5744,6 +5864,50 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 record_cone_phase(|p| { p.reason = "post_target_runtime_attachment"; p.tier = 3 });
                 return src.to_string();
             }
+        }
+    }
+    // An `alias` the cone keeps whose target may be a dropped local constant — its `:=` target
+    // resolves only to dropped declarations (by name or last component, through a reading the
+    // resolver did not model) — is ambiguous: audit the whole module rather than render a
+    // command naming a constant the render dropped. One the resolver cannot read at all widens
+    // too; a target of the file's own and needed, or of an import with no local namesake, is
+    // unambiguous.
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.top_idx > max_top_idx {
+            continue;
+        }
+        if !node.alias_cmd {
+            if !needed[idx] && node.deps.iter().any(|d| d == "alias") {
+                record_cone_phase(|p| { p.reason = "dropped_decl_embedded_alias"; p.tier = 3 });
+                return src.to_string();
+            }
+            continue;
+        }
+        let ambiguous = node.names.is_empty()
+            || (needed[idx]
+                && node.rhs_deps.iter().any(|dep| {
+                    let found = resolve_with(node, dep, ConeLookup::Edge);
+                    if found.iter().any(|&i| needed[i]) {
+                        return false;
+                    }
+                    if !found.is_empty() {
+                        return true;
+                    }
+                    let last = splitter::split_lean_name_components(dep)
+                        .pop()
+                        .map(|c| splitter::canonical_lean_name_component(c))
+                        .unwrap_or_default();
+                    let candidates: Vec<usize> = component_candidates(&last, node.top_idx)
+                        .into_iter()
+                        .filter(|&i| nodes[i].top_idx < node.top_idx)
+                        .collect();
+                    !last.is_empty()
+                        && !candidates.is_empty()
+                        && candidates.iter().all(|&i| !needed[i])
+                }));
+        if ambiguous {
+            record_cone_phase(|p| { p.reason = "kept_alias_ambiguous_target"; p.tier = 3 });
+            return src.to_string();
         }
     }
 
