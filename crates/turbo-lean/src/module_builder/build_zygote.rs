@@ -14,7 +14,7 @@
 //! reply) fails closed to stock `lean` for that module — and for every later module of the group
 //! once a parent is deemed dead; a crashed or hung child fails closed only its own module.
 use serde_json::{json, Value};
-use std::collections::HashMap; use std::fs; use std::time::Duration;
+use std::collections::{HashMap, HashSet}; use std::fs; use std::time::Duration;
 use std::io::{BufRead, Write}; use std::os::unix::process::CommandExt; use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}; use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ pub(crate) static BUILD_ZYGOTE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 struct Parent { child: Child, stdin: ChildStdin, stdout: std::io::BufReader<ChildStdout> }
 struct GroupState { boot_dir: PathBuf, pkg_root: PathBuf, parent: Mutex<Option<Parent>>, dead: AtomicBool }
-pub(crate) struct BuildZygotePool { groups: Mutex<HashMap<String, Arc<GroupState>>>, store_root: PathBuf }
+pub(crate) struct BuildZygotePool { groups: Mutex<HashMap<String, Arc<GroupState>>>, excluded_mods: HashSet<String>, store_root: PathBuf }
 
 /// Group key + the exact effective CLI args a stock `lean` run would receive. `None` marks a
 /// module CoW can never serve: C backend, dynlib/plugin loads, CLI args the child's allowlisted
@@ -61,8 +61,15 @@ impl BuildZygotePool {
     pub(crate) fn select(cfg: &ProjectConfig, dag: &ModuleDag, store_root: &Path) -> Option<BuildZygotePool> {
         if !cfg!(target_os = "linux") || cfg.is_untrusted
             || std::env::var(BUILD_ZYGOTE_KILL_SWITCH_ENV).is_ok_and(|v| v == "0") { return None; }
+        // Lean 4's C++ runtime starts `lean::global_ev`'s background `lthread` holding
+        // `global_ev.mutex` inside `epoll_wait` before `main()`; POSIX `fork()` does not clone
+        // that thread, so any elaboration invoking `IO.Process` / `Std.Internal.UV` inside a
+        // forked `ZygoteWorker` child deadlocks on `global_ev.mutex`. Exclude every module whose
+        // elaboration may execute host effects while keeping pure exact-header siblings on CoW.
+        let excluded_mods = super::compute_executed_elab_host_effect_modules(cfg, dag);
         let mut members: HashMap<String, (usize, &ModuleNode, Vec<String>)> = HashMap::new();
         for node in dag.nodes.values() {
+            if excluded_mods.contains(&node.module_name) { continue; }
             if let Some((k, args)) = group_key_and_args(node) { members.entry(k).or_insert((0, node, args)).0 += 1; }
         }
         let mut top: Vec<(String, usize)> = members.iter().filter(|(_, (c, _, _))| *c >= 2).map(|(k, (c, _, _))| (k.clone(), *c)).collect();
@@ -82,7 +89,7 @@ impl BuildZygotePool {
             if fs::write(&setup_path, &sb).is_err() || fs::write(boot_dir.join("boot.json"), &bb).is_err() { continue; }
             groups.insert(k, Arc::new(GroupState { boot_dir, pkg_root: node.pkg_root.clone(), parent: Mutex::new(None), dead: AtomicBool::new(false) }));
         }
-        (!groups.is_empty()).then(|| BuildZygotePool { groups: Mutex::new(groups), store_root: store_root.to_path_buf() })
+        (!groups.is_empty()).then(|| BuildZygotePool { groups: Mutex::new(groups), excluded_mods, store_root: store_root.to_path_buf() })
     }
 
     fn fb(node: &ModuleNode) -> Option<String> {
@@ -95,6 +102,7 @@ impl BuildZygotePool {
     /// stock `lean` subprocess and runs its unchanged verification tail on the reply text.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_dispatch(&self, cfg: &ProjectConfig, dag: &ModuleDag, node: &ModuleNode, tmp_olean: &Path, tmp_ilean: &Path, lp: &str, ld: &str, timeout: Duration, lean_threads: usize) -> Option<String> {
+        if self.excluded_mods.contains(&node.module_name) { return None; }
         let (key, _) = group_key_and_args(node)?; let gs = { self.groups.lock().unwrap().get(&key).cloned()? };
         if gs.dead.load(Ordering::Relaxed) { return Self::fb(node); }
         // Direct imports must already be published (the parent cone-loads them via importArts).
@@ -168,7 +176,20 @@ impl BuildZygotePool {
                 };
             }
             if unsafe { libc::kill(pid as i32, 0) } != 0 { return Self::fb(node); }
-            if std::time::Instant::now() >= deadline { unsafe { libc::kill(pid as i32, libc::SIGKILL) }; return Self::fb(node); }
+            if std::time::Instant::now() >= deadline {
+                // Fail the whole group closed on a timed-out child so a systematic post-fork hang
+                // (e.g. an allowlisted dependency elaborator touching `lean::global_ev`) never
+                // stalls every remaining sibling in the group for `N * timeout`.
+                gs.dead.store(true, Ordering::Relaxed);
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                if let Ok(mut pg) = gs.parent.lock() {
+                    if let Some(mut dead) = pg.take() {
+                        unsafe { libc::killpg(dead.child.id() as i32, libc::SIGKILL) };
+                        let _ = dead.child.wait();
+                    }
+                }
+                return Self::fb(node);
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }

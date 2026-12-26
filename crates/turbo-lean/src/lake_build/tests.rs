@@ -7290,3 +7290,78 @@ root = "ExeB"
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_lake_recheck_dependents_preserves_preaudited_classic_modules_and_stamps_past_bv_decide() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "recheck-preaud-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("App"))?;
+        let tc = "leanprover/lean4:v4.36.0";
+        fs::write(proj.join("lean-toolchain"), format!("{tc}\n"))?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+        )?;
+        fs::write(proj.join("App/Base.lean"), "namespace App\ndef baseVal : Nat := 7\nend App\n")?;
+        fs::write(
+            proj.join("App/Mid.lean"),
+            "import App.Base\nnamespace App\ntheorem mid_eq : baseVal = 7 := rfl\nend App\n",
+        )?;
+        fs::write(
+            proj.join("App/LeafTest.lean"),
+            "import App.Mid\n#eval! IO.println s!\"val={App.baseVal}\"\n",
+        )?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        crate::module_builder::build_project_modules_native(
+            &mut store,
+            &proj,
+            &[],
+            "trusted",
+            1,
+            false,
+            true,
+            None,
+        )?;
+        let canon_proj = proj.canonicalize().unwrap_or_else(|_| proj.clone());
+        let mid_olean = canon_proj.join(".lake/build/lib/lean/App/Mid.olean");
+        let mid_before = fs::read(&mid_olean)?;
+        let mtime_before = fs::metadata(&mid_olean)?.modified()?;
+        // Pre-audited classic (non-`module`) upstream `App.Base` + `App.Mid` must NOT be
+        // clobbered by a redundant stock `lake build` during `lake_recheck_dependents_with_store`,
+        // while `App.LeafTest` (`#eval!`, uncached) is rechecked and the full 3-module dependent
+        // closure is still reported.
+        let (rechecked_n, _files, mut rechecked_mods, _) = lake_recheck_dependents_with_store(
+            Some(&store),
+            &canon_proj,
+            &["App/Base.lean".to_string()],
+            None,
+            false,
+        )?;
+        rechecked_mods.sort();
+        assert_eq!(rechecked_n, 3);
+        assert_eq!(
+            rechecked_mods,
+            vec![
+                "App.Base".to_string(),
+                "App.LeafTest".to_string(),
+                "App.Mid".to_string()
+            ]
+        );
+        assert_eq!(fs::read(&mid_olean)?, mid_before);
+        assert_eq!(
+            fs::metadata(&mid_olean)?.modified()?,
+            mtime_before,
+            "strictly audited fresh App.Mid.olean must not be overwritten by stock lake build"
+        );
+        let manifest = load_verified_project_manifest(&canon_proj)
+            .expect("verified manifest must remain intact after recheck");
+        assert!(manifest.modules.contains_key("App/Base.lean"));
+        assert!(manifest.modules.contains_key("App/Mid.lean"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }

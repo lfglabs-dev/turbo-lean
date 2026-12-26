@@ -3122,21 +3122,16 @@ fn trace_is_non_synthetic_with_inputs(olean_path: &Path) -> bool {
 /// Determine which DAG modules (in topological wave order) are missing, stale relative to their
 /// current `.lean` source / Lake inputs / upstream imports, tainted by disallowed elab host
 /// effects, backed only by a synthetic `.trace`, or living in a repo with git-tracked `.lake`/build
-/// artifacts — so `compute_project_transitive_csimp_posture_digest` never attests stale, partial,
-/// or forged `.olean`s on disk.
-pub(crate) fn find_stale_or_missing_posture_modules(
+fn compute_manifest_and_store_fresh_posture_sets(
     cfg: &crate::module_builder::ProjectConfig,
     dag: &crate::module_builder::ModuleDag,
     canon_dir: &Path,
     store: &TurboStore,
     lean_path_env: &str,
-) -> Vec<String> {
-    // Defense in depth: never trust on-disk `.olean`/`.trace` files when Git tracks any file under
-    // `.lake` or `build_dir` (`git add -f .lake/build` smuggling vector).
-    if repo_tracks_lake_build_artifacts(cfg, canon_dir) {
-        return dag.topological_order.clone();
-    }
-
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
     let mut manifest_and_store_fresh: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut manifest_mismatched: std::collections::HashSet<String> =
@@ -3238,6 +3233,58 @@ pub(crate) fn find_stale_or_missing_posture_modules(
             }
         }
     }
+    (manifest_and_store_fresh, manifest_mismatched)
+}
+
+/// Modules in `dag` whose on-disk `.olean` artifacts are provably current for the working tree
+/// AND backed by independent HMAC `TurboStore` kernel-audit authority across their full DAG
+/// ancestor cone (never relying on Lake `.trace` files alone).
+pub(crate) fn find_strictly_audited_fresh_modules(
+    cfg: &crate::module_builder::ProjectConfig,
+    dag: &crate::module_builder::ModuleDag,
+    canon_dir: &Path,
+    store: &TurboStore,
+    lean_path_env: &str,
+) -> std::collections::HashSet<String> {
+    if repo_tracks_lake_build_artifacts(cfg, canon_dir) {
+        return std::collections::HashSet::new();
+    }
+    let (manifest_and_store_fresh, _) =
+        compute_manifest_and_store_fresh_posture_sets(cfg, dag, canon_dir, store, lean_path_env);
+    let mut strictly_fresh: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        if manifest_and_store_fresh.contains(mod_name)
+            && node
+                .direct_dag_deps
+                .iter()
+                .all(|imp| strictly_fresh.contains(imp))
+        {
+            strictly_fresh.insert(mod_name.clone());
+        }
+    }
+    strictly_fresh
+}
+
+/// artifacts — so `compute_project_transitive_csimp_posture_digest` never attests stale, partial,
+/// or forged `.olean`s on disk.
+pub(crate) fn find_stale_or_missing_posture_modules(
+    cfg: &crate::module_builder::ProjectConfig,
+    dag: &crate::module_builder::ModuleDag,
+    canon_dir: &Path,
+    store: &TurboStore,
+    lean_path_env: &str,
+) -> Vec<String> {
+    // Defense in depth: never trust on-disk `.olean`/`.trace` files when Git tracks any file under
+    // `.lake` or `build_dir` (`git add -f .lake/build` smuggling vector).
+    if repo_tracks_lake_build_artifacts(cfg, canon_dir) {
+        return dag.topological_order.clone();
+    }
+
+    let (manifest_and_store_fresh, manifest_mismatched) =
+        compute_manifest_and_store_fresh_posture_sets(cfg, dag, canon_dir, store, lean_path_env);
     if manifest_and_store_fresh.len() == dag.nodes.len() {
         return Vec::new();
     }
