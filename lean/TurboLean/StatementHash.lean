@@ -9,6 +9,7 @@ import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.LCNF.Util
 import Lean.DeclarationRange
+import Lean.Elab.Command
 
 open Lean
 namespace TurboLean.StatementHash
@@ -19,6 +20,83 @@ private instance : MonadEnv (ReaderT Environment Id) where
 
 def node (tag : String) (xs : Array Json := #[]) : Json :=
   Json.arr (#[toJson tag] ++ xs)
+
+set_option hygiene false in
+local elab "#emit_statement_hash_toolchain_shims" : command => do
+  let env ← getEnv
+  Elab.Command.elabCommand (← if env.contains `Lean.Literal.byteArrayVal then
+    `(command| def literalJson : Literal → Json
+      | .natVal n => node "nat" #[toJson n]
+      | .strVal s => node "string" #[toJson s]
+      | .byteArrayVal b => node "bytes" #[toJson (b.data.map UInt8.toNat)])
+    else
+    `(command| def literalJson : Literal → Json
+      | .natVal n => node "nat" #[toJson n]
+      | .strVal s => node "string" #[toJson s]))
+  Elab.Command.elabCommand (← if env.contains `Lean.Literal.byteArrayVal then
+    `(command| def formatLiteralTag (jsonEscape : String → String) : Literal → String
+      | .natVal n => s!"nat:{n}"
+      | .strVal s => s!"str:{jsonEscape s}"
+      | .byteArrayVal b => s!"bytes:{(toJson (b.data.map UInt8.toNat)).compress}")
+    else
+    `(command| def formatLiteralTag (jsonEscape : String → String) : Literal → String
+      | .natVal n => s!"nat:{n}"
+      | .strVal s => s!"str:{jsonEscape s}"))
+  Elab.Command.elabCommand (← if env.contains `Lean.InductiveVal.isReflexive then
+    `(command| def inductiveNodeTag : String := "induct-v1")
+    else
+    `(command| def inductiveNodeTag : String := "induct-v2"))
+  Elab.Command.elabCommand (← if env.contains `Lean.InductiveVal.isReflexive then
+    `(command| def inductiveExtraJson (v : InductiveVal) : Array Json :=
+      #[toJson v.isReflexive])
+    else
+    `(command| def inductiveExtraJson (v : InductiveVal) : Array Json :=
+      #[toJson v.isImpredicative, toJson v.isK, toJson v.hasProjections,
+        toJson v.hasEta, toJson v.hasLargeElim]))
+  Elab.Command.elabCommand (← if env.contains `Lean.InductiveVal.isReflexive then
+    `(command| def eqInductiveExtra (a b : InductiveVal) : Bool :=
+      a.isReflexive == b.isReflexive)
+    else
+    `(command| def eqInductiveExtra (a b : InductiveVal) : Bool :=
+      a.isImpredicative == b.isImpredicative && a.isK == b.isK &&
+      a.hasProjections == b.hasProjections && a.hasEta == b.hasEta &&
+      a.hasLargeElim == b.hasLargeElim))
+  let hasCore := env.contains `Lean.collectAxiomsCore
+  Elab.Command.elabCommand (← `(command| def hasCollectAxiomsCore : Bool := $(quote hasCore)))
+  Elab.Command.elabCommand (← if hasCore then
+    `(command| def auditDependencies (env : Environment) (c : Name) : Array Name × Array Name :=
+      let r := Id.run ((Lean.collectAxiomsCore c : ReaderT Environment Id Lean.CollectedAxioms).run env)
+      (r.axioms, r.unresolved))
+    else
+    `(command| def auditDependencies (env : Environment) (c : Name) : Array Name × Array Name :=
+      (Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env), #[])))
+
+#emit_statement_hash_toolchain_shims
+
+-- Cross-version term elaborator for `Lean.Elab.Structural.preprocess`:
+-- Lean <= 4.37 takes `(e : Expr) (recFnNames : Array Name) (numFixedParams : Nat)`;
+-- Lean 4.38+ takes `(e : Expr) (recFns : Array (Name × Nat))`.
+set_option hygiene false in
+elab "turbo_structural_preprocess " v:term:max fresh:term:max defs:term:max : term => do
+  let env ← getEnv
+  let rec arity : Expr → Nat
+    | .forallE _ _ b _ => arity b + 1
+    | _ => 0
+  let some info := env.find? `Lean.Elab.Structural.preprocess
+    | throwError "missing Lean.Elab.Structural.preprocess"
+  let fnId := mkIdent `Lean.Elab.Structural.preprocess
+  let stx ← if arity info.type == 2 then
+    `($fnId $v (($defs).map fun f => (f.declName, f.numSectionVars)))
+  else
+    `($fnId $v $fresh 0)
+  Elab.Term.elabTerm stx none
+
+def checkedAxioms (env : Environment) (c : Name) : IO (Array Name) := do
+  unless env.contains c do throw <| IO.userError s!"unknown declaration {c}"
+  let (axioms, unresolved) := auditDependencies env c
+  unless unresolved.isEmpty do
+    throw <| IO.userError s!"unresolved dependencies of {c}: {unresolved}"
+  return axioms
 
 def nameJson (normName : Name → Name := id) : Name → Json
   | n =>
@@ -47,8 +125,7 @@ partial def exprJson (normName : Name → Name := id) : Expr → Json
   | .lam _ t b bi => node "lam" #[toJson (reprStr bi), exprJson normName t, exprJson normName b]
   | .forallE _ t b bi => node "forall" #[toJson (reprStr bi), exprJson normName t, exprJson normName b]
   | .letE _ t v b nd => node "let" #[exprJson normName t, exprJson normName v, exprJson normName b, toJson nd]
-  | .lit (.natVal n) => node "nat" #[toJson n]
-  | .lit (.strVal s) => node "string" #[toJson s]
+  | .lit l => literalJson l
   | .mdata _ e => exprJson normName e
   | .proj n i e => node "proj" #[nameJson normName n, toJson i, exprJson normName e]
 
@@ -133,9 +210,9 @@ private def interface (c : ConstantInfo) (normName : Name → Name := id) : Json
     | .quotInfo v => pure <| node "quotient" #[quotJson v.kind]
     | .inductInfo v =>
       deps := deps ++ v.all.toArray ++ v.ctors.toArray
-      pure <| node "inductive" #[toJson v.numParams, toJson v.numIndices,
+      pure <| node "inductive" (#[toJson v.numParams, toJson v.numIndices,
         toJson (v.all.map (nameJson normName)), toJson (v.ctors.map (nameJson normName)),
-        toJson v.numNested, toJson v.isRec, toJson v.isUnsafe, toJson v.isReflexive]
+        toJson v.numNested, toJson v.isRec, toJson v.isUnsafe] ++ inductiveExtraJson v)
     | .ctorInfo v =>
       deps := deps.push v.induct
       pure <| node "constructor" #[nameJson normName v.induct, toJson v.cidx,
@@ -384,46 +461,129 @@ def shouldReportImplementedBy (env : Environment) (idx? : Option ModuleIdx) (dec
     !isDerivedCtorIdxImplPair env declName implTgt
   | none => false
 
-structure AxiomMemo where
-  seen   : NameMap (Array Name) := {}
-  axioms : NameSet := {}
+/-- Direct axiom/dependency edges of `cinfo` matching `Lean.CollectAxioms`.
+    When `skipThmValue` is true, `.thmInfo` proof bodies are not traversed (for validated stubs). -/
+def constAxiomEdges (cinfo : ConstantInfo) (skipThmValue : Bool := false) : Bool × Array Name :=
+  match cinfo with
+  | .axiomInfo v => (true, v.type.getUsedConstants)
+  | .defnInfo v => (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .thmInfo v =>
+    if skipThmValue then (false, v.type.getUsedConstants)
+    else (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .opaqueInfo v => (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .quotInfo _ => (false, #[])
+  | .ctorInfo v => (false, v.type.getUsedConstants)
+  | .recInfo v => (false, v.type.getUsedConstants)
+  | .inductInfo v =>
+    let cs := v.ctors.foldl (init := v.type.getUsedConstants) fun acc ctor => acc.push ctor
+    (false, cs)
 
-private def insertAxiomArray (s : NameSet) (axs : Array Name) : NameSet :=
-  axs.foldl (init := s) fun acc ax => acc.insert ax
+/-- Environment-aware axiom/dependency edges matching `Lean.CollectAxioms` across both legacy
+    `exportedAxiomsExt` (<= 4.37) and Lean 4.38+ `collectAxiomsCore`. Unresolved module imports
+    are encoded as `.anonymous` so downstream checks fail closed. -/
+def constAxiomEdgesInEnv (env : Environment) (cinfo : ConstantInfo) (skipThmValue : Bool := false) :
+    Bool × Array Name × Array Name :=
+  match cinfo with
+  | .axiomInfo v =>
+    let (axs, unresolved) := auditDependencies env v.name
+    let exportedAxs := if unresolved.isEmpty then axs else axs.push .anonymous
+    (exportedAxs.contains v.name, v.type.getUsedConstants ++ exportedAxs, exportedAxs)
+  | other =>
+    let (isAx, deps) := constAxiomEdges other skipThmValue
+    (isAx, deps, #[])
 
-private partial def collectAxiomsMemo (env : Environment) (c : Name) : StateM AxiomMemo Unit := do
-  let s ← get
-  if let some axs := s.seen.find? c then
-    modify fun s => { s with axioms := insertAxiomArray s.axioms axs }
-    return
-  let savedAxioms := s.axioms
-  modify fun s => { s with axioms := {}, seen := s.seen.insert c #[] }
-  let collectExpr (e : Expr) : StateM AxiomMemo Unit :=
-    e.getUsedConstants.forM (collectAxiomsMemo env)
-  match env.find? c with
-  | some (.axiomInfo v)  =>
-      let exportedAxs : Array Name :=
-        Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
-      modify fun s => { s with axioms := insertAxiomArray s.axioms exportedAxs }
-      collectExpr v.type
-  | some (.defnInfo v)   => collectExpr v.type *> collectExpr v.value
-  | some (.thmInfo v)    => collectExpr v.type *> collectExpr v.value
-  | some (.opaqueInfo v) => collectExpr v.type *> collectExpr v.value
-  | some (.quotInfo _)   => pure ()
-  | some (.ctorInfo v)   => collectExpr v.type
-  | some (.recInfo v)    => collectExpr v.type
-  | some (.inductInfo v) => collectExpr v.type *> v.ctors.forM (collectAxiomsMemo env)
-  | none                 => pure ()
-  let collected := (← get).axioms
-  let result := collected.toArray.qsort Name.lt
-  modify fun s => { s with
-    seen   := s.seen.insert c result
-    axioms := insertAxiomArray savedAxioms result
-  }
+/-- Iterative Tarjan SCC computation of transitive axioms over any constant edge function with
+    explicit per-node `directAxioms`. Every node in a strongly connected component receives
+    the exact union of axioms reachable from the entire component. -/
+def collectAxiomsTarjanWithDirect (edgesOf : Name → Bool × Array Name × Array Name)
+    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
+    Std.HashMap Name (Array Name) := Id.run do
+  let mut memo := initMemo
+  let mut nextIdx : Nat := 0
+  let mut indexMap : Std.HashMap Name Nat := {}
+  let mut lowlink : Std.HashMap Name Nat := {}
+  let mut onStack : Std.HashMap Name Bool := {}
+  let mut tarjanStack : Array Name := #[]
+  let mut nodeEdges : Std.HashMap Name (Bool × Array Name × Array Name) := {}
+  let mut dfsStack : Array (Name × Array Name × Nat) := #[]
+  for r in roots do
+    if memo.contains r then
+      continue
+    let (rAx, rDeps, rDirect) := edgesOf r
+    indexMap := indexMap.insert r nextIdx
+    lowlink := lowlink.insert r nextIdx
+    nextIdx := nextIdx + 1
+    onStack := onStack.insert r true
+    tarjanStack := tarjanStack.push r
+    nodeEdges := nodeEdges.insert r (rAx, rDeps, rDirect)
+    dfsStack := dfsStack.push (r, rDeps, 0)
+    while !dfsStack.isEmpty do
+      let topIdx := dfsStack.size - 1
+      let (v, deps, cursor) := dfsStack[topIdx]!
+      if h : cursor < deps.size then
+        dfsStack := dfsStack.set! topIdx (v, deps, cursor + 1)
+        let w := deps[cursor]
+        if memo.contains w then
+          pure ()
+        else if let some wIdx := indexMap[w]? then
+          if onStack[w]?.getD false then
+            let vLow := lowlink[v]?.getD 0
+            if wIdx < vLow then
+              lowlink := lowlink.insert v wIdx
+        else
+          let (wAx, wDeps, wDirect) := edgesOf w
+          indexMap := indexMap.insert w nextIdx
+          lowlink := lowlink.insert w nextIdx
+          nextIdx := nextIdx + 1
+          onStack := onStack.insert w true
+          tarjanStack := tarjanStack.push w
+          nodeEdges := nodeEdges.insert w (wAx, wDeps, wDirect)
+          dfsStack := dfsStack.push (w, wDeps, 0)
+      else
+        dfsStack := dfsStack.pop
+        let vLow := lowlink[v]?.getD 0
+        if !dfsStack.isEmpty then
+          let p := dfsStack.back!.1
+          let pLow := lowlink[p]?.getD 0
+          if vLow < pLow then
+            lowlink := lowlink.insert p vLow
+        if vLow == indexMap[v]?.getD (nextIdx + 1) then
+          let mut sccNodes : Array Name := #[]
+          while !tarjanStack.isEmpty do
+            let u := tarjanStack.back!
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.insert u false
+            sccNodes := sccNodes.push u
+            if u == v then
+              break
+          let mut axSet : Std.HashSet Name := {}
+          for u in sccNodes do
+            let (uAx, uDeps, uDirect) := nodeEdges[u]?.getD (false, #[], #[])
+            if uAx then
+              axSet := axSet.insert u
+            for ax in uDirect do
+              axSet := axSet.insert ax
+            for d in uDeps do
+              if let some dAxs := memo[d]? then
+                for ax in dAxs do
+                  axSet := axSet.insert ax
+          let sccAxioms := (axSet.fold (init := #[]) (·.push ·)).qsort Name.lt
+          for u in sccNodes do
+            memo := memo.insert u sccAxioms
+            nodeEdges := nodeEdges.erase u
+  return memo
+
+abbrev AxiomMemo := Std.HashMap Name (Array Name)
 
 def collectAxiomsCached (env : Environment) (c : Name) (memo : AxiomMemo) : Array Name × AxiomMemo :=
-  let (_, memo) := (collectAxiomsMemo env c).run { memo with axioms := {} }
-  (memo.seen.find? c |>.getD #[], { memo with axioms := {} })
+  if !env.contains c then
+    (#[.anonymous], memo)
+  else
+    let edgesOf (n : Name) := match env.find? n with
+      | some ci => constAxiomEdgesInEnv env ci
+      | none => (false, #[], #[])
+    let next := collectAxiomsTarjanWithDirect edgesOf memo #[c]
+    (next[c]?.getD #[], next)
 
 -- Import the union once: repeated importModules calls keep mapped olean regions alive.
 -- The encoding uses constant names, never import-order-dependent module indices.
@@ -465,6 +625,8 @@ def dumpWithState (env : Environment) (mod : Name) (seenInit : NameSet := {})
   let mdata := env.header.moduleData[idx.toNat]!
   for c in mdata.constants do
     let (axioms, axMemoNext) := collectAxiomsCached env c.name axMemo
+    if axioms.contains .anonymous then
+      throw <| IO.userError s!"unresolved dependencies of {c.name}"
     axMemo := axMemoNext
     emit <| Json.mkObj [("audit", toJson c.name.toString),
       ("axioms", toJson (axioms.map Name.toString))]

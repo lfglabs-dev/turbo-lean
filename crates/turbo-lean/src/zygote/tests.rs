@@ -12854,12 +12854,20 @@ exec '{real}' "$@"
                 "  -- Include Init sample roots to test deep transitive DAGs too.\n",
                 "  for n in #[`Nat.add_comm, `List.length_append, `Classical.propDecidable, `Quot.ind] do\n",
                 "    if env.contains n then roots := roots.push n\n",
+                "  -- A constructor reached through a back-edge must never cache an empty sentinel.\n",
+                "  let cyc := #[`MCycA, `MCycA.step, `MCycB, `MCycB.back]\n",
+                "  for order in #[cyc, cyc.reverse] do\n",
+                "    let mut memo : TurboLean.StatementHash.AxiomMemo := {}\n",
+                "    for c in order do\n",
+                "      let (xs, next) := TurboLean.StatementHash.collectAxiomsCached env c memo\n",
+                "      unless xs.contains `axCycle do throw (IO.userError s!\"incomplete cycle {order}: {c} => {xs}\")\n",
+                "      memo := next\n",
                 "  let fwdMemo := collectImportedAxiomsTarjan env {} roots\n",
                 "  let revMemo := collectImportedAxiomsTarjan env {} roots.reverse\n",
                 "  let ioMemoRef ← IO.mkRef ({} : ImportedAxiomMemo)\n",
                 "  let mut checked : Nat := 0\n",
                 "  for r in roots do\n",
-                "    let refAxs := sortDedup (Id.run ((Lean.collectAxioms r : ReaderT Environment Id (Array Name)).run env))\n",
+                "    let refAxs := sortDedup (← TurboLean.StatementHash.checkedAxioms env r)\n",
                 "    let fwdAxs := sortDedup (fwdMemo[r]?.getD #[])\n",
                 "    let revAxs := sortDedup (revMemo[r]?.getD #[])\n",
                 "    let ioAxs := sortDedup (← collectDeclAxiomsIO {} env r (fun _ => false) none (some ioMemoRef))\n",
@@ -12960,7 +12968,7 @@ exec '{real}' "$@"
         let current_lean = PathBuf::from(
             crate::lake_build::resolve_lean_bin(Path::new(".")).expect("active lean binary"),
         );
-        let mut toolchains_to_check: Vec<(&str, PathBuf)> = vec![("active", current_lean.clone())];
+        let mut toolchains_to_check: Vec<(String, PathBuf)> = vec![("active".to_string(), current_lean.clone())];
         if let Some(toolchains_dir) = current_lean
             .parent()
             .and_then(|p| p.parent())
@@ -12971,7 +12979,17 @@ exec '{real}' "$@"
                     .join(format!("leanprover--lean4---{ver}"))
                     .join("bin/lean");
                 if candidate.is_file() && candidate != current_lean {
-                    toolchains_to_check.push((ver, candidate));
+                    toolchains_to_check.push((ver.to_string(), candidate));
+                }
+            }
+        }
+        if let Some(extra) = std::env::var_os("TURBO_LEAN_TEST_EXTRA_LEAN") {
+            for (idx, p) in std::env::split_paths(&extra)
+                .filter(|p| !p.as_os_str().is_empty())
+                .enumerate()
+            {
+                if p.is_file() && p != current_lean {
+                    toolchains_to_check.push((format!("extra_{idx}"), p));
                 }
             }
         }

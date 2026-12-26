@@ -2751,6 +2751,7 @@ pub(crate) fn audit_target_axioms(axioms: &[String]) -> TargetAxiomAuditCounts {
             || a == "ofReduceBool"
             || a.ends_with(".ofReduceBool")
             || a.contains("._native.native_decide.ax_")
+            || a.contains("._native.decide.ax_")
             || a.contains(".native_decide.ax_")
             || a.contains("._native.bv_decide.ax_")
             || a.contains(".bv_decide.ax_")
@@ -2795,6 +2796,7 @@ pub(crate) fn audit_counts_from_unclosed_reply(
             || c == "ofReduceBool"
             || c.ends_with(".ofReduceBool")
             || c.contains("._native.native_decide.ax_")
+            || c.contains("._native.decide.ax_")
             || c.contains(".native_decide.ax_")
             || c.contains("._native.bv_decide.ax_")
             || c.contains(".bv_decide.ax_")
@@ -2838,6 +2840,7 @@ fn check_candidate_source_and_constants(
             || c == "trustCompiler"
             || c.ends_with(".trustCompiler")
             || c.contains("._native.native_decide.ax_")
+            || c.contains("._native.decide.ax_")
             || c.contains(".native_decide.ax_")
             || c.contains("._native.bv_decide.ax_")
             || c.contains(".bv_decide.ax_")
@@ -7959,6 +7962,7 @@ theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
             "Lean.ofReduceNat",
             "Lean.trustCompiler",
             "MyMod.t._native.bv_decide.ax_1_5",
+            "MyMod.t._native.decide.ax_1",
         ] {
             let mut rep = base_reply();
             rep.used_constants = vec![bad_const.to_string()];

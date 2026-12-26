@@ -284,7 +284,7 @@ def eqConstantInfo (a b : ConstantInfo) : Bool :=
   | .inductInfo a, .inductInfo b =>
     a.numParams == b.numParams && a.numIndices == b.numIndices && a.all == b.all &&
     a.ctors == b.ctors && a.numNested == b.numNested && a.isRec == b.isRec &&
-    a.isUnsafe == b.isUnsafe && a.isReflexive == b.isReflexive
+    a.isUnsafe == b.isUnsafe && TurboLean.StatementHash.eqInductiveExtra a b
   | .ctorInfo a, .ctorInfo b =>
     a.induct == b.induct && a.cidx == b.cidx && a.numParams == b.numParams &&
     a.numFields == b.numFields && a.isUnsafe == b.isUnsafe
@@ -2119,7 +2119,7 @@ partial def collectLcnfPureConsts (c : Lean.Compiler.LCNF.Code .pure) (acc : Std
 
 partial def collectIrFnBodyCalls (b : Lean.IR.FnBody) (acc : Std.HashSet Name := {}) : Std.HashSet Name :=
   match b with
-  | .vdecl _ _ (.fap c _) rest | .vdecl _ _ (.pap c _) rest => collectIrFnBodyCalls rest (acc.insert c)
+  | .vdecl _ _ (.fap c ..) rest | .vdecl _ _ (.pap c ..) rest => collectIrFnBodyCalls rest (acc.insert c)
   | .vdecl _ _ _ rest => collectIrFnBodyCalls rest acc
   | .jdecl _ _ v rest => collectIrFnBodyCalls rest (collectIrFnBodyCalls v acc)
   | .set _ _ _ rest | .setTag _ _ rest | .uset _ _ _ rest | .sset _ _ _ _ _ rest
@@ -3725,16 +3725,15 @@ private def formatConstantExportPayload (c : ConstantInfo) (localMod? : Option N
   | .axiomInfo v => ("axiom_or_unexposed", stmtHash, if v.isUnsafe then "un" ++ "safe" else "")
   | .quotInfo v => ("quot", stmtHash, formatQuotStr v.kind)
   | .inductInfo v =>
-    let indJson := TurboLean.StatementHash.node "induct-v1" #[
+    let indJson := TurboLean.StatementHash.node TurboLean.StatementHash.inductiveNodeTag (#[
       toJson v.numParams,
       toJson v.numIndices,
       toJson (v.all.map (TurboLean.StatementHash.nameJson norm)),
       toJson (v.ctors.map (TurboLean.StatementHash.nameJson norm)),
       toJson v.numNested,
       toJson v.isRec,
-      toJson v.isUnsafe,
-      toJson v.isReflexive
-    ]
+      toJson v.isUnsafe
+    ] ++ TurboLean.StatementHash.inductiveExtraJson v)
     ("inductive", stmtHash, TurboLean.Blake3.blake3Bytes indJson.compress.toUTF8)
   | .ctorInfo v =>
     let ctorJson := TurboLean.StatementHash.node "ctor-v1" #[
@@ -3772,8 +3771,7 @@ private def formatDiscrKey (norm : Name → Name) : Meta.DiscrTree.Key → Strin
   | .star => "*"
   | .other => "other"
   | .arrow => "->"
-  | .lit (.natVal n) => s!"nat:{n}"
-  | .lit (.strVal s) => s!"str:{jsonEscape s}"
+  | .lit l => TurboLean.StatementHash.formatLiteralTag jsonEscape l
   | .fvar fid a => s!"fvar:{canonicalName (norm fid.name)}/{a}"
   | .const n a => s!"const:{canonicalName (norm n)}/{a}"
   | .proj s i a => s!"proj:{canonicalName (norm s)}.{i}/{a}"
@@ -3831,8 +3829,7 @@ private def formatHeadIndex (norm : Name → Name) : HeadIndex → String
   | .mvar id => s!"mvar:{canonicalName id.name}"
   | .const nm => s!"const:{canonicalName (norm nm)}"
   | .proj sn idx => s!"proj:{canonicalName (norm sn)}:{idx}"
-  | .lit (.natVal n) => s!"nat:{n}"
-  | .lit (.strVal s) => s!"str:{jsonEscape s}"
+  | .lit l => TurboLean.StatementHash.formatLiteralTag jsonEscape l
   | .sort => "sort"
   | .lam => "lam"
   | .forallE => "forallE"
@@ -4050,7 +4047,13 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
       let axState ← axExt.addImportedFn allAxEntries { env := env, opts := {} }
       axEnv? := some (axExt.setState env axState)
     | none =>
-      hasOpaqueExt := true
+      if !hasExportedAxiomsExt && TurboLean.StatementHash.hasCollectAxiomsCore then
+        -- Lean 4.38+ no longer stores precomputed axiom sets in the public `.olean`;
+        -- audit module dependencies against the matching `.private` import instead.
+        axEnv? := some (← Lean.importModules #[{ module := nm, importAll := true }] {} 0 #[] true false .private)
+      else
+        hasOpaqueExt := true
+  let mut axMemo : TurboLean.StatementHash.AxiomMemo := {}
   let mut expImports : Array String := #[]
   for imp in md.imports do
     if imp.isExported || !isMod then
@@ -4278,11 +4281,20 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
     | _ => pure ()
     let aliases := ((aliasMap[c.name]?.getD #[]).qsort (· < ·)).toList
     let aliasStr := String.intercalate "," aliases
-    let axs : Array Name := match axEnv? with
+    let axs : Array Name ← match axEnv? with
       | some aenv =>
-        Id.run ((Lean.collectAxioms c.name : ReaderT Environment Id (Array Name)).run aenv)
+        if TurboLean.StatementHash.hasCollectAxiomsCore then
+          unless aenv.contains c.name do
+            throw <| IO.userError s!"missing private declaration {c.name}"
+          let (xs, memo) := TurboLean.StatementHash.collectAxiomsCached aenv c.name axMemo
+          axMemo := memo
+          if xs.contains .anonymous then
+            throw <| IO.userError s!"unresolved dependencies of {c.name}"
+          pure xs
+        else
+          pure (TurboLean.StatementHash.auditDependencies aenv c.name).1
       | none =>
-        collectDeclAxioms {} env c.name
+        pure (collectDeclAxioms {} env c.name)
     let mut allAxioms : Array String := #[]
     for ax in axs do
       allAxioms := allAxioms.push (canonicalName (norm ax))
