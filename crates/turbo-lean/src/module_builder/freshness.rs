@@ -9706,17 +9706,25 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
     let mut m = 0u64;
     if an.hygiene.waived_as_test_module(&node.module_name) || splitter::hygiene_test_module(&node.module_name)
         || splitter::hygiene_negative_control_module(&node.module_name) { m |= LR_TEST_OR_WAIVER; }
-    let binding_only_root = node.is_root_pkg && an.reads_host_state && an.host_read_binding_only;
-    if an.reads_host_state { m |= if binding_only_root { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
+    let in_ws_pkg = !cfg.is_untrusted
+        && canonicalize_dir_cached(&cfg.root_pkg.pkg_root).is_some_and(|root_canon| {
+            canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
+                pr.starts_with(&root_canon)
+                    && std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
+                        .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
+            })
+        });
+    let binding_only_ws = in_ws_pkg && an.reads_host_state && an.host_read_binding_only;
+    if an.reads_host_state { m |= if binding_only_ws { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
     if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
-    if an.elab_host_effects_allow_pure_macros && !binding_only_root {
+    if an.elab_host_effects_allow_pure_macros && !binding_only_ws {
         // Hard elaboration/unsafe-IO/ASLR predicates (`run_cmd`, `ptrAddrUnsafe`, `unsafeIO`,
         // `@[extern]`, raw macros, …) are re-derived from the analysed bytes with policy-only
         // attributes (`csimp`, `implemented_by`) stripped. If the stripped source still triggers
         // `source_may_execute_elab_host_effects`, only a demonstrably binding-only pure-unsafe
         // module (`source_unsafe_pure_is_binding_only`: `unsafeCast`/`lcProof` with zero host
         // reads, zero `#<ident>` invocations, and zero non-binding elab triggers) may enter
-        // `LocalOnly(LR_POLICY_UNSAFE_PURE)`; everything else stays hard `LR_ELAB_EFFECT`.
+        // `LocalOnly(LR_POLICY_UNSAFE_CAST | LR_POLICY_LCPROOF)`; everything else stays hard `LR_ELAB_EFFECT`.
         let raw_opt = fs::read(&node.src_path).ok().filter(|raw| *blake3::hash(raw).as_bytes() == an.blake3)
             .and_then(|raw| String::from_utf8(raw).ok());
         let Some(raw) = raw_opt else { return LR_INVALID_SOURCE; };
@@ -9728,7 +9736,7 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
             } else { let ch = raw[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); }
         }
         if splitter::source_may_execute_elab_host_effects(&out, false) {
-            if node.is_root_pkg {
+            if in_ws_pkg {
                 match splitter::source_unsafe_pure_is_binding_only(&raw) {
                     Some(true) => m |= LR_POLICY_UNSAFE_CAST,
                     Some(false) => m |= LR_POLICY_LCPROOF,
@@ -9740,15 +9748,10 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
         }
     }
     // The stamp check is the only authority for include coverage (and re-derives host reads /
-    // unknown-package input on exactly the analysed bytes). When a root module is binding-only
-    // and has no `include_str`, verify package membership directly so `reads_host_state` does not
-    // double-count as `LR_UNCOVERED_INCLUDE`.
-    if binding_only_root && !an.uses_include_str {
-        let in_cfg = canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
-            std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
-                .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
-        });
-        if !in_cfg { m |= LR_UNKNOWN_INPUT; }
+    // unknown-package input on exactly the analysed bytes). When an in-workspace package module
+    // is binding-only and has no `include_str`, `in_ws_pkg` already verified package membership.
+    if binding_only_ws && !an.uses_include_str {
+        // Package membership & workspace containment already verified by `in_ws_pkg`.
     } else if super::host_effects::source_ineligible_for_stamp_reuse_from_analysis(cfg, &node.pkg_root, &node.module_name, &node.src_path, &an) {
         m |= LR_UNCOVERED_INCLUDE;
     }
