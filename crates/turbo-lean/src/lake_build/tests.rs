@@ -6782,6 +6782,14 @@ lean_lib «PrintAxioms» where
             assert_eq!(entry.len(), 4 + 3 * 4, "binary sidecars plus four objects with sidecars");
             let bin = root.join(".lake/build/bin/tool");
             let linked = fs::read(&bin)?;
+            // Replacing an otherwise fresh executable with different runnable bytes must fail
+            // `executable_closure_is_fresh` and restore the authentic binary (never skip via shortcut).
+            assert!(executable_closure_is_fresh(&root, &cfg, std::slice::from_ref(&tool)));
+            fs::write(&bin, "#!/bin/sh\necho tampered\n")?;
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?; }
+            assert!(!executable_closure_is_fresh(&root, &cfg, std::slice::from_ref(&tool)), "tampered executable must fail freshness");
+            assert_eq!(run(&mut store)?, "10", "tampered executable must be restored, never kept");
+            assert_eq!(fs::read(&bin)?, linked);
             // Clean worktree: modules come back from CAS and the link is restored rather than relinked.
             fs::remove_dir_all(root.join(".lake/build"))?;
             assert_eq!(run(&mut store)?, "10");
@@ -7219,6 +7227,11 @@ root = "ExeB"
         fs::create_dir_all(&ext_target)?;
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "directory external symlink target must invalidate receipt");
         fs::remove_file(root.join("README_LINK.md"))?;
+        // 8c. Malformed wire discriminant (`4`) in `.turbo_noop_v1.json` fails closed (rejected).
+        let mut bad_rec: serde_json::Value = serde_json::from_slice(&fs::read(root.join(".lake/build/.turbo_noop_v1.json"))?)?;
+        bad_rec["entries"][0][1] = serde_json::json!(4);
+        fs::write(root.join(".lake/build/.turbo_noop_v1.json"), serde_json::to_vec(&bad_rec)?)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "malformed NoopEntryKind wire tag must be rejected");
         // 9. A module using `include_str` refuses receipt publication (B2).
         fs::write(root.join("App/A.lean"), "def a : String := include_str \"../lean-toolchain\"\n")?;
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
