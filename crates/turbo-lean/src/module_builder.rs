@@ -19725,6 +19725,268 @@ globs = ["Down.+"]
         Ok(())
     }
 
+    struct AuditedChain {
+        dir: PathBuf,
+        proj: PathBuf,
+        store: TurboStore,
+        cfg: ProjectConfig,
+        lp: String,
+    }
+
+    const CHAIN_ROOTS: [&str; 2] = ["Ha.Leaf", "Ha.Top"];
+
+    fn chain_mods(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Lake-built `DepLib` (path dependency) <- `Ha.Leaf` <- `Ha.Top`, all audited in `store`, with
+    /// `.turbo_verified_sources.json` hydrated from it. `None` without an installed toolchain. The
+    /// caller holds the environment guards.
+    fn audited_chain(tag: &str) -> Result<Option<AuditedChain>> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(None);
+        }
+        let dir = make_temp_test_dir(tag);
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Ha"))?;
+        fs::create_dir_all(proj.join("dep"))?;
+        let proj = proj.canonicalize()?;
+        let tc = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"),
+        )?;
+        for root in [proj.clone(), proj.join("dep")] {
+            fs::write(root.join("lean-toolchain"), &tc)?;
+        }
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"ha\"\ndefaultTargets = [\"Ha\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n[[lean_lib]]\nname = \"Ha\"\nglobs = [\"Ha.+\"]\n",
+        )?;
+        fs::write(
+            proj.join("dep/lakefile.toml"),
+            "name = \"dep\"\n[[lean_lib]]\nname = \"DepLib\"\n",
+        )?;
+        fs::write(proj.join("dep/DepLib.lean"), "def depVal : Nat := 1\n")?;
+        fs::write(
+            proj.join("Ha/Leaf.lean"),
+            "import DepLib\ndef leafVal : Nat := depVal\n",
+        )?;
+        fs::write(
+            proj.join("Ha/Top.lean"),
+            "import Ha.Leaf\ntheorem top_ok : leafVal = 1 := rfl\n",
+        )?;
+        lake_build_ok(&proj, "Ha")?;
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, false);
+        crate::zygote::audit_compiled_modules_with_zygote(
+            &store,
+            &cfg,
+            &chain_mods(&["DepLib", "Ha.Leaf", "Ha.Top"]),
+            &lp,
+            &[],
+            false,
+        )?;
+        hydrate_project_traces_with_store(&proj, Some(&store))?;
+        Ok(Some(AuditedChain {
+            dir,
+            proj,
+            store,
+            cfg,
+            lp,
+        }))
+    }
+
+    fn lake_build_ok(proj: &Path, target: &str) -> Result<()> {
+        let out = Command::new("lake")
+            .args(["build", target])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(proj)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "lake build {target} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    fn read_root_manifest(proj: &Path) -> Result<VerifiedDepManifest> {
+        let path = proj.join(".lake/build/.turbo_verified_sources.json");
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    #[test]
+    fn hydrate_preserves_only_store_confirmed_kernel_audited_entries() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("hydrate_preserve")? else {
+            return Ok(());
+        };
+        let manifest = read_root_manifest(&c.proj)?;
+        for rel in ["Ha/Leaf.lean", "Ha/Top.lean"] {
+            assert!(manifest.modules[rel].kernel_audited, "{rel}");
+        }
+        let specs = discover_all_package_module_specs(&c.cfg.root_pkg, true);
+        let inputs = workspace_lake_inputs_digest(&c.cfg)?;
+        let kept = |store: &TurboStore, m: &VerifiedDepManifest, written: &[_]| -> Vec<String> {
+            preserved_audited_root_entries(store, &c.cfg, m, &specs, written, &inputs)
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(
+            kept(&c.store, &manifest, &[]),
+            ["Ha/Leaf.lean", "Ha/Top.lean"]
+        );
+        let leaf_entry = manifest.modules["Ha/Leaf.lean"].clone();
+        assert_eq!(
+            kept(&c.store, &manifest, &[("Ha/Leaf.lean".into(), leaf_entry)]),
+            ["Ha/Top.lean"],
+            "an entry this run wrote is not replaced"
+        );
+
+        // A manifest alone, a cleared audit bit, or another policy preserves nothing.
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert!(kept(&other_store, &manifest, &[]).is_empty());
+        let mut unaudited = manifest.clone();
+        for e in unaudited.modules.values_mut() {
+            e.kernel_audited = false;
+        }
+        assert!(kept(&c.store, &unaudited, &[]).is_empty());
+        let mut other_policy = manifest.clone();
+        other_policy.kernel_policy_digest.push('x');
+        assert!(kept(&c.store, &other_policy, &[]).is_empty());
+
+        // An edited source drops only its own entry; a changed `.olean` is never vouched for.
+        let top_src = c.proj.join("Ha/Top.lean");
+        let top_v1 = fs::read(&top_src)?;
+        fs::write(&top_src, "import Ha.Leaf\ntheorem top_ok : 1 = 1 := rfl\n")?;
+        assert_eq!(kept(&c.store, &manifest, &[]), ["Ha/Leaf.lean"]);
+        fs::write(&top_src, top_v1)?;
+        let top_olean = c.proj.join(".lake/build/lib/lean/Ha/Top.olean");
+        let mut bytes = fs::read(&top_olean)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::remove_file(&top_olean)?;
+        fs::write(&top_olean, bytes)?;
+        assert_eq!(kept(&c.store, &manifest, &[]), ["Ha/Leaf.lean"]);
+
+        // End to end: without a trace hydration cannot re-verify `Ha.Leaf`, but keeps its audit.
+        fs::remove_file(c.proj.join(".lake/build/lib/lean/Ha/Leaf.trace"))?;
+        hydrate_project_traces_with_store(&c.proj, Some(&c.store))?;
+        assert!(read_root_manifest(&c.proj)?.modules["Ha/Leaf.lean"].kernel_audited);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn zygote_audit_skips_replayed_modules_but_still_audits_their_policy() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("audit_skip_replay")? else {
+            return Ok(());
+        };
+        fs::write(
+            c.proj.join("Ha/Bad.lean"),
+            "import Ha.Leaf\ntheorem bad : False := sorry\n",
+        )?;
+        lake_build_ok(&c.proj, "Ha.Bad")?;
+        let mods = chain_mods(&["Ha.Bad", "Ha.Leaf", "Ha.Top"]);
+        let snap = crate::zygote::materialize_bound_audit_closure(&c.cfg, &mods, &c.lp)?;
+        let (snap_lp, _) = crate::zygote::ensure_bound_audit_closure(&snap, "test")?;
+        let snap_lp = crate::zygote::snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+        let need = |store: &TurboStore| {
+            crate::zygote::modules_needing_kernel_replay(
+                store, &c.cfg, &snap, &snap_lp, &c.lp, &mods,
+            )
+        };
+        assert_eq!(need(&c.store), ["Ha.Bad"], "only the new module is replayed");
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert_eq!(need(&other_store), mods, "no authority, no skip");
+
+        // With replay authority but no audit, the replay is skipped and the policy audit rejects it.
+        let bad = chain_mods(&["Ha.Bad"]);
+        crate::zygote::record_snapshot_modules_in_store(
+            &c.store,
+            &c.cfg,
+            &snap,
+            &bad,
+            &[],
+            &c.lp,
+            None,
+        )?;
+        assert!(need(&c.store).is_empty());
+        let audit = |m: &[String]| {
+            crate::zygote::audit_compiled_modules_with_zygote(
+                &c.store,
+                &c.cfg,
+                m,
+                &c.lp,
+                &[],
+                false,
+            )
+        };
+        assert!(audit(&mods).is_err(), "`sorry` must still fail the audit");
+        assert!(audit(&bad).is_err());
+        audit(&chain_mods(&CHAIN_ROOTS))?;
+        drop(snap);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn posture_reuses_audited_oleans_above_dependency_package_imports() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("posture_reuse")? else {
+            return Ok(());
+        };
+        // Without root-package traces only the manifest and `store` can vouch for the `.olean`s.
+        for m in ["Leaf", "Top"] {
+            fs::remove_file(c.proj.join(format!(".lake/build/lib/lean/Ha/{m}.trace")))?;
+        }
+        let dirty = |store: &TurboStore| -> Result<Vec<String>> {
+            // Targeting the dependency module makes it a DAG node rather than an external `.olean`.
+            let dag = build_module_dag(&c.cfg, &chain_mods(&["@dep/+DepLib", "Ha.Leaf", "Ha.Top"]))?;
+            assert_eq!(dag.nodes["Ha.Leaf"].direct_dag_deps, ["DepLib"]);
+            Ok(crate::zygote::find_stale_or_missing_posture_modules(
+                &c.cfg, &dag, &c.proj, store, &c.lp,
+            ))
+        };
+        assert!(dirty(&c.store)?.is_empty(), "{:?}", dirty(&c.store)?);
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert_eq!(
+            dirty(&other_store)?,
+            CHAIN_ROOTS,
+            "a manifest without store authority vouches for nothing"
+        );
+
+        // An edited import is dirty and so is its unchanged importer.
+        let leaf = c.proj.join("Ha/Leaf.lean");
+        let leaf_v1 = fs::read(&leaf)?;
+        fs::write(&leaf, "import DepLib\ndef leafVal : Nat := depVal + 0\n")?;
+        assert_eq!(dirty(&c.store)?, CHAIN_ROOTS);
+        fs::write(&leaf, leaf_v1)?;
+
+        // So is everything above a dependency-package module whose own artifact is stale.
+        fs::write(c.proj.join("dep/DepLib.lean"), "def depVal : Nat := 2\n")?;
+        assert_eq!(dirty(&c.store)?, ["DepLib", "Ha.Leaf", "Ha.Top"]);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
+        Ok(())
+    }
+
     #[test]
     fn replay_lookup_batch_cache_revalidates_mutated_transitive_dependency_and_shadowing(
     ) -> Result<()> {
@@ -23621,9 +23883,8 @@ lean_lib «Analysis» where
     }
 
     /// REPORT_799 finding 2 / #819: ProofWidgets' `def Lake.Package.runNpmCommand` body ends a
-    /// `proc { … } (quiet := true)` call the static reader cannot follow. That is recipe code, so as a
-    /// dependency the package keeps its output directories known (its confined build root is owned,
-    /// B1.1) while its libraries still go through Lake (`unsupported`).
+    /// multi-line `proc { … } (quiet := true)` call. The static reader follows the trailing argument,
+    /// so the whole package is read: output directories and ownership known, nothing `unsupported`.
     #[test]
     fn proofwidgets_quiet_recipe_keeps_dependency_output_dirs_known() -> Result<()> {
         for rev in ["2f0f3520", "b73b2425"] {
@@ -23632,11 +23893,35 @@ lean_lib «Analysis» where
             fs::create_dir_all(dir.join("widget/src"))?;
             for f in ["package.json", "rollup.config.js", "tsconfig.json", "src/index.ts"] { fs::write(dir.join("widget").join(f), "{}")?; }
             let p = parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)?;
-            assert!(p.output_dirs_known && !p.output_ownership_known, "{rev}: {p:?}");
-            assert!(p.unsupported.as_deref().is_some_and(|u| u.contains("(quiet := true)")), "{rev}: {:?}", p.unsupported);
+            assert!(p.output_dirs_known && p.output_ownership_known && p.unsupported.is_none(), "{rev}: {:?}", p.unsupported);
             assert!(p.build_dir == Path::new(".lake/build") && p.libs.iter().any(|l| l.name == "ProofWidgets"), "{rev}");
             let _ = fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// #819: a dependency recipe body the static reader cannot follow keeps the output directories
+    /// known but not ownership, and stays `unsupported`. Arguments after a multi-line `}` / `)` are
+    /// read only as application arguments: an embedded command or a new match arm still refuses.
+    #[test]
+    fn unsupported_recipe_body_keeps_dependency_output_dirs_known() -> Result<()> {
+        let dir = make_temp_test_dir("unsupported_recipe");
+        let parse = |body: &str| -> Result<PackageConfig> {
+            fs::write(dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n\ndef run (pkg : Package) : LogIO Unit :=\n{body}\nlean_lib Dep\n"))?;
+            parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)
+        };
+        for ok in ["  proc {\n    cmd := \"npm\"\n  } (quiet := true)\n", "  proc {\n    cmd := \"npm\"\n  } (quiet := true) (env)\n",
+            "  if Platform.isWindows then\n    proc {\n      cmd := \"a\"\n    } (quiet := true)\n  else\n    proc {\n      cmd := \"b\"\n    } (quiet := true)\n"] {
+            let p = parse(ok)?;
+            assert!(p.output_dirs_known && p.output_ownership_known && p.unsupported.is_none(), "{ok}: {:?}", p.unsupported);
+        }
+        let p = parse("  if true then dbg_trace \"x\"; pure ()\n")?;
+        assert!(p.output_dirs_known && !p.output_ownership_known && p.unsupported.is_some(), "{p:?}");
+        for bad in ["  proc {\n    cmd := \"npm\"\n  }(quiet := true)\n", "  proc {\n    cmd := \"npm\"\n  } | x\n", "  proc {\n    cmd := \"npm\"\n  } lean_exe Hidden\n",
+            "  do\n      proc {\n        cmd := \"npm\"\n    } (quiet := true)\n"] {
+            assert!(parse(bad).is_err() || parse(bad).is_ok_and(|p| !p.output_ownership_known && p.unsupported.is_some()), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -25408,6 +25693,59 @@ lean_lib «Analysis» where
         fs::remove_dir_all(proj.join(".lake/build"))?;
         let r2 = build_project_modules_native_with_audit(&mut store, &proj, &["HostBind.Umbrella".into()], "local_unaudited", 1, false, true, None, false)?;
         assert_eq!((r2.modules_compiled, r2.modules_cached), (0, 2), "warm C4 must restore Proc + Umbrella with 0 compiles: {r2:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn same_run_seeding_admits_binding_only_importers_and_taints_invoking_importers() -> Result<()> {
+        let _guard = native_build_env_guard();
+        // `run_cmd` only passes the hygiene gate as a declared negative control.
+        let _neg = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_NEGATIVE_CONTROL_MODULES", "HostBind.RunCaller");
+        assert!(crate::splitter::source_may_invoke_imported_host_reader("import HostBind.Umbrella\nrun_cmd do let _ ← (readIt : IO _)\n"));
+        let dir = make_temp_test_dir("seed_binding_only");
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        let write_proj = |proj: &Path| -> Result<()> {
+            fs::create_dir_all(proj.join("HostBind"))?;
+            fs::write(proj.join("lean-toolchain"), &tc)?;
+            fs::write(proj.join("lakefile.toml"), "name = \"hostbind\"\ndefaultTargets = [\"HostBind\"]\n[[lean_lib]]\nname = \"HostBind\"\n")?;
+            for (rel, src) in [
+                ("HostBind/Proc.lean", "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n"),
+                ("HostBind/Umbrella.lean", "import HostBind.Proc\ndef x : Nat := 1\n"),
+                ("HostBind/PureLeaf.lean", "import HostBind.Umbrella\ntheorem x_eq : x = 1 := rfl\n"),
+                ("HostBind/EvalCaller.lean", "import HostBind.Umbrella\n#eval readIt\n"),
+                ("HostBind/RunCaller.lean", "import Lean\nimport HostBind.Umbrella\nrun_cmd do let _ ← (readIt : IO _)\n"),
+                ("HostBind/Below.lean", "import HostBind.EvalCaller\ndef y : Nat := 2\n"),
+                ("HostBind/Clean.lean", "def z : Nat := 3\n"),
+                ("HostBind.lean", "import HostBind.PureLeaf\nimport HostBind.Below\nimport HostBind.Clean\n"),
+            ] { fs::write(proj.join(rel), src)?; }
+            Ok(())
+        };
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        write_proj(&src)?;
+        write_proj(&dst)?;
+        let cfg = resolve_project_config(&src)?;
+        let dag = build_module_dag(&cfg, &["HostBind".into(), "+HostBind.RunCaller".into()])?;
+        let mut tainted: Vec<String> = compute_executed_elab_host_effect_modules(&cfg, &dag).into_iter().collect();
+        tainted.sort();
+        assert_eq!(tainted, ["HostBind", "HostBind.Below", "HostBind.EvalCaller", "HostBind.RunCaller"], "only invoking importers and their descendants are tainted");
+        // The cache-authority walk is unchanged: every importer of a host reader stays excluded.
+        let excluded = compute_cache_exclusions(&cfg, &dag, true);
+        assert!(["HostBind.Proc", "HostBind.Umbrella", "HostBind.PureLeaf"].iter().all(|m| excluded.contains(*m)) && !excluded.contains("HostBind.Clean"), "{excluded:?}");
+        // Bytes changed after the DAG was keyed are unjudged: fail closed, with every importer.
+        fs::write(src.join("HostBind/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"PATH\"\n")?;
+        let stale = compute_executed_elab_host_effect_modules(&cfg, &dag);
+        assert!(["HostBind.Proc", "HostBind.Umbrella", "HostBind.PureLeaf"].iter().all(|m| stale.contains(*m)), "{stale:?}");
+        write_proj(&src)?;
+
+        // End to end: binding-only modules and pure importers seed, tainted ones never do.
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets = ["HostBind.PureLeaf".to_string(), "HostBind.Below".to_string(), "HostBind.Clean".to_string()];
+        build_project_modules_native(&mut store, &src, &targets, "trusted", 2, false, true, None)?;
+        let (seeded, why) = seed_verified_fresh_modules_into_disposable_snapshot_with_diag(&cfg, &dst, &targets)?;
+        let has = |m: &str| dst.join(format!(".lake/build/lib/lean/HostBind/{m}.olean")).is_file();
+        assert!(seeded == 4 && ["Proc", "Umbrella", "PureLeaf", "Clean"].into_iter().all(has), "seeded {seeded}, first skip {why:?}");
+        assert!(!has("EvalCaller") && !has("Below"), "tainted modules must recompile in the snapshot");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

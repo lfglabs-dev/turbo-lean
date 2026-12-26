@@ -7410,9 +7410,12 @@ impl ExprState {
             DelimKind::Atom => { let Some(rp) = consume_proj_chain(rest) else { return false }; if !self.in_do_scope() { self.stmt_col = indent; } self.finish_atom(false); tail = rp; }
         }
         let rem = tail.trim_start(); if rem.is_empty() { self.push_acc(chunk); return true; }
-        let tcol = indent + (char_col(chunk) - char_col(rem));
-        !self.decl_val_do && (starts_with_cont_op(rem) || self.frame_expects_kw(rem, tcol))
-            && self.scan_tokens(rem, tcol, rem, false, false) && { self.push_acc(chunk); true }
+        let (col_of, app) = (|s: &str| indent + (char_col(chunk) - char_col(s)), !matches!(self.delim_kind, DelimKind::DoBrace { .. }) && self.mode == ExprMode::CanArg && !is_arm_lead(rem));
+        // `capped` only stops arguments on a *new* line, so it does not apply here (`then proc { … } (quiet := true)`), but
+        // the do-block column does. `tail`, not `rem`: an argument needs the whitespace before it.
+        let app = app && self.innermost_do_col().is_none_or(|sc| col_of(rem) > sc);
+        !self.decl_val_do && (app || starts_with_cont_op(rem) || self.frame_expects_kw(rem, col_of(rem)))
+            && self.scan_tokens(tail, col_of(tail), tail, false, false) && { self.push_acc(chunk); true }
     }
     pub(super) fn advance_col0(&mut self, trimmed: &str) -> bool { self.try_advance(trimmed, 0) }
     pub(super) fn advance_indented(&mut self, chunk: &str, indent: usize) -> bool { indent > 0 && self.try_advance(chunk, indent) }
@@ -9753,6 +9756,13 @@ fn join_exclude_prefix(prefix: &Path, rel: &Path) -> String {
     }
 }
 
+/// Lexical CLI `--exclude` match (`CLI_EXCLUDE_ENV`, `EXCLUDE_ROOT_ENV`) of a path relative to
+/// `pkg_root` that need not exist on disk, such as a Git tree entry.
+pub(crate) fn rel_path_excluded_by_cli_under(pkg_root: &Path, rel: &str) -> bool {
+    exclude_prefix_for_pkg(pkg_root, !crate::splitter::cli_exclude_patterns().is_empty())
+        .is_some_and(|prefix| crate::splitter::rel_path_excluded_by_cli(&join_exclude_prefix(&prefix, Path::new(rel))))
+}
+
 /// Fail-closed check that `rel_path` (relative to `pkg.pkg_root`) contains only `Normal`/`CurDir`
 /// components (no `..` or absolute segments), traverses no existing symlinks from `pkg.pkg_root`
 /// down to the leaf, and matches `is_excluded` (under `prefix`) on both its normalized lexical
@@ -9980,9 +9990,60 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
 /// the modules cannot be listed (the caller then seeds the whole library and fails closed).
 pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
     let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
-    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
-    let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
-    (!dropped.is_empty()).then(|| kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
+    let (dropped, kept) = lib_modules_split_by(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)?;
+    (!dropped.is_empty()).then(|| module_seeds(&kept, base))
+}
+
+/// [`lib_kept_module_seeds`] under operator CLI `--exclude` patterns only, so config excludes never
+/// narrow an untrusted scan. A module that is, or is reached through, a symlink is always kept.
+pub(crate) fn lib_kept_module_seeds_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
+    let (dropped, kept) = lib_modules_split_by_cli(pkg, lib)?;
+    (!dropped.is_empty()).then(|| module_seeds(&kept, base))
+}
+
+/// DAG seeds of root-package `lib` under CLI `--exclude`: the library itself when nothing is
+/// excluded (or its modules cannot be listed), otherwise its kept modules, possibly none. When an
+/// excluded module is `wanted` (edited, or itself a check target), every module stays seeded.
+pub(crate) fn lib_seeds_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str, wanted: &dyn Fn(&Path) -> bool) -> Vec<String> {
+    match lib_modules_split_by_cli(pkg, lib) {
+        Some((dropped, kept)) if !dropped.is_empty() => {
+            let mut seeds = module_seeds(&kept, base);
+            if dropped.iter().any(|(_, p)| wanted(p)) {
+                seeds.extend(module_seeds(&dropped, base));
+            }
+            seeds
+        }
+        // Excluded roots that are not generated yet cannot be listed, but need no seed either.
+        None if lib_sources_all_excluded_by_cli(pkg, lib) => Vec::new(),
+        _ => vec![format!("@{base}/{}", lib.name)],
+    }
+}
+
+type LibModules = Vec<(String, PathBuf)>;
+
+fn module_seeds(mods: &[(String, PathBuf)], base: &str) -> Vec<String> {
+    mods.iter().map(|(m, _)| format!("@{base}/+{m}")).collect()
+}
+
+/// Configured modules of `lib` as `(strictly excluded, kept)`; `None` when they cannot be listed.
+fn lib_modules_split_by(pkg: &PackageConfig, lib: &LeanLibConfig, prefix: &Path, is_excluded: &impl Fn(&str) -> bool) -> Option<(LibModules, LibModules)> {
+    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, prefix, rel, is_excluded));
+    Some(expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p)))
+}
+
+fn lib_modules_split_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> Option<(LibModules, LibModules)> {
+    let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::cli_exclude_patterns().is_empty())?;
+    lib_modules_split_by(pkg, lib, &prefix, &crate::splitter::rel_path_excluded_by_cli)
+}
+
+/// Whether CLI `--exclude` covers the source file or directory named by library target `lib`
+/// itself. An operator who still asks for that target explicitly wants its modules built.
+fn lib_target_name_excluded_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let src = lib.src_dir.as_ref().map_or_else(|| pkg.src_dir.clone(), |sd| pkg.src_dir.join(sd));
+    let rel = module_name_to_rel_slash(&lib.name);
+    [format!("{rel}.lean"), format!("{rel}/__turbo_lean_probe__.lean")]
+        .iter()
+        .any(|leaf| rel_path_excluded_by_cli_under(&pkg.pkg_root, &src.join(leaf).to_string_lossy()))
 }
 
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
@@ -12563,7 +12624,13 @@ fn build_module_dag_inner_unchecked(
                 .default_facets
                 .iter()
                 .any(|f| matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet"));
-        let cli_exclude_prefix = if is_default_empty_targets && target_is_root {
+        // An explicit library target drops its CLI-excluded modules too, unless the target names the
+        // excluded source itself or requests the shared library, which links every module.
+        let cli_exclude_prefix = if target_is_root
+            && (is_default_empty_targets
+                || (!force_shared_for_target
+                    && !lib_target_name_excluded_by_cli(target_pkg, lib)))
+        {
             exclude_prefix_for_pkg(
                 &target_pkg.pkg_root,
                 !crate::splitter::cli_exclude_patterns().is_empty(),

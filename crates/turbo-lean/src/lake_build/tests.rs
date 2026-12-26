@@ -148,6 +148,57 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// verity's `SolidityImportSmoke`: every `.lean` module is CLI-excluded and the only symlinks are
+    /// non-`.lean` fixtures, so it seeds nothing; a `.lean` reached through a symlink stays seeded.
+    #[test]
+    fn cli_exclude_seeds_only_kept_modules_despite_fixture_symlinks() -> Result<()> { fixture(|tmp, _store| {
+        let config = "[[lean_lib]]\nname = \"Core\"\n[[lean_lib]]\nname = \"SolidityImportSmoke\"\nglobs = [\"Contracts.SolidityImportSmoke.+\"]\n[[lean_lib]]\nname = \"Mixed\"\nglobs = [\"Mixed.+\"]\n";
+        let smoke = "Contracts/SolidityImportSmoke";
+        let root = project(tmp, "smoke", config, &[("Core.lean", "def c := 1\n"), ("Contracts/SolidityImportSmoke/Basic.lean", "def s := 1\n"),
+            ("Contracts/SolidityImportSmoke/remapping-fixtures/real.txt", "x\n"), ("Mixed/Keep.lean", "def k := 1\n"), ("Mixed/Drop.lean", "def d := 1\n"),
+            ("other/Deep.lean", "def o := 1\n")])?;
+        symlink("real.txt", root.join(smoke).join("remapping-fixtures/remappings.txt"))?;
+        let cfg = snapshot(&root)?;
+        let lib = |n: &str| cfg.root_pkg.libs.iter().find(|l| l.name == n).cloned().unwrap();
+        let kept = |n: &str| crate::module_builder::lib_kept_module_seeds_by_cli(&cfg.root_pkg, &lib(n), "app").map(|mut s| { s.sort(); s });
+        let closure = |edit: &str| super::freshness::compute_project_dependent_closure(&root, &[edit.to_string()], true);
+        let vars = [crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV];
+        let prev = vars.map(std::env::var_os);
+        // `fixture` already holds the env test lock.
+        std::env::set_var(vars[0], format!("{smoke},Mixed/Drop.lean"));
+        std::env::set_var(vars[1], &root);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            assert!(!crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, &lib("SolidityImportSmoke")), "the directory check refuses any symlink");
+            assert_eq!(kept("SolidityImportSmoke"), Some(vec![]));
+            assert_eq!(kept("Mixed"), Some(vec!["@app/+Mixed.Keep".to_string()]));
+            assert_eq!(kept("Core"), None, "nothing excluded, whole library");
+
+            let c = closure("Core.lean")?;
+            assert_eq!(c.dag_seeds, ["@app/Core", "@app/+Mixed.Keep"]);
+            assert_eq!(c.lake_seeds, ["Core", "@app/+Mixed.Keep"]);
+            let nodes = c.dag.expect("untrusted DAG built").nodes;
+            assert!(!nodes.contains_key("Contracts.SolidityImportSmoke.Basic") && !nodes.contains_key("Mixed.Drop"), "{:?}", nodes.keys());
+            let edited = closure("Mixed/Drop.lean")?;
+            assert!(edited.dag_seeds.contains(&"@app/+Mixed.Drop".to_string()), "an edited module is never dropped: {:?}", edited.dag_seeds);
+
+            // An explicit library target filters too; naming the module keeps it.
+            let explicit = build_module_dag(&cfg, &["Core".into(), "Mixed".into()])?.nodes;
+            assert!(explicit.contains_key("Mixed.Keep") && !explicit.contains_key("Mixed.Drop"), "{:?}", explicit.keys());
+            assert!(build_module_dag(&cfg, &["Mixed".into(), "+Mixed.Drop".into()])?.nodes.contains_key("Mixed.Drop"));
+
+            // A `.lean` symlink, or a `.lean` behind a symlinked directory, is never excluded.
+            symlink("Basic.lean", root.join(smoke).join("Linked.lean"))?;
+            symlink("../../other", root.join(smoke).join("LinkedDir"))?;
+            let seeds = ["Linked", "LinkedDir.Deep"].map(|m| format!("@app/+Contracts.SolidityImportSmoke.{m}"));
+            assert_eq!(kept("SolidityImportSmoke"), Some(seeds.to_vec()));
+            Ok(())
+        }));
+        for (k, v) in vars.into_iter().zip(prev) {
+            match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) }
+        }
+        run.unwrap_or_else(|p| std::panic::resume_unwind(p))
+    }) }
+
     /// B02-03: with a target whose `srcDir` the gate refused, a file that may be its module is
     /// `Unknown` (kept for the conservative refresh), never silently unowned; a stray file stays out.
     #[test]

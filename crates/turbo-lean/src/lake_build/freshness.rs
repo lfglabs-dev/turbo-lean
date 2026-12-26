@@ -2503,6 +2503,8 @@ pub(super) fn compute_project_dependent_closure_inner(
     } else {
         crate::module_builder::TrustedAssuranceSurface::default()
     };
+    let is_edited =
+        |p: &Path| edited.contains(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
     let mut dag_seeds: Vec<String> =
         cfg.root_pkg
             .libs
@@ -2515,24 +2517,24 @@ pub(super) fn compute_project_dependent_closure_inner(
             // still fails the strict closure (B02-04), so no valid sibling root is dropped.
             .filter(|l| !l.src_dir_refused)
             .filter(|l| {
-                let excluded = assurance.lib_names.contains(&l.name)
-                    || crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l);
-                !excluded
+                !assurance.lib_names.contains(&l.name)
                     || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
-                        .is_ok_and(|pairs| {
-                            pairs.iter().any(|(_, p)| {
-                                edited.contains(&p.canonicalize().unwrap_or_else(|_| p.clone()))
-                            })
-                        })
+                        .is_ok_and(|pairs| pairs.iter().any(|(_, p)| is_edited(p)))
             })
-            .map(|l| format!("@{}/{}", root_base, l.name))
+            .flat_map(|l| {
+                crate::module_builder::lib_seeds_by_cli(&cfg.root_pkg, l, root_base, &is_edited)
+            })
             .collect();
-    let mut lake_seeds: Vec<String> = cfg
-        .root_pkg
-        .libs
+    // Lake is asked for whole libraries by name; `@pkg/+Mod` seeds are valid Lake targets as is.
+    let mut lake_seeds: Vec<String> = dag_seeds
         .iter()
-        .filter(|l| dag_seeds.contains(&format!("@{}/{}", root_base, l.name)))
-        .map(|l| l.name.clone())
+        .map(|s| {
+            let whole = |l: &&crate::module_builder::LeanLibConfig| {
+                *s == format!("@{}/{}", root_base, l.name)
+            };
+            let lib = cfg.root_pkg.libs.iter().find(whole);
+            lib.map_or_else(|| s.clone(), |l| l.name.clone())
+        })
         .collect();
     for exe in &cfg.root_pkg.exes {
         if assurance.exe_names.contains(&exe.name)
@@ -6381,14 +6383,11 @@ pub(crate) fn build_imported_standalone_modules_overlay(
         .root_pkg
         .libs
         .iter()
-        .filter(|l| {
-            !crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l)
-                || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
-                    .is_ok_and(|pairs| {
-                        pairs.iter().any(|(_, p)| target_canon_set.contains(&canon(p)))
-                    })
+        .flat_map(|l| {
+            crate::module_builder::lib_seeds_by_cli(&cfg.root_pkg, l, root_base, &|p| {
+                target_canon_set.contains(&canon(p))
+            })
         })
-        .map(|l| format!("@{}/{}", root_base, l.name))
         .collect();
     for exe in &cfg.root_pkg.exes {
         if crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe) {
