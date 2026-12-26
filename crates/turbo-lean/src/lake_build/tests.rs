@@ -7082,3 +7082,61 @@ fn clean_worktree_cache_hit_restores_identical_detached_outputs_with_lake_trace_
         }
         Ok(())
     }
+
+    #[test]
+    fn native_link_overlap_serializes_shared_deps_and_withholds_failed_build_bin() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nl-overlap-{}-{}", std::process::id(), pack::next_tmp_id()));
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj)?;
+        let root = proj.canonicalize()?;
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(root.join("lakefile.toml"), r#"name = "ovlink"
+defaultTargets = ["foo-bar", "foo_bar", "LibBad"]
+[[lean_lib]]
+name = "Shared"
+[[lean_lib]]
+name = "LibBad"
+[[lean_exe]]
+name = "foo-bar"
+root = "ExeA"
+[[lean_exe]]
+name = "foo_bar"
+root = "ExeB"
+"#)?;
+        fs::write(root.join("Shared.lean"), "def sharedVal : Nat := 42\n")?;
+        fs::write(root.join("ExeA.lean"), "import Shared\ndef main : IO Unit := IO.println sharedVal\n")?;
+        fs::write(root.join("ExeB.lean"), "import Shared\ndef main : IO Unit := IO.println (sharedVal + 1)\n")?;
+        fs::write(root.join("LibBad.lean"), "def ok : Nat := 1\n")?;
+        let prev_nl = std::env::var_os("TURBO_LEAN_NATIVE_LINK");
+        std::env::set_var("TURBO_LEAN_NATIVE_LINK", "1");
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&dir.join("store")))?;
+            // 1. Two distinct exe roots with colliding sanitized names (`foo-bar` vs `foo_bar`)
+            //    sharing `Shared` both link cleanly with distinct staged paths and outputs.
+            run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+            let bin_a = root.join(".lake/build/bin/foo-bar");
+            let bin_b = root.join(".lake/build/bin/foo_bar");
+            assert!(bin_a.is_file() && bin_b.is_file(), "both executables must be installed on success");
+            assert_eq!(String::from_utf8(Command::new(&bin_a).output()?.stdout)?.trim(), "42");
+            assert_eq!(String::from_utf8(Command::new(&bin_b).output()?.stdout)?.trim(), "43");
+            // 2. Break `LibBad`, remove bins, rebuild: build MUST fail, MUST NOT prematurely
+            //    install either binary, and MUST clean up all staged binaries on drop.
+            fs::remove_file(&bin_a)?;
+            fs::remove_file(&bin_b)?;
+            fs::write(root.join("LibBad.lean"), "def broken : Nat := \"not a nat\"\n")?;
+            let err = run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false);
+            assert!(err.is_err(), "broken LibBad must fail the build");
+            assert!(!bin_a.exists() && !bin_b.exists(), "failed build must not prematurely install foo-bar/foo_bar");
+            let pid_pat = format!("stage-foo_bar-{}-", std::process::id());
+            let leaked: Vec<_> = fs::read_dir(super::native_link::turbo_home().join("root-native"))
+                .into_iter().flatten().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_pat))
+                .collect();
+            assert!(leaked.is_empty(), "uncommitted staged binaries must be cleaned up on failure: {leaked:?}");
+            Ok(())
+        })();
+        match prev_nl { Some(v) => std::env::set_var("TURBO_LEAN_NATIVE_LINK", v), None => std::env::remove_var("TURBO_LEAN_NATIVE_LINK") }
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }

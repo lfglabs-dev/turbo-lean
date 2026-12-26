@@ -55,7 +55,7 @@ fn cas_cone_native_enabled() -> bool {
         .is_some_and(|v| crate::shm_cache::parse_relaxed_bool(v.trim()) == Some(true))
 }
 
-fn turbo_home() -> PathBuf {
+pub(super) fn turbo_home() -> PathBuf {
     crate::shm_cache::cache_root()
 }
 
@@ -737,14 +737,104 @@ fn compile_root_objects(
 }
 
 /// Link every target in `exe_targets` natively (zero `lake` subprocesses).
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Owning RAII handle for a staged native executable binary. Deletes the temporary staged file on
+/// drop until [`StagedExecutable::install`] commits it atomically into `bin_path`, guaranteeing
+/// cleanup across partial batch failures, worker panics, and installation errors.
+pub(super) struct StagedExecutable {
+    staged_bin: PathBuf,
+    bin_path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedExecutable {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.staged_bin);
+        }
+    }
+}
+
+impl StagedExecutable {
+    fn install(mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&self.staged_bin)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&self.staged_bin, perms)?;
+        }
+        // Atomic replacement on same mount (never pre-unlink `bin_path`!). On EXDEV, stage a
+        // unique sibling next to `bin_path`, set mode 0755, then atomically rename over `bin_path`.
+        if let Err(e) = fs::rename(&self.staged_bin, &self.bin_path) {
+            if e.raw_os_error() == Some(libc::EXDEV) {
+                let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp_dst = self.bin_path.with_file_name(format!(
+                    ".{}.install-{}-{seq}",
+                    self.bin_path.file_name().and_then(|s| s.to_str()).unwrap_or("exe"),
+                    std::process::id()
+                ));
+                let copy_res = (|| -> Result<()> {
+                    fs::copy(&self.staged_bin, &tmp_dst).with_context(|| {
+                        format!("native link: cannot copy staged binary to `{}`", tmp_dst.display())
+                    })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mut perms = fs::metadata(&tmp_dst)?.permissions();
+                        perms.set_mode(0o755);
+                        fs::set_permissions(&tmp_dst, perms)?;
+                    }
+                    fs::rename(&tmp_dst, &self.bin_path).with_context(|| {
+                        format!("native link: cannot install `{}`", self.bin_path.display())
+                    })?;
+                    Ok(())
+                })();
+                if copy_res.is_err() {
+                    let _ = fs::remove_file(&tmp_dst);
+                }
+                copy_res?;
+                let _ = fs::remove_file(&self.staged_bin);
+            } else {
+                return Err(e).with_context(|| {
+                    format!("native link: cannot install `{}`", self.bin_path.display())
+                });
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
 pub(super) fn link_executables_native(
     canon_dir: &Path,
     cfg: &ProjectConfig,
     exe_targets: &[ResolvedExeLinkTarget],
 ) -> Result<()> {
-    if exe_targets.is_empty() {
-        return Ok(());
+    let staged = link_executables_native_staged(canon_dir, cfg, exe_targets)?;
+    install_staged_executables(staged)
+}
+
+pub(super) fn install_staged_executables(staged: Vec<StagedExecutable>) -> Result<()> {
+    for exe in staged {
+        exe.install()?;
     }
+    Ok(())
+}
+
+/// V3-LINK-OVERLAP: link executables into unique private `.staging` binaries without installing
+/// them into their final `.lake/build/bin/<exe>` locations. Callers install only after the
+/// enclosing module build succeeds; dropping uncommitted [`StagedExecutable`]s cleans them up.
+pub(super) fn link_executables_native_staged(
+    canon_dir: &Path,
+    cfg: &ProjectConfig,
+    exe_targets: &[ResolvedExeLinkTarget],
+) -> Result<Vec<StagedExecutable>> {
+    if exe_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut staged_outputs: Vec<StagedExecutable> = Vec::new();
     let tools = ToolchainExecutables::resolve(canon_dir, &cfg.toolchain)
         .context("native link: cannot resolve toolchain executables")?;
     let export_symbols = true;
@@ -885,13 +975,15 @@ pub(super) fn link_executables_native(
             rsp.push_str("-rdynamic\n");
         }
         fs::write(&rsp_path, rsp)?;
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let staged_bin = work_root.join(format!(
-            "stage-{}-{}{}",
+            "stage-{}-{}-{seq}{}",
             sanitize_archive_pkg_name(&exe.name),
             std::process::id(),
             std::env::consts::EXE_SUFFIX
         ));
         let _ = fs::remove_file(&staged_bin);
+        let staged_guard = StagedExecutable { staged_bin: staged_bin.clone(), bin_path, committed: false };
         let out = Command::new(&tools.leanc)
             .arg("-o")
             .arg(&staged_bin)
@@ -905,21 +997,12 @@ pub(super) fn link_executables_native(
             String::from_utf8_lossy(&out.stderr),
             rsp_path.display()
         );
-        let _ = fs::remove_file(&bin_path);
-        fs::rename(&staged_bin, &bin_path)
-            .with_context(|| format!("native link: cannot install `{}`", bin_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&bin_path)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&bin_path, perms)?;
-        }
+        staged_outputs.push(staged_guard);
     }
     for (key16, archive) in pending_cas {
         mirror_archive_over_cas(canon_dir, &key16, &archive);
     }
-    Ok(())
+    Ok(staged_outputs)
 }
 
 fn clean_abs(p: &Path) -> PathBuf {

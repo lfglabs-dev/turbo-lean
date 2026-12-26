@@ -6077,6 +6077,43 @@ pub fn build_project_modules_native(
     )
 }
 
+thread_local! {
+    static ON_MODULE_ACCEPTED: std::cell::RefCell<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// RAII guard restoring the previous thread-local `ON_MODULE_ACCEPTED` callback on drop.
+/// Marked `!Send` via `PhantomData<Rc<()>>` so it is always dropped on the installing thread.
+pub(crate) struct ModuleAcceptedHookGuard {
+    prev: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ModuleAcceptedHookGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ON_MODULE_ACCEPTED.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// V3-LINK-OVERLAP: install a scoped callback invoked on the scheduler thread as soon as each
+/// module (and its native artifacts, if any) has been accepted and materialized on disk.
+pub(crate) fn install_module_accepted_hook(
+    cb: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> ModuleAcceptedHookGuard {
+    let prev = ON_MODULE_ACCEPTED.with(|cell| cell.borrow_mut().replace(cb));
+    ModuleAcceptedHookGuard { prev, _not_send: std::marker::PhantomData }
+}
+
+fn notify_module_accepted(mod_name: &str) {
+    let cb = ON_MODULE_ACCEPTED.with(|cell| cell.borrow().clone());
+    if let Some(cb) = cb {
+        cb(mod_name);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_project_modules_native_with_audit(
     store: &mut TurboStore,
@@ -9678,6 +9715,7 @@ fn build_project_modules_native_inner(
                                         std::slice::from_ref(&mod_name),
                                     );
                                 }
+                                notify_module_accepted(&mod_name);
                                 if let Some(deps) = dependents.get(&mod_name) {
                                     for dep_child in deps {
                                         if !was_spec {

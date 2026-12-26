@@ -2489,13 +2489,112 @@ fn run_build(
             let profile_phases = std::env::var("TURBO_LEAN_PROFILE_PHASES").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let t_native = std::time::Instant::now();
             ensure_clean_pkg_build_dirs(&canon_dir, cfg, is_untrusted);
+            // V3-LINK-OVERLAP: in fast-local native-link builds, run ONE serialized background
+            // linker thread fed by `ON_MODULE_ACCEPTED` as each executable root finishes.
+            // - Single worker serializes shared `.c.o`/dep-archive writes across roots (no link-vs-link races).
+            // - Staged binaries are ONLY installed after `build_project_modules_native_with_audit` succeeds.
+            // - RAII `Drop` closes the channel, joins the worker, and deletes uncommitted staged binaries
+            //   even on build error or panic/unwind.
+            struct OverlappedLinkerGuard {
+                _hook: Option<crate::module_builder::ModuleAcceptedHookGuard>,
+                tx: Option<std::sync::mpsc::Sender<Vec<crate::module_builder::ResolvedExeLinkTarget>>>,
+                jh: Option<std::thread::JoinHandle<Vec<(Vec<String>, Result<Vec<super::native_link::StagedExecutable>>)>>>,
+            }
+            impl OverlappedLinkerGuard {
+                fn finish(mut self) -> Result<(std::collections::HashSet<String>, Vec<super::native_link::StagedExecutable>)> {
+                    self._hook.take();
+                    self.tx.take();
+                    let mut linked_specs = std::collections::HashSet::new();
+                    let mut staged_all = Vec::new();
+                    let mut first_err: Option<anyhow::Error> = None;
+                    if let Some(jh) = self.jh.take() {
+                        match jh.join() {
+                            Ok(results) => {
+                                for (specs, res) in results {
+                                    match res {
+                                        Ok(staged) => { linked_specs.extend(specs); staged_all.extend(staged); }
+                                        Err(e) => { if first_err.is_none() { first_err = Some(e); } }
+                                    }
+                                }
+                            }
+                            Err(_) => { first_err = Some(anyhow::anyhow!("overlapped native link worker panicked")); }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e); // `staged_all` drops and removes every uncommitted staged file.
+                    }
+                    Ok((linked_specs, staged_all))
+                }
+            }
+            impl Drop for OverlappedLinkerGuard {
+                fn drop(&mut self) {
+                    self._hook.take();
+                    self.tx.take();
+                    if let Some(jh) = self.jh.take() {
+                        let _ = jh.join(); // `StagedExecutable::drop` cleans up every uncommitted staged file.
+                    }
+                }
+            }
+            let overlap_enabled = super::native_link::native_link_enabled()
+                && !effective_audit
+                && !resolved_exe_targets.is_empty()
+                && !is_untrusted
+                && !(targets.is_empty() && worktree_auto_link_disabled(&canon_dir));
+            let overlapped_linker = if overlap_enabled {
+                let mut by_root: std::collections::HashMap<String, Vec<crate::module_builder::ResolvedExeLinkTarget>> =
+                    std::collections::HashMap::new();
+                for t in &resolved_exe_targets {
+                    if let Some((pkg, exe)) = find_resolved_exe_cfg(cfg, t) {
+                        if exe.link_unsupported.is_none() && exe.native_unsupported.is_none() && !pkg.precompile_modules {
+                            by_root.entry(exe.root.clone()).or_default().push(t.clone());
+                        }
+                    }
+                }
+                if by_root.is_empty() {
+                    OverlappedLinkerGuard { _hook: None, tx: None, jh: None }
+                } else {
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::module_builder::ResolvedExeLinkTarget>>();
+                    let dir_t = canon_dir.clone();
+                    let cfg_t = cfg.clone();
+                    match std::thread::Builder::new().name("tl-native-linker".into()).spawn(move || {
+                        let mut out = Vec::new();
+                        while let Ok(exes) = rx.recv() {
+                            let specs: Vec<String> = exes.iter().map(|t| t.lake_spec.clone()).collect();
+                            let res = super::native_link::link_executables_native_staged(&dir_t, &cfg_t, &exes);
+                            out.push((specs, res));
+                        }
+                        out
+                    }) {
+                        Ok(jh) => {
+                            let pending_map = std::sync::Arc::new(std::sync::Mutex::new(by_root));
+                            let tx_cb = tx.clone();
+                            let hook = crate::module_builder::install_module_accepted_hook(std::sync::Arc::new(move |mod_name: &str| {
+                                if let Some(exes) = pending_map.lock().ok().and_then(|mut m| m.remove(mod_name)) {
+                                    let _ = tx_cb.send(exes);
+                                }
+                            }));
+                            OverlappedLinkerGuard { _hook: Some(hook), tx: Some(tx), jh: Some(jh) }
+                        }
+                        Err(_) => OverlappedLinkerGuard { _hook: None, tx: None, jh: None },
+                    }
+                }
+            } else {
+                OverlappedLinkerGuard { _hook: None, tx: None, jh: None }
+            };
             let mut build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &module_prep_targets, &effective_trust_domain,
                 pin_level, is_untrusted, json_output, (!static_local_only).then_some(&file_hashes), effective_audit,
             )?;
             let native_ms = t_native.elapsed().as_millis();
             let t_link = std::time::Instant::now();
-            let exes_restored = restore_or_link_executables(store, &resolved_exe_targets)?;
+            let (overlapped_specs, staged_exes) = overlapped_linker.finish()?;
+            super::native_link::install_staged_executables(staged_exes)?;
+            let remaining_exes: Vec<_> = resolved_exe_targets
+                .iter()
+                .filter(|t| !overlapped_specs.contains(&t.lake_spec))
+                .cloned()
+                .collect();
+            let exes_restored = restore_or_link_executables(store, &remaining_exes)?;
             let link_ms = t_link.elapsed().as_millis();
             let has_cone = coverage.prepared(&build_report);
             local_only |= !has_cone;
