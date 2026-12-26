@@ -10381,11 +10381,7 @@ fn build_project_modules_native_inner(
     }
     validate_materialized_artifacts(&cfg)?;
     if !report.has_never_cache_modules && !kernel_audit && !is_untrusted {
-        report.has_include_str_modules = dag.nodes.values().any(|node| {
-            load_source_analysis_cached(&node.src_path)
-                .map(|an| an.uses_include_str)
-                .unwrap_or(true)
-        });
+        report.has_include_str_modules = dag.nodes.values().any(|node| node.uses_include_str);
         if !report.has_include_str_modules {
             let mut art_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
             let mut add = |p: PathBuf, req: bool, with_hash: bool| {

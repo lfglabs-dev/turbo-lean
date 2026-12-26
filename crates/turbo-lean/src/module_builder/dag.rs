@@ -342,6 +342,10 @@ pub struct HeaderInfo {
     pub import_specs: Vec<ParsedImport>,
 }
 /// A single module node in the resolved compilation DAG.
+fn default_uses_include_str() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleNode {
     pub module_name: String,
@@ -362,6 +366,8 @@ pub struct ModuleNode {
     pub ilean_path: PathBuf,
     pub c_path: PathBuf,
     pub is_module: bool,
+    #[serde(default = "default_uses_include_str")]
+    pub uses_include_str: bool,
     pub has_prelude: bool,
     pub needs_c: bool,
     pub needs_co_export: bool,
@@ -13442,7 +13448,7 @@ fn build_module_dag_inner_unchecked(
             );
             }
             let is_git_pinned_mod = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
-            let (src_blake3, public_export_digest, private_body_digest, header) =
+            let (src_blake3, public_export_digest, private_body_digest, header, uses_include_str) =
                 if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
                 if is_git_pinned_mod {
                     if an.hygiene.has_checking_weakening_option {
@@ -13472,7 +13478,7 @@ fn build_module_dag_inner_unchecked(
                     let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
                     compute_module_source_split_digests(&s, &an.header, &b3)
                 };
-                (b3, pub_dig, priv_dig, an.header.clone())
+                (b3, pub_dig, priv_dig, an.header.clone(), an.uses_include_str)
             } else {
                 let s = fs::read_to_string(&spec.src_path).with_context(|| {
                     format!(
@@ -13494,7 +13500,8 @@ fn build_module_dag_inner_unchecked(
                 let b3 = blake3::hash(s.as_bytes()).to_hex().to_string();
                 let h = parse_header_info(&s);
                 let (pub_dig, priv_dig) = compute_module_source_split_digests(&s, &h, &b3);
-                (b3, pub_dig, priv_dig, h)
+                let uses_inc = source_uses_include_str(&s);
+                (b3, pub_dig, priv_dig, h, uses_inc)
             };
             if let Some(ref herr) = header.header_error {
                 anyhow::bail!(
@@ -13760,6 +13767,7 @@ fn build_module_dag_inner_unchecked(
                     ilean_path,
                     c_path,
                     is_module: header.is_module,
+                    uses_include_str,
                     has_prelude: header.has_prelude,
                     needs_c,
                     needs_co_export: false,
