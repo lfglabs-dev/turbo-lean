@@ -144,11 +144,25 @@ impl BuildZygotePool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if reply_path.exists() {
-                return match fs::read_to_string(&reply_path).ok().and_then(|l| serde_json::from_str::<Value>(&l).ok()).filter(|r| r["ok"].as_bool() == Some(true)) {
-                    Some(r) => {
+                // Strict structured response validation (V3-ZYGOTE-GRAMMAR): require `ok == true`,
+                // an explicit string `stdout_json`, and every non-empty diagnostic line to be a
+                // valid JSON object without `severity`/`level == "error"`. Any violation fails
+                // closed to stock `lean` BEFORE recording a CoW hit or dispatch event.
+                let validated = fs::read_to_string(&reply_path).ok()
+                    .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                    .filter(|r| r["ok"].as_bool() == Some(true))
+                    .and_then(|r| r["stdout_json"].as_str().map(str::to_string))
+                    .filter(|s| s.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+                        serde_json::from_str::<Value>(l).ok().and_then(|v| v.as_object().cloned()).is_some_and(|obj| {
+                            !matches!(obj.get("severity").and_then(|v| v.as_str()), Some(sev) if sev.eq_ignore_ascii_case("error"))
+                                && !matches!(obj.get("level").and_then(|v| v.as_str()), Some(lvl) if lvl.eq_ignore_ascii_case("error"))
+                        })
+                    }));
+                return match validated {
+                    Some(stdout_json) => {
                         BUILD_ZYGOTE_HITS.fetch_add(1, Ordering::Relaxed);
                         super::publish::record_scheduler_test_event("build_zygote_dispatch", std::slice::from_ref(&node.module_name));
-                        Some(r["stdout_json"].as_str().unwrap_or("").to_string())
+                        Some(stdout_json)
                     }
                     None => Self::fb(node),
                 };
