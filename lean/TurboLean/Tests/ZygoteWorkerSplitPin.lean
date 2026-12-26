@@ -28,7 +28,7 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
   `TurboLean.ZygoteWorker.originatingMessage?,
-  `TurboLean.ZygoteWorker.buildModuleRunLinters,
+  `TurboLean.ZygoteWorker.buildModuleElabCmd,
   `TurboLean.ZygoteWorker.buildModuleRecordLints,
   `TurboLean.ZygoteWorker.hexDigitVal,
   `TurboLean.ZygoteWorker.decodeHexToString,
@@ -538,7 +538,7 @@ def rootResidentShimPublics : List Name := [
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
   `TurboLean.ZygoteWorker.originatingMessage?,
-  `TurboLean.ZygoteWorker.buildModuleRunLinters,
+  `TurboLean.ZygoteWorker.buildModuleElabCmd,
   `TurboLean.ZygoteWorker.buildModuleRecordLints
 ]
 
