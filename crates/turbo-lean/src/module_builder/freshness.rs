@@ -6149,6 +6149,8 @@ pub(crate) const SHM_SRC_ANALYSIS_NAMESPACE: &str = "src_analysis_v1";
 /// function of the `.lean` file's bytes alone — policy allowlists (`allowed_axioms`,
 /// `TURBO_LEAN_ALLOWED_CSIMP`, `TURBO_LEAN_ALLOWED_IMPLEMENTED_BY`, `host_effects.trust`) are
 /// ALWAYS evaluated live against these raw facts (C8/M12).
+fn default_true() -> bool { true }
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CachedSourceAnalysis {
     pub(crate) canon_path_bytes: Vec<u8>,
@@ -6163,6 +6165,10 @@ pub(crate) struct CachedSourceAnalysis {
     pub(crate) elab_host_effects_reject_pure_macros: bool,
     pub(crate) reads_host_state: bool,
     pub(crate) pinned_reads_host_state: bool,
+    #[serde(default)]
+    pub(crate) host_read_binding_only: bool,
+    #[serde(default = "default_true")]
+    pub(crate) may_invoke_imported_host_reader: bool,
     pub(crate) uses_include_str: bool,
     #[serde(default)]
     pub(crate) public_export_digest: String,
@@ -7576,6 +7582,8 @@ pub(crate) fn load_source_analysis_cached(
         splitter::source_may_execute_elab_host_effects(&src, true);
     let reads_host_state = splitter::source_may_read_host_state(&src);
     let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
+    let host_read_binding_only = reads_host_state && splitter::source_host_read_is_binding_only(&src);
+    let may_invoke_imported_host_reader = splitter::source_may_invoke_imported_host_reader(&src);
     let uses_include_str = source_uses_include_str(&src);
     let b3_hex = blake3::Hash::from(b3).to_hex().to_string();
     let (public_export_digest, private_body_digest) =
@@ -7594,6 +7602,8 @@ pub(crate) fn load_source_analysis_cached(
         elab_host_effects_reject_pure_macros,
         reads_host_state,
         pinned_reads_host_state,
+        host_read_binding_only,
+        may_invoke_imported_host_reader,
         uses_include_str,
         public_export_digest,
         private_body_digest,
@@ -9672,10 +9682,11 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
 /// `local-policy-v1` key it feeds) is identical with `TURBO_LEAN_REFUSAL_CENSUS` on or off.
 pub(crate) const LR_POLICY_CSIMP: u64 = 1 << 0; pub(crate) const LR_POLICY_IMPLEMENTED_BY: u64 = 1 << 1;
 pub(crate) const LR_DEP_POLICY: u64 = 1 << 2; pub(crate) const LR_DEP_HARD: u64 = 1 << 3;
+pub(crate) const LR_LOCAL_HOST_BINDING: u64 = 1 << 4;
 pub(crate) const LR_INVALID_SOURCE: u64 = 1 << 8; pub(crate) const LR_TEST_OR_WAIVER: u64 = 1 << 9;
 pub(crate) const LR_HOST_READ: u64 = 1 << 10; pub(crate) const LR_UNCOVERED_INCLUDE: u64 = 1 << 11;
 pub(crate) const LR_ELAB_EFFECT: u64 = 1 << 12; pub(crate) const LR_EXTERN_OR_UNSAFE_IO: u64 = 1 << 13;
-pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14; pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY;
+pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14; pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY | LR_LOCAL_HOST_BINDING;
 
 /// Census-independent refusal reason mask for one module already known refused by
 /// `node_cache_excluded_for_mode`. Every hard predicate that fires sets its bit; an unavailable
@@ -9693,9 +9704,10 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
     let mut m = 0u64;
     if an.hygiene.waived_as_test_module(&node.module_name) || splitter::hygiene_test_module(&node.module_name)
         || splitter::hygiene_negative_control_module(&node.module_name) { m |= LR_TEST_OR_WAIVER; }
-    if an.reads_host_state { m |= LR_HOST_READ; }
+    let binding_only_root = node.is_root_pkg && an.reads_host_state && an.host_read_binding_only;
+    if an.reads_host_state { m |= if binding_only_root { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
     if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
-    if an.elab_host_effects_allow_pure_macros {
+    if an.elab_host_effects_allow_pure_macros && !binding_only_root {
         // Hard elaboration/unsafe predicates (`run_cmd`, `unsafeCast`, raw macros, …) are
         // re-derived from the analysed bytes with the policy attributes stripped, independently
         // of the policy-only classification below, so `@[csimp]`/`@[implemented_by]` can never
@@ -9715,8 +9727,18 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
         match stripped { Some(true) => m |= LR_ELAB_EFFECT, Some(false) => {}, None => return LR_INVALID_SOURCE }
     }
     // The stamp check is the only authority for include coverage (and re-derives host reads /
-    // unknown-package input on exactly the analysed bytes); run it unconditionally.
-    if super::host_effects::source_ineligible_for_stamp_reuse_from_analysis(cfg, &node.pkg_root, &node.module_name, &node.src_path, &an) { m |= LR_UNCOVERED_INCLUDE; }
+    // unknown-package input on exactly the analysed bytes). When a root module is binding-only
+    // and has no `include_str`, verify package membership directly so `reads_host_state` does not
+    // double-count as `LR_UNCOVERED_INCLUDE`.
+    if binding_only_root && !an.uses_include_str {
+        let in_cfg = canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
+            std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
+                .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
+        });
+        if !in_cfg { m |= LR_UNKNOWN_INPUT; }
+    } else if super::host_effects::source_ineligible_for_stamp_reuse_from_analysis(cfg, &node.pkg_root, &node.module_name, &node.src_path, &an) {
+        m |= LR_UNCOVERED_INCLUDE;
+    }
     if f.has_csimp && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { m |= LR_POLICY_CSIMP; }
     if f.has_implemented_by && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") { m |= LR_POLICY_IMPLEMENTED_BY; }
     if m == 0 { LR_UNKNOWN_INPUT } else { m }
