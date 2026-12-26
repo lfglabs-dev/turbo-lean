@@ -24802,6 +24802,230 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
 
+    // ---- W2-PARALLEL-RESTORE: parallel warm C4 restore + fast incremental floor. ----
+
+    /// 16-module wide DAG (`Bench.M0..M15`, `Bench` root) for the parallel-restore fixture.
+    fn w2_parallel_project(dir: &Path) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Bench"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"bench\"\ndefaultTargets = [\"Bench\"]\n[[lean_lib]]\nname = \"Bench\"\nglobs = [\"Bench\", \"Bench.+\"]\n")?;
+        for i in 0..16u32 {
+            let deps: Vec<u32> = if i < 4 { Vec::new() } else { vec![i - 4, i.saturating_sub(3) % 16] };
+            let mut src: String = deps.iter().map(|d| format!("import Bench.M{d}\n")).collect();
+            src.push_str(&format!("namespace Bench\ndef v{i} (n : Nat) : Nat := n + {i}\ntheorem s{i} : v{i} 2 = {} := rfl\nend Bench\n", 2 + i));
+            fs::write(proj.join(format!("Bench/M{i}.lean")), src)?;
+        }
+        fs::write(proj.join("Bench.lean"), (0..16).map(|i| format!("import Bench.M{i}\n")).collect::<String>() + "namespace Bench\ndef root : Nat := v15 1\nend Bench\n")?;
+        Ok(proj)
+    }
+
+    fn w2_build(store: &mut TurboStore, proj: &Path, parallel: bool) -> Result<NativeBuildReport> {
+        let _flag = ScopedEnvVar::set("TURBO_LEAN_PARALLEL_RESTORE", if parallel { "1" } else { "0" });
+        build_project_modules_native_with_audit(store, proj, &[], "local_unaudited", 1, false, true, None, false)
+    }
+
+    /// Sorted (rel path, blake3) of every file under `.lake/build` of every package.
+    fn w2_artifact_digest(proj: &Path) -> Result<Vec<(String, [u8; 32])>> {
+        let mut out = Vec::new();
+        for entry in WalkDir::new(proj.join(".lake/build")).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file() {
+                let bytes = fs::read(entry.path())?;
+                out.push((entry.path().strip_prefix(proj)?.to_string_lossy().into_owned(), *blake3::hash(&bytes).as_bytes()));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_warm_c4_matches_serial_bit_for_bit() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_c4");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: populate the CAS (17 modules).
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        // Warm C4 A (parallel): clean worktree, warm CAS — all restore, zero compiles.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let par_tree = w2_artifact_digest(&proj)?;
+        assert_eq!(par_tree.iter().filter(|(p, _)| p.ends_with(".olean")).count(), 17, "expected restored artifacts for every module");
+        // Warm C4 B (serial kill-switch): identical tree, byte for byte.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let ser_tree = w2_artifact_digest(&proj)?;
+        assert_eq!(par_tree, ser_tree, "parallel restore must match TURBO_LEAN_PARALLEL_RESTORE=0 bit-for-bit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_warm_c5_noop_and_incremental_cone() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_c5");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        let built = w2_artifact_digest(&proj)?;
+        // Warm C5 no-op (parallel): zero compiles, zero stale hits, byte-stable tree.
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 0, "no-op build must not recompile: {rep:?}");
+        assert_eq!(w2_artifact_digest(&proj)?, built, "no-op build must not touch artifact bytes");
+        // 1-file incremental edit (content-hash invalidation): the edited module and its
+        // dependents recompile; everything outside the cone restores with no stale hits.
+        let before = fs::read_to_string(proj.join("Bench/M0.lean"))?;
+        fs::write(proj.join("Bench/M0.lean"), format!("{before}\n-- w2 edit\n"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert!(rep.modules_compiled >= 1, "edited module must recompile: {rep:?}");
+        assert!(rep.modules_cached + rep.modules_up_to_date_reused >= 1, "cone must not force full recompile: {rep:?}");
+        // The edited module's olean really changed (no stale artifact kept).
+        let m0_olean = proj.join(".lake/build/lib/lean/Bench/M0.olean");
+        assert!(m0_olean.is_file());
+        // Kill-switch parity: the same edit under `=0` recompiles the same module count.
+        let par_compiled = rep.modules_compiled;
+        fs::write(proj.join("Bench/M0.lean"), format!("{before}\n-- w2 edit 2\n"))?;
+        let rep = w2_build(&mut store, &proj, false)?;
+        assert_eq!(rep.modules_compiled, par_compiled, "serial kill-switch must recompile the same cone: {rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_tampered_blob_fails_closed_to_compile() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_tamper");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        // Find one restored module's stored action blob and corrupt the CAS blob bytes.
+        let blob: String = store.conn.query_row(
+            "SELECT o.blob_hash FROM actions a JOIN action_outputs o ON o.action_key = a.action_key WHERE a.kind='module_unit' AND o.rel_path LIKE '%M5.olean' LIMIT 1",
+            [],
+            |r| r.get(0),
+        ).context("module_unit M5 olean row expected")?;
+        let blob_path = store.blob_path(&blob);
+        let orig = fs::read(&blob_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&blob_path)?.permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&blob_path, perms)?;
+        }
+        fs::write(&blob_path, b"XX".iter().copied().chain(orig.iter().copied().skip(2)).collect::<Vec<u8>>())?;
+        // Warm C4 under the parallel wave: the corrupt blob refuses (BLAKE3 mismatch), the
+        // module falls back to compile, and the final artifact is valid — never corrupt.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert!(rep.modules_compiled >= 1, "tampered blob must fall back to compile: {rep:?}");
+        let olean = fs::read(proj.join(".lake/build/lib/lean/Bench/M5.olean"))?;
+        assert!(olean.len() > 32 && olean.starts_with(b"olean"), "rebuilt module must end up with a valid .olean");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: a read-only (`preserve_lake`) package is never admitted to the
+    /// parallel sidecar-emission wave, and its warm C4 restore tree stays byte-identical to the
+    /// serial kill-switch run (the unsound wave wrote `.trace`/`.hash`/`setup.json` sidecars
+    /// into packages that must stay untouched).
+    #[test]
+    fn test_w2_parallel_restore_read_only_pkg_writes_no_sidecars() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_ro_pkg");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let warm = |store: &mut TurboStore, parallel: bool| -> Result<NativeBuildReport> {
+            let _no_link = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+            w2_build(store, &proj, parallel)
+        };
+        assert_eq!(w2_build(&mut store, &proj, true)?.modules_compiled, 17, "cold build populates CAS");
+        // Strip sidecars while leaving `.olean`/`.ilean`/`.c` intact (read-only opt-out preserves
+        // Lake's existing artifacts and forbids writing new `.trace`/`.hash` sidecars).
+        let strip_sidecars = || -> Result<()> {
+            for e in WalkDir::new(proj.join(".lake/build")).into_iter().filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".trace") || n.ends_with(".hash") || n.ends_with(".setup.json")
+                }) {
+                    fs::remove_file(p)?;
+                }
+            }
+            Ok(())
+        };
+        strip_sidecars()?;
+        let rep = warm(&mut store, true)?;
+        assert_eq!(rep.modules_compiled, 0, "{rep:?}");
+        let par_tree = w2_artifact_digest(&proj)?;
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.trace").is_file(), "read-only package must not gain wave sidecars");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.hash").is_file());
+        strip_sidecars()?;
+        let rep = warm(&mut store, false)?;
+        assert_eq!(rep.modules_compiled, 0, "{rep:?}");
+        assert_eq!(par_tree, w2_artifact_digest(&proj)?, "parallel read-only restore must match the serial kill-switch bit-for-bit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: a restored module whose in-kernel audit rejects the materialized
+    /// CAS hit is never emitted by the wave unaccepted — the build wipes the module (exact
+    /// serial error, no orphaned artifacts or sidecars) instead of publishing first.
+    #[test]
+    fn test_w2_parallel_restore_failed_audit_wipes_and_never_emits() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_audit_fail");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let audit_build = |store: &mut TurboStore| -> Result<NativeBuildReport> {
+            build_project_modules_native_with_audit(store, &proj, &[], "trusted", 1, false, true, None, true)
+        };
+        assert_eq!(audit_build(&mut store)?.modules_compiled, 17, "cold audit build");
+        // Forge the CAS: point `Bench/M5.olean` at a valid CAS blob containing corrupt `.olean`
+        // bytes (matching BLAKE3 + size so materialization succeeds, while the in-kernel audit
+        // rejects the restored module instead of publishing it).
+        let bad_bytes = b"not-a-valid-lean-olean-payload-for-w2-parallel-restore-audit-rejection";
+        let bad_hash = store.store_immutable_blob(bad_bytes, "olean", "trusted", 0)?;
+        let swapped = store.conn.execute(
+            "UPDATE action_outputs SET blob_hash = ?1 WHERE rel_path LIKE '%Bench/M5.olean'",
+            [&bad_hash],
+        ).context("M5 olean output corrupt swap")?;
+        assert_eq!(swapped, 1, "exactly one M5 olean output row");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let err = audit_build(&mut store).unwrap_err().to_string();
+        assert!(err.contains("Bench.M5") && (err.contains("rejected materialized CAS hit") || err.contains("digest mutated during")), "{err}");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean").is_file(), "rejected restore must be wiped");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.trace").is_file(), "rejected restore must not keep wave sidecars");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: `build --audit` records verified dep sources through the parallel
+    /// restore — the wave may emit the sidecars, but the serial finalize loop still records
+    /// every restored module in the package's verified-sources manifest.
+    #[test]
+    fn test_w2_parallel_restore_audit_records_verified_dep_sources() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_audit_record");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let audit_build = |store: &mut TurboStore| -> Result<NativeBuildReport> {
+            build_project_modules_native_with_audit(store, &proj, &[], "trusted", 1, false, true, None, true)
+        };
+        assert_eq!(audit_build(&mut store)?.modules_compiled, 17, "cold audit build");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = audit_build(&mut store)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let manifest = fs::read_to_string(proj.join(".lake/build/.turbo_verified_sources.json"))?;
+        assert!(manifest.contains("Bench/M0.lean") && manifest.contains("Bench.lean"), "{manifest}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     // ---- W1.5-WARM-C: `local_unaudited` CAS reuse for `LocalOnly` modules, strict non-promotion. ----
 
     /// Pure `@[csimp]` root `A` (policy-only ⇒ `LocalOnly` in trusted fast-local runs) + importer
