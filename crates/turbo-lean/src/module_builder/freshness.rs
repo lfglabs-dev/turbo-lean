@@ -9683,10 +9683,12 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
 pub(crate) const LR_POLICY_CSIMP: u64 = 1 << 0; pub(crate) const LR_POLICY_IMPLEMENTED_BY: u64 = 1 << 1;
 pub(crate) const LR_DEP_POLICY: u64 = 1 << 2; pub(crate) const LR_DEP_HARD: u64 = 1 << 3;
 pub(crate) const LR_LOCAL_HOST_BINDING: u64 = 1 << 4;
+pub(crate) const LR_POLICY_LCPROOF: u64 = 1 << 5;
+pub(crate) const LR_POLICY_UNSAFE_CAST: u64 = 1 << 6;
 pub(crate) const LR_INVALID_SOURCE: u64 = 1 << 8; pub(crate) const LR_TEST_OR_WAIVER: u64 = 1 << 9;
 pub(crate) const LR_HOST_READ: u64 = 1 << 10; pub(crate) const LR_UNCOVERED_INCLUDE: u64 = 1 << 11;
 pub(crate) const LR_ELAB_EFFECT: u64 = 1 << 12; pub(crate) const LR_EXTERN_OR_UNSAFE_IO: u64 = 1 << 13;
-pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14; pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY | LR_LOCAL_HOST_BINDING;
+pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14; pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY | LR_LOCAL_HOST_BINDING | LR_POLICY_LCPROOF | LR_POLICY_UNSAFE_CAST;
 
 /// Census-independent refusal reason mask for one module already known refused by
 /// `node_cache_excluded_for_mode`. Every hard predicate that fires sets its bit; an unavailable
@@ -9708,23 +9710,34 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
     if an.reads_host_state { m |= if binding_only_root { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
     if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
     if an.elab_host_effects_allow_pure_macros && !binding_only_root {
-        // Hard elaboration/unsafe predicates (`run_cmd`, `unsafeCast`, raw macros, …) are
-        // re-derived from the analysed bytes with the policy attributes stripped, independently
-        // of the policy-only classification below, so `@[csimp]`/`@[implemented_by]` can never
-        // mask a hard `Never`-ineligible feature into the `LocalOnly` tier.
-        let stripped = fs::read(&node.src_path).ok().filter(|raw| *blake3::hash(raw).as_bytes() == an.blake3)
-            .and_then(|raw| String::from_utf8(raw).ok())
-            .map(|s| {
-                let mut out = String::with_capacity(s.len()); let (bytes, mut i) = (s.as_bytes(), 0);
-                while i < bytes.len() {
-                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                        let start = i; while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
-                        out.push_str(match &s[start..i] { "csimp" | "implemented_by" => "tl_pol_ok", tok => tok });
-                    } else { let ch = s[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); }
+        // Hard elaboration/unsafe-IO/ASLR predicates (`run_cmd`, `ptrAddrUnsafe`, `unsafeIO`,
+        // `@[extern]`, raw macros, …) are re-derived from the analysed bytes with policy-only
+        // attributes (`csimp`, `implemented_by`) stripped. If the stripped source still triggers
+        // `source_may_execute_elab_host_effects`, only a demonstrably binding-only pure-unsafe
+        // module (`source_unsafe_pure_is_binding_only`: `unsafeCast`/`lcProof` with zero host
+        // reads, zero `#<ident>` invocations, and zero non-binding elab triggers) may enter
+        // `LocalOnly(LR_POLICY_UNSAFE_PURE)`; everything else stays hard `LR_ELAB_EFFECT`.
+        let raw_opt = fs::read(&node.src_path).ok().filter(|raw| *blake3::hash(raw).as_bytes() == an.blake3)
+            .and_then(|raw| String::from_utf8(raw).ok());
+        let Some(raw) = raw_opt else { return LR_INVALID_SOURCE; };
+        let mut out = String::with_capacity(raw.len()); let (bytes, mut i) = (raw.as_bytes(), 0);
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i; while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                out.push_str(match &raw[start..i] { "csimp" | "implemented_by" => "tl_pol_ok", tok => tok });
+            } else { let ch = raw[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); }
+        }
+        if splitter::source_may_execute_elab_host_effects(&out, false) {
+            if node.is_root_pkg {
+                match splitter::source_unsafe_pure_is_binding_only(&raw) {
+                    Some(true) => m |= LR_POLICY_UNSAFE_CAST,
+                    Some(false) => m |= LR_POLICY_LCPROOF,
+                    None => m |= LR_ELAB_EFFECT,
                 }
-                splitter::source_may_execute_elab_host_effects(&out, false)
-            });
-        match stripped { Some(true) => m |= LR_ELAB_EFFECT, Some(false) => {}, None => return LR_INVALID_SOURCE }
+            } else {
+                m |= LR_ELAB_EFFECT;
+            }
+        }
     }
     // The stamp check is the only authority for include coverage (and re-derives host reads /
     // unknown-package input on exactly the analysed bytes). When a root module is binding-only
@@ -9766,8 +9779,10 @@ pub(crate) struct LocalPolicyIdentity {
     /// audited-module ownership table, with the bound transitive compiled `csimp` closure.
     pub(crate) policy_identity: String,
     /// Posture evidence state: 0 = unavailable, 1 = observed empty, 2 = observed non-empty.
-    /// Observed empty ≠ unavailable; if neither the compiled closure nor a complete byte identity
-    /// of loaded extension-bearing artifacts is available, the collector refuses.
+    /// Observed empty ≠ unavailable; for `module`-mode importers importing `module`-mode deps
+    /// under `PublicExport`/`MetaExport`, Lean loads only `.olean` + `.ir` + `.ir.sig` (never
+    /// `.olean.private`/`.olean.server`/`.ilean`), so those projected artifacts completely
+    /// determine all loaded extension-bearing state for that edge even in state 0.
     pub(crate) posture_state: u8,
     /// Ordered resolved inputs, each tagged: every `LEAN_PATH` entry in order, `LEAN_SRC_PATH`
     /// (present or explicitly absent), sysroot, package roots, working directory, resolved

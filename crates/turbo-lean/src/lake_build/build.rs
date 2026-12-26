@@ -2220,7 +2220,7 @@ impl BuildCoverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum NoopEntryKind { Missing, File, Dir }
+enum NoopEntryKind { Missing, File, Dir, IgnoredFileSymlink }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct NoopStatEntry {
@@ -2241,12 +2241,15 @@ fn noop_fastpath_disabled() -> bool {
     cfg!(not(unix)) || std::env::var_os("TURBO_LEAN_NO_NOOP_FASTPATH").is_some() || std::env::var_os("TURBO_LEAN_REFUSAL_CENSUS").is_some()
 }
 
-fn noop_fastpath_env_digest() -> String {
+pub(super) fn noop_fastpath_env_digest() -> String {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     let mut vars: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
         .filter_map(|(k, v)| {
             let ks = k.to_string_lossy();
+            // `TURBO_LEAN_STAGING_DIR` is a per-invocation ephemeral scratch path (`-oneshot-<pid>-<ts>`)
+            // set by `main.rs`; it does not affect build semantics or outputs.
+            if ks == "TURBO_LEAN_STAGING_DIR" { return None; }
             let relevant = ks.starts_with("TURBO_LEAN_")
                 || ks.starts_with("LEAN_")
                 || ks.starts_with("LAKE_")
@@ -2279,8 +2282,17 @@ fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
         }),
         Err(_) => None,
         Ok(md) => {
-            if md.file_type().is_symlink() { return None; }
-            let kind = if md.is_dir() { NoopEntryKind::Dir } else if md.is_file() { NoopEntryKind::File } else { return None; };
+            let kind = if md.file_type().is_symlink() {
+                // Fail closed unless the symlink currently resolves to a regular file; callers
+                // reject `IgnoredFileSymlink` everywhere except non-`.lean`, non-config walk entries.
+                if fs::metadata(path).is_ok_and(|t| t.is_file()) { NoopEntryKind::IgnoredFileSymlink } else { return None; }
+            } else if md.is_dir() {
+                NoopEntryKind::Dir
+            } else if md.is_file() {
+                NoopEntryKind::File
+            } else {
+                return None;
+            };
             #[cfg(unix)]
             let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = {
                 use std::os::unix::fs::MetadataExt;
@@ -2348,9 +2360,19 @@ fn snapshot_noop_inputs(
         for ent in fs::read_dir(&dir).ok()? {
             let ent = ent.ok()?;
             if matches!(ent.file_name().to_str(), Some(".lake" | ".git")) { continue; }
-            let ft = ent.file_type().ok()?;
-            if ft.is_symlink() { return None; }
             let p = ent.path();
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() {
+                // Non-`.lean`, non-config regular-file symlinks (e.g. `docs/README.md`) are
+                // recorded as `IgnoredFileSymlink` so publication and lookup revalidate that the
+                // target remains a regular file (failing closed if it vanishes or becomes a dir).
+                let is_cfg = dir == canon_dir && ent.file_name().to_str().is_some_and(|n| NOOP_ROOT_CONFIG_FILES.contains(&n));
+                if is_cfg || p.extension().and_then(|s| s.to_str()) == Some("lean") { return None; }
+                let st = stat_noop_entry(&p)?;
+                if st.kind != NoopEntryKind::IgnoredFileSymlink { return None; }
+                if seen_walk.insert(p) { entries.push(st); }
+                continue;
+            }
             if ft.is_dir() {
                 stack.push(p);
             } else if p.extension().and_then(|s| s.to_str()) == Some("lean") && seen_walk.insert(p.clone()) {
@@ -2394,6 +2416,7 @@ pub(super) fn write_noop_fastpath_receipt(
     targets: &[String],
     modules_total: usize,
     config_digest: &str,
+    env_digest: &str,
     pre_inputs: &[NoopStatEntry],
     cone_src_paths: &[PathBuf],
     artifact_paths: &[(PathBuf, bool)],
@@ -2428,7 +2451,7 @@ pub(super) fn write_noop_fastpath_receipt(
     for (p, required) in artifact_paths {
         if !seen.insert(p.clone()) { continue; }
         let Some(st) = stat_noop_entry(p) else { return; };
-        if st.kind == NoopEntryKind::Dir || (*required && st.kind != NoopEntryKind::File) { return; }
+        if matches!(st.kind, NoopEntryKind::Dir | NoopEntryKind::IgnoredFileSymlink) || (*required && st.kind != NoopEntryKind::File) { return; }
         entries.push(st);
     }
     for exe in exe_targets {
@@ -2439,7 +2462,7 @@ pub(super) fn write_noop_fastpath_receipt(
         ] {
             if !seen.insert(p.clone()) { continue; }
             let Some(st) = stat_noop_entry(&p) else { return; };
-            if st.kind == NoopEntryKind::Dir || (required && st.kind != NoopEntryKind::File) { return; }
+            if matches!(st.kind, NoopEntryKind::Dir | NoopEntryKind::IgnoredFileSymlink) || (required && st.kind != NoopEntryKind::File) { return; }
             entries.push(st);
         }
     }
@@ -2451,7 +2474,7 @@ pub(super) fn write_noop_fastpath_receipt(
         version: 2, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
         workspace_dev: ws_st.dev, workspace_ino: ws_st.ino, toolchain: toolchain.to_string(),
         targets: targets.to_vec(), native_link: super::native_link::native_link_enabled(),
-        env_digest: noop_fastpath_env_digest(), modules_total, config_digest: config_digest.to_string(),
+        env_digest: env_digest.to_string(), modules_total, config_digest: config_digest.to_string(),
         recorded_at_sec, entries,
     };
     let dst = noop_receipt_path(canon_dir);
@@ -2492,6 +2515,9 @@ fn run_build(
     };
     let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    // Capture the process env digest BEFORE `resolve_output_config` or `build_project_modules_native`
+    // can mutate in-process `LEAN_*`/`TURBO_LEAN_*` env vars, so published receipts match entry state.
+    let noop_pre_env_digest = noop_fastpath_env_digest();
     // V3-NOOP-FASTPATH: in fast-local builds, if a prior build with zero `Never` modules wrote a
     // stat-verified receipt whose inputs, directory trees, config files, outputs, binaries, env,
     // and build epoch all match 100%, return immediately (~5-15ms, zero recompilation).
@@ -2782,7 +2808,7 @@ fn run_build(
                         let mod_count = outputs.iter().filter(|o| o.rel_path.ends_with(".olean")).count();
                         write_noop_fastpath_receipt(
                             &canon_dir, &toolchain, &targets, mod_count, &cfg.canonical_config_digest,
-                            pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
+                            &noop_pre_env_digest, pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
                         );
                     }
                 }
@@ -3023,7 +3049,7 @@ fn run_build(
                         }
                         write_noop_fastpath_receipt(
                             &canon_dir, &toolchain, &targets, build_report.modules_total, &build_report.config_digest,
-                            pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
+                            &noop_pre_env_digest, pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
                         );
                     }
                 } else {

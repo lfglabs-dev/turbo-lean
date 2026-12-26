@@ -24638,7 +24638,29 @@ lean_lib «Analysis» where
         let proj = census_two_module_project(dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
         let (pre, post) = ("namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n", "end FastLoc\n");
         fs::write(proj.join("FastLoc/G.lean"), format!("{pre}@[csimp] theorem g_eq : @slow = @fast := by funext n; rfl\ndef gp : Nat := ptrAddrUnsafe (1 : Nat)\n{post}"))?;
-        fs::write(proj.join("FastLoc/H.lean"), format!("{pre}@[implemented_by fast] def h_impl (n : Nat) : Nat := n + 1\ndef u : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/H.lean"), format!("{pre}@[implemented_by fast] def h_impl (n : Nat) : Nat := n + 1\ndef hp : Nat := ptrAddrUnsafe (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/U.lean"), format!("{pre}@[implemented_by fast] def u_impl (n : Nat) : Nat := n + 1\ndef u : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/L.lean"), format!("{pre}@[implemented_by fast] def l_impl (n : Nat) : Nat := n + 1\ndef lp : True := lcProof\n{post}"))?;
+        fs::write(proj.join("FastLoc/V.lean"), "import FastLoc.U\ntheorem thm_v : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/W.lean"), "import FastLoc.U\n#do pure ()\n")?;
+        fs::write(proj.join("FastLoc/X.lean"), "def x : IO String := do let _ := unsafeCast (1 : Nat); IO.FS.readFile \"a\"\n")?;
+        fs::write(proj.join("FastLoc/Y.lean"), format!("{pre}@[implemented_by fast] def y_impl (n : Nat) : Nat := n + 1\nsyntax (name := customKw) \"customKw\" : command\n@[command_elab customKw] def elabCustomKw : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z.lean"), "import FastLoc.Y\ncustomKw\n")?;
+        fs::write(proj.join("FastLoc/Y2.lean"), format!("{pre}@[implemented_by fast] def y2_impl (n : Nat) : Nat := n + 1\nsyntax (name := hashCmd) \"#hello\" : command\nsyntax (name := plainCmd) \"plainHello\" : command\n@[command_elab hashCmd, command_elab plainCmd] def elabBoth : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z2.lean"), "import FastLoc.Y2\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y3.lean"), format!("{pre}@[implemented_by fast] def y3_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\nsyntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z3.lean"), "import FastLoc.Y3\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y4.lean"), format!("{pre}@[implemented_by fast] def y4_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\n  syntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z4.lean"), "import FastLoc.Y4\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y5.lean"), format!("{pre}@[implemented_by fast] def y5_impl (n : Nat) : Nat := n + 1\nsyntax (name := «helloCmd») \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z5.lean"), "import FastLoc.Y5\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y6.lean"), format!("{pre}@[implemented_by fast] def y6_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command end A namespace B syntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z6.lean"), "import FastLoc.Y6\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/A7.lean"), "namespace B\nsyntax (name := helloCmd) \"plainHello\" : command\nend B\n")?;
+        fs::write(proj.join("FastLoc/Y7.lean"), format!("import FastLoc.A7\n{pre}@[implemented_by fast] def y7_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z7.lean"), "import FastLoc.Y7\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y8.lean"), format!("import FastLoc.A7\n{pre}@[implemented_by fast] def y8_impl (n : Nat) : Nat := n + 1\n@[command_elab\n  helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nsyntax (name := helloCmd) \"#helloA\" : command\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z8.lean"), "import FastLoc.Y8\nplainHello\n")?;
         fs::write(proj.join("FastLoc/I.lean"), "import FastLoc.G\ntheorem thm_i : True := trivial\n")?; fs::write(proj.join("FastLoc/P.lean"), "theorem thm_p : True := trivial\n")?;
         fs::write(proj.join("FastLoc/Q.lean"), format!("{pre}@[implemented_by fast] def q_impl (n : Nat) : Nat := n + 1\n@[scoped csimp] theorem q_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
         fs::write(proj.join("FastLoc/N.lean"), format!("{pre}@[csimp] theorem n_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
@@ -24655,9 +24677,37 @@ lean_lib «Analysis» where
         // `@[csimp]` + `ptrAddrUnsafe`: the hard elab feature fires independently of the policy
         // attr, so the mixed module is `Never`, never masked into `LocalOnly` by the attribute.
         assert_eq!(warm_b_mask(&elig, "FastLoc.G", "Never") & (LR_ELAB_EFFECT | LR_POLICY_CSIMP), LR_ELAB_EFFECT | LR_POLICY_CSIMP);
-        // `@[implemented_by]` + `unsafeCast`: same independence for the second policy attribute,
-        // and an importer of a masked hard feature inherits the hard tier, never dep_policy.
+        // `@[implemented_by]` + `ptrAddrUnsafe`: hard ASLR feature stays `Never`, never masked by
+        // `@[implemented_by]`; binding-only deterministic pure-unsafe (`unsafeCast` in `FastLoc.U`,
+        // `lcProof` in `FastLoc.L`) lands in `LocalOnly(LR_POLICY_UNSAFE_PURE)` in fast-local only
+        // (never `Normal`/`--audit`). Pure umbrella importers (`FastLoc.V`) stay `LocalOnly`,
+        // while importers that may invoke elab/hash commands (`FastLoc.W`) or modules mixing
+        // `unsafeCast` with host reads (`FastLoc.X`) escalate to hard `Never`.
         assert_eq!(warm_b_mask(&elig, "FastLoc.H", "Never") & (LR_ELAB_EFFECT | LR_POLICY_IMPLEMENTED_BY), LR_ELAB_EFFECT | LR_POLICY_IMPLEMENTED_BY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.U", "LocalOnly") & (LR_POLICY_UNSAFE_CAST | LR_POLICY_IMPLEMENTED_BY), LR_POLICY_UNSAFE_CAST | LR_POLICY_IMPLEMENTED_BY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.L", "LocalOnly") & LR_POLICY_LCPROOF, LR_POLICY_LCPROOF);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.V", "LocalOnly") & LR_DEP_POLICY, LR_DEP_POLICY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.W", "Never") & (LR_DEP_HARD | LR_ELAB_EFFECT), LR_DEP_HARD | LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.X", "Never") & LR_HOST_READ, LR_HOST_READ);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y2", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z2", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y3", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z3", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y4", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z4", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y5", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z5", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y6", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z6", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y7", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z7", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y8", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z8", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        let audit_elig = compute_cache_eligibility(&cfg, &dag, true);
+        assert_eq!(warm_b_mask(&audit_elig, "FastLoc.U", "Never") & LR_POLICY_UNSAFE_CAST, LR_POLICY_UNSAFE_CAST);
+        assert_eq!(warm_b_mask(&audit_elig, "FastLoc.L", "Never") & LR_POLICY_LCPROOF, LR_POLICY_LCPROOF);
         assert_eq!(warm_b_mask(&elig, "FastLoc.I", "Never") & LR_DEP_HARD, LR_DEP_HARD);
         // The stamp check runs unconditionally: a negative-control module gains
         // `LR_UNCOVERED_INCLUDE` on top of its waiver bit; a plain module stays `Normal`.
@@ -25367,11 +25417,35 @@ lean_lib «Analysis» where
         let dir = make_temp_test_dir("warm_c_import_set");
         let olean = dir.join("Dep.olean");
         let comps = ["Dep.olean.server", "Dep.olean.private", "Dep.ilean", "Dep.ir", "Dep.ir.sig"];
-        let dig = |is_mod: Option<bool>| local_policy_import_set_digest_presence_bound(&olean, is_mod);
+        let dig = |is_mod: Option<bool>| local_policy_import_set_digest_presence_bound(&olean, is_mod, DepImportVisibility::All, false);
         // Full set: the strict WARM-B digest wins (`full:`) for any provenance.
         fs::write(&olean, b"dep-olean")?;
         for c in comps { fs::write(dir.join(c), format!("bytes-{c}"))?; }
         assert!(dig(Some(true)).unwrap().starts_with("full:") && dig(None).unwrap().starts_with("full:"));
+        // Visibility-aware module import (`PublicExport` / `MetaExport` from a `module` importer)
+        // ignores `.olean.private` proof-body mutations while rotating on `.olean`, `.ir`, and
+        // `.ir.sig`, distinguishing `PublicExport` vs `MetaExport` vs `All`, and failing closed if
+        // `.olean.private` is missing or non-regular.
+        let v1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap();
+        let m1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::MetaExport, true).unwrap();
+        let a1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::All, true).unwrap();
+        assert!(v1.starts_with("vis1:") && m1.starts_with("vis2:") && a1.starts_with("full:"));
+        fs::write(dir.join("Dep.olean.private"), b"mutated-private-proof-body")?;
+        assert_eq!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        assert_eq!(m1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::MetaExport, true).unwrap());
+        assert_ne!(a1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::All, true).unwrap());
+        fs::write(dir.join("Dep.ir"), b"mutated-ir")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::write(dir.join("Dep.ir"), b"bytes-Dep.ir")?;
+        fs::write(dir.join("Dep.ir.sig"), b"mutated-ir-sig")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::write(dir.join("Dep.ir.sig"), b"bytes-Dep.ir.sig")?;
+        fs::write(dir.join("Dep.olean"), b"mutated-public-interface")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::remove_file(dir.join("Dep.olean.private"))?;
+        assert!(local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).is_none());
+        fs::write(&olean, b"dep-olean")?;
+        for c in comps { fs::write(dir.join(c), format!("bytes-{c}"))?; }
         // Fast-local partial set (`.olean` + `.ilean` only): bound for a non-module dep and for
         // an external dep of unknown provenance; refused for a `module` dep, whose
         // `.olean.server`/`.olean.private` companions are mandatory.
