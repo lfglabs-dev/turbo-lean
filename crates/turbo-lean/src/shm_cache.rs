@@ -2856,9 +2856,64 @@ pub fn current_cgroup_memory_current_mb() -> Option<u64> {
 /// ignores sibling usage counted in the ancestor's own `memory.current` and overstates the
 /// room a compile worker really has.
 pub fn cgroup_hierarchical_memory_remaining_bytes_at(cgroup_root: &Path, rel: &str) -> Option<u64> {
-    cgroup_v2_ancestor_dirs(cgroup_root, rel).into_iter().filter_map(|dir| {
-        let (max, current) = (parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.max")).ok()?)?, fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<u64>().ok()?);
-        Some(max.saturating_sub(current))
+    cgroup_v2_ancestor_dirs(cgroup_root, rel).into_iter().enumerate().filter_map(|(idx, dir)| {
+        let max = parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.max")).ok()?)?;
+        let read_current = || fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<u64>().ok();
+        let current_before = read_current()?;
+        // Ancestors (`idx > 0`) always use raw `max - current_before` because direct children can
+        // protect sibling cache via `memory.min` relative to an ancestor's reclaim domain.
+        if idx > 0 {
+            return Some(max.saturating_sub(current_before));
+        }
+        // Best-effort reclaimable-cache heuristic for leaf-cgroup (`idx == 0`) worker admission:
+        // cgroup v2 `memory.current` includes clean `inactive_file` page cache. Because `memory.stat`
+        // and `memory.current` are separate kernel reads (not an atomic snapshot) and pinned pages
+        // may not appear in dirty/writeback, this is a conservative admission heuristic rather than
+        // a strict OOM guarantee: bracket `memory.stat` with two `memory.current` reads, fall back
+        // to raw `max - current_before` if the second read fails, require unique whitespace-parsed
+        // counters (`anon`, `active_file`, `inactive_file`, `file_dirty`, `file_writeback`,
+        // `file_mapped`, `unevictable`), discount dirty/writeback/mapped/unevictable, and require
+        // `anon + active_file + inactive_file <= max(current_before, current_after)`.
+        let stat_counters = fs::read_to_string(dir.join("memory.stat")).ok().and_then(|s| {
+            let (mut anon, mut active, mut inactive, mut dirty, mut writeback, mut mapped, mut unevictable) =
+                (None, None, None, None, None, None, None);
+            let set_unique = |slot: &mut Option<u64>, val: Option<&str>, extra: Option<&str>| -> Option<()> {
+                if slot.is_some() || extra.is_some() { return None; }
+                *slot = Some(val?.parse::<u64>().ok()?);
+                Some(())
+            };
+            for line in s.lines() {
+                let mut it = line.split_ascii_whitespace();
+                match it.next() {
+                    Some("anon") => set_unique(&mut anon, it.next(), it.next())?,
+                    Some("active_file") => set_unique(&mut active, it.next(), it.next())?,
+                    Some("inactive_file") => set_unique(&mut inactive, it.next(), it.next())?,
+                    Some("file_dirty") => set_unique(&mut dirty, it.next(), it.next())?,
+                    Some("file_writeback") => set_unique(&mut writeback, it.next(), it.next())?,
+                    Some("file_mapped") => set_unique(&mut mapped, it.next(), it.next())?,
+                    Some("unevictable") => set_unique(&mut unevictable, it.next(), it.next())?,
+                    _ => {}
+                }
+            }
+            Some((anon?, active?, inactive?, dirty?, writeback?, mapped?, unevictable?))
+        });
+        let Some(current_after) = read_current() else {
+            return Some(max.saturating_sub(current_before));
+        };
+        let current = current_before.max(current_after);
+        let reclaimable = match stat_counters {
+            Some((anon, active, inactive, dirty, writeback, mapped, unevictable))
+                if anon.checked_add(active).and_then(|v| v.checked_add(inactive)).is_some_and(|floor| floor <= current) =>
+            {
+                inactive
+                    .saturating_sub(dirty)
+                    .saturating_sub(writeback)
+                    .saturating_sub(mapped)
+                    .saturating_sub(unevictable)
+            }
+            _ => 0,
+        };
+        Some(max.saturating_sub(current.saturating_sub(reclaimable)))
     }).min()
 }
 
@@ -5799,6 +5854,32 @@ mod tests {
         write(&leaf, "memory.max", mib(8192)); write(&leaf, "memory.current", mib(100)); // leaf small limit, plenty of room
         let rel = "/user.slice/app.slice/job.scope";
         assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "tight nearly-full ancestor binds; leaf headroom alone overstates the room");
+        // Ancestor (`idx > 0`) never credits `inactive_file` (sibling `memory.min` protection).
+        let stat_ok = format!(
+            "anon {}\nactive_file 0\ninactive_file {}\nfile_dirty {}\nfile_writeback {}\nfile_mapped {}\nunevictable {}\n",
+            1024u64 << 20, 512u64 << 20, 128u64 << 20, 64u64 << 20, 32u64 << 20, 16u64 << 20
+        );
+        write(&root, "memory.stat", stat_ok.clone());
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "ancestor never credits inactive_file");
+        fs::remove_file(root.join("memory.stat")).unwrap();
+        // Leaf (`idx == 0`) credits clean `inactive_file` after discounting dirty/writeback/mapped/unevictable.
+        write(&root, "memory.max", mib(8192)); write(&root, "memory.current", mib(100));
+        write(&leaf, "memory.max", mib(2048)); write(&leaf, "memory.current", mib(2048 - 128));
+        write(&leaf, "memory.stat", stat_ok);
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some((128 + 272) * 1024 * 1024));
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty {}\nfile_writeback {}\nfile_mapped 0\nunevictable 0\n", 200u64 << 20, 150u64 << 20, 100u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "dirty+writeback >= inactive credits 0");
+        write(&leaf, "memory.stat", format!("anon {}\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 1800u64 << 20, 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "snapshot skew anon+active+inactive > current falls back conservatively");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "missing required counter fails closed to 0");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty\tbad\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "tab-delimited malformed duplicate fails closed to 0");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "duplicate valid key fails closed to 0");
+        fs::remove_file(leaf.join("memory.stat")).unwrap();
+        write(&root, "memory.max", mib(2048)); write(&root, "memory.current", mib(2048 - 128));
+        write(&leaf, "memory.max", mib(8192)); write(&leaf, "memory.current", mib(100));
         write(&mid, "memory.max", "max".into()); write(&mid, "memory.current", mib(1024)); // unlimited mid level imposes nothing
         fs::write(root.join("user.slice/memory.max"), mib(512)).unwrap(); // finite max but NO readable current -> skipped
         assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024));
