@@ -5153,6 +5153,53 @@ fn binds_host_reader(src: &str, pinned: bool) -> bool {
     })
 }
 
+/// `IO.FS.withIsolatedStreams` is Lean core's in-memory stdout/stderr capture wrapper
+/// (`Init.System.IO`), not a host filesystem/env/process read. Scrub standalone occurrences
+/// (not preceded/followed by Lean ident-rest chars, and not locally redefined) so `IO.FS` / `.FS`
+/// host-read scans do not falsely refuse pure stream-capture helpers like `Batteries.Tactic.DoCommand`.
+fn scrub_with_isolated_streams(src: &str) -> std::borrow::Cow<'_, str> {
+    const NEEDLE: &str = "IO.FS.withIsolatedStreams";
+    if !src.contains(NEEDLE) {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let locally_defined = top_level_command_chunks(src).iter().any(|chunk| {
+        chunk_decl_header(chunk)
+            .names
+            .iter()
+            .any(|n| n.split('.').next_back() == Some("withIsolatedStreams"))
+    });
+    if locally_defined {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    let mut replaced = false;
+    while let Some(idx) = rest.find(NEEDLE) {
+        let before_ok = rest[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_lean_id_rest(c) && c != '.');
+        let after = &rest[idx + NEEDLE.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| !is_lean_id_rest(c) && c != '.');
+        out.push_str(&rest[..idx]);
+        if before_ok && after_ok {
+            out.push_str("IO.tl_mem_stream_capture");
+            replaced = true;
+        } else {
+            out.push_str(NEEDLE);
+        }
+        rest = after;
+    }
+    if !replaced {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Returns true if `src` may read external host state (filesystem, environment variables,
 /// subprocesses, sockets, monotonic/wall clocks, randomness, or out-of-package `include_str`)
 /// during elaboration. Runtime-only `IO` definitions without an elaboration-time execution
@@ -5161,7 +5208,8 @@ fn binds_host_reader(src: &str, pinned: bool) -> bool {
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
     if has_unterminated_guillemet || binds_host_reader(&unquoted, false) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
@@ -5412,7 +5460,8 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
 pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
     if has_unterminated_guillemet || binds_host_reader(&unquoted, true) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
@@ -5465,7 +5514,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
         } else {
             std::borrow::Cow::Owned(format!("{open_io_header}\n{unq}"))
         };
-        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open)
+        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open) || invokes_audited_host_effects(&with_open)
     };
     let executes = |chunk: &str| -> bool {
         unquoted_has_elab_exec_trigger(chunk)
@@ -5514,6 +5563,213 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
                 || (!chunk_is_pure_linter_registration(chunk)
                     && (unnamed_host_reader || host_chunk[i])))
     })
+}
+
+/// True if `unquoted` contains a `#<ident>` command token (ASCII or Unicode, e.g. `#lint`,
+/// `#eval`, `#π`), ignoring array literals `#[]` and `#(...)`.
+fn has_hash_command_token(unquoted: &str) -> bool {
+    for (i, ch) in unquoted.char_indices() {
+        if ch == '#' {
+            let prev_ok = i == 0 || !unquoted[..i].chars().next_back().is_some_and(is_lean_id_rest);
+            let next_ok = unquoted[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|n| n.is_alphabetic() || n == '_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True iff a top-level `elab` chunk declares a **mandatory leading** `#<ident>` command
+/// elaborator (`elab "#list_linters" : command =>` or `elab tk:"#lint" ... : command =>`, with
+/// optional leading `open ... in`), rejecting optional `(...) ?`, alternatives `<|>`, non-command
+/// categories, and non-ASCII/symbolic prefixes not covered by [`has_hash_command_token`].
+fn elab_chunk_is_hash_prefixed_command(cf_chunk: &str, unq_chunk: &str) -> bool {
+    let t = unq_chunk.trim_start();
+    let after_open = strip_leading_open_in(t).unwrap_or(t).trim_start();
+    if !after_open
+        .strip_prefix("elab")
+        .is_some_and(|r| r.starts_with(char::is_whitespace))
+    {
+        return false;
+    }
+    // Must not also contain independent execution triggers, a second `elab`, or non-`#` hooks
+    // (e.g. an indented `run_cmd` / `run_tac` / `initialize` absorbed into this chunk).
+    if ["macro", "macro_rules", "syntax", "simproc", "dsimproc", "elab_rules",
+        "run_cmd", "run_tac", "run_elab", "run_meta", "drun_elab", "initialize", "builtin_initialize"]
+        .iter()
+        .any(|w| contains_lean_word(unq_chunk, w))
+        || contains_lean_attribute_word(unq_chunk, &["command_elab", "term_elab", "tactic", "macro", "simproc"])
+        || lean_word_ends(unq_chunk, "elab", true).count() != 1
+    {
+        return false;
+    }
+    // Locate the `elab` header in `comment_free` (skipping optional leading `open ... in`).
+    let cf_t = cf_chunk.trim_start();
+    let cf_after_open = strip_leading_open_in(cf_t).unwrap_or(cf_t).trim_start();
+    let Some(after_elab) = cf_after_open
+        .strip_prefix("elab")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+    else {
+        return false;
+    };
+    let Some((header_part, _body)) = after_elab.split_once("=>") else {
+        return false;
+    };
+    // Require explicit `: command` category right before `=>`.
+    let Some((_, cat)) = header_part.rsplit_once(':') else {
+        return false;
+    };
+    if cat.trim() != "command" {
+        return false;
+    }
+    // The VERY FIRST parser item after `elab` must be either `"#<ident>"` or `<ident>:"#<ident>"`
+    // (no leading `(`, `?`, `<|>`, or optional wrapper).
+    let rest = if after_elab.starts_with('"') {
+        after_elab
+    } else if let Some((_, after_id)) = take_leading_lean_ident(after_elab) {
+        if let Some(after_colon) = after_id.strip_prefix(':') {
+            after_colon
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    let Some(lit_tail) = rest.strip_prefix("\"#") else {
+        return false;
+    };
+    let Some((cmd_name, after_quote)) = lit_tail.split_once('"') else {
+        return false;
+    };
+    let valid_cmd = !cmd_name.is_empty()
+        && cmd_name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && cmd_name.chars().all(is_lean_id_rest);
+    // Reject trailing `?` or `*` or `<|>` immediately modifying the leading hash literal.
+    let next_ch = after_quote.trim_start().chars().next();
+    valid_cmd && !matches!(next_ch, Some('?' | '*' | '<'))
+}
+
+/// V3-WARM-9MODS: returns `true` iff a root-package module that triggered [`source_may_read_host_state`]
+/// does **NOT** execute any host read (or any non-exempt elaboration effect such as `run_cmd`,
+/// `run_tac`, `macro`, non-pure `initialize`, or non-`#` `elab`) during its own elaboration.
+/// Only pure runtime/meta definitions, exact single-statement `initialize registerTraceClass`
+/// registrations, and mandatory leading `#<ident>` `: command =>` elaborator definitions (when no
+/// `#<ident>` command is invoked in the same file) are permitted.
+pub(crate) fn source_host_read_is_binding_only(src: &str) -> bool {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    if has_unterminated_guillemet
+        || include_escapes_package(&comment_free, &unquoted)
+        || has_hash_command_token(&unquoted)
+        || ["#eval", "#eval!"].iter().any(|w| contains_lean_word(&unquoted, w))
+        || ["unsafeCast", "unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe", "lcProof"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["extern"])
+        || ["macro", "macro_rules"].iter().any(|w| contains_lean_word(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["macro", "macro_rules"])
+    {
+        return false;
+    }
+    let cf_chunks = top_level_command_chunks(&comment_free);
+    let unq_chunks = top_level_command_chunks(&unquoted);
+    if cf_chunks.len() != unq_chunks.len() {
+        return false;
+    }
+    let open_io_header: String = unquoted
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            (t.starts_with("open ") || t.contains(" open ") || t.starts_with("namespace ") || t.contains(" namespace "))
+                && (contains_lean_ident_segment(t, "IO") || contains_lean_ident_segment(t, "System") || contains_lean_ident_segment(t, "DateTime"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reads_directly = |i: usize| -> bool {
+        let unq = &unq_chunks[i];
+        let with_open = if open_io_header.is_empty() || chunk_is_pure_linter_registration(unq) {
+            std::borrow::Cow::Borrowed(unq.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{open_io_header}\n{unq}"))
+        };
+        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open) || invokes_audited_host_effects(&with_open)
+    };
+    let mut host_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut host_chunk = vec![false; unq_chunks.len()];
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        if reads_directly(i) {
+            host_chunk[i] = true;
+            host_names.extend(chunk_decl_header(chunk).names);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, chunk) in unq_chunks.iter().enumerate() {
+            if host_chunk[i] {
+                continue;
+            }
+            let hdr = chunk_decl_header(chunk);
+            if host_names.iter().any(|n| !hdr.names.contains(n) && contains_lean_ident_segment(chunk, n)) {
+                host_chunk[i] = true;
+                for n in hdr.names {
+                    changed |= host_names.insert(n);
+                }
+            }
+        }
+    }
+    // Canonical check: EVERY chunk with `unquoted_has_elab_exec_trigger` (which covers `run_cmd`,
+    // `run_tac`, `run_elab`, `initialize`, `elab`, `simproc`, `@[command_elab]`, etc.) is REJECTED
+    // unless it is one of the 2 proven non-host-executing forms:
+    //   1. exact single-statement `initialize registerTraceClass `<LeanName>` (no host reads/refs),
+    //   2. a mandatory leading `#<ident>` `: command =>` elaborator definition (not invoked here).
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        if !unquoted_has_elab_exec_trigger(chunk) {
+            continue;
+        }
+        let is_pure_trace_reg = {
+            // Exact single-statement form only: `initialize registerTraceClass `<LeanName>`
+            // (no `do`, no extra statements, no host reads/refs).
+            let mut toks = chunk.split_whitespace();
+            matches!(toks.next(), Some("initialize"))
+                && matches!(toks.next(), Some("registerTraceClass"))
+                && toks.next().is_some_and(|n| {
+                    n.strip_prefix('`').is_some_and(|id| {
+                        !id.is_empty() && id.split('.').all(|seg| !seg.is_empty() && seg.chars().all(is_lean_id_rest))
+                    })
+                })
+                && toks.next().is_none()
+                && !reads_directly(i)
+                && !host_chunk[i]
+        };
+        let is_hash_cmd_elab = elab_chunk_is_hash_prefixed_command(&cf_chunks[i], chunk);
+        if !(is_pure_trace_reg || is_hash_cmd_elab) {
+            return false;
+        }
+    }
+    true
+}
+
+/// V3-WARM-9MODS: returns `true` if `src` could invoke an imported host-reading helper or
+/// `#`-prefixed custom command during its own elaboration (any elab trigger, `#<ident>` command,
+/// or unsafe IO primitive). Pure import-only umbrella modules and pure runtime `def`s return `false`.
+pub(crate) fn source_may_invoke_imported_host_reader(src: &str) -> bool {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    has_unterminated_guillemet
+        || unquoted_has_elab_exec_trigger(&unquoted)
+        || has_hash_command_token(&unquoted)
+        || ["unsafeCast", "unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
 }
 
 /// True if an `include_str` / `include_bin` argument is non-literal, absolute, or climbs more than
@@ -19699,6 +19955,42 @@ public def api := by
                 "{src}initialize y ← help"
             )));
         }
+        // V3-WARM-9MODS: `IO.FS.withIsolatedStreams` is in-memory stream capture, not a host read.
+        assert!(!source_may_read_host_state("def run := IO.FS.withIsolatedStreams (pure ())"));
+        assert!(source_may_read_host_state("def withIsolatedStreams := 1\ndef run := IO.FS.withIsolatedStreams"));
+        assert!(source_may_read_host_state("@[inline] def IO.FS.withIsolatedStreams : Nat := 7\n#check IO.FS.withIsolatedStreams"));
+        // V3-WARM-9MODS: binding-only root host readers vs elab-executing host readers.
+        for binding_only in [
+            "namespace IO.Process\ndef runCmd (c : String) : IO Output := spawn { cmd := c }\nend IO.Process",
+            "def main : IO Unit := do let _ ← IO.FS.readFile \"x\"; pure ()",
+            "def lintCore : IO Unit := do let _ ← IO.getEnv \"LEAN_NUM_THREADS\"; pure ()\nelab tk:\"#lint\" : command => do liftCoreM lintCore\ninitialize registerTraceClass `Batteries.Lint\n",
+        ] {
+            assert!(source_may_read_host_state(binding_only), "still flagged by raw scan: {binding_only}");
+            assert!(source_host_read_is_binding_only(binding_only), "expected binding-only: {binding_only}");
+        }
+        for elab_exec in [
+            "run_cmd do let _ ← IO.getEnv \"X\"; pure ()",
+            "def readIt := IO.getEnv \"HOME\"\nrun_cmd pure ()",
+            "example : True := by\n  run_tac do let _ ← IO.FS.readFile \"/dev/null\"\n  trivial",
+            "def readIt := IO.FS.readFile \"input.txt\"\nexample : True := by\n  run_tac do let _ ← readIt\n  trivial",
+            "#eval IO.FS.readFile \"x\"",
+            "def read := IO.getEnv \"X\"\ninitialize _ ← read",
+            "def read := IO.getEnv \"X\"\nelab \"mycmd\" : command => do let _ ← read; pure ()",
+            "elab (\"#read\")? \"readNow\" : command => do let _ ← IO.FS.readFile \"/dev/null\"",
+            "elab \"#π\" : command => do let _ ← IO.FS.readFile \"/dev/null\"\n#π",
+            "def read := IO.getEnv \"X\"\nelab tk:\"#lint\" : command => do let _ ← read; pure ()\n#lint\n",
+            "elab \"#myProbe\" : command => pure ()\n  run_cmd do\n    let _ ← IO.getEnv \"HOME\"\n    pure ()",
+            "def readIt := IO.getEnv \"HOME\"\ninitialize do\n  registerTraceClass `MyProbe\n  IO.println \"extra\"",
+            "namespace Demo\ndef readIt := IO.getEnv \"HOME\"\ndef addLinter (a : IO (Option String)) : IO Unit := do let _ ← a; pure ()\ninitialize Demo.addLinter readIt\nend Demo",
+            "def bad := unsafePerformIO (IO.getEnv \"X\")",
+        ] {
+            assert!(!source_host_read_is_binding_only(elab_exec), "must NOT be binding-only: {elab_exec}");
+        }
+        assert!(!source_may_invoke_imported_host_reader("module\npublic import Batteries.Linter.Frontend\ndeprecated_module (since := \"2026-10-10\")\n"));
+        assert!(!source_may_invoke_imported_host_reader("def main : IO Unit := do let xs := #[]; pure ()\n"));
+        assert!(source_may_invoke_imported_host_reader("#lint\n"));
+        assert!(source_may_invoke_imported_host_reader("#π\n"));
+        assert!(source_may_invoke_imported_host_reader("run_cmd pure ()\n"));
     }
 
     #[test]

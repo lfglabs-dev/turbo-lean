@@ -3499,7 +3499,30 @@ pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, ke
         if tainted.contains(mod_name) && node_cache_excluded_for_mode(cfg, node, kernel_audit) {
             mask = self_refusal_reason_mask(cfg, node); level = if !kernel_audit && !cfg.is_untrusted && node.is_root_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
         }
-        for d in &node.direct_dag_deps { if let Some(&e) = elig.get(d) { merge_dep_eligibility(e, &mut mask, &mut level); } }
+        let mut can_invoke_memo: Option<bool> = None;
+        for d in &node.direct_dag_deps {
+            if let Some(&e) = elig.get(d) {
+                match e {
+                    // V3-WARM-9MODS: if an upstream `LocalOnly` module exports a host reader
+                    // (`LR_LOCAL_HOST_BINDING`), any importer that may invoke it during its own
+                    // elaboration (any elab trigger, `#<ident>` command, or unsafe IO — or
+                    // unreadable/mismatched analysis, fail closed) escalates to hard `Never`.
+                    CacheEligibility::LocalOnly(dep_mask) if (dep_mask & LR_LOCAL_HOST_BINDING) != 0 => {
+                        let can_invoke = *can_invoke_memo.get_or_insert_with(|| {
+                            load_source_analysis_cached(&node.src_path).ok()
+                                .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+                                .is_none_or(|an| an.may_invoke_imported_host_reader)
+                        });
+                        if can_invoke {
+                            level = 2; mask |= LR_DEP_HARD | LR_HOST_READ;
+                        } else {
+                            merge_dep_eligibility(e, &mut mask, &mut level);
+                        }
+                    }
+                    _ => merge_dep_eligibility(e, &mut mask, &mut level),
+                }
+            }
+        }
         for (_, p) in &node.external_olean_deps {
             merge_dep_eligibility(*ext_memo.entry(p.clone()).or_insert_with(|| ext_cache_eligibility(cfg, kernel_audit, p)), &mut mask, &mut level);
         }

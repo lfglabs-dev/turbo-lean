@@ -25328,6 +25328,41 @@ lean_lib «Analysis» where
     }
 
     #[test]
+    fn test_warm_c_binding_only_host_reader_local_reuse_and_importer_escalation() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_binding_only");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("HostBind"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"hostbind\"\ndefaultTargets = [\"HostBind\"]\n[[lean_lib]]\nname = \"HostBind\"\n")?;
+        // Pure runtime host-reader binding (no elab trigger) -> LocalOnly(LR_LOCAL_HOST_BINDING).
+        fs::write(proj.join("HostBind/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n")?;
+        // Pure umbrella importer -> inherits LocalOnly(LR_DEP_POLICY | LR_LOCAL_HOST_BINDING).
+        fs::write(proj.join("HostBind/Umbrella.lean"), "import HostBind.Proc\ndef x : Nat := 1\n")?;
+        // Grandchild importer with an elab trigger -> escalates to hard Never!
+        fs::write(proj.join("HostBind/Caller.lean"), "import HostBind.Umbrella\n#check Nat\n")?;
+        fs::write(proj.join("HostBind.lean"), "import HostBind.Umbrella\nimport HostBind.Caller\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("HostBind.Proc"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "Proc must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("HostBind.Umbrella"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "Umbrella must inherit LocalOnly with LR_LOCAL_HOST_BINDING: {elig:?}");
+        assert!(matches!(elig.get("HostBind.Caller"), Some(CacheEligibility::Never(_))), "Caller with #check must escalate to Never: {elig:?}");
+        // Audit mode must STILL keep all of them Never (zero trust relaxation).
+        let elig_audit = compute_cache_eligibility(&cfg, &dag, true);
+        assert!(matches!(elig_audit.get("HostBind.Proc"), Some(CacheEligibility::Never(_))), "Audit must keep Proc Never: {elig_audit:?}");
+        // End-to-end warm C4 restore on Proc + Umbrella (excluding Caller): 0 compiles on warm run!
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let r1 = build_project_modules_native_with_audit(&mut store, &proj, &["HostBind.Umbrella".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!(r1.modules_compiled, 2, "cold build compiles Proc + Umbrella: {r1:?}");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let r2 = build_project_modules_native_with_audit(&mut store, &proj, &["HostBind.Umbrella".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!((r2.modules_compiled, r2.modules_cached), (0, 2), "warm C4 must restore Proc + Umbrella with 0 compiles: {r2:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_warm_c_import_set_presence_bound_refusals() -> Result<()> {
         let dir = make_temp_test_dir("warm_c_import_set");
         let olean = dir.join("Dep.olean");
