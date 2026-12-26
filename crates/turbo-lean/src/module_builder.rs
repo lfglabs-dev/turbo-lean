@@ -25531,6 +25531,55 @@ lean_lib «Analysis» where
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn test_build_zygote_rejects_parse_and_elab_errors() {
+        let _guard = native_build_env_guard();
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1");
+        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        let cases = [
+            ("top_level_have", "import Zyg.Root\ndef b : Nat := 2\nhave h_bad : 1 = 1 := rfl\n"),
+            ("invalid_syntax", "import Zyg.Root\ndef b : Nat := 2\n@@@INVALID_SYNTAX@@@\n"),
+            ("non_final_type_err", "import Zyg.Root\ndef bad : Nat := \"not a nat\"\ndef ok : Nat := 1\n"),
+            ("scoped_async_bad_thm", "import Zyg.Root\nset_option Elab.async true in\ntheorem bad : False := by exact True.intro\ndef good : Nat := 42\n"),
+            ("async_err_then_guard_msgs", "import Zyg.Root\nset_option Elab.async true in\ntheorem bad : False := by exact True.intro\n#guard_msgs (drop error) in\n#check nonexistent\n"),
+            ("async_warning_as_error", "import Zyg.Root\nset_option warningAsError true\nset_option Elab.async true\ndef unused (n : Nat) := 1\n"),
+        ];
+        for (label, b_src) in cases {
+            let dir = make_temp_test_dir(&format!("zygote_err_{label}"));
+            let proj = dir.join("proj");
+            write_zygote_fixture(&proj, false, false);
+            fs::write(proj.join("Zyg/B.lean"), b_src).unwrap();
+            let mut store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+            zygote_events(true);
+            let res = build_project_modules_native(&mut store, &proj, &[], "trusted-internal", 1, false, true, None);
+            let evs = zygote_events(false);
+            assert!(res.is_err(), "CoW build-zygote must reject `{label}`");
+            assert!(
+                evs.iter().any(|e| e.kind == "build_zygote_fallback" && e.modules.iter().any(|s| s == "Zyg.B")),
+                "expected CoW fail-closed fallback for Zyg.B on `{label}`: {evs:?}"
+            );
+            assert!(!proj.join(".lake/build/lib/lean/Zyg/B.olean").exists(), "rejected `{label}` must not publish Zyg/B.olean");
+            let retry = build_project_modules_native(&mut store, &proj, &[], "trusted-internal", 1, false, true, None);
+            assert!(retry.is_err(), "rejected `{label}` must not hit cache on retry");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Passing `#guard_msgs` with an expected error must still be accepted by CoW.
+        let dir = make_temp_test_dir("zygote_guard_msgs_ok");
+        let proj = dir.join("proj");
+        write_zygote_fixture(&proj, false, false);
+        fs::write(proj.join("Zyg/B.lean"), "import Zyg.Root\n#guard_msgs (drop error) in\n#check nonexistent\ndef b : Nat := 2\n").unwrap();
+        zygote_events(true);
+        let ok_rep = build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store"))).unwrap(), &proj, &[], "trusted-internal", 1, false, true, None);
+        let evs = zygote_events(false);
+        assert!(ok_rep.is_ok(), "passing #guard_msgs must succeed under CoW: {ok_rep:?}");
+        assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == "Zyg.B")), "expected CoW dispatch for valid #guard_msgs Zyg.B: {evs:?}");
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var(kill);
+        std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_build_zygote_fallback_needs_c_and_kill_switch() {
         let _guard = native_build_env_guard(); let dir = make_temp_test_dir("zygote_fallback");
         write_zygote_fixture(&dir.join("proj"), false, true);

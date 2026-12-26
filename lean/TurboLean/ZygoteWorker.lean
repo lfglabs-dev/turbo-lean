@@ -144,13 +144,15 @@ local elab "#emit_zygote_toolchain_shims" : command => do
     else
     `(command| def originatingMessage? (_ : MessageData) : Option MessageData := none))
   Command.elabCommand (← if env.contains `Lean.Elab.Command.runModuleLintersAsync then
-    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
-      Command.runModuleLintersAsync cmds)
+    `(command| def buildModuleElabCmd (cmd : Syntax) (prevCmds : Array Syntax) (isTerm : Bool) : Command.CommandElabM Unit := do
+      Command.elabCommandTopLevel cmd
+      if isTerm && !prevCmds.isEmpty then Command.runModuleLintersAsync prevCmds)
     else if env.contains `Lean.Elab.Command.runModuleLinters then
-    `(command| def buildModuleRunLinters (cmds : Array Syntax) : Command.CommandElabM Unit :=
-      Command.runModuleLinters cmds)
+    `(command| def buildModuleElabCmd (cmd : Syntax) (prevCmds : Array Syntax) (_isTerm : Bool) : Command.CommandElabM Unit :=
+      Command.elabCommandTopLevel cmd prevCmds)
     else
-    `(command| def buildModuleRunLinters (_cmds : Array Syntax) : Command.CommandElabM Unit := pure ()))
+    `(command| def buildModuleElabCmd (cmd : Syntax) (_prevCmds : Array Syntax) (_isTerm : Bool) : Command.CommandElabM Unit :=
+      Command.elabCommandTopLevel cmd))
   Command.elabCommand (← if env.contains `Lean.Elab.Command.State.codeQualityEntryTasks then
     `(command| def buildModuleRecordLints (fileMap : FileMap) (st : Command.State)
         (lints : Array (Option Syntax × MessageLog)) : BaseIO Environment := do
@@ -4492,13 +4494,15 @@ def diagnoseShardHotspots
 
 partial def buildModuleProcessCommands (header : HeaderSyntax) (hdrMsgs : MessageLog) (hdrImports : Array Import)
     (modName : String) (opts : Options) :
-    Lean.Elab.Frontend.FrontendM (Array (Option Syntax × MessageLog) × Array Lean.Elab.InfoTree) := do
+    Lean.Elab.Frontend.FrontendM (Array (Option Syntax × MessageLog) × Array Lean.Elab.InfoTree × Bool) := do
   let inputCtx := (← read).inputCtx; let fileMap := inputCtx.fileMap
   let mut lints : Array (Option Syntax × MessageLog) := #[]; let mut infoTrees : Array Lean.Elab.InfoTree := #[]
   -- stock `processHeaderCore` tail: deprecation + portability checks, reported before all commands
   let s0 ← get; let mut hdrLog := hdrMsgs
   hdrLog := checkDeprecatedImports s0.commandState.env hdrImports opts inputCtx (HeaderSyntax.startPos header) hdrLog (some header) (some header)
   hdrLog := checkModuleNamePortability (parseModuleName modName) inputCtx (HeaderSyntax.startPos header) hdrLog
+  let mut hasError : Bool := hdrLog.hasErrors
+  let mut allMsgs : MessageLog := hdrLog
   lints := lints.push (none, hdrLog)
   for msg in hdrLog.toList do
     unless msg.isSilent do IO.println (← msg.toJson).compress
@@ -4508,24 +4512,42 @@ partial def buildModuleProcessCommands (header : HeaderSyntax) (hdrMsgs : Messag
   -- keep their declaration range)
   let mut done := false; let minimalSnapshots := Lean.internal.cmdlineSnapshots.get (Lean.internal.cmdlineSnapshots.setIfNotSet opts true)
   while !done do
-    let st ← get; let beginPos := st.cmdPos
-    let scopeOpts := st.commandState.scopes.head!.opts
-    let preCount := st.commandState.messages.toList.length
-    let (captured, done') ← IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scopeOpts) Frontend.processCommand
-    done := done'
+    Frontend.updateCmdPos
+    let st ← get; let beginPos := st.cmdPos; let prevCmds := st.commands
+    let scope := st.commandState.scopes.head!
+    let scopeOpts := scope.opts
+    let pmctx := { env := st.commandState.env, options := scopeOpts, currNamespace := scope.currNamespace, openDecls := scope.openDecls }
+    -- Parse into a fresh log BEFORE elaboration: `elabCommandTopLevel` resets
+    -- `commandState.messages := {}` per command (on 4.31..4.37), which would otherwise wipe
+    -- both parse errors and non-final command elaboration errors before the final check.
+    let (cmd, ps, parseMsgs) := Parser.parseCommand inputCtx pmctx st.parserState {}
+    done := Parser.isTerminalCommand cmd
+    modify fun s => { s with commands := s.commands.push cmd, parserState := ps }
+    Frontend.setMessages {}
+    let (captured, _) ← IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scopeOpts) do
+      Frontend.runCommandElabM (buildModuleElabCmd cmd prevCmds done)
     unless captured.isEmpty do
       modify fun s => { s with commandState := { s.commandState with
         messages := s.commandState.messages.add { fileName := inputCtx.fileName, severity := MessageSeverity.information, pos := fileMap.toPosition beginPos, data := captured } } }
-    let stNow ← get; if done && !stNow.commands.isEmpty then Frontend.runCommandElabM (buildModuleRunLinters stNow.commands)
-    let stFin ← get; let delta := stFin.commandState.messages.toList.drop preCount
-    for msg in delta do
+    let stFin ← get
+    -- Collect and clear async `snapshotTasks` diagnostics at EVERY command boundary so scoped
+    -- `set_option Elab.async true` errors (or async `warningAsError` linters) cannot escape or
+    -- be cleared by a later `#guard_msgs` command.
+    let asyncMsgs := stFin.commandState.snapshotTasks.foldl
+      (fun acc t => acc ++ t.get.getAll.foldl (fun a snap => a ++ snap.diagnostics.msgLog) .empty) .empty
+    if !stFin.commandState.snapshotTasks.isEmpty then
+      modify fun s => { s with commandState := { s.commandState with snapshotTasks := #[] } }
+    let cmdMsgs := parseMsgs.toList ++ stFin.commandState.messages.toList ++ asyncMsgs.toList
+    if parseMsgs.hasErrors || stFin.commandState.messages.hasErrors || asyncMsgs.hasErrors then hasError := true
+    for msg in cmdMsgs do
+      allMsgs := allMsgs.add msg
       unless msg.isSilent do IO.println (← msg.toJson).compress
-    lints := lints.push ((match stFin.commands.back? with
-      | some cmdStx => if minimalSnapshots && !Parser.isTerminalCommand cmdStx then none else some cmdStx | none => none), delta.foldl (fun l m => l.add m) {})
+    lints := lints.push ((if minimalSnapshots && !done then none else some cmd), cmdMsgs.foldl (fun l m => l.add m) {})
     -- stock ilean parity: the language runner reports each command's tree from
     -- `infoState.substituteLazy` (`trees[0]`, `elabCommandTopLevel` resets the state per command)
     let infoSt := stFin.commandState.infoState.substituteLazy.get; if let some t := infoSt.trees[0]? then infoTrees := infoTrees.push t
-  return (lints, infoTrees)
+  Frontend.setMessages allMsgs
+  return (lints, infoTrees, hasError)
 
 /-- Build-zygote parent: import the boot header's dependency cone once, permanently quiesce
     (`finalizeTaskManager` + `SIGCHLD=SIG_IGN`), then serve one CoW-forked elaboration child per
@@ -4574,9 +4596,10 @@ def buildModuleParentMain (bootPath : String) : IO UInt32 := do
             let childEnv := env.setMainModule (parseModuleName modName) |>.setModulePackage setup.package?
             let childOpts := opts.setBool `Elab.async false; let cmdState := Command.mkState childEnv {} childOpts
             let (outStr, ok) ← IO.FS.withIsolatedStreams (isolateStderr := false) do
-              let ((lints, infoTrees), st) ← (buildModuleProcessCommands header hdrMsgs hdrImports modName childOpts { inputCtx }).run
+              let ((lints, infoTrees, hasError), st) ← (buildModuleProcessCommands header hdrMsgs hdrImports modName childOpts { inputCtx }).run
                 { commandState := cmdState, parserState := parserState, cmdPos := parserState.pos }
-              let lintEnv ← buildModuleRecordLints inputCtx.fileMap st.commandState lints; if st.commandState.messages.hasErrors then return false
+              if hasError || st.commandState.messages.hasErrors then return false
+              let lintEnv ← buildModuleRecordLints inputCtx.fileMap st.commandState lints
               let oleanPath := System.FilePath.mk oleanPathStr; if let some parent := oleanPath.parent then IO.FS.createDirAll parent
               let cpid ← IO.Process.getPID; let ts ← IO.monoNanosNow
               let tmpBase := oleanPath.withExtension s!"zygote_tmp_{cpid}_{ts}.olean"
