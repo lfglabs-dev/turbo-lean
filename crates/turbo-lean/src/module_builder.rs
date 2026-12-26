@@ -26105,6 +26105,68 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_excludes_subprocess_host_effects_without_hanging() {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("zygote_subprocess");
+        let proj = dir.join("proj");
+        write_zygote_fixture(&proj, false, false);
+        // Same exact `import Zyg.Root` header as `Zyg.A` and `Zyg.B`, plus an imported macro
+        // module defining a command elaborator that spawns a subprocess via `IO.Process.output`
+        // (reproducing Verity's 381 `SolidityImportSmoke` modules under `W2-BUILD-ZYGOTE`).
+        fs::write(
+            proj.join("Zyg/Proc.lean"),
+            "import Zyg.Root\nnamespace Zyg\n#eval! do\n  let out ← IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"echo zyg_proc_ok\"] }\n  if out.exitCode != 0 then throw (IO.userError \"proc failed\")\ndef p : Nat := r + 1\nend Zyg\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("Zyg/MacroDef.lean"),
+            "import Lean\nopen Lean Elab Command in\nelab \"run_ext_echo\" : command => do\n  let out ← IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"echo macro_ok\"] }\n  if out.exitCode != 0 then throwError \"ext echo failed\"\n",
+        )
+        .unwrap();
+        for n in ["Use1", "Use2"] {
+            fs::write(
+                proj.join(format!("Zyg/{n}.lean")),
+                format!("import Zyg.MacroDef\nimport Zyg.Root\nrun_ext_echo\ndef u{n} : Nat := Zyg.r\n"),
+            )
+            .unwrap();
+        }
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1");
+        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "10");
+        zygote_events(true);
+        let rep = build_project_modules_native(
+            &mut TurboStore::open(Some(&dir.join("store"))).unwrap(),
+            &proj,
+            &[],
+            "trusted-internal",
+            1,
+            false,
+            true,
+            None,
+        );
+        let evs = zygote_events(false);
+        std::env::remove_var(kill);
+        std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        assert!(rep.is_ok(), "subprocess host-effect modules must compile cleanly without CoW deadlock: {rep:?}");
+        // Pure exact-header siblings `Zyg.A` and `Zyg.B` STILL get CoW dispatch, while `Zyg.Proc`,
+        // `Zyg.Use1`, and `Zyg.Use2` bypass CoW and compile via stock `lean`.
+        for pure_m in ["Zyg.A", "Zyg.B"] {
+            assert!(
+                evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == pure_m)),
+                "pure sibling {pure_m} must still use CoW: {evs:?}"
+            );
+        }
+        for host_m in ["Zyg.Proc", "Zyg.Use1", "Zyg.Use2"] {
+            assert!(
+                !evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == host_m)),
+                "host-effect module {host_m} must not be dispatched to CoW: {evs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_build_zygote_select_none_on_non_linux() {

@@ -5743,9 +5743,13 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
         .filter_map(|m| dag.nodes.get(m).map(|n| n.src_path.clone()))
         .collect();
     ensure_modules_and_imports_replayed(store, canon_dir, &rebuilt_files, rebuilt_mods)?;
+    let allowed_axioms = splitter::allowed_axioms();
+    let custom_axioms_allowed =
+        splitter::HygieneReport::has_custom_axiom_policy_under(&allowed_axioms);
     let mut olean_digests: HashMap<String, String> = HashMap::new();
     let mut tier_digests: HashMap<String, crate::module_builder::ModuleArtifactTierDigests> =
         HashMap::new();
+    let mut stampable_mods: Vec<&String> = Vec::new();
     for m in rebuilt_mods {
         let Some(node) = dag.nodes.get(m) else {
             continue;
@@ -5760,12 +5764,12 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             };
         if (node.is_root_pkg
             && (hygiene.has_sorry
-                || hygiene.has_axiom
-                || hygiene.native_violation()
+                || (hygiene.has_axiom && !custom_axioms_allowed)
+                || hygiene.native_violation_under(&allowed_axioms)
                 || hygiene.has_trust_compiler))
             || checking_weakening_bad
         {
-            return Ok(());
+            continue;
         }
         let mut record_dep = |dep_name: &str, dep_olean: &Path| -> Option<()> {
             if !olean_digests.contains_key(dep_name) {
@@ -5779,40 +5783,58 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             Some(())
         };
         if record_dep(m, &node.olean_path).is_none() {
-            return Ok(());
+            continue;
         }
+        let mut deps_ok = true;
         for d in &node.direct_dag_deps {
             if let Some(dn) = dag.nodes.get(d) {
                 if record_dep(d, &dn.olean_path).is_none() {
-                    return Ok(());
+                    deps_ok = false;
+                    break;
                 }
+            } else {
+                deps_ok = false;
+                break;
             }
+        }
+        if !deps_ok {
+            continue;
         }
         for (ext_m, ext_p) in &node.external_olean_deps {
             if record_dep(ext_m, ext_p).is_none() {
-                return Ok(());
+                deps_ok = false;
+                break;
             }
         }
+        if !deps_ok {
+            continue;
+        }
+        stampable_mods.push(m);
     }
-    for m in rebuilt_mods {
+    let mut fresh_nodes: Vec<(crate::module_builder::ModuleNode, String)> =
+        Vec::with_capacity(stampable_mods.len());
+    for m in stampable_mods {
         if let Some(node) = dag.nodes.get(m) {
             let mut fresh_node = node.clone();
             if let Ok(src_now) = fs::read_to_string(&fresh_node.src_path) {
                 fresh_node.src_blake3 = blake3::hash(src_now.as_bytes()).to_hex().to_string();
             }
             if let Some(full_dig) = olean_digests.get(m).cloned() {
-                crate::module_builder::record_verified_dep_source(
-                    cfg,
-                    dag,
-                    &fresh_node,
-                    &full_dig,
-                    fresh_node.is_root_pkg,
-                    &olean_digests,
-                    &tier_digests,
-                );
+                fresh_nodes.push((fresh_node, full_dig));
             }
         }
     }
+    let batch_items: Vec<(&crate::module_builder::ModuleNode, &str, bool)> = fresh_nodes
+        .iter()
+        .map(|(n, d)| (n, d.as_str(), n.is_root_pkg))
+        .collect();
+    crate::module_builder::record_verified_dep_sources_batch(
+        cfg,
+        dag,
+        &batch_items,
+        &olean_digests,
+        &tier_digests,
+    );
     Ok(())
 }
 
@@ -6077,16 +6099,68 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
                 effective_standalone = stage2_standalone;
                 (rechecked_mods.len(), rechecked_files, rechecked_mods)
             } else {
-                lake_build_modules(canon_dir, &lake_refresh_targets(canon_dir, &mods), rev)?;
-                if !allow_sorry {
+                let opt_out = worktree_auto_link_disabled(canon_dir);
+                let strictly_fresh = if !allow_sorry && !opt_out {
                     if let (Some(s), Some(dag)) = (store_opt, closure.dag.as_ref()) {
-                        let _ = stamp_manifest_after_lake_cutoff_rebuild(
-                            s,
-                            canon_dir,
+                        let (lean_path_env, _) =
+                            crate::module_builder::build_lean_search_path(&closure.cfg, false);
+                        crate::zygote::find_strictly_audited_fresh_modules(
                             &closure.cfg,
                             dag,
-                            &mods,
-                        );
+                            canon_dir,
+                            s,
+                            &lean_path_env,
+                        )
+                    } else {
+                        HashSet::new()
+                    }
+                } else {
+                    HashSet::new()
+                };
+                let stale_recheck_mods: Vec<String> = if strictly_fresh.is_empty() {
+                    mods.clone()
+                } else {
+                    mods.iter()
+                        .filter(|m| !strictly_fresh.contains(*m))
+                        .cloned()
+                        .collect()
+                };
+                if !stale_recheck_mods.is_empty() {
+                    let refresh_targets = lake_refresh_targets(canon_dir, &stale_recheck_mods);
+                    let can_native_partial = !strictly_fresh.is_empty()
+                        && !allow_sorry
+                        && !opt_out
+                        && !crate::module_builder::no_rebuild_upstream_enabled()
+                        && closure.deleted_modules.is_empty()
+                        && refresh_targets == stale_recheck_mods
+                        && !stale_recheck_mods
+                            .iter()
+                            .any(|m| assurance.mod_names.contains(m));
+                    if let (true, Some(s)) = (can_native_partial, store_opt) {
+                        let mut mut_store = TurboStore::open(Some(&s.root))?;
+                        crate::module_builder::build_project_modules_native(
+                            &mut mut_store,
+                            canon_dir,
+                            &stale_recheck_mods,
+                            "trusted",
+                            0,
+                            false,
+                            true,
+                            None,
+                        )?;
+                    } else {
+                        lake_build_modules(canon_dir, &refresh_targets, rev)?;
+                    }
+                    if !allow_sorry {
+                        if let (Some(s), Some(dag)) = (store_opt, closure.dag.as_ref()) {
+                            let _ = stamp_manifest_after_lake_cutoff_rebuild(
+                                s,
+                                canon_dir,
+                                &closure.cfg,
+                                dag,
+                                &stale_recheck_mods,
+                            );
+                        }
                     }
                 }
                 if let Some(ref tmp_p) = store_root_buf {

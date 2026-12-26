@@ -929,8 +929,78 @@ fn compile_overlay_modules(
         node.olean_path = overlay_lib_dir.join(format!("{}.olean", rel_slash));
         node.ilean_path = overlay_lib_dir.join(format!("{}.ilean", rel_slash));
         node.c_path = overlay_ir_dir.join(format!("{}.c", rel_slash));
-        compile_overlay_module(cfg, &overlay_dag, &node, &overlay_lp, &ld_lp, overlay_root)?;
         overlay_dag.nodes.insert(mod_name.clone(), node);
+    }
+    let worker_cap = std::env::var("TURBO_LEAN_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+        })
+        .clamp(1, 4);
+    let mut compiled_in_waves: HashSet<&str> = HashSet::new();
+    for wave in &dag.waves {
+        let wave_dirty: Vec<&String> = wave
+            .iter()
+            .filter(|m| dirty_set.contains(m.as_str()))
+            .collect();
+        if wave_dirty.is_empty() {
+            continue;
+        }
+        for m in &wave_dirty {
+            compiled_in_waves.insert(m.as_str());
+        }
+        if worker_cap <= 1 || wave_dirty.len() == 1 {
+            for mod_name in wave_dirty {
+                let node = &overlay_dag.nodes[mod_name];
+                compile_overlay_module(cfg, &overlay_dag, node, &overlay_lp, &ld_lp, overlay_root)?;
+            }
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let n_workers = worker_cap.min(wave_dirty.len());
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    s.spawn(|| loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= wave_dirty.len() {
+                            break;
+                        }
+                        let mod_name = wave_dirty[idx];
+                        let node = &overlay_dag.nodes[mod_name];
+                        if let Err(e) = compile_overlay_module(
+                            cfg,
+                            &overlay_dag,
+                            node,
+                            &overlay_lp,
+                            &ld_lp,
+                            overlay_root,
+                        ) {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+        }
+    }
+    for mod_name in dirty_mods {
+        if !compiled_in_waves.contains(mod_name.as_str()) {
+            let node = &overlay_dag.nodes[mod_name];
+            compile_overlay_module(cfg, &overlay_dag, node, &overlay_lp, &ld_lp, overlay_root)?;
+        }
     }
     Ok(overlay_lib_dir)
 }

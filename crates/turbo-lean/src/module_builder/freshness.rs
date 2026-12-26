@@ -9910,22 +9910,48 @@ pub(crate) fn record_verified_dep_source(
     olean_digests: &HashMap<String, String>,
     tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
 ) {
-    let tainted = compute_tainted_elab_host_effect_modules(cfg, dag);
-    let mut one_shot_cache: HashMap<PathBuf, (VerifiedDepManifest, bool)> = HashMap::new();
-    let ws_inputs = workspace_lake_inputs_digest(cfg).ok();
-    record_verified_dep_source_cached(
+    record_verified_dep_sources_batch(
         cfg,
         dag,
-        node,
-        tainted.contains(&node.module_name),
-        olean_artifact_digest,
-        kernel_audited,
+        &[(node, olean_artifact_digest, kernel_audited)],
         olean_digests,
         tier_digests,
-        &mut one_shot_cache,
-        false,
-        ws_inputs.as_deref(),
     );
+}
+
+pub(crate) fn record_verified_dep_sources_batch(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    items: &[(&ModuleNode, &str, bool)],
+    olean_digests: &HashMap<String, String>,
+    tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let tainted = compute_tainted_elab_host_effect_modules(cfg, dag);
+    let mut manifest_cache: HashMap<PathBuf, (VerifiedDepManifest, bool)> = HashMap::new();
+    let ws_inputs = workspace_lake_inputs_digest(cfg).ok();
+    for &(node, olean_artifact_digest, kernel_audited) in items {
+        record_verified_dep_source_cached(
+            cfg,
+            dag,
+            node,
+            tainted.contains(&node.module_name),
+            olean_artifact_digest,
+            kernel_audited,
+            olean_digests,
+            tier_digests,
+            &mut manifest_cache,
+            true,
+            ws_inputs.as_deref(),
+        );
+    }
+    for (pkg_root, (manifest, dirty)) in &mut manifest_cache {
+        if *dirty && flush_verified_dep_manifest_atomic(pkg_root, manifest) {
+            *dirty = false;
+        }
+    }
 }
 
 pub(crate) fn record_locally_rebuilt_sources(
