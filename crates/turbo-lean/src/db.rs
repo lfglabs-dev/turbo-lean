@@ -2599,10 +2599,10 @@ impl TurboStore {
         else { PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false).map(Some) }
     }
 
-    fn resolve_or_install_cas_blob(&self, dest: &Path, hash: &str, bytes: &[u8], staged_opt: Option<PrivateStagedCasBlob>, allow_committed_row: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+    fn resolve_or_install_cas_blob(&self, dest: &Path, hash: &str, bytes: &[u8], staged_opt: Option<PrivateStagedCasBlob>, allow_committed_row: bool, allow_defer_dir: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
         if let Some(ino) = self.reusable_cas_inode(dest, hash, bytes.len() as u64, allow_committed_row)? { return Ok(ino); }
         let st = match staged_opt { Some(s) => s, None => PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false)? };
-        st.install_onto(dest, hash, false, rb_out)
+        st.install_onto(dest, hash, false, allow_defer_dir, rb_out)
     }
 
     fn swap_cas_blob_and_sync_ledger(&self, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool, force_replace: bool, touch_access: bool, precheck_nlink_one: Option<(u64, u64)>) -> Result<bool> {
@@ -2612,7 +2612,7 @@ impl TurboStore {
                 let Ok((_, cur_m)) = open_store_regular_nofollow(&self.root, dest) else { return Ok(false); };
                 if (cur_m.dev(), cur_m.ino()) != exp_key || cur_m.nlink() != 1 { return Ok(false); }
             }
-            let new_ino = staged.install_onto(dest, hash, force_replace, &mut rb_entries)?;
+            let new_ino = staged.install_onto(dest, hash, force_replace, false, &mut rb_entries)?;
             let updated = if touch_access { tx.execute("UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3", params![new_ino, now_unix(), hash])? }
                 else { tx.execute("UPDATE blobs SET inode = ?1 WHERE blob_hash = ?2", params![new_ino, hash])? };
             anyhow::ensure!(updated == 1, "CAS blob {hash} missing from ledger");
@@ -2671,7 +2671,7 @@ impl TurboStore {
         let locks = cas_exclusive_locks(&dest)?;
         let mut rb_entries = Vec::new();
         let body = (|| -> Result<()> {
-            let inode = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, true, &mut rb_entries)?;
+            let inode = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, true, false, &mut rb_entries)?;
             tx.execute(BLOBS_SYNC_UPSERT_SQL, params![hash, kind, bytes.len() as i64, inode, now_unix(), pin_level, trust_domain])?;
             Ok(())
         })();
@@ -2770,7 +2770,7 @@ impl TurboStore {
             for (hash, bytes, kind, staged) in plan {
                 let dest = self.blob_path(&hash);
                 let ino = match staged {
-                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?,
+                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, false, &mut rb_entries)?,
                     // Epoch-backed blobs have no loose inode; the sealed pack is their backing store.
                     StagedPlan::Epoch => 0,
                 };
@@ -2889,7 +2889,7 @@ impl TurboStore {
             for (hash, bytes, kind, staged) in plan {
                 let dest = self.blob_path(&hash);
                 let ino = match staged {
-                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !checked, &mut rb_entries)?,
+                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !checked, true, &mut rb_entries)?,
                     StagedPlan::Epoch => 0,
                 };
                 seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
@@ -2956,13 +2956,52 @@ impl TurboStore {
         Ok(module_entries)
     }
 
-    /// Durability barrier before the batch `COMMIT`: fsync every loose blob's data bytes (the
-    /// in-batch `cas_blob_durability_barrier` skips in `PrivateStagedCasBlob::create` and
-    /// `reusable_cas_inode`) and drain the thread's deferred `DirSyncBatch` directory barriers.
-    /// Epoch-routed blobs (inode 0) sealed with immediate pack barriers are skipped.
+    /// Durability barrier before the batch `COMMIT`: ensure every loose blob's data bytes and
+    /// deferred `DirSyncBatch` directory barriers are durable BEFORE SQLite commits. On Linux
+    /// (production, without a test durability recorder), a batch of `>= 16` loose blobs uses
+    /// `syncfs()` on the store root fd — propagating any real writeback error (`EIO`/`ENOSPC`/etc.)
+    /// fail-closed while falling back to per-file `durability_barrier` only on unsupported/denied
+    /// `syncfs` (`ENOSYS`/`EOPNOTSUPP`/`EINVAL`/`EPERM`/`EACCES`) or for any blob/dir residing on a
+    /// different mount (`st_dev != root_dev`). Vanished-directory ENOENT checks remain fail-closed.
     fn sync_batch_durability_pre_commit(&self, seen_blobs: &std::collections::HashMap<String, (i64, i64, String)>) -> Result<()> {
-        for (hash, (ino, _, _)) in seen_blobs { if *ino != 0 { let (f, _) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?; durability_barrier(&f)?; } }
-        flush_current_dir_sync_batch()
+        // Snapshot deferred directory barriers BEFORE `syncfs` so any concurrent worker deferral
+        // enqueued after `syncfs` starts remains queued for the next flush and is never elided.
+        let deferred_dirs = take_current_dir_sync_batch_entries();
+        let loose_count = seen_blobs.values().filter(|(ino, _, _)| *ino != 0).count();
+        #[cfg(target_os = "linux")]
+        let synced_root_dev: Option<u64> = if loose_count >= 16 && !durability_hook_active() {
+            let root_fd = open_dir_fd(&self.root, false)
+                .with_context(|| format!("open store root {} for syncfs barrier", self.root.display()))?;
+            let root_dev = root_fd.metadata()?.dev();
+            if unsafe { libc::syncfs(root_fd.as_raw_fd()) } == 0 {
+                Some(root_dev)
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM | libc::EACCES)) {
+                    None
+                } else {
+                    return Err(anyhow::Error::new(err))
+                        .with_context(|| format!("syncfs durability barrier failed for {}", self.root.display()));
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let synced_root_dev: Option<u64> = None;
+        for (hash, (ino, _, _)) in seen_blobs {
+            if *ino != 0 {
+                let (f, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
+                #[cfg(unix)]
+                let covered = synced_root_dev.is_some_and(|d| meta.dev() == d);
+                #[cfg(not(unix))]
+                let covered = false;
+                if !covered {
+                    durability_barrier(&f)?;
+                }
+            }
+        }
+        flush_deferred_dir_entries(&deferred_dirs, synced_root_dev)
     }
 
     /// Batch-insert pre-linked immutable CAS blobs `(blob_hash, kind, size_bytes, inode)` in a single SQLite transaction.
@@ -3670,7 +3709,7 @@ impl TurboStore {
             let locks = cas_exclusive_locks(&dest)?;
             let mut rb_entries = Vec::new();
             let body = (|| -> Result<()> {
-                let inode = self.resolve_or_install_cas_blob(&dest, &blob_hash, bytes, staged_opt, true, &mut rb_entries)?;
+                let inode = self.resolve_or_install_cas_blob(&dest, &blob_hash, bytes, staged_opt, true, false, &mut rb_entries)?;
                 let fencing_token: i64 = tx.query_row(
                     "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq' RETURNING val",
                     [], |r| r.get(0),
@@ -6283,29 +6322,52 @@ fn finish_dir_sync_batch(batch: &DirSyncBatch) -> Result<()> {
 /// closing it: later deferrals keep batching and [`DirSyncBatchScope::finish`] still flushes the
 /// tail. Used by the batch CAS commit path to make deferred barriers durable BEFORE the SQLite
 /// `COMMIT`; a vanished store directory keeps failing closed (first error surfaced).
-pub(crate) fn flush_current_dir_sync_batch() -> Result<()> {
-    let Some(batch) = current_dir_sync_batch() else { return Ok(()); };
-    let entries: std::collections::BTreeSet<DeferredDirSync> = { let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner()); std::mem::take(&mut inner.entries) };
+fn take_current_dir_sync_batch_entries() -> std::collections::BTreeSet<DeferredDirSync> {
+    let Some(batch) = current_dir_sync_batch() else { return Default::default(); };
+    let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut inner.entries)
+}
+
+fn flush_deferred_dir_entries(entries: &std::collections::BTreeSet<DeferredDirSync>, synced_dev: Option<u64>) -> Result<()> {
     let mut first_err = None;
-    for entry in &entries { if let Err(e) = sync_deferred_dir(entry) { first_err = first_err.or(Some(e)); } }
+    for entry in entries { if let Err(e) = sync_deferred_dir_with_dev(entry, synced_dev) { first_err = first_err.or(Some(e)); } }
     first_err.map_or(Ok(()), Err)
 }
 
 fn sync_deferred_dir(entry: &DeferredDirSync) -> Result<()> {
+    sync_deferred_dir_with_dev(entry, None)
+}
+
+fn sync_deferred_dir_with_dev(entry: &DeferredDirSync, synced_dev: Option<u64>) -> Result<()> {
     match entry {
         DeferredDirSync::AnchoredStore { store_root, dir } => {
             let anchor = (!store_root.as_os_str().is_empty()).then_some(store_root.as_path());
             // Fail closed on ENOENT: a vanished store directory is an integrity error.
             let f = open_anchored_dir_fd(anchor, dir, false)
                 .with_context(|| format!("Failed to open deferred store dir `{}` for fsync", dir.display()))?;
+            #[cfg(unix)]
+            if synced_dev.is_some_and(|d| f.metadata().is_ok_and(|m| m.dev() == d)) {
+                return Ok(());
+            }
             durability_barrier(&f).with_context(|| format!("Failed to fsync deferred store dir `{}`", dir.display()))
         }
         DeferredDirSync::BuildOutputDir(dir) => match open_dir_fd(dir, false) {
-            Ok(df) => durability_barrier(&df).with_context(|| format!("Failed to fsync deferred dir `{}`", dir.display())),
+            Ok(df) => {
+                #[cfg(unix)]
+                if synced_dev.is_some_and(|d| df.metadata().is_ok_and(|m| m.dev() == d)) {
+                    return Ok(());
+                }
+                durability_barrier(&df).with_context(|| format!("Failed to fsync deferred dir `{}`", dir.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("Failed to open deferred dir `{}` for fsync", dir.display())),
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+fn durability_hook_active() -> bool {
+    DURABILITY_HOOK.with(|h| h.borrow().is_some())
 }
 
 /// File-barrier helper for CAS blob publication/reuse ONLY (`reusable_cas_inode`, CAS blob
@@ -6656,7 +6718,7 @@ impl PrivateStagedCasBlob {
         Ok(out)
     }
 
-    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, allow_defer_dir: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
         let mut finish_link = |s: &mut Self| {
             update_sealed_cas_anchor(s.key, Some(&s.staging_path), dest);
             let _ = unlink_store_nofollow(&s.store_root, &s.staging_path);
@@ -6690,7 +6752,19 @@ impl PrivateStagedCasBlob {
         }
         let (_, dm) = open_store_regular_nofollow(&self.store_root, dest)?;
         anyhow::ensure!((dm.dev(), dm.ino()) == self.key, "Lost CAS publication ownership");
-        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs, false)?;
+        if allow_defer_dir && dir_sync_batch_active() {
+            // Enqueue and deduplicate BOTH the blob shard dir (`blobs/<2-hex>`) and its created
+            // ancestors in `DirSyncBatch` so the pre-COMMIT flush guarantees persistence of every
+            // directory entry (zero dropped shard barriers, O(unique_dirs) instead of O(N)).
+            if let Some(parent) = dest.parent() {
+                defer_anchored_store_dir_sync(&self.store_root, parent);
+            }
+            for dir in &self.created_dirs {
+                defer_anchored_store_dir_sync(&self.store_root, dir);
+            }
+        } else {
+            sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs, false)?;
+        }
         Ok(self.key.1 as i64)
     }
 }
@@ -15895,6 +15969,36 @@ mod w2_batch_cas {
         assert_eq!(entries[0].len(), 2, "committed entries returned");
         assert!(w2_count(&store, "SELECT count(*) FROM actions WHERE action_key='w2batch-e-0' AND status='completed' AND trust_domain='trusted'") == 1 && w2_count(&store, "SELECT count(*) FROM action_outputs WHERE action_key='w2batch-e-0'") == 2, "committed action + output rows intact");
         drop(leaders); let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// V3-FSYNC-COLLAPSE: `PrivateStagedCasBlob::install_onto` joins the active `DirSyncBatchScope`
+    /// (`allow_defer = true`), deduplicating `<CAS>/` and `<CAS>/blobs/` directory barriers across
+    /// all blobs in a batch (O(1) dir fsyncs instead of O(N)) while still draining before `COMMIT`.
+    #[test]
+    fn v3_fsync_collapse_install_onto_defers_and_dedups_store_dirs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v3fsync-{}", crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 8, "v3f")?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let scope = DirSyncBatchScope::new();
+        set_durability_recorder(log.clone());
+        let entries = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        assert_eq!(entries.len(), 8);
+        clear_durability_recorder();
+        scope.finish()?;
+        let events = log.lock().unwrap().clone();
+        let dir_syncs: Vec<&String> = events.iter().filter(|e| e.starts_with("dir:")).collect();
+        let blobs_dir_syncs = dir_syncs.iter().filter(|e| e.as_str() == "dir:blobs").count();
+        let shard_dir_syncs = dir_syncs
+            .iter()
+            .filter(|e| e.strip_prefix("dir:").is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+            .count();
+        assert_eq!(blobs_dir_syncs, 1, "expected 1 deduplicated dir:blobs fsync for 16 blobs, got {blobs_dir_syncs}: {dir_syncs:?}");
+        assert!(shard_dir_syncs >= 1 && shard_dir_syncs <= 16, "expected deduplicated shard dir barriers (never dropped) for 16 blobs, got {shard_dir_syncs}: {dir_syncs:?}");
+        drop(leaders);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
