@@ -178,10 +178,11 @@ fn resolve_importable_ws_spec(cfg: &crate::module_builder::ProjectConfig, mod_na
         .map(|s| ConeModSpec { pkg_root: s.pkg_root, module_name: s.module_name, src_path: s.src_path, build_lib_lean_dir: s.build_lib_lean_dir, build_ir_dir: s.build_ir_dir })
 }
 
-pub(super) fn collect_workspace_target_cone(
-    cfg: &crate::module_builder::ProjectConfig, prep_targets: &[String], exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
-) -> Result<(crate::module_builder::ModuleDag, Vec<ConeModSpec>)> {
-    let dag = crate::module_builder::build_module_dag_with_trust(cfg, prep_targets, cfg.is_untrusted)?;
+pub(super) fn collect_workspace_target_cone_from_dag(
+    cfg: &crate::module_builder::ProjectConfig,
+    dag: &crate::module_builder::ModuleDag,
+    exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
+) -> Vec<ConeModSpec> {
     let mut specs: Vec<ConeModSpec> = dag.nodes.values().map(|n| ConeModSpec {
         pkg_root: n.pkg_root.clone(), module_name: n.module_name.clone(), src_path: n.src_path.clone(),
         build_lib_lean_dir: n.build_lib_lean_dir.clone(), build_ir_dir: n.build_ir_dir.clone(),
@@ -200,7 +201,15 @@ pub(super) fn collect_workspace_target_cone(
         imps.extend(mod_imps);
         cone.insert(key, spec);
     }
-    Ok((dag, cone.into_values().collect()))
+    cone.into_values().collect()
+}
+
+pub(super) fn collect_workspace_target_cone(
+    cfg: &crate::module_builder::ProjectConfig, prep_targets: &[String], exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
+) -> Result<(crate::module_builder::ModuleDag, Vec<ConeModSpec>)> {
+    let dag = crate::module_builder::build_module_dag_with_trust(cfg, prep_targets, cfg.is_untrusted)?;
+    let cone = collect_workspace_target_cone_from_dag(cfg, &dag, exe_targets);
+    Ok((dag, cone))
 }
 
 fn cone_module_artifact_candidates(
@@ -2002,9 +2011,27 @@ impl BuildCoverage {
     /// `audit` selects the cache-exclusion policy; host-effect tainted modules (and importers)
     /// make the whole build local-only. Only trusted audits publish `.turbo_verified_sources.json`.
     fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: bool, trusted_audit: bool) -> Result<Self> {
+        Ok(Self::plan_with_dag(cfg, targets, audit, trusted_audit, None)?.0)
+    }
+
+    fn plan_with_dag(
+        cfg: &crate::module_builder::ProjectConfig,
+        targets: &[String],
+        audit: bool,
+        trusted_audit: bool,
+        precomputed_dag: Option<crate::module_builder::ModuleDag>,
+    ) -> Result<(Self, crate::module_builder::ModuleDag)> {
         use crate::module_builder::{build_module_dag_with_trust, module_name_to_rel_slash, resolve_importable_module_in_package, spec_olean_path};
-        let (mut plan, dag, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?, std::collections::BTreeMap::new());
+        let dag = match precomputed_dag {
+            Some(d) => d,
+            None => build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?,
+        };
+        let (mut plan, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, std::collections::BTreeMap::new());
         plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
+        // When `!audit && plan.unsupported`, `static_local_only` is unconditionally true so
+        // `flattened`/`optional_pairs`/`sources` are never used; still populate `node_sources`,
+        // `root_sources`, and `oleans` for `coverage.prepared` and `coverage.oleans.is_empty()`.
+        let skip_dep_flattening = !audit && plan.unsupported;
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
             plan.sources.push(n.src_path.clone());
@@ -2015,13 +2042,15 @@ impl BuildCoverage {
                 if dag.nodes.contains_key(name) { continue; }
                 let mut owners = cfg.dep_pkgs.iter().filter_map(|pkg| resolve_importable_module_in_package(pkg, false, name));
                 let Some(spec) = owners.next() else {
-                    plan.external.insert(path.clone(), Self::external_identity(cfg, name, path)?);
+                    if !skip_dep_flattening {
+                        plan.external.insert(path.clone(), Self::external_identity(cfg, name, path)?);
+                    }
                     plan.unsupported = true;
                     continue;
                 };
                 anyhow::ensure!(owners.next().is_none() && spec_olean_path(&spec) == *path && crate::module_builder::earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), name).is_none(), "ambiguous flattened module {name}");
                 plan.sources.push(spec.src_path.clone());
-                if spec.precompile_modules { plan.unsupported = true; continue; }
+                if spec.precompile_modules || skip_dep_flattening { plan.unsupported = true; continue; }
                 let src_text = fs::read_to_string(&spec.src_path)?;
                 // A Lake `.olean` reused only because of H-B11a' Mechanism A/B is local evidence, never
                 // flattened into a trusted publication (review B04-p2a): keep the build local-only.
@@ -2043,7 +2072,7 @@ impl BuildCoverage {
                 }
             }
         }
-        Ok(plan)
+        Ok((plan, dag))
     }
 
     fn with_hash(p: PathBuf) -> (PathBuf, PathBuf) {
@@ -2589,10 +2618,15 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
-            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;
+            let (planned, planned_dag) = if !is_untrusted {
+                let (cov, dag) = BuildCoverage::plan_with_dag(&cfg, &targets, effective_audit, trusted_audit, None)?;
+                (Some(cov), Some((cfg.clone(), dag)))
+            } else {
+                (None, None)
+            };
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
-            let build_report = crate::module_builder::build_project_modules_native_with_audit(
-                store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit,
+            let build_report = crate::module_builder::build_project_modules_native_with_audit_and_dag(
+                store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit, planned_dag,
             )?;
             let mut audited = effective_audit && build_report.modules_total > 0 && build_report.modules_outside_publication_gate.is_empty();
             let mut seeded_shards = 0;
@@ -2645,26 +2679,31 @@ fn run_build(
             crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, None);
             return Ok(Some(build_report));
         }
-        if !targets.is_empty() {
-            let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &prep_t, is_untrusted)?;
-            validate_module_outputs(&cfg, &dag)?;
-            explicit_dag = Some(dag);
-        }
         resolved_exe_targets = exe_t;
         module_prep_targets = prep_t;
         workspace_cfg_opt = Some(cfg);
     }
     let cfg = workspace_cfg_opt.as_ref().context("missing Lake configuration for full build")?;
-    // B1 (F1): snapshot all workspace inputs BEFORE cache-key computation and singleflight
-    // acquisition so any edit during key hashing or singleflight wait is caught by the post-build
-    // coherence check and can never bless stale artifacts.
+    // B1 (F1): snapshot all workspace inputs BEFORE DAG discovery, cache-key computation, and
+    // singleflight acquisition so any edit during discovery/hashing/wait is caught by the
+    // post-build coherence check and can never bless stale artifacts.
     let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
         let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
         snapshot_noop_inputs(&canon_dir, cfg, &resolved_exe_targets, pre_cfg_stats)
     } else {
         None
     };
-    let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets, effective_audit, trusted_audit)?;
+    let (mut coverage, planned_dag) = BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?;
+    if !targets.is_empty() {
+        validate_module_outputs(cfg, &planned_dag)?;
+        explicit_dag = Some(planned_dag.clone());
+    }
+    let noop_dag_cone_artifacts: Option<(Vec<PathBuf>, Vec<PathBuf>)> = noop_pre_inputs.as_ref().map(|_| {
+        let cone = collect_workspace_target_cone_from_dag(cfg, &planned_dag, &resolved_exe_targets);
+        let srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
+        let arts: Vec<PathBuf> = cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, cfg, s, true)).collect();
+        (srcs, arts)
+    });
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
     let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     // `local_only` conditions decidable before the (expensive) project interface key computation,
@@ -2958,9 +2997,14 @@ fn run_build(
             } else {
                 OverlappedLinkerGuard { _hook: None, tx: None, jh: None }
             };
-            let mut build_report = crate::module_builder::build_project_modules_native_with_audit(
+            // Only reuse `planned_dag` when no `compute_project_interface_key_fast_summary` or
+            // `acquire_singleflight` wait occurred (`lease_opt.is_none()` and `static_local_only`),
+            // guaranteeing zero stale-DAG window across singleflight waits.
+            let precomputed = (lease_opt.is_none() && static_local_only).then(|| (cfg.clone(), planned_dag));
+            let mut build_report = crate::module_builder::build_project_modules_native_with_audit_and_dag(
                 store, &canon_dir, &module_prep_targets, &effective_trust_domain,
                 pin_level, is_untrusted, json_output, (!static_local_only).then_some(&file_hashes), effective_audit,
+                precomputed,
             )?;
             let native_ms = t_native.elapsed().as_millis();
             let t_link = std::time::Instant::now();
@@ -3086,15 +3130,12 @@ fn run_build(
             // `Never` or `include_str` modules exist and pre-build inputs stayed coherent.
             if let Some(ref pre_inputs) = noop_pre_inputs {
                 if !build_report.has_never_cache_modules && !build_report.has_include_str_modules && has_cone {
-                    if let Ok((_, cone)) = collect_workspace_target_cone(cfg, &module_prep_targets, &resolved_exe_targets) {
-                        let cone_srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
+                    if let Some((ref cone_srcs, ref cand_arts)) = noop_dag_cone_artifacts {
                         let mut art_paths = build_report.noop_artifact_paths.clone();
-                        for p in cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, cfg, s, true)) {
-                            art_paths.push((p, false));
-                        }
+                        for p in cand_arts { art_paths.push((p.clone(), false)); }
                         write_noop_fastpath_receipt(
                             &canon_dir, &toolchain, &targets, build_report.modules_total, &build_report.config_digest,
-                            &noop_pre_env_digest, pre_inputs, &cone_srcs, &art_paths, &resolved_exe_targets,
+                            &noop_pre_env_digest, pre_inputs, cone_srcs, &art_paths, &resolved_exe_targets,
                         );
                     }
                 } else {

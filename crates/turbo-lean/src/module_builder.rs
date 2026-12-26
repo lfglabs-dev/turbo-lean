@@ -25751,6 +25751,55 @@ lean_lib «Analysis» where
     }
 
     #[test]
+    fn test_warm_c_dep_pkg_binding_only_host_reader_and_audit_refusal() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_dep_pkg_binding");
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep");
+        fs::create_dir_all(proj.join("App"))?;
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(dep.join("Dep/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n")?;
+        fs::write(dep.join("Dep/Proof.lean"), "unsafe def p : True := lcProof\n")?;
+        fs::write(dep.join("Dep/Cast.lean"), "unsafe def castId (n : Nat) : Nat := unsafeCast n\n")?;
+        fs::write(dep.join("Dep/Csimp.lean"), "def f (n : Nat) := n\ndef g (n : Nat) := n\n@[csimp] theorem csimpId : @f = @g := rfl\n")?;
+        fs::write(dep.join("Dep.lean"), "import Dep.Proc\nimport Dep.Proof\nimport Dep.Cast\nimport Dep.Csimp\ndef d : Nat := 1\n")?;
+        fs::write(proj.join("App/Pure.lean"), "import Dep\ndef ok : Nat := d\n")?;
+        fs::write(proj.join("App/Caller.lean"), "import Dep\n#check Nat\n")?;
+        fs::write(proj.join("App.lean"), "import App.Pure\nimport App.Caller\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("Dep.Proc"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "dep Proc must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Proof"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_LCPROOF != 0), "dep Proof must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Cast"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_UNSAFE_CAST != 0), "dep Cast must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Csimp"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_CSIMP != 0), "dep Csimp must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("App.Pure"), Some(CacheEligibility::LocalOnly(_))), "pure root importer of dep must stay LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("App.Caller"), Some(CacheEligibility::Never(_))), "root importer with #check must still escalate to Never: {elig:?}");
+        // Audit and untrusted modes must STILL keep every dep policy module Never.
+        let elig_audit = compute_cache_eligibility(&cfg, &dag, true);
+        let untrusted_cfg = resolve_project_config_with_trust(&proj, true)?;
+        let untrusted_dag = build_module_dag_with_trust(&untrusted_cfg, &[], true)?;
+        let elig_untrusted = compute_cache_eligibility(&untrusted_cfg, &untrusted_dag, false);
+        for m in ["Dep.Proc", "Dep.Proof", "Dep.Cast", "Dep.Csimp"] {
+            assert!(matches!(elig_audit.get(m), Some(CacheEligibility::Never(_))), "audit must keep {m} Never: {elig_audit:?}");
+            assert!(matches!(elig_untrusted.get(m), Some(CacheEligibility::Never(_))), "untrusted must keep {m} Never: {elig_untrusted:?}");
+        }
+        // End-to-end warm C4 restore across dep + root package (App.Pure cone): 0 compiles on warm run!
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let r1 = build_project_modules_native_with_audit(&mut store, &proj, &["App.Pure".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!(r1.modules_compiled, 6, "cold build compiles Dep.* + App.Pure: {r1:?}");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        fs::remove_dir_all(dep.join(".lake/build"))?;
+        let r2 = build_project_modules_native_with_audit(&mut store, &proj, &["App.Pure".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!((r2.modules_compiled, r2.modules_cached), (0, 6), "warm C4 must restore dep + root cone with 0 compiles: {r2:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_warm_c_import_set_presence_bound_refusals() -> Result<()> {
         let dir = make_temp_test_dir("warm_c_import_set");
         let olean = dir.join("Dep.olean");

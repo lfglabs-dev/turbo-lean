@@ -3547,7 +3547,20 @@ pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, ke
         let Some(node) = dag.nodes.get(mod_name) else { continue };
         let (mut mask, mut level) = (0u64, 0u8); // level: 2 = Never, 1 = LocalOnly, 0 = Normal.
         if tainted.contains(mod_name) && node_cache_excluded_for_mode(cfg, node, kernel_audit) {
-            mask = self_refusal_reason_mask(cfg, node); level = if !kernel_audit && !cfg.is_untrusted && node.is_root_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
+            mask = self_refusal_reason_mask(cfg, node);
+            // Allow all 5 `LR_POLICY_MASK` bits (`csimp`, `implemented_by`, `LR_LOCAL_HOST_BINDING`,
+            // `LR_POLICY_LCPROOF`, `LR_POLICY_UNSAFE_CAST`) for in-workspace packages (root +
+            // workspace-contained `dep_pkgs`, rejecting out-of-tree path deps) strictly in trusted
+            // fast-local mode (`!kernel_audit && !cfg.is_untrusted`).
+            let in_ws_pkg = !cfg.is_untrusted
+                && canonicalize_dir_cached(&cfg.root_pkg.pkg_root).is_some_and(|root_canon| {
+                    canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
+                        pr.starts_with(&root_canon)
+                            && std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
+                                .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
+                    })
+                });
+            level = if !kernel_audit && in_ws_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
         }
         let mut can_invoke_memo: Option<bool> = None;
         for d in &node.direct_dag_deps {

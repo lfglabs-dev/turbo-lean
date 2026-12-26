@@ -6329,6 +6329,33 @@ pub fn build_project_modules_native_with_audit(
     file_hashes_opt: Option<&BTreeMap<String, String>>,
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
+    build_project_modules_native_with_audit_and_dag(
+        store,
+        project_dir,
+        targets,
+        trust_domain,
+        pin_level,
+        is_untrusted,
+        json_output,
+        file_hashes_opt,
+        kernel_audit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_project_modules_native_with_audit_and_dag(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    targets: &[String],
+    trust_domain: &str,
+    pin_level: i64,
+    is_untrusted: bool,
+    json_output: bool,
+    file_hashes_opt: Option<&BTreeMap<String, String>>,
+    kernel_audit: bool,
+    precomputed_dag: Option<(ProjectConfig, ModuleDag)>,
+) -> Result<NativeBuildReport> {
     // `W2-FSYNC-BATCH`: one build-local batch collects publish/CAS directory barriers from the
     // scheduler and every worker thread it spawns, deduped and flushed once here (fail-closed)
     // instead of once per published file. On an early build error the scope's drop flushes
@@ -6347,6 +6374,7 @@ pub fn build_project_modules_native_with_audit(
         true,
         false,
         kernel_audit,
+        precomputed_dag,
     )
     .and_then(|report| batch_scope.finish().map(|()| report))
 }
@@ -6613,6 +6641,7 @@ pub(crate) fn build_project_modules_native_with_options(
         emit_lake_sidecars,
         allow_prebuilt_dep_pkgs,
         true,
+        None,
     )
 }
 
@@ -6629,6 +6658,7 @@ fn build_project_modules_native_inner(
     emit_lake_sidecars: bool,
     allow_prebuilt_dep_pkgs: bool,
     kernel_audit: bool,
+    precomputed_dag: Option<(ProjectConfig, ModuleDag)>,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
     validate_audit_domain(trust_domain, kernel_audit)?;
@@ -6658,18 +6688,25 @@ fn build_project_modules_native_inner(
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let t_total = std::time::Instant::now();
     let t_cfg = std::time::Instant::now();
-    let cfg = resolve_project_config_with_trust(&canon_dir, is_untrusted)?;
-    let cfg_ms = t_cfg.elapsed().as_millis();
-    let t_dag = std::time::Instant::now();
-    let dag = if allow_prebuilt_dep_pkgs && !is_untrusted {
-        build_module_dag_for_trusted_statement(&cfg, targets)?
-    } else {
-        build_module_dag_with_trust(&cfg, targets, is_untrusted)?
+    let (cfg, cfg_ms, dag, dag_ms) = match precomputed_dag {
+        Some((pre_cfg, pre_dag)) if !allow_prebuilt_dep_pkgs && pre_cfg.is_untrusted == is_untrusted => {
+            (pre_cfg, 0u128, pre_dag, 0u128)
+        }
+        _ => {
+            let cfg = resolve_project_config_with_trust(&canon_dir, is_untrusted)?;
+            let cfg_ms = t_cfg.elapsed().as_millis();
+            let t_dag = std::time::Instant::now();
+            let dag = if allow_prebuilt_dep_pkgs && !is_untrusted {
+                build_module_dag_for_trusted_statement(&cfg, targets)?
+            } else {
+                build_module_dag_with_trust(&cfg, targets, is_untrusted)?
+            };
+            (cfg, cfg_ms, dag, t_dag.elapsed().as_millis())
+        }
     };
     // W2-BUILD-ZYGOTE: select exact-header CoW groups up front (parents spawn lazily on first
     // dispatch; `None` = disabled or no eligible group — the stock path is used unchanged).
     let build_zygote_pool = BuildZygotePool::select(&cfg, &dag, &store.root);
-    let dag_ms = t_dag.elapsed().as_millis();
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] after_dag: cfg={}ms dag={}ms dag_nodes={}",
