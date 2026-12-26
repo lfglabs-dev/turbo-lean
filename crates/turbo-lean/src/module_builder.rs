@@ -11660,6 +11660,7 @@ globs = ["Demo.+"]
         let pkg_root = dir.join("proj");
         let build_dir = pkg_root.join(".lake/build/lib/lean/Proj");
         let node = fsync_batch_publish_node(&dir);
+        assert!(node.uses_include_str, "legacy ModuleNode without uses_include_str must fail closed to true");
         let stage = dir.join("stage/Proj");
         // The publication flock binds `pkg_root` before Phase 1 creates the destination tree.
         fs::create_dir_all(&build_dir).unwrap();

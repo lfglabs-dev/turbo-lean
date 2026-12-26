@@ -264,12 +264,12 @@ pub(super) fn executable_closure_is_fresh(
         let Some((pkg, exe)) = find_resolved_exe_cfg(cfg, exe_t) else { return false };
         if exe.link_unsupported.is_some() { return false; }
         let Some(root_spec) = resolve_exe_root_spec(pkg, exe) else { return false };
-        let (Some(bin_dig), Ok(tr_bytes)) = (read_lake_hex(&bin_p), fs::read(format!("{}.trace", bin_p.display()))) else { return false };
+        let Ok(tr_bytes) = fs::read(format!("{}.trace", bin_p.display())) else { return false };
         let Ok(tr_json) = serde_json::from_slice::<serde_json::Value>(&tr_bytes) else { return false };
-        if tr_json["outputs"].as_str() != Some(&format!("{bin_dig}{}", std::env::consts::EXE_SUFFIX)) { return false; }
+        let Some(expected_bin_out) = tr_json["outputs"].as_str() else { return false };
         let Some(link_objs) = tr_json["inputs"][0][1][0][1].as_array() else { return false };
         let facet = if cfg!(windows) && !exe.support_interpreter { "c.o.noexport" } else { "c.o.export" };
-        let (mut specs, mut imps, mut visited) = (vec![root_spec], Vec::<String>::new(), std::collections::BTreeSet::new());
+        let (mut specs, mut imps, mut visited, mut items) = (vec![root_spec], Vec::<String>::new(), std::collections::BTreeSet::new(), Vec::new());
         loop {
             let spec = match specs.pop() {
                 Some(s) => s,
@@ -285,18 +285,66 @@ pub(super) fn executable_closure_is_fresh(
             if !visited.insert((spec.pkg_root.clone(), spec.module_name.clone())) { continue; }
             let rel = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
             let (olean_p, c_p, obj_p) = (clean_path(&spec.build_lib_lean_dir.join(format!("{rel}.olean"))), clean_path(&spec.build_ir_dir.join(format!("{rel}.c"))), clean_path(&spec.build_ir_dir.join(format!("{rel}.{facet}"))));
-            let (Ok(rel_obj), Some(c_dig), Some(obj_dig)) = (obj_p.strip_prefix(canon_dir), read_lake_hex(&c_p), read_lake_hex(&obj_p)) else { return false };
-            if !olean_p.is_file()
-                || !fs::read_to_string(format!("{}.trace", obj_p.display())).is_ok_and(|s| s.contains(&c_dig) && s.contains(&format!("{obj_dig}.o")))
-                || !link_objs.iter().any(|e| e[0].as_str().is_some_and(|p| clean_path(Path::new(p)).ends_with(rel_obj)) && e[1].as_str() == Some(obj_dig.as_str()))
-            {
-                return false;
-            }
+            let Ok(rel_obj) = obj_p.strip_prefix(canon_dir).map(Path::to_path_buf) else { return false };
+            if !olean_p.is_file() { return false; }
+            items.push((c_p, obj_p, rel_obj));
             let Ok(an) = crate::module_builder::load_source_analysis_cached(&spec.src_path) else { return false };
             if an.header.header_error.is_some() { return false; }
             imps.extend(an.header.imports.iter().cloned());
         }
-        if link_objs.len() != visited.len() { return false; }
+        if link_objs.len() != items.len() { return false; }
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let check_bin = || -> bool {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+            let ok = read_lake_hex(&bin_p)
+                .is_some_and(|bin_dig| expected_bin_out == format!("{bin_dig}{}", std::env::consts::EXE_SUFFIX));
+            if !ok { failed.store(true, std::sync::atomic::Ordering::Relaxed); }
+            ok
+        };
+        let check_chunk = |chunk: &[(PathBuf, PathBuf, PathBuf)]| -> bool {
+            for (c_p, obj_p, rel_obj) in chunk {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+                let (Some(c_dig), Some(obj_dig)) = (read_lake_hex(c_p), read_lake_hex(obj_p)) else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                };
+                if !fs::read_to_string(format!("{}.trace", obj_p.display())).is_ok_and(|s| s.contains(&c_dig) && s.contains(&format!("{obj_dig}.o")))
+                    || !link_objs.iter().any(|e| e[0].as_str().is_some_and(|p| clean_path(Path::new(p)).ends_with(rel_obj)) && e[1].as_str() == Some(obj_dig.as_str()))
+                {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+            }
+            true
+        };
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8).min(items.len().max(1));
+        let all_ok = if workers <= 1 || items.len() < 8 {
+            check_bin() && check_chunk(&items)
+        } else {
+            let chunk_size = items.len().div_ceil(workers).max(1);
+            std::thread::scope(|s| {
+                enum FreshWork<'a> { Spawned(std::thread::ScopedJoinHandle<'a, bool>), Inline(bool) }
+                let mut work: Vec<FreshWork<'_>> = Vec::with_capacity(workers + 1);
+                work.push(match std::thread::Builder::new().spawn_scoped(s, check_bin) {
+                    Ok(jh) => FreshWork::Spawned(jh),
+                    Err(_) => FreshWork::Inline(check_bin()),
+                });
+                for chunk in items.chunks(chunk_size) {
+                    work.push(match std::thread::Builder::new().spawn_scoped(s, move || check_chunk(chunk)) {
+                        Ok(jh) => FreshWork::Spawned(jh),
+                        Err(_) => FreshWork::Inline(check_chunk(chunk)),
+                    });
+                }
+                work.into_iter().fold(true, |acc, w| {
+                    let ok = match w {
+                        FreshWork::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                        FreshWork::Inline(ok) => ok,
+                    };
+                    acc && ok
+                })
+            })
+        };
+        if !all_ok { return false; }
     }
     true
 }
