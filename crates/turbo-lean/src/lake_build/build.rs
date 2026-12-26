@@ -2223,9 +2223,34 @@ impl BuildCoverage {
 enum NoopEntryKind { Missing, File, Dir, IgnoredFileSymlink }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "NoopStatWire", into = "NoopStatWire")]
 pub(super) struct NoopStatEntry {
     path: PathBuf, kind: NoopEntryKind, dev: u64, ino: u64, size: u64,
     mtime_sec: i64, mtime_nsec: i64, ctime_sec: i64, ctime_nsec: i64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NoopStatWire(PathBuf, u8, u64, u64, u64, i64, i64, i64, i64);
+
+impl From<NoopStatEntry> for NoopStatWire {
+    fn from(e: NoopStatEntry) -> Self {
+        let k = match e.kind { NoopEntryKind::Missing => 0, NoopEntryKind::File => 1, NoopEntryKind::Dir => 2, NoopEntryKind::IgnoredFileSymlink => 3 };
+        NoopStatWire(e.path, k, e.dev, e.ino, e.size, e.mtime_sec, e.mtime_nsec, e.ctime_sec, e.ctime_nsec)
+    }
+}
+
+impl TryFrom<NoopStatWire> for NoopStatEntry {
+    type Error = String;
+    fn try_from(w: NoopStatWire) -> std::result::Result<Self, Self::Error> {
+        let kind = match w.1 {
+            0 => NoopEntryKind::Missing,
+            1 => NoopEntryKind::File,
+            2 => NoopEntryKind::Dir,
+            3 => NoopEntryKind::IgnoredFileSymlink,
+            other => return Err(format!("unknown NoopEntryKind wire tag {other}")),
+        };
+        Ok(NoopStatEntry { path: w.0, kind, dev: w.2, ino: w.3, size: w.4, mtime_sec: w.5, mtime_nsec: w.6, ctime_sec: w.7, ctime_nsec: w.8 })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2390,7 +2415,7 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
     let ws_st = stat_noop_entry(canon_dir)?;
     if ws_st.kind != NoopEntryKind::Dir { return None; }
     let rec: NoopBuildReceipt = serde_json::from_slice(&fs::read(noop_receipt_path(canon_dir)).ok()?).ok()?;
-    if rec.version != 2 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
+    if rec.version != 3 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
         || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
         || rec.toolchain != toolchain || rec.targets != targets
         || rec.native_link != super::native_link::native_link_enabled()
@@ -2471,7 +2496,7 @@ pub(super) fn write_noop_fastpath_receipt(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let rec = NoopBuildReceipt {
-        version: 2, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
+        version: 3, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
         workspace_dev: ws_st.dev, workspace_ino: ws_st.ino, toolchain: toolchain.to_string(),
         targets: targets.to_vec(), native_link: super::native_link::native_link_enabled(),
         env_digest: env_digest.to_string(), modules_total, config_digest: config_digest.to_string(),
@@ -2711,6 +2736,26 @@ fn run_build(
                 executable_link_cache_key(cfg, &toolchain, t).unwrap_or_else(|e| { eprintln!("[turbo-lean] executable cache key for `{}` unavailable: {e:#}", t.lake_spec); None })
             } else { None };
             if let Some(k) = &key {
+                // Skip redundant 274 MB CAS materialization + `ExeTxnHashScope` full binary re-hash
+                // when the current exact link key `k` already has a cached action whose 16-byte
+                // `<bin>.hash` matches on-disk `<bin>.hash` AND `executable_closure_is_fresh` holds.
+                let bin_hash_rel = clean_worktree_rel_path(&PathBuf::from(format!("{}.hash", t.binary_path.display())), &canon_dir, &canon_dir);
+                let already_fresh = bin_hash_rel.as_deref().is_some_and(|rel| {
+                    store.get_cached_action(k, &effective_trust_domain).ok().flatten().is_some_and(|outs| {
+                        outs.iter().find(|o| o.rel_path == rel).is_some_and(|entry| {
+                            store.read_blob_verified(&entry.blob_hash).ok().is_some_and(|expected_hash| {
+                                fs::read(format!("{}.hash", t.binary_path.display())).ok().is_some_and(|disk_hash| disk_hash == expected_hash)
+                            })
+                        })
+                    })
+                }) && {
+                    #[cfg(unix)]
+                    let runnable = { use std::os::unix::fs::PermissionsExt; t.binary_path.symlink_metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) };
+                    #[cfg(not(unix))]
+                    let runnable = t.binary_path.symlink_metadata().is_ok_and(|m| m.is_file());
+                    runnable && executable_closure_is_fresh(&canon_dir, cfg, std::slice::from_ref(t))
+                };
+                if already_fresh { continue; }
                 let t_restore = std::time::Instant::now();
                 let restored_now = restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t);
                 if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {

@@ -5239,6 +5239,94 @@ pub(super) fn try_collect_local_policy_identity(
 /// from `dep_node.is_module`) additionally requires its `.olean.server`/`.olean.private`
 /// companions. An external dep of unknown provenance with a torn module set (exactly one of the
 /// two module companions present) refuses rather than binding a half-written set.
+type LocalPolicyStatKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+
+thread_local! {
+    static LOCAL_POLICY_HASH_MEMO: std::cell::RefCell<Option<HashMap<LocalPolicyStatKey, (u64, [u8; 32])>>> = const { std::cell::RefCell::new(None) };
+    static LOCAL_POLICY_HASH_MEMO_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct LocalPolicyHashMemoGuard(Option<HashMap<LocalPolicyStatKey, (u64, [u8; 32])>>);
+impl LocalPolicyHashMemoGuard {
+    fn enter() -> Self {
+        let prev = LOCAL_POLICY_HASH_MEMO.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self(prev)
+    }
+}
+impl Drop for LocalPolicyHashMemoGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        LOCAL_POLICY_HASH_MEMO.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+struct LocalPolicyHashMemoBypassGuard(bool);
+impl LocalPolicyHashMemoBypassGuard {
+    fn enter() -> Self {
+        let prev = LOCAL_POLICY_HASH_MEMO_BYPASS.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+impl Drop for LocalPolicyHashMemoBypassGuard {
+    fn drop(&mut self) {
+        LOCAL_POLICY_HASH_MEMO_BYPASS.with(|c| c.set(self.0));
+    }
+}
+
+/// Open without following the final symlink (`O_NOFOLLOW`), derive metadata from the opened fd,
+/// read/hash through that same fd, and verify the fd's metadata remained stable before inserting
+/// into the per-build memo. Authoritative post-lock revalidation enters
+/// [`LocalPolicyHashMemoBypassGuard`] to always perform an independent read.
+fn local_policy_hash_regular_file(p: &Path) -> Result<(u64, [u8; 32]), std::io::Error> {
+    use std::io::Read;
+    let bypass = LOCAL_POLICY_HASH_MEMO_BYPASS.with(|c| c.get());
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(p)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    #[cfg(unix)]
+    let key_opt = {
+        use std::os::unix::fs::MetadataExt;
+        let (mn, cn) = (md.mtime_nsec(), md.ctime_nsec());
+        (!bypass && (mn != 0 || cn != 0))
+            .then(|| (p.to_path_buf(), md.dev(), md.ino(), md.len(), md.mtime(), mn, md.ctime(), cn))
+    };
+    #[cfg(not(unix))]
+    let key_opt: Option<LocalPolicyStatKey> = None;
+    if let Some(ref k) = key_opt {
+        if let Some(hit) = LOCAL_POLICY_HASH_MEMO.with(|c| c.borrow().as_ref().and_then(|m| m.get(k).copied())) {
+            return Ok(hit);
+        }
+    }
+    let mut bytes = Vec::with_capacity(md.len() as usize);
+    f.read_to_end(&mut bytes)?;
+    let val = (bytes.len() as u64, *blake3::hash(&bytes).as_bytes());
+    #[cfg(unix)]
+    if let Some(k) = key_opt {
+        use std::os::unix::fs::MetadataExt;
+        // Only memoize if the opened fd's metadata remained stable across the read and matches the
+        // current pathname's inode/dev (rejecting concurrent in-place edits or path replacements).
+        let post_fd = f.metadata().ok();
+        let post_path = fs::symlink_metadata(p).ok();
+        let stable = post_fd.is_some_and(|m| m.dev() == k.1 && m.ino() == k.2 && m.len() == val.0 && m.mtime() == k.4 && m.mtime_nsec() == k.5 && m.ctime() == k.6 && m.ctime_nsec() == k.7)
+            && post_path.is_some_and(|m| m.is_file() && m.dev() == k.1 && m.ino() == k.2);
+        if stable {
+            LOCAL_POLICY_HASH_MEMO.with(|c| {
+                if let Some(m) = c.borrow_mut().as_mut() { m.insert(k, val); }
+            });
+        }
+    }
+    Ok(val)
+}
+
 pub(super) fn local_policy_import_set_digest_presence_bound(
     olean_path: &Path, dep_is_module: Option<bool>, vis: DepImportVisibility, importer_is_module: bool,
 ) -> Option<String> {
@@ -5263,13 +5351,13 @@ pub(super) fn local_policy_import_set_digest_presence_bound(
         for req in [&comp_paths[0], &comp_paths[1], &comp_paths[2]] {
             if !fs::symlink_metadata(req).is_ok_and(|m| m.is_file()) { return None; }
         }
-        let bytes = fs::read(olean_path).ok()?;
+        let (olen, oh) = local_policy_hash_regular_file(olean_path).ok()?;
         let mut h = blake3::Hasher::new();
         h.update(b"local-import-set-vis-v2"); h.update(&[vtag]);
-        h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes());
+        h.update(&olen.to_le_bytes()); h.update(&oh);
         for p in [&comp_paths[3], &comp_paths[4]] {
-            match fs::read(p) {
-                Ok(b) => { h.update(&[1u8]); h.update(&(b.len() as u64).to_le_bytes()); h.update(blake3::hash(&b).as_bytes()); }
+            match local_policy_hash_regular_file(p) {
+                Ok((len, dig)) => { h.update(&[1u8]); h.update(&len.to_le_bytes()); h.update(&dig); }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => { h.update(&[0u8]); }
                 Err(_) => return None,
             }
@@ -5277,13 +5365,13 @@ pub(super) fn local_policy_import_set_digest_presence_bound(
         return Some(format!("vis{vtag}:{}", h.finalize().to_hex()));
     }
     if let Some(dig) = crate::lake_build::local_policy_import_artifact_set_digest(olean_path) { return Some(format!("full:{dig}")); }
-    let bytes = fs::read(olean_path).ok()?;
+    let (olen, oh) = local_policy_hash_regular_file(olean_path).ok()?;
     let mut h = blake3::Hasher::new();
-    h.update(b"local-import-set-partial-v1"); h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes());
+    h.update(b"local-import-set-partial-v1"); h.update(&olen.to_le_bytes()); h.update(&oh);
     let mut present = [false; 5];
     for (slot, p) in comp_paths.iter().enumerate() {
-        match fs::read(p) {
-            Ok(bytes) => { present[slot] = true; h.update(&[1u8]); h.update(&(bytes.len() as u64).to_le_bytes()); h.update(blake3::hash(&bytes).as_bytes()); }
+        match local_policy_hash_regular_file(p) {
+            Ok((len, dig)) => { present[slot] = true; h.update(&[1u8]); h.update(&len.to_le_bytes()); h.update(&dig); }
             // A legitimately absent optional companion binds presence `0`; every other I/O
             // error (permission, directory raced in, broken symlink, …) fails closed.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => { h.update(&[0u8]); }
@@ -6176,6 +6264,7 @@ pub fn build_project_modules_native_with_audit(
     // instead of once per published file. On an early build error the scope's drop flushes
     // best-effort, so no deferred barrier is stranded.
     let batch_scope = crate::db::DirSyncBatchScope::new();
+    let _local_policy_hash_memo = LocalPolicyHashMemoGuard::enter();
     build_project_modules_native_inner(
         store,
         project_dir,
@@ -7656,15 +7745,8 @@ fn build_project_modules_native_inner(
                             if let Some(outputs) = store.get_cached_action(lp_key, trust_domain)? { cas_hit_outputs = Some(outputs); }
                             else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action(c_key, trust_domain)? { cas_hit_outputs = Some(outputs); } }
                         }
-                        // W1.5-WARM-C snapshot revalidation: a `LocalOnly` hit is consumed only
-                        // when a fresh identity re-collection over the current bytes (source, dep
-                        // artifact sets, loaded plugins, child env, policy) wraps to the same keys;
-                        // any drift discards the staged result to the compile path.
-                        if cas_hit_outputs.is_some() && local_pair_opt.is_some()
-                            && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
-                        {
-                            cas_hit_outputs = None; census_cause(&mod_name, "posture_mismatch");
-                        }
+                        // Post-lock `local_pair` revalidation under `PUBLISH_LOCK` below strictly
+                        // dominates any pre-lock re-collection (avoiding redundant dep hashing).
                         if kernel_audit && !node_has_elab_host_effects && cas_hit_outputs.is_none() {
                             if let Some(ref rem_url) = remote_cache_url {
                                 let mut wanted = vec![mod_key.clone()];
@@ -7771,10 +7853,11 @@ fn build_project_modules_native_inner(
                                 // drifted between the pre-lookup collection and this PUBLISH_LOCK/
                                 // flock acquisition; any drift discards the staged hit to the
                                 // compile path (wipe + fallback below), never a stale restore.
-                                if cas_trace_log.is_some() && local_pair_opt.is_some()
-                                    && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
-                                {
-                                    cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                if cas_trace_log.is_some() && local_pair_opt.is_some() {
+                                    let _bypass_memo = LocalPolicyHashMemoBypassGuard::enter();
+                                    if local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref() {
+                                        cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                    }
                                 }
                                 let checked_outputs: Vec<BlobEntry> = outputs
                                     .iter()
@@ -7885,10 +7968,11 @@ fn build_project_modules_native_inner(
                                 // before the hit is committed/returned; drift discards the set —
                                 // the `restored.is_none()` wipe below removes anything freshly
                                 // materialized and the build falls back to compile.
-                                if cas_trace_log.is_some() && local_pair_opt.is_some()
-                                    && local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref()
-                                {
-                                    cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                if cas_trace_log.is_some() && local_pair_opt.is_some() {
+                                    let _bypass_memo = LocalPolicyHashMemoBypassGuard::enter();
+                                    if local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref() {
+                                        cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                    }
                                 }
                                 let mut paths: Vec<_> = olean_artifact_paths(&node.olean_path)
                                     .into_iter()
@@ -9587,10 +9671,13 @@ fn build_project_modules_native_inner(
                                         // key — refuse the write (the module completes without a CAS
                                         // entry and recompiles next build); never publish stale
                                         // artifacts under the new key.
-                                        let recollected = gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, &tier_digests).ok().and_then(|(dep_digs, _, _)| {
-                                            try_collect_local_policy_identity(&cfg, &dag, node, trust_domain, local_write_mask.unwrap_or(0), &lean_path_env, &ld_library_path_env, &dep_digs, verified_dep_csimp.as_deref(), verified_posture_observed)
-                                                .map(|id| wrap_local_policy_key_pair(&id, &cas_key, None))
-                                        });
+                                        let recollected = {
+                                            let _bypass_memo = LocalPolicyHashMemoBypassGuard::enter();
+                                            gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, &tier_digests).ok().and_then(|(dep_digs, _, _)| {
+                                                try_collect_local_policy_identity(&cfg, &dag, node, trust_domain, local_write_mask.unwrap_or(0), &lean_path_env, &ld_library_path_env, &dep_digs, verified_dep_csimp.as_deref(), verified_posture_observed)
+                                                    .map(|id| wrap_local_policy_key_pair(&id, &cas_key, None))
+                                            })
+                                        };
                                         match (compiled_pre_pair.as_ref(), recollected) {
                                             (Some((pre_wrapped, _)), Some((wrapped, _))) if wrapped == *pre_wrapped => Some(wrapped),
                                             _ => None,
