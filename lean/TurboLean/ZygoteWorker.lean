@@ -5105,6 +5105,8 @@ def main (args : List String) : IO Unit := do
           if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs 0 rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
         else
+          let sessMemoKey? := if !allowStub && !evalMode && !isProbeStub then hostKey? else none
+          TurboLean.ZygoteWorker.activeAuditSessionKeyRef.set sessMemoKey?
           let forkShard ← TurboLean.ZygoteFork.isSingleShardForkEnabled
           let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss, targetAxioms?) ←
             if forkShard then
@@ -5115,6 +5117,7 @@ def main (args : List String) : IO Unit := do
               TurboLean.ZygoteWorker.checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                 (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
                 (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
+          TurboLean.ZygoteWorker.activeAuditSessionKeyRef.set none
           if !ok && errs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           let nmSuffix := (if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss) ++
             TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?

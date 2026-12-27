@@ -137,6 +137,12 @@ def canonicalName : Name → String
 structure ImportedAxiomMemo where
   memo : Std.HashMap Name (Array Name) := {}
 
+/-- Optional session-scoped key (`host:<closure_digest>`) set by `ZygoteWorker` only when
+    `!allowStub && !evalMode` so `ImportedAxiomMemo` can safely persist across candidates
+    sharing the exact same immutable imported `.olean` closure. -/
+initialize activeAuditSessionKeyRef : IO.Ref (Option String) ← IO.mkRef none
+initialize sessionImportedAxiomMemoRef : IO.Ref (Option (String × IO.Ref ImportedAxiomMemo)) ← IO.mkRef none
+
 /-- Direct axiom/dependency edges of `cinfo` matching `Lean.CollectAxioms`.
     When `skipThmValue` is true, `.thmInfo` proof bodies are not traversed (for validated stubs). -/
 def constAxiomEdges (cinfo : ConstantInfo) (skipThmValue : Bool := false) : Bool × Array Name :=
@@ -1261,7 +1267,26 @@ def auditNewKernelDecls
   let hasOutlineMods := afterEnv.header.moduleNames.any (fun m => m.toString.startsWith "_TurboOutline_")
   let importedAxiomMemoRef? ←
     if hasOutlineMods then pure none
-    else pure (some (← IO.mkRef ({} : ImportedAxiomMemo)))
+    else do
+      match ← activeAuditSessionKeyRef.get with
+      | some sessKey =>
+        match ← sessionImportedAxiomMemoRef.get with
+        | some (k, ref) =>
+          if k == sessKey then pure (some ref)
+          else do
+            let fresh ← IO.mkRef ({} : ImportedAxiomMemo)
+            sessionImportedAxiomMemoRef.set (some (sessKey, fresh))
+            pure (some fresh)
+        | none =>
+          let fresh ← IO.mkRef ({} : ImportedAxiomMemo)
+          sessionImportedAxiomMemoRef.set (some (sessKey, fresh))
+          pure (some fresh)
+      | none => pure (some (← IO.mkRef ({} : ImportedAxiomMemo)))
+  let beforeCsimpStack := Lean.Compiler.CSimp.ext.ext.getState beforeEnv
+  let afterCsimpStack := Lean.Compiler.CSimp.ext.ext.getState afterEnv
+  let csimpEntriesGrew := afterCsimpStack.newEntries.length != beforeCsimpStack.newEntries.length
+  let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
+  let scopedSt := afterCsimpStack.scopedEntries.map
   for (name, cinfo) in orderedNewDecls do
     -- Lean v4.36 derived-`ctorIdx` exemption, held once above: the unsafe `_impl` half is
     -- admitted only with its pair direction (see `isDerivedCtorIdxImplDecl`).
@@ -1281,16 +1306,17 @@ def auditNewKernelDecls
        (Lean.Compiler.getImplementedBy? afterEnv name).any
          (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
-    let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     -- W1.5-CSIMP-B: a `@[csimp]` bypass is forbidden on every route lacking equivalent
     -- evidence — global and `scoped [ns]` registrations alike, over the theorem and both
-    -- replacement endpoints.
-    let scopedSt := (Lean.Compiler.CSimp.ext.ext.getState afterEnv).scopedEntries.map
+    -- replacement endpoints. Skip the full-Mathlib `toList` scan when no local `@[csimp]`
+    -- entry was added since `beforeEnv`.
     let csimpTouch :=
-      (csimpSt.map.toList.any fun (_, e) =>
-        e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
-      || (scopedSt.toList.any fun (_, es) =>
-        es.toArray.any fun e => e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+      if !csimpEntriesGrew then false
+      else
+        (csimpSt.map.toList.any fun (_, e) =>
+          e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+        || (scopedSt.toList.any fun (_, es) =>
+          es.toArray.any fun e => e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
     if csimpSt.thmNames.contains name || csimpTouch then
       violations := violations ++ [s!"[TurboLean.KernelGate] csimp replacement bypass on `{name}` is forbidden"]
     let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef?
