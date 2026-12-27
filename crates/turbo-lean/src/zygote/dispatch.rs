@@ -289,24 +289,11 @@ pub(crate) fn zygote_context_is_still_fresh(ctx: &ResolvedZygoteContext) -> bool
     }
     ctx.closure.entries.values().all(|entry| match entry {
         Some((olean_path, digest)) => {
-            let comps = super::closure::olean_companion_paths(olean_path);
-            let paths: [&Path; 6] = [
-                olean_path.as_path(),
-                comps[0].1.as_path(),
-                comps[1].1.as_path(),
-                comps[2].1.as_path(),
-                comps[3].1.as_path(),
-                comps[4].1.as_path(),
-            ];
-            paths.iter().zip(digest.stats.iter()).all(|(p, expected)| {
-                let cur = fs::symlink_metadata(p)
-                    .ok()
-                    .filter(|m| m.file_type().is_file())
-                    .map(|m| super::closure::OleanFileStatSig::from_meta(&m));
-                cur == *expected
-            })
+            super::closure::stat_olean_entry_matches(olean_path, digest, i128::MAX)
         }
-        None => false,
+        // When `closure.complete` holds, `None` entries are verified toolchain built-ins
+        // (`Init`, `Std`, `Lean`), which are immutable for the session.
+        None => true,
     })
 }
 

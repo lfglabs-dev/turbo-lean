@@ -853,7 +853,7 @@ pub(crate) struct EpochAuditClosure {
     blob_dir_fence: Option<i128>,
 }
 
-fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: i128) -> bool {
+pub(super) fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: i128) -> bool {
     let check_slot = |path: &Path, expected: Option<OleanFileStatSig>| -> bool {
         match expected {
             Some(sig) => {
