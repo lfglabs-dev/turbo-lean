@@ -7451,3 +7451,37 @@ root = "ExeB"
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn resolve_output_config_validates_layout_on_recipe_certificate_hit() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "resolve-out-cert-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("App"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+        )?;
+        fs::write(proj.join("App/A.lean"), "def a : Nat := 1\n")?;
+        // First resolution publishes the recipe certificate and populates memo.
+        crate::module_builder::resolve_output_config(&proj, false, &[])?;
+        // Plant an invalid lakefile under `.lake/build`, then invalidate in-process memo so
+        // `resolve_output_config` takes the persistent recipe-certificate path.
+        fs::create_dir_all(proj.join(".lake/build"))?;
+        fs::write(proj.join(".lake/build/lakefile.lean"), "-- planted\n")?;
+        crate::module_builder::clear_per_file_artifact_hash_memo();
+        assert!(
+            crate::module_builder::resolve_output_config(&proj, false, &[]).is_err(),
+            "planted lakefile under .lake/build must fail validation on recipe-certificate hit (default targets)"
+        );
+        assert!(
+            crate::module_builder::resolve_output_config(&proj, false, &["App".to_string()]).is_err(),
+            "planted lakefile under .lake/build must fail validation on recipe-certificate hit (explicit target)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }

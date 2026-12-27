@@ -8705,19 +8705,19 @@ pub fn resolve_project_config_with_trust(
     project_dir: &Path,
     is_untrusted: bool,
 ) -> Result<ProjectConfig> {
-    resolve_project_config_impl(project_dir, is_untrusted, false)
+    resolve_project_config_impl(project_dir, is_untrusted, false, None)
 }
 
-/// Validate output ownership statically, before any recipe runs, then resolve.
+/// Validate output ownership statically, before any recipe runs, then materialize recipes in a single pass.
 pub(crate) fn resolve_output_config(project_dir: &Path, is_untrusted: bool, targets: &[String]) -> Result<ProjectConfig> {
-    lake_build::validate_output_layout(&resolve_project_config_impl(project_dir, is_untrusted, true)?, targets)?;
-    resolve_project_config_with_trust(project_dir, is_untrusted)
+    let validate = |cfg: &ProjectConfig| lake_build::validate_output_layout(cfg, targets);
+    resolve_project_config_impl(project_dir, is_untrusted, false, Some(&validate))
 }
 
 /// Static dependency discovery for an incomplete statement snapshot. Do not
 /// execute recipes until all dependencies are present or cache a partial graph.
 pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig> {
-    resolve_project_config_impl(project_dir, false, true)
+    resolve_project_config_impl(project_dir, false, true, None)
 }
 
 /// Calls `f(file, names)` for every `.lean`/`.olean` file under `dir` (following symlinks, skipping
@@ -9213,6 +9213,7 @@ fn resolve_project_config_impl(
     project_dir: &Path,
     is_untrusted: bool,
     imports_only: bool,
+    validate_before_recipes: Option<&dyn Fn(&ProjectConfig) -> Result<()>>,
 ) -> Result<ProjectConfig> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let canon_dir = canonicalize_dir_cached(project_dir)
@@ -9242,6 +9243,9 @@ fn resolve_project_config_impl(
                 None => fs::symlink_metadata(p).is_err(),
             });
             if still_valid {
+                if let Some(validate) = validate_before_recipes {
+                    validate(&cached_cfg)?;
+                }
                 return Ok(cached_cfg);
             }
         }
@@ -9271,6 +9275,9 @@ fn resolve_project_config_impl(
     if lean_bin.is_absolute() {
         ToolchainExecutables::from_lean(&lean_bin)?;
         if let Some(hit) = probe_recipe_certificate(&toolchain, &canon_dir, &lean_bin, &lean_githash, is_untrusted) {
+            if let Some(validate) = validate_before_recipes {
+                validate(&hit)?;
+            }
             return Ok(hit);
         }
     }
@@ -9405,6 +9412,9 @@ fn resolve_project_config_impl(
     };
     if imports_only {
         return Ok(cfg);
+    }
+    if let Some(validate) = validate_before_recipes {
+        validate(&cfg)?;
     }
     let final_cfg = materialize_lake_recipes(&cfg, is_untrusted)?;
     // Not memoized: a later `import` of the skipped dependency, or of a `meta if` package, must
