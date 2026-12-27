@@ -3141,6 +3141,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
+            // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
+            // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
+            let env_vars = mcp::build_strict_soundness_env(&env_vars);
             let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
                 .ok()
                 .map(|cfg| {
@@ -3210,16 +3213,41 @@ fn run(cli: Cli) -> Result<()> {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(timeout_ms)
                     .max(1000);
+                // B2: reject ambiguous requests carrying both `imports` and `cmd`.
+                if val.get("imports").is_some() && val.get("cmd").is_some() {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["request must specify either `imports` or `cmd`, not both"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                }
                 if let Some(imp_val) = val.get("imports") {
                     let raw_imp = if let Some(s) = imp_val.as_str() {
-                        s.to_string()
+                        Some(s.to_string())
                     } else if let Some(arr) = imp_val.as_array() {
-                        arr.iter()
-                            .filter_map(|x| x.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        if arr.iter().all(|x| x.is_string()) {
+                            Some(
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        } else {
+                            None
+                        }
                     } else {
-                        String::new()
+                        None
+                    };
+                    let Some(raw_imp) = raw_imp else {
+                        writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({"id": req_id, "ok": false, "errors": ["`imports` must be a string or array of strings"]})
+                        )?;
+                        stdout.flush()?;
+                        continue;
                     };
                     current_imports = format_imports(&raw_imp);
                     let warm_src = format!("{current_imports}\n");
@@ -3264,7 +3292,54 @@ fn run(cli: Cli) -> Result<()> {
                     stdout.flush()?;
                     continue;
                 };
-                let full_src = if cmd_src.trim_start().starts_with("import ") || current_imports.is_empty() {
+                // B3 + N2: reject unsafe/unsupported headers (`prelude`, `module`, `public import`,
+                // `meta import`, `IO.Process.exit`) fail-closed before touching the zygote pool.
+                let stripped = splitter::strip_lean_comments(cmd_src);
+                let forbidden_header = cmd_src.contains("IO.Process.exit")
+                    || stripped.lines().take(32).any(|l| {
+                        let t = l.trim();
+                        t == "prelude"
+                            || t == "module"
+                            || t.starts_with("prelude ")
+                            || t.starts_with("module ")
+                            || t.starts_with("public import ")
+                            || t.starts_with("meta import ")
+                    });
+                if forbidden_header {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["candidate contains disallowed header or `IO.Process.exit`"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                }
+                let expected_decls: Option<std::collections::BTreeMap<String, String>> =
+                    match val.get("expected") {
+                        None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
+                        Some(serde_json::Value::Object(map)) => {
+                            if map.values().all(|v| v.is_string()) {
+                                Some(
+                                    map.iter()
+                                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        Some(_) => None,
+                    };
+                let Some(expected_decls) = expected_decls else {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["`expected` must be a map of decl name to statement hash string"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                };
+                let full_src = if stripped.trim_start().starts_with("import ") || current_imports.is_empty() {
                     cmd_src.to_string()
                 } else {
                     format!("{current_imports}\n{cmd_src}")
@@ -3285,10 +3360,30 @@ fn run(cli: Cli) -> Result<()> {
                     Ok(r) => {
                         let has_sorry = r.used_constants.iter().any(|c| c == "sorryAx")
                             || r.messages.iter().any(|m| m.contains("declaration uses 'sorry'"));
+                        let mut errors = r.errors.clone();
+                        let mut expected_ok = true;
+                        for (decl_name, exp_hash) in &expected_decls {
+                            match r.decl_types.get(decl_name) {
+                                Some(actual) if actual == exp_hash => {}
+                                Some(actual) => {
+                                    expected_ok = false;
+                                    errors.push(format!(
+                                        "statement hash mismatch for `{decl_name}`: expected {exp_hash}, got {actual}"
+                                    ));
+                                }
+                                None => {
+                                    expected_ok = false;
+                                    errors.push(format!(
+                                        "expected declaration `{decl_name}` missing from kernel decl_types"
+                                    ));
+                                }
+                            }
+                        }
                         let accepted = r.ok
                             && r.import_ok
                             && !r.crashed
                             && !r.timed_out
+                            && expected_ok
                             && (allow_sorry || !has_sorry);
                         serde_json::json!({
                             "id": req_id,
@@ -3296,9 +3391,10 @@ fn run(cli: Cli) -> Result<()> {
                             "sorry": has_sorry,
                             "timed_out": r.timed_out,
                             "elapsed_ms": t_req.elapsed().as_millis() as u64,
-                            "errors": r.errors,
+                            "errors": errors,
                             "messages": r.messages,
                             "used_constants": r.used_constants,
+                            "decl_types": r.decl_types,
                         })
                     }
                     Err(e) => serde_json::json!({
