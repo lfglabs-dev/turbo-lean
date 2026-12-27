@@ -5762,10 +5762,18 @@ fn compute_module_priorities(
     let names: Vec<_> = dag.nodes.keys().collect();
     let ids: HashMap<_, _> = names.iter().enumerate().map(|(id, name)| (*name, id)).collect();
     let mut nodes = Vec::with_capacity(names.len());
+    // Skip O(N * |ext_deps|) key hashing when the store has no cached `module_unit` durations
+    // (cold builds) or when a node's external closure is Mathlib-sized (>256 deps, where hashing
+    // 2,600+ deps serially per module costs seconds just for a heuristic scheduler weight).
+    let store_has_durations = store.has_any_module_unit_action(trust_domain);
     for (mod_name, node) in &dag.nodes {
         let skipped = skip_mods.is_some_and(|s| s.contains(mod_name));
         let mut cached_dur: Option<u64> = skipped.then_some(1);
-        if !skipped && !tainted_elab_host_effect_mods.contains(mod_name) {
+        if !skipped
+            && store_has_durations
+            && node.external_olean_deps.len() <= 256
+            && !tainted_elab_host_effect_mods.contains(mod_name)
+        {
             if let Some((mod_key, fallback_c_key)) = try_compute_initial_module_action_keys(
                 store,
                 cfg,

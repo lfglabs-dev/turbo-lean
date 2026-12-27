@@ -103,14 +103,27 @@ def parse_build_telemetry(tool: str, out: str, err: str) -> tuple[int, bool, flo
     built_pat = re.compile(r"(?:\bBuilt|\bBuilding)\s+([A-Za-z0-9_.]+)")
     if tool == "turbo-lean":
         m_prog = re.findall(r"compiled=(\d+)", text)
-        compiled = max(int(x) for x in m_prog) if m_prog else len(set(built_pat.findall(text)))
-        noop = "noop_fastpath: true" in text or "noop_fastpath=true" in text
+        m_cone = re.findall(r"\b(\d+)\s+compiled\b", text)
+        if m_prog:
+            compiled = max(int(x) for x in m_prog)
+        elif m_cone:
+            compiled = max(int(x) for x in m_cone)
+        else:
+            compiled = len(set(built_pat.findall(text)))
+        noop = (
+            "noop_fastpath: true" in text
+            or "noop_fastpath=true" in text
+            or "UP-TO-DATE " in text
+        )
         if m_dag := re.search(r"(?:plan_dag|dag)=(\d+)ms", text):
             graph_ms = float(m_dag.group(1))
         fallbacks = [ln.strip()[:200] for ln in text.splitlines() if "WARNING:" in ln or "fallback" in ln.lower() or "tainted=" in ln]
     else:
         compiled = len(set(built_pat.findall(text)))
-        noop = "slean-plan" in text and "replay" in text
+        noop = (
+            ("slean-plan" in text and "replay" in text)
+            or (compiled == 0 and "Build completed successfully" in text)
+        )
     return compiled, noop, graph_ms, fallbacks[:8]
 
 

@@ -2128,6 +2128,20 @@ impl TurboStore {
         Ok(Some(entries))
     }
 
+    pub(crate) fn has_any_module_unit_action(&self, trust_domain: &str) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM actions
+                 WHERE (trust_domain = ?1 OR (?1 = 'local_unaudited' AND trust_domain = 'trusted'))
+                   AND status = 'completed' AND kind = 'module_unit'
+                 LIMIT 1",
+            )
+            .and_then(|mut st| st.query_row(params![trust_domain], |_| Ok(1i64)).optional())
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     pub(crate) fn get_cached_action_duration_ms(
         &self,
         action_key: &str,
