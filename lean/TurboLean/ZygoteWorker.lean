@@ -813,7 +813,8 @@ def runCommandsFromState
     (requiredTargets : Option (List String) := none)
     (fastMap : List (String × String) := [])
     (includeStubsInDeclTypes : Bool := false)
-    (allowSorry : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × Command.State) := do
+    (allowSorry : Bool := false)
+    (sessionMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × Command.State) := do
   let t0 ← IO.monoNanosNow
   let hb0 ← IO.getNumHeartbeats
   -- `warningAsError` is never rewritten: a stubbed prefix only drops its stub diagnostics (below),
@@ -867,7 +868,7 @@ def runCommandsFromState
       allowStub && (if finalRun then
         if includeStubsInDeclTypes then (s.commandState.env.find? n).any isExplicitSorryStub else exempt.contains n
       else (s.commandState.env.find? n).any isExplicitSorryStub)
-    let (_, kernelErrs, newSorryDecls) ← auditNewKernelDecls baseState.env s.commandState.env stubExempt allowSorry
+    let (_, kernelErrs, newSorryDecls) ← auditNewKernelDecls baseState.env s.commandState.env stubExempt allowSorry sessionMemoRef?
     errs := errs ++ kernelErrs
     sorryDecls := newSorryDecls
     if finalRun && allowStub && !includeStubsInDeclTypes && !stubViolations.isEmpty then
@@ -1068,7 +1069,8 @@ def checkShardWithEnvAndAudit
     (fastMap : List (String × String) := [])
     (includeStubsInDeclTypes : Bool := false)
     (allowSorry : Bool := false)
-    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
+    (emitOutlineOlean : Bool := false)
+    (sessionMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
   -- Eval mode elaborates with the options `Lean.Elab.runFrontend` forces on the command
   -- line (snapshot reporting and asynchronous elaboration); check mode keeps `{}`.
   let initOpts : Options := if evalMode then
@@ -1086,7 +1088,7 @@ def checkShardWithEnvAndAudit
   let (ok, elapsedUs, heartbeats, proofTermNodes, errs, allMessages, capturedStdout, usedConstants, declTypes, sorryDecls, finalSt) ←
     runCommandsFromState baseState bodyCode fileName (allowStub || emitOutlineOlean) evalMode stubTargets stubs
       (requiredTargets := requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := includeStubsInDeclTypes)
-      (allowSorry := allowSorry)
+      (allowSorry := allowSorry) (sessionMemoRef? := sessionMemoRef?)
   let mut finalOk := ok
   let mut finalErrs := errs
   if finalOk then
@@ -4824,6 +4826,7 @@ def main (args : List String) : IO Unit := do
   -- Envs are cached only under a host-supplied closure digest: the host re-reads the closure
   -- after each import and kills this worker unless the digest provably labels the bytes read.
   let mut envCache : Std.HashMap String (String × Lean.Environment) := {}
+  let mut sessionAxiomMemo : Option (String × IO.Ref TurboLean.ZygoteWorker.ImportedAxiomMemo) := none
   let mut envCacheOrder : Array String := #[]
   let mut stateCache : Std.HashMap String (String × Command.State × List String × String × Nat) := {}
   let mut stateCacheOrder : Array String := #[]
@@ -5105,8 +5108,23 @@ def main (args : List String) : IO Unit := do
           if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs 0 rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
         else
-          let sessMemoKey? := if !allowStub && !evalMode && !isProbeStub then hostKey? else none
-          TurboLean.ZygoteWorker.activeAuditSessionKeyRef.set sessMemoKey?
+          let sessMemoRef? ←
+            if !allowStub && !evalMode && !isProbeStub then
+              match hostKey? with
+              | some hk =>
+                match sessionAxiomMemo with
+                | some (k, ref) =>
+                  if k == hk then pure (some ref)
+                  else do
+                    let fresh ← IO.mkRef ({} : TurboLean.ZygoteWorker.ImportedAxiomMemo)
+                    sessionAxiomMemo := some (hk, fresh)
+                    pure (some fresh)
+                | none =>
+                  let fresh ← IO.mkRef ({} : TurboLean.ZygoteWorker.ImportedAxiomMemo)
+                  sessionAxiomMemo := some (hk, fresh)
+                  pure (some fresh)
+              | none => pure none
+            else pure none
           let forkShard ← TurboLean.ZygoteFork.isSingleShardForkEnabled
           let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss, targetAxioms?) ←
             if forkShard then
@@ -5116,8 +5134,7 @@ def main (args : List String) : IO Unit := do
             else
               TurboLean.ZygoteWorker.checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                 (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
-                (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
-          TurboLean.ZygoteWorker.activeAuditSessionKeyRef.set none
+                (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline) (sessionMemoRef? := sessMemoRef?)
           if !ok && errs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           let nmSuffix := (if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss) ++
             TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?
