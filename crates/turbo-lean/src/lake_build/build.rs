@@ -2109,10 +2109,14 @@ impl BuildCoverage {
         };
         let (mut plan, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, std::collections::BTreeMap::new());
         plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
-        // When `!audit && plan.unsupported`, `static_local_only` is unconditionally true so
-        // `flattened`/`optional_pairs`/`sources` are never used; still populate `node_sources`,
-        // `root_sources`, and `oleans` for `coverage.prepared` and `coverage.oleans.is_empty()`.
-        let skip_dep_flattening = !audit && plan.unsupported;
+        // When `!audit && (plan.unsupported || has_external_olean_deps)`, `static_local_only` is
+        // unconditionally true so `flattened`/`optional_pairs`/`sources` are never used; still
+        // populate `node_sources`, `root_sources`, and `oleans` for `coverage.prepared` and
+        // `coverage.oleans.is_empty()`.
+        let skip_dep_flattening = !audit
+            && (plan.unsupported || dag.nodes.values().any(|n| !n.external_olean_deps.is_empty()));
+        let mut seen_optional_setup: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
             plan.sources.push(n.src_path.clone());
@@ -2149,7 +2153,7 @@ impl BuildCoverage {
                 plan.flattened.push(clean_path(&path.with_extension("trace")));
                 let manifest = trusted_audit.then(|| clean_path(&spec.pkg_root.join(".lake/build/.turbo_verified_sources.json")));
                 for opt_p in std::iter::once(clean_path(&spec.build_ir_dir.join(format!("{rel}.setup.json")))).chain(manifest) {
-                    if !plan.optional_setup.contains(&opt_p) { plan.optional_setup.push(opt_p); }
+                    if seen_optional_setup.insert(opt_p.clone()) { plan.optional_setup.push(opt_p); }
                 }
             }
         }
@@ -3091,18 +3095,24 @@ fn run_build(
                 None
             };
             let snap_ms = t_snap.elapsed().as_millis();
-            let t_plan = std::time::Instant::now();
-            let (planned, planned_dag) = if !is_untrusted {
-                let (cov, dag) = BuildCoverage::plan_with_dag(&cfg, &targets, effective_audit, trusted_audit, None)?;
-                (Some(cov), Some((cfg.clone(), dag)))
+            let t_dag = std::time::Instant::now();
+            let (planned, planned_dag, dag_ms, cov_ms) = if !is_untrusted {
+                let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)?;
+                let d_ms = t_dag.elapsed().as_millis();
+                if effective_audit {
+                    let t_cov = std::time::Instant::now();
+                    let (cov, dag) = BuildCoverage::plan_with_dag(&cfg, &targets, effective_audit, trusted_audit, Some(dag))?;
+                    (Some(cov), Some((cfg.clone(), dag)), d_ms, t_cov.elapsed().as_millis())
+                } else {
+                    (None, Some((cfg.clone(), dag)), d_ms, 0)
+                }
             } else {
-                (None, None)
+                (None, None, 0, 0)
             };
-            let plan_ms = t_plan.elapsed().as_millis();
             if profile_phases {
                 eprintln!(
-                    "[turbo-lean][profile] pre_native: cfg={}ms inputs={}ms noop_snap={}ms plan_dag={}ms total={}ms",
-                    cfg_ms, inp_ms, snap_ms, plan_ms, t0.elapsed().as_millis()
+                    "[turbo-lean][profile] pre_native: cfg={}ms inputs={}ms noop_snap={}ms dag={}ms cov={}ms total={}ms",
+                    cfg_ms, inp_ms, snap_ms, dag_ms, cov_ms, t0.elapsed().as_millis()
                 );
             }
             let noop_dag_cone_artifacts: Option<(Vec<PathBuf>, Vec<PathBuf>)> = noop_pre_inputs.as_ref().and_then(|_| {
@@ -3197,7 +3207,14 @@ fn run_build(
     } else {
         None
     };
+    let t_def_plan = std::time::Instant::now();
     let (mut coverage, planned_dag) = BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?;
+    if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+        eprintln!(
+            "[turbo-lean][profile] pre_native_default: plan_dag={}ms total={}ms",
+            t_def_plan.elapsed().as_millis(), t0.elapsed().as_millis()
+        );
+    }
     if !targets.is_empty() {
         validate_module_outputs(cfg, &planned_dag)?;
         explicit_dag = Some(planned_dag.clone());
