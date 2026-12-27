@@ -7230,7 +7230,7 @@ root = "ExeB"
         // 2b. Copying `.lake/build` into a second workspace must NOT hit the original receipt (F8).
         let copied = dir.join("proj_copy");
         fs::create_dir_all(copied.join(".lake/build"))?;
-        fs::copy(root.join(".lake/build/.turbo_noop_v1.json"), copied.join(".lake/build/.turbo_noop_v1.json"))?;
+        fs::copy(root.join(".lake/build/.turbo_noop_v2.bin"), copied.join(".lake/build/.turbo_noop_v2.bin"))?;
         let copied_canon = copied.canonicalize()?;
         assert!(try_hit_noop_fastpath(&copied_canon, tc, &[]).is_none(), "copied receipt must not match different workspace");
         // 3. Creating absent optional config (`turbo-lean.toml`) invalidates.
@@ -7261,9 +7261,9 @@ root = "ExeB"
         // 8. Substituting a directory for an optional artifact refuses receipt publication (B3).
         let fake_opt_dir = root.join(".lake/build/fake_opt_dir");
         fs::create_dir_all(&fake_opt_dir)?;
-        fs::remove_file(root.join(".lake/build/.turbo_noop_v1.json")).ok();
+        fs::remove_file(root.join(".lake/build/.turbo_noop_v2.bin")).ok();
         write_noop_fastpath_receipt(&root, tc, &[], 2, "cfg", &noop_fastpath_env_digest(), &[], &[], &[(fake_opt_dir.clone(), false)], &[]);
-        assert!(!root.join(".lake/build/.turbo_noop_v1.json").exists(), "dir at optional artifact path must not publish receipt");
+        assert!(!root.join(".lake/build/.turbo_noop_v2.bin").exists(), "dir at optional artifact path must not publish receipt");
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dir at optional artifact path must refuse receipt");
         fs::remove_dir(&fake_opt_dir)?;
         // 8b. Ignored external regular-file symlink hits while target is a regular file, then
@@ -7278,11 +7278,26 @@ root = "ExeB"
         fs::create_dir_all(&ext_target)?;
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "directory external symlink target must invalidate receipt");
         fs::remove_file(root.join("README_LINK.md"))?;
-        // 8c. Malformed wire discriminant (`4`) in `.turbo_noop_v1.json` fails closed (rejected).
-        let mut bad_rec: serde_json::Value = serde_json::from_slice(&fs::read(root.join(".lake/build/.turbo_noop_v1.json"))?)?;
-        bad_rec["entries"][0][1] = serde_json::json!(4);
-        fs::write(root.join(".lake/build/.turbo_noop_v1.json"), serde_json::to_vec(&bad_rec)?)?;
+        // 8c. Rebuild a fresh valid binary receipt, then verify malformed binary receipts
+        // (bad discriminant, truncated buffer, trailing bytes) fail closed and restoring succeeds.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "fresh binary receipt must hit before corruption checks");
+        let rec_path = root.join(".lake/build/.turbo_noop_v2.bin");
+        let orig_bytes = fs::read(&rec_path)?;
+        // Corrupt the last entry's kind discriminant (57 bytes from the end) to invalid tag `4`.
+        let mut bad_tag = orig_bytes.clone();
+        let kind_off = bad_tag.len() - 57;
+        bad_tag[kind_off] = 4;
+        fs::write(&rec_path, &bad_tag)?;
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "malformed NoopEntryKind wire tag must be rejected");
+        fs::write(&rec_path, &orig_bytes[..orig_bytes.len() - 1])?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "truncated binary receipt must be rejected");
+        let mut extra = orig_bytes.clone();
+        extra.push(0xFF);
+        fs::write(&rec_path, &extra)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "trailing bytes in binary receipt must be rejected");
+        fs::write(&rec_path, &orig_bytes)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "restored valid binary receipt must hit");
         // 9. A module using `include_str` refuses receipt publication (B2).
         fs::write(root.join("App/A.lean"), "def a : String := include_str \"../lean-toolchain\"\n")?;
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;

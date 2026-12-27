@@ -2370,7 +2370,148 @@ pub(super) struct NoopBuildReceipt {
     pub(super) modules_total: usize, config_digest: String, recorded_at_sec: i64, entries: Vec<NoopStatEntry>,
 }
 
-fn noop_receipt_path(canon_dir: &Path) -> PathBuf { canon_dir.join(".lake/build/.turbo_noop_v1.json") }
+const NOOP_RECEIPT_MAGIC: &[u8; 8] = b"TLNP\x04\x00\x00\x00";
+const MAX_NOOP_RECEIPT_ENTRIES: usize = 1_000_000;
+const MAX_NOOP_RECEIPT_TARGETS: usize = 4_096;
+const MAX_NOOP_RECEIPT_BYTES: usize = 16_384;
+
+fn noop_receipt_path(canon_dir: &Path) -> PathBuf { canon_dir.join(".lake/build/.turbo_noop_v2.bin") }
+
+fn remove_noop_receipts(canon_dir: &Path) {
+    let _ = fs::remove_file(noop_receipt_path(canon_dir));
+    let _ = fs::remove_file(canon_dir.join(".lake/build/.turbo_noop_v1.json"));
+}
+
+#[cfg(unix)]
+fn path_to_wire_bytes(p: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    p.as_os_str().as_bytes()
+}
+
+#[cfg(not(unix))]
+fn path_to_wire_bytes(p: &Path) -> &[u8] {
+    p.to_str().unwrap_or("").as_bytes()
+}
+
+#[cfg(unix)]
+fn wire_bytes_to_path(b: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+}
+
+#[cfg(not(unix))]
+fn wire_bytes_to_path(b: &[u8]) -> Option<PathBuf> {
+    std::str::from_utf8(b).ok().map(PathBuf::from)
+}
+
+fn encode_noop_receipt(rec: &NoopBuildReceipt) -> Option<Vec<u8>> {
+    if rec.entries.len() > MAX_NOOP_RECEIPT_ENTRIES || rec.targets.len() > MAX_NOOP_RECEIPT_TARGETS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(256 + rec.entries.len() * 112);
+    let push_bytes = |buf: &mut Vec<u8>, b: &[u8]| -> Option<()> {
+        if b.len() > MAX_NOOP_RECEIPT_BYTES { return None; }
+        buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        buf.extend_from_slice(b);
+        Some(())
+    };
+    out.extend_from_slice(NOOP_RECEIPT_MAGIC);
+    out.extend_from_slice(&rec.version.to_le_bytes());
+    push_bytes(&mut out, rec.epoch.as_bytes())?;
+    push_bytes(&mut out, path_to_wire_bytes(&rec.workspace_root))?;
+    out.extend_from_slice(&rec.workspace_dev.to_le_bytes());
+    out.extend_from_slice(&rec.workspace_ino.to_le_bytes());
+    push_bytes(&mut out, rec.toolchain.as_bytes())?;
+    out.extend_from_slice(&(rec.targets.len() as u32).to_le_bytes());
+    for t in &rec.targets { push_bytes(&mut out, t.as_bytes())?; }
+    out.push(u8::from(rec.native_link));
+    push_bytes(&mut out, rec.env_digest.as_bytes())?;
+    out.extend_from_slice(&(rec.modules_total as u64).to_le_bytes());
+    push_bytes(&mut out, rec.config_digest.as_bytes())?;
+    out.extend_from_slice(&rec.recorded_at_sec.to_le_bytes());
+    out.extend_from_slice(&(rec.entries.len() as u32).to_le_bytes());
+    for e in &rec.entries {
+        push_bytes(&mut out, path_to_wire_bytes(&e.path))?;
+        let k: u8 = match e.kind {
+            NoopEntryKind::Missing => 0,
+            NoopEntryKind::File => 1,
+            NoopEntryKind::Dir => 2,
+            NoopEntryKind::IgnoredFileSymlink => 3,
+        };
+        out.push(k);
+        out.extend_from_slice(&e.dev.to_le_bytes());
+        out.extend_from_slice(&e.ino.to_le_bytes());
+        out.extend_from_slice(&e.size.to_le_bytes());
+        out.extend_from_slice(&e.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&e.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&e.ctime_sec.to_le_bytes());
+        out.extend_from_slice(&e.ctime_nsec.to_le_bytes());
+    }
+    Some(out)
+}
+
+fn decode_noop_receipt(bytes: &[u8]) -> Option<NoopBuildReceipt> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    if take(&mut pos, 8)? != NOOP_RECEIPT_MAGIC { return None; }
+    let take_u32 = |pos: &mut usize| -> Option<u32> { Some(u32::from_le_bytes(take(pos, 4)?.try_into().ok()?)) };
+    let take_u64 = |pos: &mut usize| -> Option<u64> { Some(u64::from_le_bytes(take(pos, 8)?.try_into().ok()?)) };
+    let take_i64 = |pos: &mut usize| -> Option<i64> { Some(i64::from_le_bytes(take(pos, 8)?.try_into().ok()?)) };
+    let take_bytes = |pos: &mut usize| -> Option<&[u8]> {
+        let len = take_u32(pos)? as usize;
+        if len > MAX_NOOP_RECEIPT_BYTES { return None; }
+        take(pos, len)
+    };
+    let take_str = |pos: &mut usize| -> Option<String> {
+        std::str::from_utf8(take_bytes(pos)?).ok().map(str::to_string)
+    };
+    let version = take_u32(&mut pos)?;
+    let epoch = take_str(&mut pos)?;
+    let workspace_root = wire_bytes_to_path(take_bytes(&mut pos)?)?;
+    let workspace_dev = take_u64(&mut pos)?;
+    let workspace_ino = take_u64(&mut pos)?;
+    let toolchain = take_str(&mut pos)?;
+    let targets_len = take_u32(&mut pos)? as usize;
+    if targets_len > MAX_NOOP_RECEIPT_TARGETS || targets_len > (bytes.len() - pos) / 4 { return None; }
+    let mut targets = Vec::with_capacity(targets_len);
+    for _ in 0..targets_len { targets.push(take_str(&mut pos)?); }
+    let native_link = match take(&mut pos, 1)?[0] { 0 => false, 1 => true, _ => return None };
+    let env_digest = take_str(&mut pos)?;
+    let modules_total = usize::try_from(take_u64(&mut pos)?).ok()?;
+    let config_digest = take_str(&mut pos)?;
+    let recorded_at_sec = take_i64(&mut pos)?;
+    let entries_len = take_u32(&mut pos)? as usize;
+    if entries_len > MAX_NOOP_RECEIPT_ENTRIES || entries_len > (bytes.len() - pos) / 61 { return None; }
+    let mut entries = Vec::with_capacity(entries_len);
+    for _ in 0..entries_len {
+        let path = wire_bytes_to_path(take_bytes(&mut pos)?)?;
+        let kind = match take(&mut pos, 1)?[0] {
+            0 => NoopEntryKind::Missing,
+            1 => NoopEntryKind::File,
+            2 => NoopEntryKind::Dir,
+            3 => NoopEntryKind::IgnoredFileSymlink,
+            _ => return None,
+        };
+        let dev = take_u64(&mut pos)?;
+        let ino = take_u64(&mut pos)?;
+        let size = take_u64(&mut pos)?;
+        let mtime_sec = take_i64(&mut pos)?;
+        let mtime_nsec = take_i64(&mut pos)?;
+        let ctime_sec = take_i64(&mut pos)?;
+        let ctime_nsec = take_i64(&mut pos)?;
+        entries.push(NoopStatEntry { path, kind, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec });
+    }
+    if pos != bytes.len() { return None; }
+    Some(NoopBuildReceipt {
+        version, epoch, workspace_root, workspace_dev, workspace_ino, toolchain,
+        targets, native_link, env_digest, modules_total, config_digest, recorded_at_sec, entries,
+    })
+}
 
 fn noop_fastpath_disabled() -> bool {
     cfg!(not(unix)) || std::env::var_os("TURBO_LEAN_NO_NOOP_FASTPATH").is_some() || std::env::var_os("TURBO_LEAN_REFUSAL_CENSUS").is_some()
@@ -2725,8 +2866,8 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
     if noop_fastpath_disabled() { return None; }
     let ws_st = stat_noop_entry(canon_dir)?;
     if ws_st.kind != NoopEntryKind::Dir { return None; }
-    let rec: NoopBuildReceipt = serde_json::from_slice(&fs::read(noop_receipt_path(canon_dir)).ok()?).ok()?;
-    if rec.version != 3 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
+    let rec = decode_noop_receipt(&fs::read(noop_receipt_path(canon_dir)).ok()?)?;
+    if rec.version != 4 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
         || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
         || rec.toolchain != toolchain || rec.targets != targets
         || rec.native_link != super::native_link::native_link_enabled()
@@ -2793,7 +2934,7 @@ pub(super) fn write_noop_fastpath_receipt(
     exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
 ) {
     if noop_fastpath_disabled() || modules_total == 0 {
-        let _ = fs::remove_file(noop_receipt_path(canon_dir));
+        remove_noop_receipts(canon_dir);
         return;
     }
     let Some(ws_st) = stat_noop_entry(canon_dir) else { return; };
@@ -2804,7 +2945,7 @@ pub(super) fn write_noop_fastpath_receipt(
         .map(|e| e.path.as_path())
         .collect();
     if !cone_src_paths.iter().all(|p| pre_files.contains(p.as_path())) {
-        let _ = fs::remove_file(noop_receipt_path(canon_dir));
+        remove_noop_receipts(canon_dir);
         return;
     }
     // F1 coherence gate: re-verify EVERY pre-build input stat BEFORE publishing the receipt.
@@ -2812,7 +2953,7 @@ pub(super) fn write_noop_fastpath_receipt(
     // refuse publication so we can never bless stale artifacts.
     for pre in pre_inputs {
         if stat_noop_entry(&pre.path).as_ref() != Some(pre) {
-            let _ = fs::remove_file(noop_receipt_path(canon_dir));
+            remove_noop_receipts(canon_dir);
             return;
         }
     }
@@ -2841,15 +2982,16 @@ pub(super) fn write_noop_fastpath_receipt(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let rec = NoopBuildReceipt {
-        version: 3, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
+        version: 4, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
         workspace_dev: ws_st.dev, workspace_ino: ws_st.ino, toolchain: toolchain.to_string(),
         targets: targets.to_vec(), native_link: super::native_link::native_link_enabled(),
         env_digest: env_digest.to_string(), modules_total, config_digest: config_digest.to_string(),
         recorded_at_sec, entries,
     };
     let dst = noop_receipt_path(canon_dir);
-    let tmp = dst.with_file_name(format!(".turbo_noop_v1.tmp-{}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec(&rec) {
+    let tmp = dst.with_file_name(format!(".turbo_noop_v2.tmp-{}", std::process::id()));
+    let _ = fs::remove_file(canon_dir.join(".lake/build/.turbo_noop_v1.json"));
+    if let Some(bytes) = encode_noop_receipt(&rec) {
         if fs::write(&tmp, &bytes).is_ok() { let _ = fs::rename(&tmp, &dst); } else { let _ = fs::remove_file(&tmp); }
     }
 }
@@ -2913,7 +3055,7 @@ fn run_build(
             }
             return Ok(None);
         }
-        let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+        remove_noop_receipts(&canon_dir);
     }
     // Capture root config file stats BEFORE `resolve_output_config` so any concurrent edit to
     // `lakefile.*` / `lean-toolchain` / `turbo-lean*.toml` during config resolution is caught.
@@ -3026,7 +3168,7 @@ fn run_build(
             if noop_pre_cfg_stats.is_some()
                 && (build_report.has_never_cache_modules || build_report.has_include_str_modules)
             {
-                let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+                remove_noop_receipts(&canon_dir);
             } else if let Some(ref pre_inputs) = noop_pre_inputs {
                 if let Some((ref cone_srcs, ref cand_arts)) = noop_dag_cone_artifacts {
                     let mut art_paths = build_report.noop_artifact_paths.clone();
@@ -3507,7 +3649,7 @@ fn run_build(
                         );
                     }
                 } else {
-                    let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+                    remove_noop_receipts(&canon_dir);
                 }
             }
             // `link_us` carries microseconds (1000× `link_ms`, which stays in the ms log line).
