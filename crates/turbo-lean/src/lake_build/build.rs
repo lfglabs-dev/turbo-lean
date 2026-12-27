@@ -2108,13 +2108,14 @@ impl BuildCoverage {
             None => build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?,
         };
         let (mut plan, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, std::collections::BTreeMap::new());
-        plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
-        // When `!audit && (plan.unsupported || has_external_olean_deps)`, `static_local_only` is
-        // unconditionally true so `flattened`/`optional_pairs`/`sources` are never used; still
-        // populate `node_sources`, `root_sources`, and `oleans` for `coverage.prepared` and
-        // `coverage.oleans.is_empty()`.
-        let skip_dep_flattening = !audit
-            && (plan.unsupported || dag.nodes.values().any(|n| !n.external_olean_deps.is_empty()));
+        let has_ext = dag.nodes.values().any(|n| !n.external_olean_deps.is_empty());
+        // When `!audit && has_ext`, `static_local_only` is unconditionally true (`module_full` is
+        // never published or audited), so skip `compute_cache_exclusions` and per-external-dep
+        // flattening while still populating `node_sources`, `root_sources`, and `oleans` for
+        // `coverage.prepared(&build_report)` (keeping `noop_fastpath` active) and ambiguity checks.
+        plan.unsupported = (!audit && has_ext)
+            || !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
+        let skip_dep_flattening = !audit && (plan.unsupported || has_ext);
         let mut seen_optional_setup: std::collections::HashSet<PathBuf> =
             std::collections::HashSet::new();
         for n in dag.nodes.values() {
@@ -2125,6 +2126,10 @@ impl BuildCoverage {
                 if let Some(old) = by_name.insert(name, path) { anyhow::ensure!(old == path, "ambiguous module {name}"); continue; }
                 anyhow::ensure!(plan.oleans.insert(path.clone(), name.clone()).is_none(), "multiple modules at {}", path.display());
                 if dag.nodes.contains_key(name) { continue; }
+                if skip_dep_flattening {
+                    plan.unsupported = true;
+                    continue;
+                }
                 let mut owners = cfg.dep_pkgs.iter().filter_map(|pkg| resolve_importable_module_in_package(pkg, false, name));
                 let Some(spec) = owners.next() else {
                     if !skip_dep_flattening {
@@ -3231,16 +3236,7 @@ fn run_build(
         None
     };
     let t_def_plan = std::time::Instant::now();
-    let (mut coverage, planned_dag) = if !effective_audit && !seed_shards && !is_untrusted {
-        let dag = crate::module_builder::build_module_dag_with_trust(cfg, &module_prep_targets, false)?;
-        if dag.nodes.values().any(|n| !n.external_olean_deps.is_empty()) {
-            (BuildCoverage { unsupported: true, ..Default::default() }, dag)
-        } else {
-            BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, Some(dag))?
-        }
-    } else {
-        BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?
-    };
+    let (mut coverage, planned_dag) = BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?;
     if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
         eprintln!(
             "[turbo-lean][profile] pre_native_default: csimp={}ms plan_dag={}ms total={}ms",
