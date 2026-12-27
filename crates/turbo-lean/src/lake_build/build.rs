@@ -2502,7 +2502,7 @@ fn stat_confined_ancestors(
 
 /// Snapshot all inputs BEFORE compilation/materialization (F1–F5, F8–F9). Returns `None`
 /// (refusing receipt creation) if the workspace has out-of-tree deps, dynamic `extern_lib`s,
-/// directory `inputs`, unsupported link configs, trusted extra search paths, symlinks, walk
+/// unsupported `inputs`, unsupported link configs, trusted extra search paths, symlinks, walk
 /// errors, or root config mutations since `pre_cfg_stats` was captured before `resolve_output_config`.
 fn snapshot_noop_inputs(
     canon_dir: &Path,
@@ -2516,7 +2516,7 @@ fn snapshot_noop_inputs(
         || all_pkgs().any(|p| {
             p.link_unsupported.is_some()
                 || p.libs.iter().any(|l| l.link_unsupported.is_some())
-                || p.inputs.iter().any(|i| i.is_dir)
+                || p.inputs.iter().any(|i| i.unsupported.is_some())
                 || p.extern_libs.iter().any(|el| {
                     el.is_dynamic_recipe || el.static_artifact_path.is_none() || el.static_artifact_blake3.is_none()
                 })
@@ -2611,15 +2611,59 @@ fn snapshot_noop_inputs(
             }
         }
         for inp in &pkg.inputs {
+            const NOOP_MAX_DIR_INPUT_ENTRIES: usize = 4096;
             let full = clean_path(&pkg_canon.join(&inp.path));
             if !full.starts_with(canon_dir) { return None; }
-            stat_confined_ancestors(canon_dir, &full, false, &mut seen_walk, &mut entries)?;
-            let st = stat_noop_entry(&full)?;
-            if st.kind != NoopEntryKind::File { return None; }
-            // Bind resolved `inp.blake3` to the snapshotted file bytes (bracketed by stat).
-            let (cur_b3, _) = crate::module_builder::hash_input_target(&pkg_canon, inp).ok()?;
-            if cur_b3 != inp.blake3 || stat_noop_entry(&full).as_ref() != Some(&st) { return None; }
-            if seen_walk.insert(full) { entries.push(st); }
+            if inp.is_dir {
+                stat_confined_ancestors(canon_dir, &full, true, &mut seen_walk, &mut entries)?;
+                let mut dir_stack: Vec<PathBuf> = vec![full];
+                let mut dir_entries: Vec<NoopStatEntry> = Vec::new();
+                let mut dir_seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+                while let Some(dir) = dir_stack.pop() {
+                    if !dir_seen.insert(dir.clone()) { continue; }
+                    if dir_entries.len() >= NOOP_MAX_DIR_INPUT_ENTRIES { return None; }
+                    // Stat directory BEFORE read_dir so concurrent file creation invalidates the dir stat.
+                    let st = stat_noop_entry(&dir)?;
+                    if st.kind != NoopEntryKind::Dir { return None; }
+                    dir_entries.push(st);
+                    for ent in fs::read_dir(&dir).ok()? {
+                        let ent = ent.ok()?;
+                        let ft = ent.file_type().ok()?;
+                        if ft.is_symlink() { return None; }
+                        let p = ent.path();
+                        if ft.is_dir() {
+                            if dir_entries.len() + dir_stack.len() >= NOOP_MAX_DIR_INPUT_ENTRIES { return None; }
+                            dir_stack.push(p);
+                        } else if ft.is_file() {
+                            if !dir_seen.insert(p.clone()) { continue; }
+                            if dir_entries.len() >= NOOP_MAX_DIR_INPUT_ENTRIES { return None; }
+                            let fst = stat_noop_entry(&p)?;
+                            if fst.kind != NoopEntryKind::File { return None; }
+                            dir_entries.push(fst);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                // Bind resolved `inp.blake3` to the snapshotted directory tree (bracketed by stat).
+                let (cur_b3, _) = crate::module_builder::hash_input_target(&pkg_canon, inp).ok()?;
+                if cur_b3 != inp.blake3
+                    || dir_entries.iter().any(|e| stat_noop_entry(&e.path).as_ref() != Some(e))
+                {
+                    return None;
+                }
+                for st in dir_entries {
+                    if seen_walk.insert(st.path.clone()) { entries.push(st); }
+                }
+            } else {
+                stat_confined_ancestors(canon_dir, &full, false, &mut seen_walk, &mut entries)?;
+                let st = stat_noop_entry(&full)?;
+                if st.kind != NoopEntryKind::File { return None; }
+                // Bind resolved `inp.blake3` to the snapshotted file bytes (bracketed by stat).
+                let (cur_b3, _) = crate::module_builder::hash_input_target(&pkg_canon, inp).ok()?;
+                if cur_b3 != inp.blake3 || stat_noop_entry(&full).as_ref() != Some(&st) { return None; }
+                if seen_walk.insert(full) { entries.push(st); }
+            }
         }
         for el in &pkg.extern_libs {
             let ap = clean_path(el.static_artifact_path.as_ref()?);
