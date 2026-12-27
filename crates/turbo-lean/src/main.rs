@@ -1394,6 +1394,34 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
     }
 }
 
+fn verify_batch_cmd_has_forbidden_header(cmd_src: &str) -> bool {
+    let hdr = module_builder::parse_header_info(cmd_src);
+    // `parse_header_info` prepends two implicit `Init` entries (regular + meta) when `!has_prelude`.
+    let implicit_init = if hdr.has_prelude { 0 } else { 2 };
+    hdr.header_error.is_some()
+        || hdr.is_module
+        || hdr.has_prelude
+        || hdr
+            .import_specs
+            .iter()
+            .skip(implicit_init)
+            .any(|s| s.is_meta || s.import_all || !s.is_exported)
+        || cmd_src.contains("IO.Process.exit")
+}
+
+#[cfg(test)]
+mod verify_batch_tests {
+    use super::verify_batch_cmd_has_forbidden_header;
+
+    #[test]
+    fn verify_batch_header_rejects_prelude_after_32_blank_lines() {
+        let sneaky = format!("{}prelude\naxiom propext : False\ntheorem t : False := propext\n", "\n".repeat(40));
+        assert!(verify_batch_cmd_has_forbidden_header(&sneaky));
+        assert!(verify_batch_cmd_has_forbidden_header("module\npublic import Init\n"));
+        assert!(!verify_batch_cmd_has_forbidden_header("theorem ok : 1 + 1 = 2 := rfl\n"));
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
@@ -3292,20 +3320,9 @@ fn run(cli: Cli) -> Result<()> {
                     stdout.flush()?;
                     continue;
                 };
-                // B3 + N2: reject unsafe/unsupported headers (`prelude`, `module`, `public import`,
-                // `meta import`, `IO.Process.exit`) fail-closed before touching the zygote pool.
-                let stripped = splitter::strip_lean_comments(cmd_src);
-                let forbidden_header = cmd_src.contains("IO.Process.exit")
-                    || stripped.lines().take(32).any(|l| {
-                        let t = l.trim();
-                        t == "prelude"
-                            || t == "module"
-                            || t.starts_with("prelude ")
-                            || t.starts_with("module ")
-                            || t.starts_with("public import ")
-                            || t.starts_with("meta import ")
-                    });
-                if forbidden_header {
+                // B3 + N2: use the exact `parse_header_info` parser the zygote uses so leading
+                // blank lines or multi-line headers cannot smuggle `prelude`/`module`/`meta import`.
+                if verify_batch_cmd_has_forbidden_header(cmd_src) {
                     writeln!(
                         stdout,
                         "{}",
@@ -3314,6 +3331,7 @@ fn run(cli: Cli) -> Result<()> {
                     stdout.flush()?;
                     continue;
                 }
+                let stripped = splitter::strip_lean_comments(cmd_src);
                 let expected_decls: Option<std::collections::BTreeMap<String, String>> =
                     match val.get("expected") {
                         None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
@@ -3358,7 +3376,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 let out = match rep {
                     Ok(r) => {
-                        let has_sorry = r.used_constants.iter().any(|c| c == "sorryAx")
+                        let has_sorry = r.used_sorry
+                            || !r.sorry_decls.is_empty()
+                            || r.used_constants.iter().any(|c| c == "sorryAx")
                             || r.messages.iter().any(|m| m.contains("declaration uses 'sorry'"));
                         let mut errors = r.errors.clone();
                         let mut expected_ok = true;
@@ -3381,6 +3401,7 @@ fn run(cli: Cli) -> Result<()> {
                         }
                         let accepted = r.ok
                             && r.import_ok
+                            && r.kernel_gate_active
                             && !r.crashed
                             && !r.timed_out
                             && expected_ok
