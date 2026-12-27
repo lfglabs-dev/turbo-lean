@@ -283,6 +283,33 @@ pub(crate) fn split_imports_csv_for_batch(shard_source: &str) -> String {
     split_shard_for_zygote(shard_source).0
 }
 
+pub(crate) fn zygote_context_is_still_fresh(ctx: &ResolvedZygoteContext) -> bool {
+    if !ctx.closure.complete {
+        return false;
+    }
+    ctx.closure.entries.values().all(|entry| match entry {
+        Some((olean_path, digest)) => {
+            let comps = super::closure::olean_companion_paths(olean_path);
+            let paths: [&Path; 6] = [
+                olean_path.as_path(),
+                comps[0].1.as_path(),
+                comps[1].1.as_path(),
+                comps[2].1.as_path(),
+                comps[3].1.as_path(),
+                comps[4].1.as_path(),
+            ];
+            paths.iter().zip(digest.stats.iter()).all(|(p, expected)| {
+                let cur = fs::symlink_metadata(p)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .map(|m| super::closure::OleanFileStatSig::from_meta(&m));
+                cur == *expected
+            })
+        }
+        None => false,
+    })
+}
+
 pub fn reply_indicates_timeout_or_heartbeat(rep: &ZygoteEvalReply) -> bool {
     if rep.ok {
         return false;

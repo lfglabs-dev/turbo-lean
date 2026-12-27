@@ -3289,19 +3289,19 @@ fn run(cli: Cli) -> Result<()> {
                         continue;
                     };
                     current_imports = format_imports(&raw_imp);
+                    // Explicit `imports` request always refreshes the cached context (Astra F1).
+                    cached_ctx = None;
                     let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
                     let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
                     let rep = (|| -> Result<zygote::ZygoteEvalReply> {
-                        if cached_ctx.as_ref().is_none_or(|(k, _)| k != &raw_csv) {
-                            let ctx = zygote::try_resolve_zygote_context(
-                                &toolchain,
-                                &req_lp,
-                                &env_vars,
-                                &lean_bin,
-                                &raw_csv,
-                            )?;
-                            cached_ctx = Some((raw_csv.clone(), ctx));
-                        }
+                        let ctx = zygote::try_resolve_zygote_context(
+                            &toolchain,
+                            &req_lp,
+                            &env_vars,
+                            &lean_bin,
+                            &raw_csv,
+                        )?;
+                        cached_ctx = Some((raw_csv.clone(), ctx));
                         let ctx_ref = cached_ctx.as_ref().map(|(_, c)| c);
                         zygote::eval_with_zygote_pool_audit_all_with_context(
                             &store,
@@ -3390,7 +3390,10 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 let raw_csv = zygote::split_imports_csv_for_batch(&full_src);
                 let rep = (|| -> Result<zygote::ZygoteEvalReply> {
-                    if cached_ctx.as_ref().is_none_or(|(k, _)| k != &raw_csv) {
+                    if cached_ctx
+                        .as_ref()
+                        .is_none_or(|(k, c)| k != &raw_csv || !zygote::zygote_context_is_still_fresh(c))
+                    {
                         let ctx = zygote::try_resolve_zygote_context(
                             &toolchain,
                             &req_lp,
