@@ -5842,26 +5842,86 @@ pub(super) fn collect_fresh_dep_pkg_closure(
             initial_spec.module_name.clone(),
         ));
         queue.push_back((initial_spec.clone(), None));
+        let check_raw_mtime = crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root);
         while let Some((cur, parent_olean_mtime)) = queue.pop_front() {
-            let Ok(src) = fs::read_to_string(&cur.src_path) else {
+            if !check_raw_mtime
+                && (cur.pkg_root != initial_spec.pkg_root
+                    || cur.module_name != initial_spec.module_name)
+            {
+                let sub_key = (
+                    cur.pkg_root.clone(),
+                    cur.module_name.clone(),
+                    importer_needs_c,
+                );
+                if let Some(sub_cached) = memo.fresh_closure.get(&sub_key) {
+                    match sub_cached {
+                        Ok(Some(sub_pairs)) => {
+                            olean_pairs.extend(sub_pairs.iter().cloned());
+                            continue;
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(msg) => anyhow::bail!("{msg}"),
+                    }
+                }
+            }
+            let is_git_pinned = !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur);
+            let (hdr, disallowed_host, src_opt, an_blake3_opt) =
+                if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+                    if is_git_pinned {
+                        if an.hygiene.has_checking_weakening_option {
+                            let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                            splitter::reject_git_pinned_dep_checking_weakening(&raw)
+                                .with_context(|| {
+                                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                                })?;
+                        }
+                    } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
+                        let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
+                        cfg, &cur, &an,
+                    );
+                    (an.header.clone(), dis, None, Some(an.blake3))
+                } else {
+                    let Ok(src) = fs::read_to_string(&cur.src_path) else {
+                        return Ok(None);
+                    };
+                    if is_git_pinned {
+                        splitter::reject_git_pinned_dep_checking_weakening(&src).with_context(|| {
+                            format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                        })?;
+                    } else {
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src);
+                    let hdr = parse_header_info(&src);
+                    (hdr, dis, Some(src), None)
+                };
+            if disallowed_host || hdr.header_error.is_some() {
+                return Ok(None);
+            }
+            let Some(expected_lake_inputs) = memo.expected_lake_inputs.as_deref() else {
                 return Ok(None);
             };
-            if !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur) {
-                splitter::reject_git_pinned_dep_checking_weakening(&src).with_context(|| {
-                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
-                })?;
-            } else {
-                splitter::reject_checking_weakening_for_module(&cur.module_name, &src).with_context(
-                    || format!("Module {} ({})", cur.module_name, cur.src_path.display()),
-                )?;
-            }
-            if spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src) {
+            if load_cached_pkg_manifest(&mut memo.manifests, cfg, &cur, true, expected_lake_inputs)
+                .is_none()
+            {
                 return Ok(None);
             }
-            let hdr = parse_header_info(&src);
-            if hdr.header_error.is_some() {
-                return Ok(None);
-            }
+            let src = match src_opt {
+                Some(s) => s,
+                None => match fs::read_to_string(&cur.src_path) {
+                    Ok(s) if an_blake3_opt.is_none_or(|b| *blake3::hash(s.as_bytes()).as_bytes() == b) => s,
+                    _ => return Ok(None),
+                },
+            };
             let rel_slash = module_name_to_rel_slash(&cur.module_name);
             let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
             let Some(cur_olean_mtime) = is_dep_olean_fresh(
