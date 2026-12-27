@@ -7308,7 +7308,10 @@ fn build_project_modules_native_inner(
     enum PendingAuditOrigin {
         CasRestored {
             dig: String,
+            mod_key: String,
             preserve_lake: bool,
+            materialized_freshly: bool,
+            allow_sidecar_shm: bool,
             trace_log: Vec<serde_json::Value>,
             csimp_obs: Option<crate::kernel::CompiledModuleCsimpObservation>,
             csimp_posture_key: Option<String>,
@@ -7911,6 +7914,12 @@ fn build_project_modules_native_inner(
         };
         let mut sent_zygote_prewarm: bool = zygote_prewarmed || !kernel_audit;
         let mut fatal_err: Option<anyhow::Error> = None;
+        let mut mutated_mods: HashSet<String> = HashSet::new();
+        let mut prof_cas_lookup_us: u128 = 0;
+        let mut prof_cas_verify_us: u128 = 0;
+        let mut prof_cas_finalize_us: u128 = 0;
+        let mut prof_sidecar_skip: usize = 0;
+        let mut prof_sidecar_emit: usize = 0;
         let mut pending_csimp_obs: HashMap<
             String,
             (crate::kernel::CompiledModuleCsimpObservation, Vec<String>),
@@ -8001,6 +8010,7 @@ fn build_project_modules_native_inner(
                                 "input_component_digests": dep_digests_vec.iter().collect::<std::collections::BTreeSet<_>>(),
                             }));
                         }
+                        let t_cas_lookup = profile_phases.then(Instant::now);
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -8017,6 +8027,9 @@ fn build_project_modules_native_inner(
                         } else if let Some((lp_key, lf_key)) = &local_pair_opt {
                             if let Some(outputs) = store.get_cached_action(lp_key, trust_domain)? { cas_hit_outputs = Some(outputs); }
                             else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action(c_key, trust_domain)? { cas_hit_outputs = Some(outputs); } }
+                        }
+                        if let Some(t) = t_cas_lookup {
+                            prof_cas_lookup_us += t.elapsed().as_micros();
                         }
                         // Post-lock `local_pair` revalidation under `PUBLISH_LOCK` below strictly
                         // dominates any pre-lock re-collection (avoiding redundant dep hashing).
@@ -8072,6 +8085,8 @@ fn build_project_modules_native_inner(
                         if had_cas_hit && cas_hit_outputs.is_none() { census_cause(&mod_name, "artifact_mismatch"); }
                         let census_restore_t = Instant::now();
                         if let Some(outputs) = cas_hit_outputs {
+                            let t_cas_verify = profile_phases.then(Instant::now);
+                            let allow_sidecar_shm = local_pair_opt.is_none() && !is_untrusted;
                             let cas_restored_dig_opt = {
                                 let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
                                 let _guard = lock.lock().map_err(|_| {
@@ -8148,105 +8163,6 @@ fn build_project_modules_native_inner(
                                     .iter()
                                     .map(|e| target_root.join(&e.rel_path))
                                     .collect();
-                                let verify_on_disk_matches = || -> bool {
-                                    if !validate_materialized_module_artifacts(node, preserve_lake) {
-                                        return false;
-                                    }
-                                    if let Some(lm) = max_lakefile_mtime {
-                                        if fs::metadata(&node.olean_path)
-                                            .and_then(|m| m.modified())
-                                            .ok()
-                                            .is_none_or(|om| om < lm)
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    if !node.needs_c
-                                        && fs::symlink_metadata(&node.c_path).is_ok()
-                                    {
-                                        return false;
-                                    }
-                                    // Ensure no stale unexpected companion file exists on disk.
-                                    for (_, art_p) in olean_artifact_paths(&node.olean_path) {
-                                        if !expected_set.contains(&art_p)
-                                            && fs::symlink_metadata(&art_p).is_ok()
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    checked_outputs.iter().all(|entry| {
-                                        let p = target_root.join(&entry.rel_path);
-                                        hash_single_artifact_file_cached(&p, false, allow_shm_hash)
-                                            .is_ok_and(|h| {
-                                                h.stat.size == entry.size_bytes
-                                                    && blake3::Hash::from(h.blake3)
-                                                        .to_hex()
-                                                        .as_str()
-                                                        == entry.blob_hash
-                                            })
-                                    })
-                                };
-                                let mut materialized_freshly = false;
-                                if !preserve_lake && cas_trace_log.is_some() && cas_csimp_obs.is_some() {
-                                    // Skip destructive wipe + re-materialize when exact expected
-                                    // regular artifacts are already on disk (preserves ctime &
-                                    // avoids 500+ MB redundant I/O on no-op CAS builds).
-                                    if !verify_on_disk_matches() {
-                                        drop(_flock_guard);
-                                        _flock_guard = acquire_publish_flock_mode(
-                                            &node.pkg_root,
-                                            true,
-                                            preserve_lake,
-                                        )?;
-                                        if !verify_on_disk_matches() {
-                                            materialized_freshly = true;
-                                            let preserve_c_obj = node.needs_c
-                                                && outputs
-                                                    .iter()
-                                                    .find(|e| e.kind == "c")
-                                                    .is_some_and(|c_entry| {
-                                                        hash_single_artifact_file_cached(
-                                                            &node.c_path,
-                                                            false,
-                                                            allow_shm_hash,
-                                                        )
-                                                        .is_ok_and(|h| {
-                                                            h.stat.size == c_entry.size_bytes
-                                                                && blake3::Hash::from(h.blake3)
-                                                                    .to_hex()
-                                                                    .as_str()
-                                                                    == c_entry.blob_hash
-                                                        })
-                                                    });
-                                            wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set)?;
-                                            shared_exp_memo.remove(&(mod_name.clone(), false));
-                                            shared_exp_memo.remove(&(mod_name.clone(), true));
-                                            match store.materialize_into_worktree(target_root, &project_name, &checked_outputs) {
-                                                Ok(_) => {
-                                                    if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.pkg_root, &node.olean_path, limit)?; }
-                                                    if !node.needs_c { crate::db::remove_artifact(&node.pkg_root, &node.c_path)?; }
-                                                }
-                                                // W1.5-WARM-C: a mid-set materialization failure on a
-                                                // `LocalOnly` restore must not leak a partially
-                                                // materialized worktree: wipe the module's files and
-                                                // fall back to compile (the `restored.is_none()` wipe
-                                                // below). Other classes keep the fatal propagation.
-                                                Err(_e) if local_pair_opt.is_some() => { cas_trace_log = None; }
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                    }
-                                }
-                                // W1.5-WARM-C: revalidate once more after any materialization and
-                                // before the hit is committed/returned; drift discards the set —
-                                // the `restored.is_none()` wipe below removes anything freshly
-                                // materialized and the build falls back to compile.
-                                if cas_trace_log.is_some() && local_pair_opt.is_some() {
-                                    let _bypass_memo = LocalPolicyHashMemoBypassGuard::enter();
-                                    if local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref() {
-                                        cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
-                                    }
-                                }
                                 let mut paths: Vec<_> = olean_artifact_paths(&node.olean_path)
                                     .into_iter()
                                     .map(|(_, p)| p)
@@ -8256,47 +8172,94 @@ fn build_project_modules_native_inner(
                                         .iter()
                                         .map(|e| target_root.join(&e.rel_path)),
                                 );
-                                let restored = if let (Some(trace_log), Some(csimp_obs)) =
-                                    (cas_trace_log, cas_csimp_obs)
-                                {
-                                    _flock_guard.read_consistent(&paths, || {
-                                        if preserve_lake {
-                                            crate::db::reuse_worktree_outputs(
-                                                target_root,
-                                                &checked_outputs,
-                                            )?;
+                                let tiers_from_verified = |flock: &crate::shm_cache::PublishFlockGuard, verified: &HashMap<PathBuf, [u8; 32]>| -> Result<ModuleArtifactTierDigests> {
+                                    let art_paths = olean_artifact_paths(&node.olean_path);
+                                    let direct: Option<Vec<Option<[u8; 32]>>> = art_paths.iter().map(|(_, ap)| {
+                                        verified.get(ap).copied().map(Some).or_else(|| fs::symlink_metadata(ap).is_err().then_some(None))
+                                    }).collect();
+                                    if let Some(dh) = direct.filter(|h| h[0].is_some()) {
+                                        Ok(ModuleArtifactTierDigests {
+                                            full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &dh, &[0, 1, 2, 3, 4, 5]),
+                                            dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &dh, &[0, 4, 5]),
+                                            dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &dh, &[0, 4, 5]),
+                                        })
+                                    } else {
+                                        compute_module_artifact_tier_digests_locked(&node.olean_path, Some(flock))
+                                    }
+                                };
+                                let verify_outputs_into = |verified: &mut HashMap<PathBuf, [u8; 32]>| -> bool {
+                                    validate_materialized_module_artifacts(node, preserve_lake) && checked_outputs.iter().all(|entry| {
+                                        let p = target_root.join(&entry.rel_path);
+                                        hash_single_artifact_file_cached(&p, false, allow_shm_hash).is_ok_and(|h| {
+                                            let ok = h.stat.size == entry.size_bytes && blake3::Hash::from(h.blake3).to_hex().as_str() == entry.blob_hash;
+                                            if ok { verified.insert(p, h.blake3); }
+                                            ok
+                                        })
+                                    })
+                                };
+                                let verify_on_disk_consistent = |flock: &crate::shm_cache::PublishFlockGuard| -> Result<Option<ModuleArtifactTierDigests>> {
+                                    flock.read_consistent(&paths, || {
+                                        if max_lakefile_mtime.is_some_and(|lm| fs::metadata(&node.olean_path).and_then(|m| m.modified()).ok().is_none_or(|om| om < lm))
+                                            || (!node.needs_c && fs::symlink_metadata(&node.c_path).is_ok())
+                                            || olean_artifact_paths(&node.olean_path).iter().any(|(_, ap)| !expected_set.contains(ap) && fs::symlink_metadata(ap).is_ok())
+                                        {
+                                            return Ok(None);
                                         }
-                                        let mut verified_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::with_capacity(checked_outputs.len());
-                                        let hashes_ok = validate_materialized_module_artifacts(node, preserve_lake)
-                                            && checked_outputs.iter().all(|entry| {
-                                                let p = target_root.join(&entry.rel_path);
-                                                hash_single_artifact_file_cached(&p, false, allow_shm_hash).is_ok_and(|h| {
-                                                    let ok = h.stat.size == entry.size_bytes
-                                                        && blake3::Hash::from(h.blake3).to_hex().as_str() == entry.blob_hash;
-                                                    if ok { verified_hashes.insert(p, h.blake3); }
-                                                    ok
-                                                })
+                                        let mut verified = HashMap::with_capacity(checked_outputs.len());
+                                        if !verify_outputs_into(&mut verified) { return Ok(None); }
+                                        tiers_from_verified(flock, &verified).map(Some)
+                                    })
+                                };
+                                let mut materialized_freshly = false;
+                                let mut reacquired_flock = false;
+                                let mut fast_verified_tiers: Option<ModuleArtifactTierDigests> = None;
+                                if !preserve_lake && cas_trace_log.is_some() && cas_csimp_obs.is_some() {
+                                    fast_verified_tiers = verify_on_disk_consistent(&_flock_guard)?;
+                                    if fast_verified_tiers.is_none() {
+                                        drop(_flock_guard);
+                                        reacquired_flock = true;
+                                        _flock_guard = acquire_publish_flock_mode(&node.pkg_root, true, preserve_lake)?;
+                                        fast_verified_tiers = verify_on_disk_consistent(&_flock_guard)?;
+                                        if fast_verified_tiers.is_none() {
+                                            materialized_freshly = true;
+                                            let preserve_c_obj = node.needs_c && outputs.iter().find(|e| e.kind == "c").is_some_and(|c_entry| {
+                                                hash_single_artifact_file_cached(&node.c_path, false, allow_shm_hash)
+                                                    .is_ok_and(|h| h.stat.size == c_entry.size_bytes && blake3::Hash::from(h.blake3).to_hex().as_str() == c_entry.blob_hash)
                                             });
-                                        if hashes_ok {
-                                            let art_paths = olean_artifact_paths(&node.olean_path);
-                                            let direct: Option<Vec<Option<[u8; 32]>>> = art_paths.iter().map(|(_, ap)| {
-                                                verified_hashes.get(ap).copied().map(Some)
-                                                    .or_else(|| fs::symlink_metadata(ap).is_err().then_some(None))
-                                            }).collect();
-                                            if let Some(dh) = direct.filter(|h| h[0].is_some()) {
-                                                Ok(Some((ModuleArtifactTierDigests {
-                                                    full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &dh, &[0, 1, 2, 3, 4, 5]),
-                                                    dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &dh, &[0, 4, 5]),
-                                                    dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &dh, &[0, 4, 5]),
-                                                }, trace_log, csimp_obs)))
-                                            } else {
-                                                compute_module_artifact_tier_digests_locked(&node.olean_path, Some(&_flock_guard))
-                                                    .map(|td| Some((td, trace_log, csimp_obs)))
+                                            wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set)?;
+                                            shared_exp_memo.remove(&(mod_name.clone(), false));
+                                            shared_exp_memo.remove(&(mod_name.clone(), true));
+                                            match store.materialize_into_worktree(target_root, &project_name, &checked_outputs) {
+                                                Ok(_) => {
+                                                    if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.pkg_root, &node.olean_path, limit)?; }
+                                                    if !node.needs_c { crate::db::remove_artifact(&node.pkg_root, &node.c_path)?; }
+                                                }
+                                                Err(_e) if local_pair_opt.is_some() => { cas_trace_log = None; }
+                                                Err(e) => return Err(e),
                                             }
-                                        } else {
-                                            Ok(None)
                                         }
-                                    })?
+                                    }
+                                }
+                                if (materialized_freshly || reacquired_flock) && cas_trace_log.is_some() && local_pair_opt.is_some() {
+                                    let _bypass_memo = LocalPolicyHashMemoBypassGuard::enter();
+                                    if local_pair(dep_csimp_posture_digest.as_deref(), dep_csimp_posture_observed).as_ref() != local_pair_opt.as_ref() {
+                                        cas_trace_log = None; census_cause(&mod_name, "posture_mismatch");
+                                    }
+                                }
+                                let restored = if let (Some(trace_log), Some(csimp_obs)) = (cas_trace_log, cas_csimp_obs) {
+                                    if let Some(tiers) = fast_verified_tiers {
+                                        Some((tiers, trace_log, csimp_obs))
+                                    } else {
+                                        _flock_guard.read_consistent(&paths, || {
+                                            if preserve_lake { crate::db::reuse_worktree_outputs(target_root, &checked_outputs)?; }
+                                            let mut verified = HashMap::with_capacity(checked_outputs.len());
+                                            if verify_outputs_into(&mut verified) {
+                                                tiers_from_verified(&_flock_guard, &verified).map(|td| Some((td, trace_log, csimp_obs)))
+                                            } else {
+                                                Ok(None)
+                                            }
+                                        })?
+                                    }
                                 } else {
                                     None
                                 };
@@ -8308,6 +8271,9 @@ fn build_project_modules_native_inner(
                                 }
                                 (restored, materialized_freshly)
                             };
+                            if let Some(t) = t_cas_verify {
+                                prof_cas_verify_us += t.elapsed().as_micros();
+                            }
                             let (cas_restored_dig_opt, materialized_freshly) = cas_restored_dig_opt;
                             census_us(&mod_name, "restore_us", census_restore_t);
                             // Census: the stored blobs refused to restore (corrupt/tampered) —
@@ -8361,7 +8327,10 @@ fn build_project_modules_native_inner(
                                     mod_name.clone(),
                                     PendingAuditOrigin::CasRestored {
                                         dig,
+                                        mod_key,
                                         preserve_lake,
+                                        materialized_freshly,
+                                        allow_sidecar_shm,
                                         trace_log,
                                         csimp_obs: cas_csimp_obs,
                                         csimp_posture_key: dep_csimp_posture_digest,
@@ -9114,7 +9083,10 @@ fn build_project_modules_native_inner(
                                 }
                                 let Some(PendingAuditOrigin::CasRestored {
                                     dig,
+                                    mod_key: cas_mod_key,
                                     preserve_lake: cas_preserve,
+                                    materialized_freshly,
+                                    allow_sidecar_shm,
                                     trace_log,
                                     csimp_posture_key,
                                     ..
@@ -9128,6 +9100,23 @@ fn build_project_modules_native_inner(
                                 let Some(node) = dag.nodes.get(m) else {
                                     continue;
                                 };
+                                if !*materialized_freshly
+                                    && *allow_sidecar_shm
+                                    && !waived_test_closure(&dag, node)
+                                    && !node
+                                        .direct_dag_deps
+                                        .iter()
+                                        .any(|d| mutated_mods.contains(d))
+                                    && is_module_sidecars_clean_cached(
+                                        node,
+                                        &module_setup_json_path(node),
+                                        cas_mod_key,
+                                        dig,
+                                        true,
+                                    )
+                                {
+                                    continue;
+                                }
                                 if compute_dep_csimp_posture(node, &compiled_csimp_obs).0
                                     != *csimp_posture_key
                                 {
@@ -9306,11 +9295,15 @@ fn build_project_modules_native_inner(
                         let step_res: Result<AcceptedAuditStep> = match origin {
                             PendingAuditOrigin::CasRestored {
                                 dig,
+                                mod_key: cas_mod_key,
                                 preserve_lake: cas_preserve,
+                                materialized_freshly,
+                                allow_sidecar_shm,
                                 trace_log,
                                 csimp_obs: cas_csimp_obs,
                                 csimp_posture_key,
                             } => (|| {
+                                let t_cas_fin = profile_phases.then(Instant::now);
                                 if let Err(audit_err) = mod_audit_res {
                                     census_cause(&mod_name, "artifact_mismatch"); census_update(&mod_name, serde_json::json!({"outcome": "failed"}));
                                     wipe_node_locked(node, cas_preserve)?;
@@ -9493,7 +9486,25 @@ fn build_project_modules_native_inner(
                                 // inline. Verified dep sources are recorded serially regardless
                                 // of who wrote the sidecars.
                                 let w2_wave_emitted = w2_pre.is_some_and(|r| r.is_ok_and(|post| post == dig));
-                                if !cas_preserve && emit_lake_sidecars && !w2_wave_emitted {
+                                let any_dep_mutated = node
+                                    .direct_dag_deps
+                                    .iter()
+                                    .any(|d| mutated_mods.contains(d));
+                                let setup_path = module_setup_json_path(node);
+                                let sidecars_already_clean = !materialized_freshly
+                                    && !cas_preserve
+                                    && emit_lake_sidecars
+                                    && allow_sidecar_shm
+                                    && !any_dep_mutated
+                                    && !waived_test_closure(&dag, node)
+                                    && is_module_sidecars_clean_cached(
+                                        node,
+                                        &setup_path,
+                                        &cas_mod_key,
+                                        &dig,
+                                        true,
+                                    );
+                                if !cas_preserve && emit_lake_sidecars && !w2_wave_emitted && !sidecars_already_clean {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
                                         &dag,
@@ -9505,11 +9516,40 @@ fn build_project_modules_native_inner(
                                         &mut shared_exp_memo,
                                     )?;
                                     write_ephemeral_sidecar_atomic(
-                                        &module_setup_json_path(node),
+                                        &setup_path,
                                         &serde_json::to_vec(&build_setup_json(
                                             &cfg, &dag, node, None, None,
                                         )?)?,
                                     )?;
+                                    if allow_sidecar_shm && !waived_test_closure(&dag, node) {
+                                        store_module_sidecars_clean_cached(
+                                            node,
+                                            &setup_path,
+                                            &cas_mod_key,
+                                            &dig,
+                                            true,
+                                        );
+                                    }
+                                    prof_sidecar_emit += 1;
+                                } else if !cas_preserve && emit_lake_sidecars {
+                                    if w2_wave_emitted && allow_sidecar_shm && !waived_test_closure(&dag, node) {
+                                        store_module_sidecars_clean_cached(
+                                            node,
+                                            &setup_path,
+                                            &cas_mod_key,
+                                            &dig,
+                                            true,
+                                        );
+                                        prof_sidecar_emit += 1;
+                                    } else if sidecars_already_clean {
+                                        prof_sidecar_skip += 1;
+                                    }
+                                }
+                                if materialized_freshly || any_dep_mutated {
+                                    mutated_mods.insert(mod_name.clone());
+                                }
+                                if let Some(t) = t_cas_fin {
+                                    prof_cas_finalize_us += t.elapsed().as_micros();
                                 }
                                 if kernel_audit && !is_untrusted && !cas_preserve && emit_lake_sidecars {
                                     record_verified_dep_source_cached(
@@ -9715,13 +9755,24 @@ fn build_project_modules_native_inner(
                                             cached_ws_inputs_digest.as_deref(),
                                         );
                                     }
+                                    let setup_path = module_setup_json_path(node);
                                     write_ephemeral_sidecar_atomic(
-                                        &module_setup_json_path(node),
+                                        &setup_path,
                                         &serde_json::to_vec(&build_setup_json(
                                             &cfg, &dag, node, None, None,
                                         )?)?,
                                     )?;
+                                    if !is_untrusted && !waived_test_closure(&dag, node) {
+                                        store_module_sidecars_clean_cached(
+                                            node,
+                                            &setup_path,
+                                            &mod_key,
+                                            &dig,
+                                            true,
+                                        );
+                                    }
                                 }
+                                mutated_mods.insert(mod_name.clone());
                                 report.modules_up_to_date_reused += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
                                 let warm_cas_store_opt = (!cache_excluded_mods.contains(&mod_name)
@@ -9817,7 +9868,21 @@ fn build_project_modules_native_inner(
                                             cached_ws_inputs_digest.as_deref(),
                                         );
                                     }
+                                    if !is_untrusted
+                                        && !local_write
+                                        && !audit_exempt
+                                        && !waived_test_closure(&dag, node)
+                                    {
+                                        store_module_sidecars_clean_cached(
+                                            node,
+                                            &module_setup_json_path(node),
+                                            &mod_key,
+                                            &dig,
+                                            true,
+                                        );
+                                    }
                                 }
+                                mutated_mods.insert(mod_name.clone());
                                 report.modules_compiled += 1;
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
@@ -10284,6 +10349,16 @@ fn build_project_modules_native_inner(
             }
         }
 
+        if profile_phases {
+            eprintln!(
+                "[turbo-lean][profile] sched_cas: lookup={}ms verify={}ms finalize={}ms sidecar_skip={} sidecar_emit={}",
+                prof_cas_lookup_us / 1000,
+                prof_cas_verify_us / 1000,
+                prof_cas_finalize_us / 1000,
+                prof_sidecar_skip,
+                prof_sidecar_emit
+            );
+        }
         compile_shutdown.store(true, Ordering::SeqCst);
         compile_work_cv.notify_all();
         audit_shutdown.store(true, Ordering::SeqCst);

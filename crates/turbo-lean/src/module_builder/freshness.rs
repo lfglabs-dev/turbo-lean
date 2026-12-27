@@ -6152,6 +6152,94 @@ pub(crate) const SHM_OLEAN_ARTSET_NAMESPACE: &str = "olean_artset_v1";
 #[allow(dead_code)]
 pub(crate) const SHM_OLEAN_TIER_NAMESPACE: &str = "olean_tier_v1";
 
+/// Cross-process shm namespace for fail-closed stat-bound Lake sidecar cleanliness stamps.
+pub(crate) const SHM_SIDECAR_CLEAN_NAMESPACE: &str = "sidecar_clean_v1";
+const SIDECAR_CLEAN_SAME_TICK_NS: i128 = 50_000_000;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedSidecarCleanStamp {
+    epoch: String,
+    canon_olean_bytes: Vec<u8>,
+    mod_key: String,
+    dig: String,
+    needs_c: bool,
+    stamp_ns: i128,
+    sidecar_stats: Vec<(Vec<u8>, crate::zygote::OleanFileStatSig)>,
+}
+
+fn collect_module_sidecar_stats(node: &ModuleNode, setup_path: &Path) -> Option<Vec<(Vec<u8>, crate::zygote::OleanFileStatSig)>> {
+    let mut paths = vec![
+        node.olean_path.clone(),
+        node.olean_path.with_extension("trace"),
+        setup_path.to_path_buf(),
+        PathBuf::from(format!("{}.hash", node.olean_path.display())),
+        PathBuf::from(format!("{}.hash", node.ilean_path.display())),
+    ];
+    if node.needs_c { paths.push(PathBuf::from(format!("{}.hash", node.c_path.display()))); }
+    if node.is_module {
+        let ir_p = node.olean_path.with_extension("ir");
+        let ir_sig_p = PathBuf::from(format!("{}.sig", ir_p.display()));
+        for p in [PathBuf::from(format!("{}.server", node.olean_path.display())), PathBuf::from(format!("{}.private", node.olean_path.display())), ir_p] {
+            paths.push(PathBuf::from(format!("{}.hash", p.display())));
+        }
+        if fs::symlink_metadata(&ir_sig_p).is_ok() {
+            paths.push(PathBuf::from(format!("{}.hash", ir_sig_p.display())));
+        } else if fs::symlink_metadata(format!("{}.hash", ir_sig_p.display())).is_ok() {
+            return None;
+        }
+    }
+    paths.into_iter().map(|p| {
+        let sig = path_regular_stat_sig_nofollow(&p)?;
+        (sig.size > 0 && crate::zygote::dev_records_subsecond_timestamps(&sig))
+            .then(|| (p.as_os_str().as_encoded_bytes().to_vec(), sig))
+    }).collect()
+}
+
+pub(crate) fn is_module_sidecars_clean_cached(node: &ModuleNode, setup_path: &Path, mod_key: &str, dig: &str, allow_shm: bool) -> bool {
+    if !allow_shm || !node.external_olean_deps.is_empty()
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || !crate::shm_cache::path_is_on_local_fs(&node.olean_path)
+    {
+        return false;
+    }
+    if !node.needs_c && fs::symlink_metadata(format!("{}.hash", node.c_path.display())).is_ok() { return false; }
+    let (Some(canon_bytes), Some(live_stats)) = (canon_artifact_path_bytes(&node.olean_path), collect_module_sidecar_stats(node, setup_path)) else {
+        return false;
+    };
+    let now_ns = crate::zygote::wall_clock_ns();
+    if now_ns <= 0 || !live_stats.iter().all(|(_, s)| s.ctime_ns() < now_ns - SIDECAR_CLEAN_SAME_TICK_NS) { return false; }
+    let fname = shm_file_hash_cache_file_name(&canon_bytes);
+    let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(SHM_SIDECAR_CLEAN_NAMESPACE, &fname) else { return false; };
+    serde_json::from_slice::<CachedSidecarCleanStamp>(&bytes).is_ok_and(|s| {
+        s.epoch == crate::TURBO_LEAN_BUILD_EPOCH && s.canon_olean_bytes == canon_bytes
+            && s.mod_key == mod_key && s.dig == dig && s.needs_c == node.needs_c
+            && s.stamp_ns > 0 && s.sidecar_stats == live_stats
+            && live_stats.iter().all(|(_, st)| st.ctime_ns() < s.stamp_ns - SIDECAR_CLEAN_SAME_TICK_NS)
+    })
+}
+
+pub(crate) fn store_module_sidecars_clean_cached(node: &ModuleNode, setup_path: &Path, mod_key: &str, dig: &str, allow_shm: bool) {
+    if !allow_shm || !node.external_olean_deps.is_empty()
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || !crate::shm_cache::path_is_on_local_fs(&node.olean_path)
+    {
+        return;
+    }
+    let stamp_ns = crate::zygote::wall_clock_ns();
+    if stamp_ns <= 0 { return; }
+    let (Some(canon_bytes), Some(sidecar_stats)) = (canon_artifact_path_bytes(&node.olean_path), collect_module_sidecar_stats(node, setup_path)) else { return; };
+    if !sidecar_stats.iter().all(|(_, st)| st.ctime_ns() < stamp_ns - SIDECAR_CLEAN_SAME_TICK_NS) {
+        return;
+    }
+    let stamp = CachedSidecarCleanStamp {
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), canon_olean_bytes: canon_bytes.clone(),
+        mod_key: mod_key.to_string(), dig: dig.to_string(), needs_c: node.needs_c, stamp_ns, sidecar_stats,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = crate::shm_cache::write_verified_private_shm_file(SHM_SIDECAR_CLEAN_NAMESPACE, &shm_file_hash_cache_file_name(&canon_bytes), &bytes);
+    }
+}
+
 /// Directory-only canonicalization memo (P4-H3 Slice C / C1): NEVER memoizes file stats or file
 /// absence; cleared on memo-window reset, publication, exclusive publication flock, and foreign
 /// code execution (`invalidate_git_filter_memo`).
