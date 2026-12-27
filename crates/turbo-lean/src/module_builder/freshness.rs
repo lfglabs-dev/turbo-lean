@@ -6165,6 +6165,12 @@ pub(crate) struct CachedSourceAnalysis {
     pub(crate) elab_host_effects_reject_pure_macros: bool,
     pub(crate) reads_host_state: bool,
     pub(crate) pinned_reads_host_state: bool,
+    #[serde(default = "default_true")]
+    pub(crate) reads_host_state_non_audited: bool,
+    #[serde(default = "default_true")]
+    pub(crate) pinned_reads_host_state_non_audited: bool,
+    #[serde(default)]
+    pub(crate) invoked_audited_modules: Vec<String>,
     #[serde(default)]
     pub(crate) host_read_binding_only: bool,
     #[serde(default = "default_true")]
@@ -7580,8 +7586,14 @@ pub(crate) fn load_source_analysis_cached(
         splitter::source_may_execute_elab_host_effects(&src, false);
     let elab_host_effects_reject_pure_macros =
         splitter::source_may_execute_elab_host_effects(&src, true);
-    let reads_host_state = splitter::source_may_read_host_state(&src);
-    let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
+    let invoked_audited_modules = splitter::invoked_audited_syntax_modules(&src);
+    let reads_host_state_non_audited =
+        splitter::source_may_read_host_state_excluding_audited(&src);
+    let pinned_reads_host_state_non_audited =
+        splitter::pinned_dep_source_may_read_host_state_excluding_audited(&src);
+    let reads_host_state = reads_host_state_non_audited || !invoked_audited_modules.is_empty();
+    let pinned_reads_host_state =
+        pinned_reads_host_state_non_audited || !invoked_audited_modules.is_empty();
     let host_read_binding_only = reads_host_state && splitter::source_host_read_is_binding_only(&src);
     let may_invoke_imported_host_reader = splitter::source_may_invoke_imported_host_reader(&src);
     let uses_include_str = source_uses_include_str(&src);
@@ -7602,6 +7614,9 @@ pub(crate) fn load_source_analysis_cached(
         elab_host_effects_reject_pure_macros,
         reads_host_state,
         pinned_reads_host_state,
+        reads_host_state_non_audited,
+        pinned_reads_host_state_non_audited,
+        invoked_audited_modules,
         host_read_binding_only,
         may_invoke_imported_host_reader,
         uses_include_str,
@@ -9714,8 +9729,12 @@ pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -
                         .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
             })
         });
-    let binding_only_ws = in_ws_pkg && an.reads_host_state && an.host_read_binding_only;
-    if an.reads_host_state { m |= if binding_only_ws { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
+    let effective_reads_host = an.reads_host_state_non_audited
+        || an.invoked_audited_modules.iter().any(|m| {
+            cfg.is_untrusted || !splitter::host_effects_trusted(m)
+        });
+    let binding_only_ws = in_ws_pkg && effective_reads_host && an.host_read_binding_only;
+    if effective_reads_host { m |= if binding_only_ws { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
     if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
     if an.elab_host_effects_allow_pure_macros && !binding_only_ws {
         // Hard elaboration/unsafe-IO/ASLR predicates (`run_cmd`, `ptrAddrUnsafe`, `unsafeIO`,

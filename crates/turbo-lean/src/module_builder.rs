@@ -24251,6 +24251,96 @@ lean_lib «Analysis» where
         res
     }
 
+    #[test]
+    fn trusted_host_effects_clears_audited_invoker_taint_without_memo_leak() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore_trust = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        let says_src = "theorem t (h : 1 = 1) : 1 = 1 := by\n  simp? at h says simp only [] at h\n  exact h\n";
+        let both_src = "theorem t : 1 = 1 := by\n  simp? says simp\n#loogle Nat\n";
+        let helper_src = "open LeanSearchClient in\nrun_cmd do\n  let _ ← SearchServer.query \"Nat\"\n";
+        // Pure detector split works on every host (independent of Git version).
+        assert_eq!(crate::splitter::invoked_audited_syntax_modules(says_src), vec!["Mathlib.Tactic.Says".to_string()]);
+        assert!(!crate::splitter::source_may_read_host_state_excluding_audited(says_src));
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(says_src));
+        assert!(crate::splitter::source_may_read_host_state(says_src));
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(says_src));
+        // Direct raw host_helper call ALWAYS taints even in `*_excluding_audited` (never bypassed by trust).
+        assert!(crate::splitter::invoked_audited_syntax_modules(helper_src).is_empty());
+        assert!(crate::splitter::source_may_read_host_state_excluding_audited(helper_src));
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(helper_src));
+        let both_mods = crate::splitter::invoked_audited_syntax_modules(both_src);
+        assert!(both_mods.iter().any(|m| m == "Mathlib.Tactic.Says"));
+        assert!(both_mods.iter().any(|m| m == "LeanSearchClient.LoogleSyntax"));
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("trusted_audited_invoker");
+        let dep = dir.join(".lake/packages/mathlib");
+        fs::create_dir_all(dep.join("Mathlib/Tactic"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n")?;
+        fs::write(dep.join("Mathlib/Tactic/SaysCaller.lean"), says_src)?;
+        fs::write(dep.join("Mathlib/Tactic/BothCaller.lean"), both_src)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        git(&["add", "."])?;
+        git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", "init"])?;
+        let rev = git(&["rev-parse", "HEAD"])?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.join("App.lean"), helper_src)?;
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "mathlib", "rev": "{rev}", "url": "https://example.invalid/mathlib", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+        let res = (|| -> Result<()> {
+            let cfg = resolve_project_config(&dir)?;
+            let mut untrusted = cfg.clone();
+            untrusted.is_untrusted = true;
+            let says_path = dep.join("Mathlib/Tactic/SaysCaller.lean");
+            let both_path = dep.join("Mathlib/Tactic/BothCaller.lean");
+            let helper_path = dir.join("App.lean");
+            let an_says = load_source_analysis_cached(&says_path)?;
+            let an_both = load_source_analysis_cached(&both_path)?;
+            let an_helper = load_source_analysis_cached(&helper_path)?;
+            assert_eq!(an_says.invoked_audited_modules, vec!["Mathlib.Tactic.Says".to_string()]);
+            assert!(!an_says.pinned_reads_host_state_non_audited);
+            // Without trust: tainted in both cached & raw paths.
+            std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            // With trust on Mathlib.Tactic.Says + LeanSearchClient.Syntax:
+            // - `says` syntax caller becomes clean in trusted mode (reusing same CachedSourceAnalysis),
+            // - STILL tainted in untrusted mode,
+            // - STILL tainted when another untrusted audited syntax (#loogle) is present,
+            // - root caller of raw `SearchServer.query` helper stays tainted even when LeanSearchClient.Syntax is trusted!
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says,LeanSearchClient.Syntax");
+            assert!(!source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(!source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&untrusted, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(source_ineligible_for_stamp_reuse(&untrusted, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.BothCaller", &both_path, &an_both));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.BothCaller", &both_path, both_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dir, "App", &helper_path, &an_helper));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dir, "App", &helper_path, helper_src));
+            // Clearing trust immediately restores taint on the exact same CachedSourceAnalysis (no memo leak).
+            std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// Review B04-2B-01/04: the audited-module table is part of the policy identity every persistent
     /// host-effect-dependent record binds (and of the stored module audit policy), so changing the table
     /// invalidates them; the user-facing kernel policy digest keeps its empty default; the table's
