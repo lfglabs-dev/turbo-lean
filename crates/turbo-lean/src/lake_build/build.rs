@@ -2654,17 +2654,22 @@ fn snapshot_noop_inputs(
     cfg: &crate::module_builder::ProjectConfig,
     resolved_exe_targets: &[crate::module_builder::ResolvedExeLinkTarget],
     pre_cfg_stats: &[NoopStatEntry],
+    pure_olean_cone: bool,
 ) -> Option<Vec<NoopStatEntry>> {
     let all_pkgs = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    let check_native = !pure_olean_cone || !resolved_exe_targets.is_empty();
     if noop_fastpath_disabled()
         || has_out_of_tree_dep_build_dir(canon_dir)
         || all_pkgs().any(|p| {
-            p.link_unsupported.is_some()
-                || p.libs.iter().any(|l| l.link_unsupported.is_some())
-                || p.inputs.iter().any(|i| i.unsupported.is_some())
-                || p.extern_libs.iter().any(|el| {
-                    el.is_dynamic_recipe || el.static_artifact_path.is_none() || el.static_artifact_blake3.is_none()
-                })
+            p.inputs.iter().any(|i| i.unsupported.is_some())
+                || (check_native
+                    && (p.link_unsupported.is_some()
+                        || p.libs.iter().any(|l| l.link_unsupported.is_some())
+                        || p.extern_libs.iter().any(|el| {
+                            el.is_dynamic_recipe
+                                || el.static_artifact_path.is_none()
+                                || el.static_artifact_blake3.is_none()
+                        })))
         })
         || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()))
         || !crate::module_builder::try_trusted_lean_path_dirs(cfg).ok()?.is_empty()
@@ -2810,21 +2815,23 @@ fn snapshot_noop_inputs(
                 if seen_walk.insert(full) { entries.push(st); }
             }
         }
-        for el in &pkg.extern_libs {
-            let ap = clean_path(el.static_artifact_path.as_ref()?);
-            let expected_b3 = el.static_artifact_blake3.as_deref()?;
-            if !ap.starts_with(canon_dir) { return None; }
-            stat_confined_ancestors(canon_dir, &ap, false, &mut seen_walk, &mut entries)?;
-            let st = stat_noop_entry(&ap)?;
-            if st.kind != NoopEntryKind::File { return None; }
-            // Bind resolved `static_artifact_blake3` to the snapshotted archive bytes (bracketed by stat)
-            // and require standard self-contained `ar` archive magic (`!<arch>\n`), failing closed on
-            // thin archives (`!<thin>\n`), archive-named linker scripts (`INPUT(...)`), or other formats.
-            let bytes = fs::read(&ap).ok()?;
-            if !bytes.starts_with(b"!<arch>\n") { return None; }
-            let cur_b3 = blake3::hash(&bytes).to_hex().to_string();
-            if cur_b3 != expected_b3 || stat_noop_entry(&ap).as_ref() != Some(&st) { return None; }
-            if seen_walk.insert(ap) { entries.push(st); }
+        if check_native {
+            for el in &pkg.extern_libs {
+                let ap = clean_path(el.static_artifact_path.as_ref()?);
+                let expected_b3 = el.static_artifact_blake3.as_deref()?;
+                if !ap.starts_with(canon_dir) { return None; }
+                stat_confined_ancestors(canon_dir, &ap, false, &mut seen_walk, &mut entries)?;
+                let st = stat_noop_entry(&ap)?;
+                if st.kind != NoopEntryKind::File { return None; }
+                // Bind resolved `static_artifact_blake3` to the snapshotted archive bytes (bracketed by stat)
+                // and require standard self-contained `ar` archive magic (`!<arch>\n`), failing closed on
+                // thin archives (`!<thin>\n`), archive-named linker scripts (`INPUT(...)`), or other formats.
+                let bytes = fs::read(&ap).ok()?;
+                if !bytes.starts_with(b"!<arch>\n") { return None; }
+                let cur_b3 = blake3::hash(&bytes).to_hex().to_string();
+                if cur_b3 != expected_b3 || stat_noop_entry(&ap).as_ref() != Some(&st) { return None; }
+                if seen_walk.insert(ap) { entries.push(st); }
+            }
         }
         if pkg_roots.insert(pkg_canon.clone()) {
             stack.push(pkg_canon);
@@ -3099,7 +3106,7 @@ fn run_build(
             let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
                 ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
                 let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
-                snapshot_noop_inputs(&canon_dir, &cfg, &[], pre_cfg_stats)
+                snapshot_noop_inputs(&canon_dir, &cfg, &[], pre_cfg_stats, true)
             } else {
                 None
             };
@@ -3125,11 +3132,16 @@ fn run_build(
                 );
             }
             let noop_dag_cone_artifacts: Option<(Vec<PathBuf>, Vec<PathBuf>)> = noop_pre_inputs.as_ref().and_then(|_| {
-                planned_dag.as_ref().map(|(_, dag)| {
+                planned_dag.as_ref().and_then(|(_, dag)| {
+                    if !dag.shared_libs.is_empty()
+                        || dag.nodes.values().any(|n| n.needs_dynlib || n.precompile_modules || n.needs_co_export || !n.extern_lib_digests.is_empty())
+                    {
+                        return None;
+                    }
                     let cone = collect_workspace_target_cone_from_dag(&cfg, dag, &[]);
                     let srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
                     let arts: Vec<PathBuf> = cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, &cfg, s, true)).collect();
-                    (srcs, arts)
+                    Some((srcs, arts))
                 })
             });
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
@@ -3212,7 +3224,7 @@ fn run_build(
     let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
         ensure_clean_pkg_build_dirs(&canon_dir, cfg, is_untrusted);
         let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
-        snapshot_noop_inputs(&canon_dir, cfg, &resolved_exe_targets, pre_cfg_stats)
+        snapshot_noop_inputs(&canon_dir, cfg, &resolved_exe_targets, pre_cfg_stats, false)
     } else {
         None
     };

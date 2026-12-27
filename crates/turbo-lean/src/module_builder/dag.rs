@@ -11346,6 +11346,91 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
             Err(msg) => anyhow::bail!("{msg}"),
         };
     }
+    let verify_prebuilt_unit_readonly =
+        |cur: &DiscoveredModuleSpec| -> Result<Option<(PathBuf, Vec<String>)>, String> {
+            let is_git_pinned = !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, cur);
+            if require_git_pinned_pkgs && !is_git_pinned {
+                return Ok(None);
+            }
+            let (cur_hdr, disallowed_host, cur_src_lake_h) =
+                if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+                    if is_git_pinned {
+                        if an.hygiene.has_checking_weakening_option {
+                            let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                            splitter::reject_git_pinned_dep_checking_weakening(&raw)
+                                .with_context(|| {
+                                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
+                        }
+                    } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
+                        let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
+                        cfg, cur, &an,
+                    );
+                    (an.header.clone(), dis, an.lake_text_hash)
+                } else {
+                    let (src_arc, _, cached_hdr_opt) = if let Some((s, _, h)) =
+                        crate::lake_build::read_source_text_blake3_and_header_cached(&cur.src_path)
+                    {
+                        (s, (), Some(h))
+                    } else if let Ok(s) = fs::read_to_string(&cur.src_path) {
+                        (std::sync::Arc::from(s), (), None)
+                    } else {
+                        return Ok(None);
+                    };
+                    let src: &str = src_arc.as_ref();
+                    if is_git_pinned {
+                        splitter::reject_git_pinned_dep_checking_weakening(src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    } else {
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects(cfg, cur, src);
+                    let h = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src));
+                    (h, dis, lake_hash_text(src))
+                };
+            if disallowed_host || cur_hdr.header_error.is_some() {
+                return Ok(None);
+            }
+            let rel_slash = module_name_to_rel_slash(&cur.module_name);
+            let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
+            if !is_regular_nonempty_file(&olean_path) {
+                return Ok(None);
+            }
+            let c_path = cur.build_ir_dir.join(format!("{}.c", rel_slash));
+            let Ok(tv) = verify_trace_outputs_against_artifacts_ext(
+                &olean_path,
+                cur_hdr.is_module,
+                Some((c_path.as_path(), importer_needs_c)),
+                true,
+            ) else {
+                return Ok(None);
+            };
+            if lake_trace_inputs(&tv).is_some() {
+                let expected_src_h = format!("{:016x}", cur_src_lake_h);
+                let src_matched = trace_recorded_src_hash(&tv) == Some(expected_src_h.as_str())
+                    || tv.pointer("/inputs/3/1").and_then(|v| v.as_str()).is_some_and(|s| s == expected_src_h)
+                    || tv.pointer("/inputs/4/1").and_then(|v| v.as_str()).is_some_and(|s| s == expected_src_h);
+                if !src_matched {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((olean_path, cur_hdr.imports)))
+        };
     let res: Result<Option<Vec<(String, PathBuf)>>> = (|| {
         let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
         let mut queue: VecDeque<DiscoveredModuleSpec> = VecDeque::new();
@@ -11355,215 +11440,165 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
             initial_spec.module_name.clone(),
         ));
         queue.push_back(initial_spec.clone());
-        while let Some(cur) = queue.pop_front() {
-            if cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name
-            {
-                let sub_key = (
+        let parallel_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        while !queue.is_empty() {
+            let frontier: Vec<DiscoveredModuleSpec> = queue.drain(..).collect();
+            let mut to_verify: Vec<DiscoveredModuleSpec> = Vec::new();
+            let mut seen_verify: HashSet<(PathBuf, String)> = HashSet::new();
+            for cur in &frontier {
+                let uk = (
                     cur.pkg_root.clone(),
                     cur.module_name.clone(),
                     importer_needs_c,
                     require_git_pinned_pkgs,
                 );
-                if let Some(sub_cached) = memo.prebuilt_closure.get(&sub_key) {
-                    match sub_cached {
-                        Ok(Some(sub_pairs)) => {
-                            olean_pairs.extend(sub_pairs.iter().cloned());
-                            continue;
-                        }
-                        Ok(None) => return Ok(None),
-                        Err(msg) => anyhow::bail!("{msg}"),
-                    }
-                }
-            }
-            let unit_key = (
-                cur.pkg_root.clone(),
-                cur.module_name.clone(),
-                importer_needs_c,
-                require_git_pinned_pkgs,
-            );
-            let unit_res = if let Some(cached_unit) = memo.prebuilt_unit_memo.get(&unit_key) {
-                cached_unit.clone()
-            } else {
-                let computed_unit: Result<Option<(PathBuf, Vec<String>)>, String> = (|| {
-                    let is_git_pinned =
-                        !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur);
-                    if require_git_pinned_pkgs && !is_git_pinned {
-                        return Ok(None);
-                    }
-                    let (cur_hdr, disallowed_host, cur_src_lake_h) =
-                        if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
-                            if is_git_pinned {
-                                if an.hygiene.has_checking_weakening_option {
-                                    let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                    splitter::reject_git_pinned_dep_checking_weakening(&raw)
-                                        .with_context(|| {
-                                            format!(
-                                                "Module {} ({})",
-                                                cur.module_name,
-                                                cur.src_path.display()
-                                            )
-                                        })
-                                        .map_err(|e| format!("{e:#}"))?;
-                                }
-                            } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
-                                let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            }
-                            let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
-                                cfg, &cur, &an,
-                            );
-                            (an.header.clone(), dis, an.lake_text_hash)
-                        } else {
-                            let (src_arc, _, cached_hdr_opt) = if let Some((s, _, h)) =
-                                crate::lake_build::read_source_text_blake3_and_header_cached(
-                                    &cur.src_path,
-                                )
-                            {
-                                (s, (), Some(h))
-                            } else if let Ok(s) = fs::read_to_string(&cur.src_path) {
-                                (std::sync::Arc::from(s), (), None)
-                            } else {
-                                return Ok(None);
-                            };
-                            let src: &str = src_arc.as_ref();
-                            if is_git_pinned {
-                                splitter::reject_git_pinned_dep_checking_weakening(src)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            } else {
-                                splitter::reject_checking_weakening_for_module(&cur.module_name, src)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            }
-                            let dis = spec_source_has_disallowed_elab_host_effects(cfg, &cur, src);
-                            let h = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src));
-                            (h, dis, lake_hash_text(src))
-                        };
-                    if disallowed_host {
-                        return Ok(None);
-                    }
-                    let hdr = cur_hdr;
-                    if hdr.header_error.is_some() {
-                        return Ok(None);
-                    }
-                    let rel_slash = module_name_to_rel_slash(&cur.module_name);
-                    let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
-                    if !is_regular_nonempty_file(&olean_path) {
-                        return Ok(None);
-                    }
-                    let c_path = cur.build_ir_dir.join(format!("{}.c", rel_slash));
-                    let Ok(tv) = verify_trace_outputs_against_artifacts_ext(
-                        &olean_path,
-                        hdr.is_module,
-                        Some((c_path.as_path(), importer_needs_c)),
-                        true,
-                    ) else {
-                        return Ok(None);
-                    };
-                    if lake_trace_inputs(&tv).is_some() {
-                        let expected_src_h = format!("{:016x}", cur_src_lake_h);
-                        let src_matched = trace_recorded_src_hash(&tv)
-                            == Some(expected_src_h.as_str())
-                            || tv
-                                .pointer("/inputs/3/1")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s == expected_src_h)
-                            || tv
-                                .pointer("/inputs/4/1")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s == expected_src_h);
-                        if !src_matched {
-                            return Ok(None);
-                        }
-                    }
-                    let mut lc_visiting = HashSet::new();
-                    if lake_closure_export_info(
-                        cfg,
-                        &cur,
-                        false,
-                        &mut memo.lake_closure_cache,
-                        &mut lc_visiting,
-                    )
-                    .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some((olean_path, hdr.imports)))
-                })(
-                );
-                memo.prebuilt_unit_memo
-                    .insert(unit_key, computed_unit.clone());
-                computed_unit
-            };
-            let (olean_path, unit_imports) = match unit_res {
-                Ok(Some(pair)) => pair,
-                Ok(None) => return Ok(None),
-                Err(msg) => anyhow::bail!("{msg}"),
-            };
-            olean_pairs.push((cur.module_name.clone(), olean_path));
-            for imp in unit_imports {
-                let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
-                if matches.len() > 1 {
-                    let pkg_names: Vec<String> =
-                        matches.iter().map(|m| m.pkg_name.clone()).collect();
-                    anyhow::bail!(
-                        "Ambiguous module import `{}` (imported by `{}`) resolved in multiple dependency packages: {:?}",
-                        imp,
-                        cur.module_name,
-                        pkg_names
-                    );
-                }
-                if let Some(sub_spec) = matches.first().cloned() {
-                    if sub_spec.precompile_modules
-                        || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
-                            .is_some()
-                    {
-                        return Ok(None);
-                    }
-                    let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
-                    if visited.insert(key) {
-                        queue.push_back(sub_spec);
-                    }
+                if (cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name)
+                    && memo.prebuilt_closure.contains_key(&uk)
+                {
                     continue;
                 }
-                if memo.resolve_root_pkg_importable(cfg, &imp).is_some() {
-                    return Ok(None);
+                if memo.prebuilt_unit_memo.contains_key(&uk) {
+                    continue;
                 }
-                match resolve_import_site(cfg, &imp) {
-                    ImportSite::Toolchain if memo.is_unshadowed_toolchain(cfg, &imp) => {
-                        continue;
+                if seen_verify.insert((cur.pkg_root.clone(), cur.module_name.clone())) {
+                    to_verify.push(cur.clone());
+                }
+            }
+            let mut pre_verified: HashMap<(PathBuf, String), Result<Option<(PathBuf, Vec<String>)>, String>> =
+                HashMap::new();
+            if to_verify.len() >= 4 && parallel_workers > 1 {
+                let shm_scope = crate::shm_cache::ThreadShmScope::capture();
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let out_mu = Mutex::new(Vec::with_capacity(to_verify.len()));
+                let workers = parallel_workers.min(to_verify.len());
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            let _shm = shm_scope.enter();
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= to_verify.len() { break; }
+                                let spec = &to_verify[i];
+                                let r = verify_prebuilt_unit_readonly(spec);
+                                if let Ok(mut g) = out_mu.lock() {
+                                    g.push(((spec.pkg_root.clone(), spec.module_name.clone()), r));
+                                }
+                            }
+                        });
                     }
-                    ImportSite::Prebuilt(pb_path) => {
-                        if let Some(pb_closure) =
-                            memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
-                        {
-                            olean_pairs.extend(pb_closure);
-                            continue;
+                });
+                if let Ok(items) = out_mu.into_inner() {
+                    pre_verified.extend(items);
+                }
+            }
+            for cur in frontier {
+                if cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name
+                {
+                    let sub_key = (
+                        cur.pkg_root.clone(),
+                        cur.module_name.clone(),
+                        importer_needs_c,
+                        require_git_pinned_pkgs,
+                    );
+                    if let Some(sub_cached) = memo.prebuilt_closure.get(&sub_key) {
+                        match sub_cached {
+                            Ok(Some(sub_pairs)) => {
+                                olean_pairs.extend(sub_pairs.iter().cloned());
+                                continue;
+                            }
+                            Ok(None) => return Ok(None),
+                            Err(msg) => anyhow::bail!("{msg}"),
                         }
                     }
-                    _ => {}
                 }
-                return Ok(None);
+                let unit_key = (
+                    cur.pkg_root.clone(),
+                    cur.module_name.clone(),
+                    importer_needs_c,
+                    require_git_pinned_pkgs,
+                );
+                let unit_res = if let Some(cached_unit) = memo.prebuilt_unit_memo.get(&unit_key) {
+                    cached_unit.clone()
+                } else {
+                    let base = pre_verified
+                        .remove(&(cur.pkg_root.clone(), cur.module_name.clone()))
+                        .unwrap_or_else(|| verify_prebuilt_unit_readonly(&cur));
+                    let computed_unit = match base {
+                        Ok(Some((olean_path, imports))) => {
+                            let mut lc_visiting = HashSet::new();
+                            if lake_closure_export_info(
+                                cfg,
+                                &cur,
+                                false,
+                                &mut memo.lake_closure_cache,
+                                &mut lc_visiting,
+                            )
+                            .is_none()
+                            {
+                                Ok(None)
+                            } else {
+                                Ok(Some((olean_path, imports)))
+                            }
+                        }
+                        other => other,
+                    };
+                    memo.prebuilt_unit_memo
+                        .insert(unit_key, computed_unit.clone());
+                    computed_unit
+                };
+                let (olean_path, unit_imports) = match unit_res {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return Ok(None),
+                    Err(msg) => anyhow::bail!("{msg}"),
+                };
+                olean_pairs.push((cur.module_name.clone(), olean_path));
+                for imp in unit_imports {
+                    let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
+                    if matches.len() > 1 {
+                        let pkg_names: Vec<String> =
+                            matches.iter().map(|m| m.pkg_name.clone()).collect();
+                        anyhow::bail!(
+                            "Ambiguous module import `{}` (imported by `{}`) resolved in multiple dependency packages: {:?}",
+                            imp,
+                            cur.module_name,
+                            pkg_names
+                        );
+                    }
+                    if let Some(sub_spec) = matches.first().cloned() {
+                        if sub_spec.precompile_modules
+                            || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
+                                .is_some()
+                        {
+                            return Ok(None);
+                        }
+                        let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
+                        if visited.insert(key) {
+                            queue.push_back(sub_spec);
+                        }
+                        continue;
+                    }
+                    if memo.resolve_root_pkg_importable(cfg, &imp).is_some() {
+                        return Ok(None);
+                    }
+                    match resolve_import_site(cfg, &imp) {
+                        ImportSite::Toolchain if memo.is_unshadowed_toolchain(cfg, &imp) => {
+                            continue;
+                        }
+                        ImportSite::Prebuilt(pb_path) => {
+                            if let Some(pb_closure) =
+                                memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
+                            {
+                                olean_pairs.extend(pb_closure);
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(None);
+                }
             }
         }
         olean_pairs.sort_by(|a, b| a.0.cmp(&b.0));
