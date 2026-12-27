@@ -3172,6 +3172,17 @@ fn run(cli: Cli) -> Result<()> {
             // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
             // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
             let env_vars = mcp::build_strict_soundness_env(&env_vars);
+            // `verify-batch` runs a single long-lived persistent worker for the whole session (not
+            // 16 parallel workers). Unless the caller explicitly capped worker RSS, raise the
+            // per-worker recycling hint to 60% of host RAM (at least 8 GiB) so a warm full-Mathlib
+            // worker (~5.6 GiB VmRSS including mmap'd oleans) is not killed after every candidate.
+            if std::env::var_os("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_none()
+                && std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB").is_none()
+            {
+                let host_mb = shm_cache::MemoryBudgetGovernor::detect().budget_mb;
+                let single_worker_mb = (host_mb.saturating_mul(75) / 100).max(8192);
+                std::env::set_var("TURBO_LEAN_WORKER_RSS_LIMIT_MB", single_worker_mb.to_string());
+            }
             let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
                 .ok()
                 .map(|cfg| {
@@ -3455,6 +3466,9 @@ fn run(cli: Cli) -> Result<()> {
                             "ok": accepted,
                             "sorry": has_sorry,
                             "timed_out": r.timed_out,
+                            "env_cache_hit": r.env_cache_hit,
+                            "import_us": r.import_us,
+                            "elab_us": r.elab_us,
                             "elapsed_ms": t_req.elapsed().as_millis() as u64,
                             "errors": errors,
                             "messages": r.messages,
