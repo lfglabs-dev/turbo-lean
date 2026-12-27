@@ -2924,9 +2924,15 @@ fn run_build(
     };
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
     if has_lake_config(&canon_dir) {
+        let profile_phases = std::env::var("TURBO_LEAN_PROFILE_PHASES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let t_cfg = std::time::Instant::now();
         let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &targets)
             .with_context(|| format!("Static Lake config validation failed for {}", canon_dir.display()))?;
+        let cfg_ms = t_cfg.elapsed().as_millis();
+        let t_inp = std::time::Instant::now();
         let _ = crate::module_builder::workspace_lake_inputs_digest(&cfg)?;
+        let inp_ms = t_inp.elapsed().as_millis();
         if is_untrusted && seed_shards {
             crate::module_builder::build_module_dag_with_trust(&cfg, &targets, true)?;
             anyhow::bail!("untrusted builds cannot seed shards");
@@ -2934,6 +2940,7 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
+            let t_snap = std::time::Instant::now();
             let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
                 ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
                 let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
@@ -2941,12 +2948,21 @@ fn run_build(
             } else {
                 None
             };
+            let snap_ms = t_snap.elapsed().as_millis();
+            let t_plan = std::time::Instant::now();
             let (planned, planned_dag) = if !is_untrusted {
                 let (cov, dag) = BuildCoverage::plan_with_dag(&cfg, &targets, effective_audit, trusted_audit, None)?;
                 (Some(cov), Some((cfg.clone(), dag)))
             } else {
                 (None, None)
             };
+            let plan_ms = t_plan.elapsed().as_millis();
+            if profile_phases {
+                eprintln!(
+                    "[turbo-lean][profile] pre_native: cfg={}ms inputs={}ms noop_snap={}ms plan_dag={}ms total={}ms",
+                    cfg_ms, inp_ms, snap_ms, plan_ms, t0.elapsed().as_millis()
+                );
+            }
             let noop_dag_cone_artifacts: Option<(Vec<PathBuf>, Vec<PathBuf>)> = noop_pre_inputs.as_ref().and_then(|_| {
                 planned_dag.as_ref().map(|(_, dag)| {
                     let cone = collect_workspace_target_cone_from_dag(&cfg, dag, &[]);
