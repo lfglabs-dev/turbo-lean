@@ -7292,6 +7292,54 @@ root = "ExeB"
     }
 
     #[test]
+    fn noop_fastpath_allows_workspace_contained_dep_pkgs_and_invalidates_on_dep_mutation() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("noop-dep-pkg-{}-{}", std::process::id(), pack::next_tmp_id()));
+        let root_raw = dir.join("proj");
+        let dep_dir = root_raw.join(".lake/packages/dep");
+        fs::create_dir_all(root_raw.join("App"))?;
+        fs::create_dir_all(dep_dir.join("Dep"))?;
+        let tc = "leanprover/lean4:v4.36.0";
+        fs::write(root_raw.join("lean-toolchain"), format!("{tc}\n"))?;
+        fs::write(
+            root_raw.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+        )?;
+        fs::write(root_raw.join("App/Main.lean"), "import Dep.Core\ndef appVal : Nat := depVal + 1\n")?;
+        fs::write(dep_dir.join("lean-toolchain"), format!("{tc}\n"))?;
+        fs::write(dep_dir.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+        fs::write(dep_dir.join("Dep/Core.lean"), "def depVal : Nat := 41\n")?;
+        let root = root_raw.canonicalize()?;
+        let mut store = TurboStore::open(Some(&dir.join("cas")))?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        let hit = try_hit_noop_fastpath(&root, tc, &[]);
+        assert!(hit.is_some(), "workspace-contained dep_pkg must hit noop_fastpath");
+        // Mutating a dependency `.lean` file must invalidate.
+        fs::write(root.join(".lake/packages/dep/Dep/Core.lean"), "def depVal : Nat := 42\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dep source edit must invalidate noop_fastpath");
+        // Rebuild restores hit; mutating dep lakefile.toml must invalidate.
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
+        fs::write(root.join(".lake/packages/dep/lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n# comment\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dep config edit must invalidate noop_fastpath");
+        // Symbolic `.git/HEAD` ref advance in dep must invalidate even without touching `.lean`.
+        fs::create_dir_all(root.join(".lake/packages/dep/.git/refs/heads"))?;
+        fs::write(root.join(".lake/packages/dep/.git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(root.join(".lake/packages/dep/.git/refs/heads/main"), "0000000000000000000000000000000000000001\n")?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "symbolic HEAD dep must hit");
+        fs::write(root.join(".lake/packages/dep/.git/refs/heads/main"), "0000000000000000000000000000000000000002\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "symbolic HEAD branch advance must invalidate noop_fastpath");
+        // Chained symbolic ref (`HEAD -> current -> main`) must refuse receipt creation (fail closed).
+        fs::write(root.join(".lake/packages/dep/.git/HEAD"), "ref: refs/heads/current\n")?;
+        fs::write(root.join(".lake/packages/dep/.git/refs/heads/current"), "ref: refs/heads/main\n")?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "chained symbolic ref must refuse noop_fastpath receipt");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_lake_recheck_dependents_preserves_preaudited_classic_modules_and_stamps_past_bv_decide() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
