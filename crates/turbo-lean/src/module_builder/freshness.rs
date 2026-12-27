@@ -168,11 +168,34 @@ pub(crate) struct PinnedMemoRecord {
     pub(crate) olean_stat: crate::zygote::OleanFileStatSig,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum ClosureChild {
+    Prebuilt {
+        module: String,
+        olean_path: PathBuf,
+        canon: PathBuf,
+    },
+    Module {
+        module: String,
+        olean_path: PathBuf,
+        pkg_root: PathBuf,
+    },
+    /// Delegation from `prebuilt_closure_export_info` (when `lake_trace_inputs` is `None`)
+    /// to `lake_closure_export_info_inner` for the same module: traverse its children without
+    /// adding a duplicate self-pair.
+    DelegateModule {
+        module: String,
+        pkg_root: PathBuf,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct LakeClosureCache {
     pub(super) manifests: HashMap<(PathBuf, bool), CachedPkgManifest>,
     pub(super) exp_memo: HashMap<(PathBuf, String, bool, bool), Option<LakeModuleExportInfo>>,
     pub(super) pb_exp_memo: HashMap<(PathBuf, bool, bool), Option<LakeModuleExportInfo>>,
+    pub(super) mod_direct_children: HashMap<(PathBuf, String, bool, bool), Vec<ClosureChild>>,
+    pub(super) pb_direct_children: HashMap<(PathBuf, bool, bool), Vec<ClosureChild>>,
     pub(super) pinned_memo: HashMap<(PathBuf, String, String, bool, bool), PinnedMemoRecord>,
     pub(super) cutoff_pins: HashMap<(PathBuf, String), CutoffPinBaseline>,
     pub(super) clean_git_pin_memo: HashMap<PathBuf, bool>,
@@ -240,6 +263,9 @@ impl LakeClosureCache {
         }
     }
 
+    /// Seed a pre-verified `LakeModuleExportInfo` into `exp_memo` without populating
+    /// `mod_direct_children` (only used by check-time caches, never `DepClosureMemo`;
+    /// `collect_prebuilt_olean_closure` intentionally fails closed if an adjacency entry is absent).
     pub(crate) fn seed_module_export_info(
         &mut self,
         pkg_root: PathBuf,
@@ -3326,7 +3352,6 @@ pub(super) fn prebuilt_closure_export_info(
     cache: &mut LakeClosureCache,
     mod_visiting: &mut HashSet<(PathBuf, String)>,
     pb_visiting: &mut HashSet<PathBuf>,
-    pb_closure_opt: Option<&mut Vec<(String, PathBuf)>>,
 ) -> Option<LakeModuleExportInfo> {
     let canon = fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf());
     let memo_key = (
@@ -3334,17 +3359,14 @@ pub(super) fn prebuilt_closure_export_info(
         strict_policy,
         cache.allow_stale_manifest_hydration,
     );
-    if pb_closure_opt.is_none() {
-        if let Some(cached) = cache.pb_exp_memo.get(&memo_key) {
-            return *cached;
-        }
+    if let Some(cached) = cache.pb_exp_memo.get(&memo_key) {
+        return *cached;
     }
     if !pb_visiting.insert(canon.clone()) {
         return None;
     }
     let had_cycle_ancestor = !mod_visiting.is_empty() || pb_visiting.len() > 1;
-    let mut local_pairs: Vec<(String, PathBuf)> = Vec::new();
-    let collect_pairs = pb_closure_opt.is_some();
+    let mut local_children: Vec<ClosureChild> = Vec::new();
     let res = (|| -> Option<LakeModuleExportInfo> {
         let mapped_spec_opt = resolve_source_spec_for_prebuilt_olean(cfg, olean_path);
         if let Some(ref mapped_spec) = mapped_spec_opt {
@@ -3368,19 +3390,19 @@ pub(super) fn prebuilt_closure_export_info(
         let (mut info, is_mod, tv) = prebuilt_artifact_traces(olean_path)?;
         if lake_trace_inputs(&tv).is_none() {
             let mapped_spec = mapped_spec_opt?;
-            return lake_closure_export_info_inner(
+            let delegated = lake_closure_export_info_inner(
                 cfg,
                 &mapped_spec,
                 strict_policy,
                 cache,
                 mod_visiting,
                 pb_visiting,
-                if collect_pairs {
-                    Some(&mut local_pairs)
-                } else {
-                    None
-                },
-            );
+            )?;
+            local_children.push(ClosureChild::DelegateModule {
+                module: mapped_spec.module_name.clone(),
+                pkg_root: mapped_spec.pkg_root.clone(),
+            });
+            return Some(delegated);
         }
         let actual_imports_h = recorded_trace_imports_hash(&tv)?;
         if !cfg.lean_githash.is_empty() && cfg.lean_githash != "lean-not-installed" {
@@ -3424,22 +3446,22 @@ pub(super) fn prebuilt_closure_export_info(
             let sub_exp = match site {
                 ImportSite::Toolchain => continue,
                 ImportSite::Prebuilt(sub_olean) => {
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), sub_olean.clone()));
-                    }
-                    prebuilt_closure_export_info(
+                    let sub_canon =
+                        fs::canonicalize(&sub_olean).unwrap_or_else(|_| sub_olean.clone());
+                    let sub_exp = prebuilt_closure_export_info(
                         cfg,
                         strict_policy,
                         &sub_olean,
                         cache,
                         mod_visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
-                    )?
+                    )?;
+                    local_children.push(ClosureChild::Prebuilt {
+                        module: sub_imp.module.clone(),
+                        olean_path: sub_olean,
+                        canon: sub_canon,
+                    });
+                    sub_exp
                 }
                 ImportSite::Module(sub_spec) => {
                     if cache.allows_cutoff_parsed_import(
@@ -3451,22 +3473,20 @@ pub(super) fn prebuilt_closure_export_info(
                     {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), spec_olean_path(&sub_spec)));
-                    }
-                    lake_closure_export_info_inner(
+                    let sub_exp = lake_closure_export_info_inner(
                         cfg,
                         &sub_spec,
                         strict_policy,
                         cache,
                         mod_visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
-                    )?
+                    )?;
+                    local_children.push(ClosureChild::Module {
+                        module: sub_imp.module.clone(),
+                        olean_path: spec_olean_path(&sub_spec),
+                        pkg_root: sub_spec.pkg_root.clone(),
+                    });
+                    sub_exp
                 }
                 ImportSite::Unresolved => return None,
             };
@@ -3498,11 +3518,9 @@ pub(super) fn prebuilt_closure_export_info(
     })();
     pb_visiting.remove(&canon);
     if let Some(info) = res {
+        cache.pb_direct_children.insert(memo_key.clone(), local_children);
         cache.pb_exp_memo.insert(memo_key, Some(info));
-        if let Some(out_pairs) = pb_closure_opt {
-            out_pairs.extend(local_pairs);
-        }
-    } else if pb_closure_opt.is_none() && !had_cycle_ancestor {
+    } else if !had_cycle_ancestor {
         cache.pb_exp_memo.insert(memo_key, None);
     }
     res
@@ -3523,7 +3541,6 @@ pub(crate) fn prebuilt_olean_export_info(
         cache,
         &mut mod_visiting,
         &mut pb_visiting,
-        None,
     )
 }
 
@@ -3545,7 +3562,6 @@ pub(crate) fn lake_closure_export_info(
         cache,
         visiting,
         &mut pb_visiting,
-        None,
     )
 }
 
@@ -3556,7 +3572,6 @@ pub(super) fn lake_closure_export_info_inner(
     cache: &mut LakeClosureCache,
     visiting: &mut HashSet<(PathBuf, String)>,
     pb_visiting: &mut HashSet<PathBuf>,
-    out_closure_opt: Option<&mut Vec<(String, PathBuf)>>,
 ) -> Option<LakeModuleExportInfo> {
     let visit_key = (spec.pkg_root.clone(), spec.module_name.clone());
     let memo_key = (
@@ -3565,17 +3580,14 @@ pub(super) fn lake_closure_export_info_inner(
         strict_policy,
         cache.allow_stale_manifest_hydration,
     );
-    if out_closure_opt.is_none() {
-        if let Some(cached) = cache.exp_memo.get(&memo_key) {
-            return *cached;
-        }
+    if let Some(cached) = cache.exp_memo.get(&memo_key) {
+        return *cached;
     }
     if !visiting.insert(visit_key.clone()) {
         return None;
     }
     let had_cycle_ancestor = visiting.len() > 1 || !pb_visiting.is_empty();
-    let mut local_pairs: Vec<(String, PathBuf)> = Vec::new();
-    let collect_pairs = out_closure_opt.is_some();
+    let mut local_children: Vec<ClosureChild> = Vec::new();
     let res = (|| -> Option<LakeModuleExportInfo> {
         let olean_path = spec_olean_path(spec);
         if !cfg.lean_githash.is_empty() && cfg.lean_githash != "lean-not-installed" {
@@ -3789,9 +3801,8 @@ pub(super) fn lake_closure_export_info_inner(
                     } else if manifest_entry.is_some() {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), pb_olean.clone()));
-                    }
+                    let pb_canon =
+                        fs::canonicalize(&pb_olean).unwrap_or_else(|_| pb_olean.clone());
                     let sub_exp = prebuilt_closure_export_info(
                         cfg,
                         strict_policy,
@@ -3799,12 +3810,12 @@ pub(super) fn lake_closure_export_info_inner(
                         cache,
                         visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
                     )?;
+                    local_children.push(ClosureChild::Prebuilt {
+                        module: sub_imp.module.clone(),
+                        olean_path: pb_olean,
+                        canon: pb_canon,
+                    });
                     for e in lake_import_trace_entries(is_mod, sub_imp, &sub_exp) {
                         import_entries.push(e);
                     }
@@ -3863,9 +3874,6 @@ pub(super) fn lake_closure_export_info_inner(
                     {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), sub_olean));
-                    }
                     let sub_exp = lake_closure_export_info_inner(
                         cfg,
                         &sub_spec,
@@ -3873,12 +3881,12 @@ pub(super) fn lake_closure_export_info_inner(
                         cache,
                         visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
                     )?;
+                    local_children.push(ClosureChild::Module {
+                        module: sub_imp.module.clone(),
+                        olean_path: sub_olean,
+                        pkg_root: sub_spec.pkg_root.clone(),
+                    });
                     for e in lake_import_trace_entries(is_mod, sub_imp, &sub_exp) {
                         import_entries.push(e);
                     }
@@ -4099,11 +4107,9 @@ pub(super) fn lake_closure_export_info_inner(
     })();
     visiting.remove(&visit_key);
     if let Some(info) = res {
+        cache.mod_direct_children.insert(memo_key.clone(), local_children);
         cache.exp_memo.insert(memo_key, Some(info));
-        if let Some(out_pairs) = out_closure_opt {
-            out_pairs.extend(local_pairs);
-        }
-    } else if out_closure_opt.is_none() && !had_cycle_ancestor {
+    } else if !had_cycle_ancestor {
         cache.exp_memo.insert(memo_key, None);
     }
     res
@@ -5473,6 +5479,8 @@ pub(super) struct DepClosureMemo {
     pub(super) dep_cone_closure: HashMap<String, Option<Vec<(String, PathBuf)>>>,
     /// The search path Lean resolves cone modules along in this build's trust mode.
     pub(super) dep_cone_search_dirs: Option<Vec<PathBuf>>,
+    /// Memoized `(module, .olean)` source-hygiene checks across `collect_prebuilt_olean_closure`.
+    pub(super) hygiene_ok: HashSet<(String, PathBuf)>,
 }
 
 impl DepClosureMemo {
@@ -5495,6 +5503,7 @@ impl DepClosureMemo {
             prebuilt_unit_memo: HashMap::new(),
             dep_cone_closure: HashMap::new(),
             dep_cone_search_dirs: None,
+            hygiene_ok: HashSet::new(),
         }
     }
 
@@ -5548,24 +5557,99 @@ impl DepClosureMemo {
         }
         let mut mod_visiting = HashSet::new();
         let mut pb_visiting = HashSet::new();
-        let mut pairs = vec![(imp.to_string(), pb_path.to_path_buf())];
-        let res = prebuilt_closure_export_info(
+        let validated = prebuilt_closure_export_info(
             cfg,
             false,
             pb_path,
             &mut self.lake_closure_cache,
             &mut mod_visiting,
             &mut pb_visiting,
-            Some(&mut pairs),
-        )
-        .and_then(|_| {
+        );
+        let res = validated.and_then(|_| {
+            // Reconstruct the exact transitive `(module, olean_path)` closure in O(V + E)
+            // from the memoized direct-child adjacency lists instead of re-traversing diamonds.
+            enum BfsNode {
+                Pb(PathBuf),
+                Mod(PathBuf, String),
+            }
+            let allow_stale = self.lake_closure_cache.allow_stale_manifest_hydration;
+            let root_canon =
+                fs::canonicalize(pb_path).unwrap_or_else(|_| pb_path.to_path_buf());
+            let mut pairs = vec![(imp.to_string(), pb_path.to_path_buf())];
+            let mut seen_pb: HashSet<PathBuf> = HashSet::new();
+            let mut seen_mod: HashSet<(PathBuf, String)> = HashSet::new();
+            let mut queue: VecDeque<BfsNode> = VecDeque::new();
+            seen_pb.insert(root_canon.clone());
+            queue.push_back(BfsNode::Pb(root_canon));
+            while let Some(node) = queue.pop_front() {
+                let children = match node {
+                    BfsNode::Pb(c) => {
+                        let Some(ch) = self
+                            .lake_closure_cache
+                            .pb_direct_children
+                            .get(&(c, false, allow_stale))
+                        else {
+                            // Intentional fail-closed exit if a memoized node lacks direct children
+                            // (e.g., symlink swap between canonicalize calls or seeded cache).
+                            return None;
+                        };
+                        ch
+                    }
+                    BfsNode::Mod(pkg_root, mod_name) => {
+                        let Some(ch) = self
+                            .lake_closure_cache
+                            .mod_direct_children
+                            .get(&(pkg_root, mod_name, false, allow_stale))
+                        else {
+                            // Intentional fail-closed exit if a memoized node lacks direct children.
+                            return None;
+                        };
+                        ch
+                    }
+                };
+                for child in children {
+                    match child {
+                        ClosureChild::Prebuilt {
+                            module,
+                            olean_path,
+                            canon,
+                        } => {
+                            pairs.push((module.clone(), olean_path.clone()));
+                            if seen_pb.insert(canon.clone()) {
+                                queue.push_back(BfsNode::Pb(canon.clone()));
+                            }
+                        }
+                        ClosureChild::Module {
+                            module,
+                            olean_path,
+                            pkg_root,
+                        } => {
+                            pairs.push((module.clone(), olean_path.clone()));
+                            if seen_mod.insert((pkg_root.clone(), module.clone())) {
+                                queue.push_back(BfsNode::Mod(pkg_root.clone(), module.clone()));
+                            }
+                        }
+                        ClosureChild::DelegateModule { module, pkg_root } => {
+                            if seen_mod.insert((pkg_root.clone(), module.clone())) {
+                                queue.push_back(BfsNode::Mod(pkg_root.clone(), module.clone()));
+                            }
+                        }
+                    }
+                }
+            }
             let allowed = crate::splitter::allowed_axioms();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.dedup_by(|a, b| a.0 == b.0);
-            pairs
-                .iter()
-                .all(|(m, p)| verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_ok())
-                .then_some(pairs)
+            for (m, p) in &pairs {
+                let hkey = (m.clone(), p.clone());
+                if !self.hygiene_ok.contains(&hkey) {
+                    if verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_err() {
+                        return None;
+                    }
+                    self.hygiene_ok.insert(hkey);
+                }
+            }
+            Some(pairs)
         });
         self.pb_olean_closure.insert(key, res.clone());
         res
