@@ -859,6 +859,16 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             `Testable.check`) runs only when `#test` or the listed helpers are invoked.",
     },
     AuditedPinnedModule {
+        module: "Plausible.Tactic",
+        source_blake3: "36d44f1ee6e923ed1c96e02112ab8d387a7cf47f27cc35ba13d4ffa1461a7e19",
+        invoked_by: &["plausible"],
+        host_helpers: &[],
+        review: "plausible a8bf4891. Own elaboration: no host read (`syntax (name := plausibleSyntax)` \
+            and `elab_rules : tactic` only; zero `initialize` blocks and zero public helper definitions). \
+            Builds `Plausible.Testable.check` and runs `evalExpr` only inside the `plausible` tactic \
+            elaborator when invoked; importers invoking `plausible` retain taint.",
+    },
+    AuditedPinnedModule {
         module: "LeanSearchClient.LoogleSyntax",
         source_blake3: "142922731a42fbf809189cc2ebd4a6ea239ce8378bedbcd5b347b0828260dead",
         invoked_by: &["#loogle"],
