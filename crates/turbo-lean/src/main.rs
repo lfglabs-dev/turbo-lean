@@ -588,6 +588,22 @@ enum Commands {
         #[arg(long)]
         verify_determinism: bool,
     },
+    /// Persistent JSONL candidate verification session backed by an in-process CoW Zygote worker
+    /// with strict kernel axiom auditing (0 sorryAx / 0 Lean.ofReduceNat / 0 Lean.trustCompiler).
+    VerifyBatch {
+        /// Project root directory (defaults to current directory)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Optional initial comma- or newline-separated imports to pre-warm once
+        #[arg(long)]
+        imports: Option<String>,
+        /// Per-candidate wall-clock timeout in milliseconds
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// Allow `sorryAx` (disabled by default; fails closed on sorry)
+        #[arg(long, default_value_t = false)]
+        allow_sorry: bool,
+    },
     /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and compact .git packs preserving HEAD
     WorktreeDedup {
         /// Path to the Lean project root
@@ -1480,6 +1496,7 @@ fn run(cli: Cli) -> Result<()> {
             project_dir, file, ..
         } => (project_dir.as_deref().or_else(|| file.parent()), true),
         Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. }
         | Commands::Gc { project_dir, .. } => (project_dir.as_deref(), true),
         _ => (None, true),
     };
@@ -1597,7 +1614,8 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Export {
             cone, project_dir, ..
         } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), None),
-        Commands::Mcp { project_dir } => (
+        Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
         ),
@@ -3077,6 +3095,224 @@ fn run(cli: Cli) -> Result<()> {
             config.as_deref(),
             public_only,
         ),
+
+        Commands::VerifyBatch {
+            project_dir,
+            imports,
+            timeout_ms,
+            allow_sorry,
+        } => {
+            use std::io::{BufRead, Write};
+            let proj_dir = project_dir
+                .map(|p| lake_build::find_project_root(&p))
+                .unwrap_or_else(|| lake_build::find_project_root(std::path::Path::new(".")));
+            if lake_build::has_lake_config(&proj_dir) {
+                module_builder::try_project_lake_inputs_tag(&proj_dir)?;
+            }
+            let toolchain = lake_build::detect_toolchain(&proj_dir);
+            anyhow::ensure!(
+                server::is_toolchain_installed(&toolchain),
+                "toolchain '{}' is not installed",
+                toolchain
+            );
+            let caller_cwd = std::env::current_dir()?;
+            let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
+            let (mut env_vars, lean_bin, req_lp) = if lake_build::has_lake_config(&proj_dir) {
+                let (ev, _) = lake_build::resolve_lake_env(&store, &proj_dir)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                let (_, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
+                (ev, lb, lp)
+            } else {
+                let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
+                let (ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                (ev, lb, lp)
+            };
+            for (k, v) in std::env::vars() {
+                if k != "LEAN_PATH" {
+                    env_vars.entry(k).or_insert(v);
+                }
+            }
+            if lake_build::has_lake_config(&proj_dir) {
+                let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
+                env_vars.insert(
+                    "TURBO_LEAN_PROJECT_DIR".to_string(),
+                    canon_proj.to_string_lossy().to_string(),
+                );
+            }
+            env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
+            let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
+                .ok()
+                .map(|cfg| {
+                    module_builder::compose_flat_filtered_args_with_options(
+                        &cfg.root_pkg.weak_lean_args,
+                        &cfg.root_pkg.more_lean_args,
+                        &cfg.root_pkg.lean_options,
+                    )
+                })
+                .unwrap_or_default();
+            let format_imports = |raw: &str| -> String {
+                raw.split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if s.starts_with("import ") {
+                            s.to_string()
+                        } else {
+                            format!("import {s}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            if !current_imports.is_empty() {
+                let tw = std::time::Instant::now();
+                let warm_src = format!("{current_imports}\n");
+                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                    &store,
+                    &toolchain,
+                    &req_lp,
+                    &env_vars,
+                    &lean_bin,
+                    &warm_src,
+                    None,
+                    Some(timeout_ms.max(1000)),
+                    &lean_args,
+                    allow_sorry,
+                )?;
+                let line = serde_json::json!({
+                    "ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out,
+                    "warmed": true,
+                    "elapsed_ms": tw.elapsed().as_millis() as u64,
+                    "errors": rep.errors,
+                });
+                writeln!(stdout, "{line}")?;
+                stdout.flush()?;
+            }
+            let stdin = std::io::stdin();
+            for raw_line in stdin.lock().lines() {
+                let raw_line = raw_line?;
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let t_req = std::time::Instant::now();
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    writeln!(stdout, "{{\"ok\":false,\"errors\":[\"invalid JSON input\"]}}")?;
+                    stdout.flush()?;
+                    continue;
+                };
+                let req_id = val.get("id").cloned();
+                let req_timeout = val
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(timeout_ms)
+                    .max(1000);
+                if let Some(imp_val) = val.get("imports") {
+                    let raw_imp = if let Some(s) = imp_val.as_str() {
+                        s.to_string()
+                    } else if let Some(arr) = imp_val.as_array() {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    current_imports = format_imports(&raw_imp);
+                    let warm_src = format!("{current_imports}\n");
+                    let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                        &store,
+                        &toolchain,
+                        &req_lp,
+                        &env_vars,
+                        &lean_bin,
+                        &warm_src,
+                        None,
+                        Some(req_timeout),
+                        &lean_args,
+                        allow_sorry,
+                    );
+                    let out = match rep {
+                        Ok(r) => serde_json::json!({
+                            "id": req_id,
+                            "ok": r.ok && r.import_ok && !r.crashed && !r.timed_out,
+                            "warmed": true,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": r.errors,
+                        }),
+                        Err(e) => serde_json::json!({
+                            "id": req_id,
+                            "ok": false,
+                            "warmed": false,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": [format!("{e:#}")],
+                        }),
+                    };
+                    writeln!(stdout, "{out}")?;
+                    stdout.flush()?;
+                    continue;
+                }
+                let Some(cmd_src) = val.get("cmd").and_then(|v| v.as_str()) else {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["missing `cmd` or `imports` field"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                };
+                let full_src = if cmd_src.trim_start().starts_with("import ") || current_imports.is_empty() {
+                    cmd_src.to_string()
+                } else {
+                    format!("{current_imports}\n{cmd_src}")
+                };
+                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                    &store,
+                    &toolchain,
+                    &req_lp,
+                    &env_vars,
+                    &lean_bin,
+                    &full_src,
+                    None,
+                    Some(req_timeout),
+                    &lean_args,
+                    allow_sorry,
+                );
+                let out = match rep {
+                    Ok(r) => {
+                        let has_sorry = r.used_constants.iter().any(|c| c == "sorryAx")
+                            || r.messages.iter().any(|m| m.contains("declaration uses 'sorry'"));
+                        let accepted = r.ok
+                            && r.import_ok
+                            && !r.crashed
+                            && !r.timed_out
+                            && (allow_sorry || !has_sorry);
+                        serde_json::json!({
+                            "id": req_id,
+                            "ok": accepted,
+                            "sorry": has_sorry,
+                            "timed_out": r.timed_out,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": r.errors,
+                            "messages": r.messages,
+                            "used_constants": r.used_constants,
+                        })
+                    }
+                    Err(e) => serde_json::json!({
+                        "id": req_id,
+                        "ok": false,
+                        "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                        "errors": [format!("{e:#}")],
+                    }),
+                };
+                writeln!(stdout, "{out}")?;
+                stdout.flush()?;
+            }
+            Ok(())
+        }
 
         Commands::Eval {
             file,
