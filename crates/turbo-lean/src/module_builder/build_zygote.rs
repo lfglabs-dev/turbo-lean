@@ -27,6 +27,7 @@ pub(crate) const BUILD_ZYGOTE_KILL_SWITCH_ENV: &str = "TURBO_LEAN_BUILD_ZYGOTE";
 pub(crate) const BUILD_ZYGOTE_PERSIST_ENV: &str = "TURBO_LEAN_BUILD_ZYGOTE_PERSIST";
 const STATS_ENV: &str = "TURBO_LEAN_BUILD_ZYGOTE_STATS";
 pub(crate) static BUILD_ZYGOTE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BUILD_ZYGOTE_BROKER_REUSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUILD_ZYGOTE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 fn persistent_pool_enabled() -> bool {
@@ -38,10 +39,10 @@ fn persistent_pool_enabled() -> bool {
 struct Parent { child: Child, stdin: ChildStdin, stdout: std::io::BufReader<ChildStdout> }
 struct GroupState {
     key: String,
-    boot_dir: PathBuf,
+    boot_dir: Option<PathBuf>,
     pkg_root: PathBuf,
-    boot_json: String,
-    setup_json: String,
+    boot_json_template: String,
+    setup_json: Option<String>,
     parent: Mutex<Option<Parent>>,
     dead: AtomicBool,
 }
@@ -103,28 +104,44 @@ impl BuildZygotePool {
             })
             .map(|(k, (c, _, _))| (k.clone(), *c))
             .collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1)); top.truncate(4); let pid = std::process::id(); let mut groups = HashMap::new();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        if !persist {
+            top.truncate(4);
+        }
+        let pid = std::process::id();
+        let mut groups = HashMap::new();
         for (k, _) in top {
             let (_, node, args) = &members[&k];
-            let Ok(setup) = super::publish::build_setup_json(cfg, dag, node, None, None) else { continue };
-            // Groups with dynlib/plugin loads are refused (the parent cone must stay quiesced).
-            if setup["dynlibs"].as_array().is_some_and(|a| !a.is_empty()) || setup["plugins"].as_array().is_some_and(|a| !a.is_empty()) { continue; }
-            let boot_dir = node.pkg_root.join(".lake/build").join(format!(".turbo_build_zygote_{pid}_{k}"));
-            if fs::create_dir_all(&boot_dir).is_err() { continue; }
-            let setup_path = boot_dir.join("setup.json");
             // All four Import fields are required by the worker's boot `FromJson` deriving.
             let imports: Vec<Value> = node.import_specs.iter().map(|i| json!({"module": i.module, "importAll": i.import_all, "isExported": i.is_exported, "isMeta": i.is_meta})).collect();
-            let boot = json!({"imports": imports, "isModule": node.is_module, "setupPath": setup_path.display().to_string(), "encodedArgs": args.join("\n")});
-            let (Ok(sb), Ok(bb)) = (serde_json::to_string(&setup), serde_json::to_string(&boot)) else { continue };
-            if fs::write(&setup_path, sb.as_bytes()).is_err() || fs::write(boot_dir.join("boot.json"), bb.as_bytes()).is_err() { continue; }
+            // PID-free template used to compute the persistent broker's `parent_key` so separate
+            // invocations hit the warm parent instead of hashing `.turbo_build_zygote_<pid>_<k>`.
+            let boot_tpl = json!({"imports": imports, "isModule": node.is_module, "setupPath": "", "encodedArgs": args.join("\n")});
+            let Ok(bt_str) = serde_json::to_string(&boot_tpl) else { continue };
+            let (boot_dir, setup_json) = if persist {
+                // Broker path builds `setup.json` lazily on dispatch and writes under its own dir.
+                (None, None)
+            } else {
+                let Ok(setup) = super::publish::build_setup_json(cfg, dag, node, None, None) else { continue };
+                // Groups with dynlib/plugin loads are refused (the parent cone must stay quiesced).
+                if setup["dynlibs"].as_array().is_some_and(|a| !a.is_empty()) || setup["plugins"].as_array().is_some_and(|a| !a.is_empty()) { continue; }
+                let bdir = node.pkg_root.join(".lake/build").join(format!(".turbo_build_zygote_{pid}_{k}"));
+                if fs::create_dir_all(&bdir).is_err() { continue; }
+                let setup_path = bdir.join("setup.json");
+                let mut boot_on_disk = boot_tpl;
+                boot_on_disk["setupPath"] = Value::String(setup_path.display().to_string());
+                let (Ok(sb), Ok(bb)) = (serde_json::to_string(&setup), serde_json::to_string(&boot_on_disk)) else { continue };
+                if fs::write(&setup_path, sb.as_bytes()).is_err() || fs::write(bdir.join("boot.json"), bb.as_bytes()).is_err() { continue; }
+                (Some(bdir), Some(sb))
+            };
             groups.insert(
                 k.clone(),
                 Arc::new(GroupState {
                     key: k,
                     boot_dir,
                     pkg_root: node.pkg_root.clone(),
-                    boot_json: bb,
-                    setup_json: sb,
+                    boot_json_template: bt_str,
+                    setup_json,
                     parent: Mutex::new(None),
                     dead: AtomicBool::new(false),
                 }),
@@ -275,9 +292,10 @@ impl BuildZygotePool {
     }
 
     fn spawn_parent(&self, cfg: &ProjectConfig, gs: &GroupState, lp: &str, ld: &str) -> Option<Parent> {
+        let boot_dir = gs.boot_dir.as_ref()?;
         let zygote = crate::zygote::ensure_zygote_binary_at(&self.store_root, &cfg.lean_bin, &crate::zygote::build_auditor_bootstrap_env(cfg)).ok()?;
         let mut cmd = Command::new(&zygote);
-        cmd.arg("--build-module").arg(gs.boot_dir.join("boot.json")).current_dir(&gs.pkg_root)
+        cmd.arg("--build-module").arg(boot_dir.join("boot.json")).current_dir(&gs.pkg_root)
             .env("PATH", super::dag::verifier_path(&cfg.lean_bin)).env("LEAN", &cfg.lean_bin)
             .env("LEAN_PATH", lp).env("LD_LIBRARY_PATH", ld)
             .env("LEAN_STACK_SIZE_KB", std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".into()))
@@ -306,50 +324,27 @@ impl BuildZygotePool {
 
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_via_broker(
-        &self,
-        sock_path: &Path,
-        cfg: &ProjectConfig,
-        dag: &ModuleDag,
-        node: &ModuleNode,
-        gs: &GroupState,
-        req_val: &Value,
-        lp: &str,
-        ld: &str,
-        timeout: Duration,
-    ) -> Option<u32> {
+    fn dispatch_via_broker(&self, sock_path: &Path, cfg: &ProjectConfig, dag: &ModuleDag, node: &ModuleNode, gs: &GroupState, req_val: &Value, lp: &str, ld: &str, timeout: Duration) -> Option<u32> {
         use std::os::unix::net::UnixStream;
-        let zygote = crate::zygote::ensure_zygote_binary_at(
-            &self.store_root,
-            &cfg.lean_bin,
-            &crate::zygote::build_auditor_bootstrap_env(cfg),
-        )
-        .ok()?;
+        let setup_json = match gs.setup_json.as_deref() {
+            Some(s) => s.to_string(),
+            None => {
+                let setup = super::publish::build_setup_json(cfg, dag, node, None, None).ok()?;
+                if setup["dynlibs"].as_array().is_some_and(|a| !a.is_empty()) || setup["plugins"].as_array().is_some_and(|a| !a.is_empty()) { return None; }
+                serde_json::to_string(&setup).ok()?
+            }
+        };
+        let zygote = crate::zygote::ensure_zygote_binary_at(&self.store_root, &cfg.lean_bin, &crate::zygote::build_auditor_bootstrap_env(cfg)).ok()?;
         let stack_kb = std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".into());
-        let sysroot = crate::zygote::derive_lean_sysroot_from_bin(&cfg.lean_bin)
-            .map(|p| p.display().to_string());
+        let sysroot = crate::zygote::derive_lean_sysroot_from_bin(&cfg.lean_bin).map(|p| p.display().to_string());
         let vpath = super::dag::verifier_path(&cfg.lean_bin);
         // Bind parent key to all spawn inputs AND live stat signatures of every transitive
         // imported `.olean` + companion artifacts (`.olean.server`, `.olean.private`, `.ir`,
         // `.ir.sig`) so any upstream edit immediately rotates the persistent parent.
         let mut pk_h = blake3::Hasher::new();
-        pk_h.update(b"persist-zygote-parent-v2:");
-        for b in [
-            crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(),
-            gs.key.as_bytes(),
-            zygote.as_os_str().as_encoded_bytes(),
-            cfg.lean_bin.as_os_str().as_encoded_bytes(),
-            gs.pkg_root.as_os_str().as_encoded_bytes(),
-            gs.boot_json.as_bytes(),
-            gs.setup_json.as_bytes(),
-            vpath.as_bytes(),
-            lp.as_bytes(),
-            ld.as_bytes(),
-            stack_kb.as_bytes(),
-            sysroot.as_deref().unwrap_or("").as_bytes(),
-        ] {
-            pk_h.update(&(b.len() as u64).to_le_bytes());
-            pk_h.update(b);
+        pk_h.update(b"persist-zygote-parent-v3:");
+        for b in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), gs.key.as_bytes(), zygote.as_os_str().as_encoded_bytes(), cfg.lean_bin.as_os_str().as_encoded_bytes(), gs.pkg_root.as_os_str().as_encoded_bytes(), gs.boot_json_template.as_bytes(), setup_json.as_bytes(), vpath.as_bytes(), lp.as_bytes(), ld.as_bytes(), stack_kb.as_bytes(), sysroot.as_deref().unwrap_or("").as_bytes()] {
+            pk_h.update(&(b.len() as u64).to_le_bytes()); pk_h.update(b);
         }
         let mut dep_oleans: Vec<PathBuf> = node.external_olean_deps.iter().map(|(_, p)| p.clone()).collect();
         for m in &node.expected_all_deps {
@@ -392,16 +387,17 @@ impl BuildZygotePool {
         });
         let msg = json!({
             "action": "dispatch", "group_key": gs.key, "parent_key": parent_key,
-            "zygote_bin": zygote.display().to_string(), "boot_json": gs.boot_json, "setup_json": gs.setup_json,
+            "zygote_bin": zygote.display().to_string(), "boot_json": gs.boot_json_template, "setup_json": setup_json,
             "pkg_root": gs.pkg_root.display().to_string(), "env": env_obj, "req": req_val,
             "timeout_ms": timeout.as_millis().clamp(1000, 60_000) as u64,
         }).to_string() + "\n";
         stream.write_all(msg.as_bytes()).ok()?; stream.flush().ok()?;
         let mut line = String::new();
         std::io::BufReader::new(stream).read_line(&mut line).ok()?;
-        serde_json::from_str::<Value>(&line).ok()
-            .filter(|r| r["spawned"].as_bool() == Some(true))
-            .and_then(|r| r["pid"].as_u64().filter(|&v| v > 0 && v <= i32::MAX as u64).map(|v| v as u32))
+        let parsed = serde_json::from_str::<Value>(&line).ok()?;
+        if parsed["spawned"].as_bool() != Some(true) { return None; }
+        if parsed["broker_reused"].as_bool() == Some(true) { BUILD_ZYGOTE_BROKER_REUSED.fetch_add(1, Ordering::Relaxed); }
+        parsed["pid"].as_u64().filter(|&v| v > 0 && v <= i32::MAX as u64).map(|v| v as u32)
     }
 
     #[cfg(not(unix))]
@@ -429,11 +425,7 @@ fn kill_and_clean_parent(mut p: Parent, boot_dir: &Path) {
 pub fn run_persistent_broker(socket: &Path, idle_secs: u64) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    anyhow::ensure!(
-        socket.as_os_str().len() < 104,
-        "build-zygote broker socket path exceeds Unix SUN_LEN: {}",
-        socket.display()
-    );
+    anyhow::ensure!(socket.as_os_str().len() < 104, "build-zygote broker socket path exceeds Unix SUN_LEN: {}", socket.display());
     if let Some(dir) = socket.parent() { crate::shm_cache::ensure_private_dir_all(dir)?; }
     let lock_p = socket.with_extension("lock");
     let Ok(Some(_lock)) = crate::shm_cache::acquire_flock(&lock_p, true, true) else { return Ok(()); };
@@ -481,7 +473,8 @@ pub fn run_persistent_broker(socket: &Path, idle_secs: u64) -> anyhow::Result<()
                 }
                 let gk = v["group_key"].as_str().unwrap_or("").to_string();
                 let handshake_timeout = Duration::from_millis(v["timeout_ms"].as_u64().unwrap_or(30_000).clamp(1000, 60_000));
-                if !pool.contains_key(&pk) {
+                let broker_reused = pool.contains_key(&pk);
+                if !broker_reused {
                     while pool.len() >= max_parents
                         || pool.values().map(|e| proc_rss_anon_kib(e.parent.child.id())).sum::<u64>() > max_rss_kib
                     {
@@ -530,7 +523,17 @@ pub fn run_persistent_broker(socket: &Path, idle_secs: u64) -> anyhow::Result<()
                             _ => { unsafe { libc::killpg(ppid as i32, libc::SIGKILL) }; None }
                         }
                     });
-                    match res { Some(resp) => reply_out = resp, None => remove_pk = true }
+                    match res {
+                        Some(resp) => {
+                            if let Ok(mut rv) = serde_json::from_str::<Value>(&resp) {
+                                rv["broker_reused"] = Value::Bool(broker_reused);
+                                reply_out = rv.to_string() + "\n";
+                            } else {
+                                reply_out = resp;
+                            }
+                        }
+                        None => remove_pk = true,
+                    }
                 }
                 if remove_pk {
                     failed_keys.insert(pk.clone(), std::time::Instant::now());
@@ -566,19 +569,12 @@ impl Drop for BuildZygotePool {
             if let Ok(mut pg) = gs.parent.lock() {
                 if let Some(mut p) = pg.take() { unsafe { libc::killpg(p.child.id() as i32, libc::SIGKILL) }; let _ = p.child.wait(); killed += 1; }
             }
-            let _ = fs::remove_dir_all(&gs.boot_dir);
+            if let Some(ref bdir) = gs.boot_dir {
+                let _ = fs::remove_dir_all(bdir);
+            }
         }
-        if std::env::var(STATS_ENV).is_ok_and(|v| v != "0")
-            || std::env::var("TURBO_LEAN_PROFILE_PHASES")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        {
-            eprintln!(
-                "turbo-lean: build-zygote hits={} fallbacks={} parents_killed={} persist={}",
-                BUILD_ZYGOTE_HITS.load(Ordering::Relaxed),
-                BUILD_ZYGOTE_FALLBACKS.load(Ordering::Relaxed),
-                killed,
-                self.persist_socket.is_some()
-            );
+        if std::env::var(STATS_ENV).is_ok_and(|v| v != "0") || std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+            eprintln!("turbo-lean: build-zygote hits={} broker_reused={} fallbacks={} parents_killed={} persist={}", BUILD_ZYGOTE_HITS.load(Ordering::Relaxed), BUILD_ZYGOTE_BROKER_REUSED.load(Ordering::Relaxed), BUILD_ZYGOTE_FALLBACKS.load(Ordering::Relaxed), killed, self.persist_socket.is_some());
         }
     }
 }
