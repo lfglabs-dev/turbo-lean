@@ -5788,6 +5788,103 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
     })
 }
 
+/// Read-only on-disk verification of a single CAS-hit module under a caller-held
+/// `PUBLISH_LOCK` and shared per-package `PublishFlockGuard`.
+pub(super) fn verify_cas_outputs_on_disk_consistent(
+    flock: &crate::shm_cache::PublishFlockGuard,
+    node: &ModuleNode,
+    target_root: &Path,
+    checked_outputs: &[BlobEntry],
+    max_lakefile_mtime: Option<std::time::SystemTime>,
+    allow_shm_hash: bool,
+) -> Result<Option<ModuleArtifactTierDigests>> {
+    let expected_set: HashSet<PathBuf> = checked_outputs.iter().map(|e| target_root.join(&e.rel_path)).collect();
+    let mut paths: Vec<PathBuf> = olean_artifact_paths(&node.olean_path).into_iter().map(|(_, p)| p).collect();
+    paths.extend(checked_outputs.iter().map(|e| target_root.join(&e.rel_path)));
+    flock.read_consistent(&paths, || {
+        if max_lakefile_mtime.is_some_and(|lm| fs::metadata(&node.olean_path).and_then(|m| m.modified()).ok().is_none_or(|om| om < lm))
+            || (!node.needs_c && fs::symlink_metadata(&node.c_path).is_ok())
+            || olean_artifact_paths(&node.olean_path).iter().any(|(_, ap)| !expected_set.contains(ap) && fs::symlink_metadata(ap).is_ok())
+        {
+            return Ok(None);
+        }
+        let mut verified = HashMap::with_capacity(checked_outputs.len());
+        let ok = validate_materialized_module_artifacts(node, false) && checked_outputs.iter().all(|entry| {
+            let p = target_root.join(&entry.rel_path);
+            hash_single_artifact_file_cached(&p, false, allow_shm_hash).is_ok_and(|h| {
+                let m = h.stat.size == entry.size_bytes && blake3::Hash::from(h.blake3).to_hex().as_str() == entry.blob_hash;
+                if m { verified.insert(p, h.blake3); }
+                m
+            })
+        });
+        if !ok { return Ok(None); }
+        let art_paths = olean_artifact_paths(&node.olean_path);
+        let direct: Option<Vec<Option<[u8; 32]>>> = art_paths.iter().map(|(_, ap)| {
+            verified.get(ap).copied().map(Some).or_else(|| fs::symlink_metadata(ap).is_err().then_some(None))
+        }).collect();
+        if let Some(dh) = direct.filter(|h| h[0].is_some()) {
+            Ok(Some(ModuleArtifactTierDigests {
+                full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &dh, &[0, 1, 2, 3, 4, 5]),
+                dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &dh, &[0, 4, 5]),
+                dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &dh, &[0, 4, 5]),
+            }))
+        } else {
+            compute_module_artifact_tier_digests_locked(&node.olean_path, Some(flock)).map(Some)
+        }
+    })
+}
+
+/// Parallel read-only on-disk verification for a ready frontier of CAS-hit modules
+/// (`V4-PARALLEL-CAS-VERIFY`). Acquires `PUBLISH_LOCK` once and one shared package
+/// flock per distinct `pkg_root` (in sorted order to prevent deadlock), then verifies
+/// every module concurrently across up to 16 scoped threads with inline fallback on
+/// thread-spawn failure.
+pub(super) fn verify_cas_batch_parallel(
+    items: &[(&ModuleNode, &Path, &[BlobEntry])],
+    max_lakefile_mtime: Option<std::time::SystemTime>,
+    allow_shm_hash: bool,
+) -> Result<Vec<Result<Option<ModuleArtifactTierDigests>>>> {
+    if items.is_empty() { return Ok(Vec::new()); }
+    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
+    let pkg_roots: BTreeSet<&Path> = items.iter().map(|(n, _, _)| n.pkg_root.as_path()).collect();
+    let mut flocks: HashMap<&Path, crate::shm_cache::PublishFlockGuard> = HashMap::with_capacity(pkg_roots.len());
+    for root in pkg_roots { flocks.insert(root, acquire_publish_flock_mode(root, false, false)?); }
+    let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).min(items.len());
+    let chunk_size = items.len().div_ceil(n_workers);
+    let mut out: Vec<Option<Result<Option<ModuleArtifactTierDigests>>>> = (0..items.len()).map(|_| None).collect();
+    let flocks_ref = &flocks;
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let mut inline_chunks = Vec::new();
+        for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            match std::thread::Builder::new().name(format!("tl-cas-verify-{chunk_idx}")).spawn_scoped(s, move || {
+                let res = chunk.iter().map(|(node, target_root, checked_outputs)| {
+                    let flock = flocks_ref.get(node.pkg_root.as_path()).expect("pkg flock");
+                    verify_cas_outputs_on_disk_consistent(flock, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash)
+                }).collect::<Vec<_>>();
+                (base, res)
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => inline_chunks.push((base, chunk)),
+            }
+        }
+        for (base, chunk) in inline_chunks {
+            for (offset, (node, target_root, checked_outputs)) in chunk.iter().enumerate() {
+                let flock = flocks_ref.get(node.pkg_root.as_path()).expect("pkg flock");
+                out[base + offset] = Some(verify_cas_outputs_on_disk_consistent(flock, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash));
+            }
+        }
+        for h in handles {
+            if let Ok((base, res)) = h.join() {
+                for (offset, r) in res.into_iter().enumerate() { out[base + offset] = Some(r); }
+            }
+        }
+    });
+    Ok(out.into_iter().map(|slot| slot.unwrap_or_else(|| Ok(None))).collect())
+}
+
 pub(super) fn commit_staged_module_cas_entry(
     store: &mut TurboStore,
     mod_action_key: &str,
@@ -7936,6 +8033,113 @@ fn build_project_modules_native_inner(
 
         loop {
             if fatal_err.is_none() {
+                // V4-PARALLEL-CAS-VERIFY: batch read-only CAS on-disk verification across
+                // worker threads under one `PUBLISH_LOCK` + one shared flock per package.
+                if !preserve_project && !is_untrusted && !census_enabled() {
+                    let mut serial_fallback: VecDeque<String> = VecDeque::new();
+                    while ready_to_evaluate.len() >= 2 {
+                        struct ParCasItem {
+                            mod_name: String, mod_key: String, dep_csimp_posture_digest: Option<String>,
+                            checked_outputs: Vec<BlobEntry>, trace_log: Vec<serde_json::Value>,
+                            csimp_obs: Option<crate::kernel::CompiledModuleCsimpObservation>,
+                        }
+                        let (mut wave_items, mut wave_fallback) = (Vec::new(), Vec::new());
+                        while let Some(mod_name) = ready_to_evaluate.pop_front() {
+                            if ext_blocked_mods.contains(&mod_name) || evaluated_mods.contains(&mod_name) { continue; }
+                            let verified_ready = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
+                            if !verified_ready && (spec_in_degree.get(&mod_name).copied().unwrap_or(0) != 0
+                                || dag.nodes.get(&mod_name).is_some_and(|n| !n.direct_dag_deps.iter().all(|imp| probe_tier_digests.contains_key(imp))))
+                            { continue; }
+                            let node = dag.nodes.get(&mod_name).expect("ready module in dag");
+                            if package_is_read_only(&canon_dir, &node.pkg_root) || cache_excluded_mods.contains(&mod_name) || node_cache_excluded_for_mode(&cfg, node, kernel_audit) {
+                                wave_fallback.push(mod_name); continue;
+                            }
+                            let active_tiers = if verified_ready { &tier_digests } else { &probe_tier_digests };
+                            let Ok((dep_digests_vec, _, dynlib_digests)) = gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, active_tiers) else {
+                                wave_fallback.push(mod_name); continue;
+                            };
+                            let active_obs = if verified_ready { &compiled_csimp_obs } else { &probe_csimp_obs };
+                            let (dep_csimp_posture_digest, _) = compute_dep_csimp_posture(node, active_obs);
+                            let Ok((mod_key, fallback_c_key_opt)) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
+                                &cfg, node, &dep_digests_vec, node.needs_c, !node.needs_c, &dynlib_digests, dep_csimp_posture_digest.as_deref(),
+                            ) else { wave_fallback.push(mod_name); continue; };
+                            let t_cas_lookup = profile_phases.then(Instant::now);
+                            let cas_hit_outputs = store.get_cached_action(&mod_key, trust_domain).ok().flatten()
+                                .or_else(|| fallback_c_key_opt.as_deref().and_then(|k| store.get_cached_action(k, trust_domain).ok().flatten()));
+                            if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
+                            let target_root = if node.pkg_root.starts_with(&canon_dir) { &canon_dir } else { &node.pkg_root };
+                            let Some(outputs) = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node)) else {
+                                wave_fallback.push(mod_name); continue;
+                            };
+                            let mut cas_trace_log: Option<Vec<serde_json::Value>> = Some(Vec::new());
+                            for entry in outputs.iter().filter(|e| e.rel_path == "thm:trace_log") {
+                                cas_trace_log = store.read_blob_verified(&entry.blob_hash).ok()
+                                    .filter(|b| b.len() as u64 == entry.size_bytes && blake3::hash(b).to_hex().as_str() == entry.blob_hash)
+                                    .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok());
+                                if cas_trace_log.is_none() { break; }
+                            }
+                            let cas_csimp_obs = crate::zygote::read_cached_csimp_posture_blob(store, &outputs).ok();
+                            let (Some(trace_log), Some(csimp_obs)) = (cas_trace_log, cas_csimp_obs) else { wave_fallback.push(mod_name); continue; };
+                            let checked_outputs: Vec<BlobEntry> = outputs.into_iter().filter(|e| !e.rel_path.starts_with("thm:") && (node.needs_c || e.kind != "c")).collect();
+                            evaluated_mods.insert(mod_name.clone());
+                            wave_items.push(ParCasItem { mod_name, mod_key, dep_csimp_posture_digest, checked_outputs, trace_log, csimp_obs });
+                        }
+                        if wave_items.len() < 2 {
+                            for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); }
+                            serial_fallback.extend(wave_fallback);
+                            break;
+                        }
+                        let t_cas_verify = profile_phases.then(Instant::now);
+                        let allow_shm_hash = !crate::shm_cache::is_untrusted_shm_bypass_active();
+                        let batch_refs: Vec<(&ModuleNode, &Path, &[BlobEntry])> = wave_items.iter().map(|item| {
+                            let node = dag.nodes.get(&item.mod_name).expect("node in dag");
+                            let target_root = if node.pkg_root.starts_with(&canon_dir) { canon_dir.as_path() } else { node.pkg_root.as_path() };
+                            (node, target_root, item.checked_outputs.as_slice())
+                        }).collect();
+                        let batch_res = verify_cas_batch_parallel(&batch_refs, max_lakefile_mtime, allow_shm_hash);
+                        if let Some(t) = t_cas_verify { prof_cas_verify_us += t.elapsed().as_micros(); }
+                        let mut parallel_hits = 0usize;
+                        match batch_res {
+                            Ok(results) => for (item, res) in wave_items.into_iter().zip(results) {
+                                if let Ok(Some(cas_tiers)) = res {
+                                    parallel_hits += 1;
+                                    let dig = cas_tiers.full.clone();
+                                    if let Some(ref obs) = item.csimp_obs { probe_csimp_obs.insert(item.mod_name.clone(), obs.clone()); }
+                                    if !shared_lib_local_mods.contains(&item.mod_name) {
+                                        probe_olean_digests.insert(item.mod_name.clone(), dig.clone());
+                                        probe_tier_digests.insert(item.mod_name.clone(), cas_tiers);
+                                        spec_unlocked.insert(item.mod_name.clone());
+                                        warm_spec_tainted.insert(item.mod_name.clone());
+                                        if let Some(deps) = dependents.get(&item.mod_name) {
+                                            for dep_child in deps {
+                                                if ext_blocked_mods.contains(dep_child) { continue; }
+                                                if let Some(sdeg) = spec_in_degree.get_mut(dep_child) {
+                                                    *sdeg = sdeg.saturating_sub(1);
+                                                    if *sdeg == 0 && !evaluated_mods.contains(dep_child)
+                                                        && dag.nodes.get(dep_child).is_some_and(|cn| compute_module_raw_import_dynlibs(&dag, cn).iter().all(|dp| dp.is_file()))
+                                                    { ready_to_evaluate.push_back(dep_child.clone()); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pending_audit_meta.insert(item.mod_name.clone(), PendingAuditOrigin::CasRestored {
+                                        dig, mod_key: item.mod_key, preserve_lake: false, materialized_freshly: false,
+                                        allow_sidecar_shm: true, trace_log: item.trace_log, csimp_obs: item.csimp_obs,
+                                        csimp_posture_key: item.dep_csimp_posture_digest,
+                                    });
+                                    pending_audit_queue.push_back(item.mod_name);
+                                } else {
+                                    evaluated_mods.remove(&item.mod_name);
+                                    serial_fallback.push_back(item.mod_name);
+                                }
+                            },
+                            Err(_) => for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); },
+                        }
+                        serial_fallback.extend(wave_fallback);
+                        if parallel_hits == 0 { break; }
+                    }
+                    ready_to_evaluate.extend(serial_fallback);
+                }
                 while let Some(mod_name) = ready_to_evaluate.pop_front() {
                     if ext_blocked_mods.contains(&mod_name) {
                         continue;
@@ -8198,17 +8402,7 @@ fn build_project_modules_native_inner(
                                     })
                                 };
                                 let verify_on_disk_consistent = |flock: &crate::shm_cache::PublishFlockGuard| -> Result<Option<ModuleArtifactTierDigests>> {
-                                    flock.read_consistent(&paths, || {
-                                        if max_lakefile_mtime.is_some_and(|lm| fs::metadata(&node.olean_path).and_then(|m| m.modified()).ok().is_none_or(|om| om < lm))
-                                            || (!node.needs_c && fs::symlink_metadata(&node.c_path).is_ok())
-                                            || olean_artifact_paths(&node.olean_path).iter().any(|(_, ap)| !expected_set.contains(ap) && fs::symlink_metadata(ap).is_ok())
-                                        {
-                                            return Ok(None);
-                                        }
-                                        let mut verified = HashMap::with_capacity(checked_outputs.len());
-                                        if !verify_outputs_into(&mut verified) { return Ok(None); }
-                                        tiers_from_verified(flock, &verified).map(Some)
-                                    })
+                                    verify_cas_outputs_on_disk_consistent(flock, node, target_root, &checked_outputs, max_lakefile_mtime, allow_shm_hash)
                                 };
                                 let mut materialized_freshly = false;
                                 let mut reacquired_flock = false;
@@ -11172,5 +11366,65 @@ mod w2_batch_cas_publish {
         let (unique, first_of) = w2_batch_acquire_order(&[w2_pending("k_b", "x"), w2_pending("k_a", "y"), w2_pending("k_b", "x")]);
         assert_eq!(unique, vec![1, 0], "reversed input [B, A] must acquire unique leases in sorted [A(1), B(0)] order");
         assert_eq!(first_of, vec![0, 1, 0], "duplicate index 2 mirrors first occurrence 0 for result scatter");
+    }
+
+    #[test]
+    fn v4_parallel_cas_batch_verify_matches_and_falls_back_on_mismatch() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v4parcas-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
+        fs::create_dir_all(dir.join(".lake/build/ir"))?;
+        let mk_node = |name: &str, bytes: &[u8]| -> Result<(ModuleNode, Vec<BlobEntry>)> {
+            let rel = format!(".lake/build/lib/lean/{name}.olean");
+            let irel = format!(".lake/build/lib/lean/{name}.ilean");
+            let olean = dir.join(&rel);
+            let ilean = dir.join(&irel);
+            fs::write(&olean, bytes)?;
+            fs::write(&ilean, b"{}")?;
+            let node = ModuleNode {
+                module_name: name.to_string(), pkg_name: "p".to_string(), pkg_base_name: "p".to_string(),
+                target_name: "p".to_string(), is_root_pkg: true, pkg_root: dir.clone(), src_root: dir.clone(),
+                src_path: dir.join(format!("{name}.lean")), build_lib_lean_dir: dir.join(".lake/build/lib/lean"),
+                build_native_lib_dir: dir.join(".lake/build/lib"), build_ir_dir: dir.join(".lake/build/ir"),
+                olean_path: olean, ilean_path: ilean,
+                c_path: dir.join(format!(".lake/build/ir/{name}.c")), is_module: false, uses_include_str: false,
+                has_prelude: true, needs_c: false, needs_co_export: false, needs_dynlib: false,
+                precompile_modules: false, is_exe_target: false, platform_independent: None,
+                import_specs: Vec::new(), lean_options: BTreeMap::new(), strong_args: Vec::new(),
+                weak_args: Vec::new(), src_blake3: String::new(), public_export_digest: String::new(),
+                private_body_digest: String::new(), direct_dag_deps: Vec::new(),
+                external_olean_deps: Vec::new(), prebuilt_olean_deps: Vec::new(),
+                expected_all_deps: Vec::new(), extern_lib_digests: Vec::new(),
+                pkg_config_digest: String::new(), native_unsupported: None, link_unsupported: None,
+            };
+            let entry = BlobEntry {
+                rel_path: rel,
+                kind: "olean".to_string(),
+                blob_hash: blake3::hash(bytes).to_hex().to_string(),
+                size_bytes: bytes.len() as u64,
+            };
+            let ientry = BlobEntry {
+                rel_path: irel,
+                kind: "ilean".to_string(),
+                blob_hash: blake3::hash(b"{}").to_hex().to_string(),
+                size_bytes: 2,
+            };
+            Ok((node, vec![entry, ientry]))
+        };
+        let (n1, o1) = mk_node("ModA", b"olean-alpha")?;
+        let (n2, mut o2) = mk_node("ModB", b"olean-beta")?;
+        o2[0].blob_hash = blake3::hash(b"wrong-bytes").to_hex().to_string();
+        let (n3, o3) = mk_node("ModC", b"olean-gamma")?;
+        let items = vec![
+            (&n1, dir.as_path(), o1.as_slice()),
+            (&n2, dir.as_path(), o2.as_slice()),
+            (&n3, dir.as_path(), o3.as_slice()),
+        ];
+        let res = verify_cas_batch_parallel(&items, None, false)?;
+        assert_eq!(res.len(), 3);
+        assert!(res[0].as_ref().ok().and_then(|o| o.as_ref()).is_some(), "matching ModA must verify");
+        assert!(res[1].as_ref().ok().and_then(|o| o.as_ref()).is_none(), "mismatched ModB must fall back");
+        assert!(res[2].as_ref().ok().and_then(|o| o.as_ref()).is_some(), "matching ModC must verify");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
