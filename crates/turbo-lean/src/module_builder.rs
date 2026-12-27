@@ -26359,4 +26359,115 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_sidecar_clean_stamp_hit_and_fail_closed_invalidation() -> Result<()> {
+        let _guard = BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_sidecar_clean_test_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let shm_dir = dir.join("shm");
+        let build_dir = dir.join(".lake/build");
+        let lib_dir = build_dir.join("lib/lean");
+        let ir_dir = build_dir.join("ir");
+        fs::create_dir_all(&shm_dir)?;
+        fs::create_dir_all(&lib_dir)?;
+        fs::create_dir_all(&ir_dir)?;
+        let prev_home = std::env::var_os("TURBO_LEAN_HOME");
+        std::env::set_var("TURBO_LEAN_HOME", &shm_dir);
+        let olean_path = lib_dir.join("Demo.olean");
+        let ilean_path = lib_dir.join("Demo.ilean");
+        let c_path = ir_dir.join("Demo.c");
+        let trace_path = olean_path.with_extension("trace");
+        let setup_path = ir_dir.join("Demo.setup.json");
+        let olean_hash = PathBuf::from(format!("{}.hash", olean_path.display()));
+        let ilean_hash = PathBuf::from(format!("{}.hash", ilean_path.display()));
+        let c_hash = PathBuf::from(format!("{}.hash", c_path.display()));
+        fs::write(&olean_path, b"olean-dummy-bytes")?;
+        fs::write(&ilean_path, b"ilean-dummy-bytes")?;
+        fs::write(&trace_path, b"{\"depHash\":\"0123456789abcdef\"}")?;
+        fs::write(&setup_path, b"{\"name\":\"Demo\"}")?;
+        fs::write(&olean_hash, b"0123456789abcdef\n")?;
+        fs::write(&ilean_hash, b"fedcba9876543210\n")?;
+        let mut node: ModuleNode = serde_json::from_value(serde_json::json!({
+            "module_name": "Demo", "pkg_name": "demo", "target_name": "Demo", "is_root_pkg": true,
+            "pkg_root": dir, "src_root": dir, "src_path": dir.join("Demo.lean"),
+            "build_lib_lean_dir": lib_dir, "build_native_lib_dir": lib_dir, "build_ir_dir": ir_dir,
+            "olean_path": olean_path, "ilean_path": ilean_path, "c_path": c_path,
+            "is_module": false, "has_prelude": false, "needs_c": false, "needs_co_export": false,
+            "needs_dynlib": false, "precompile_modules": false, "strong_args": [], "weak_args": [],
+            "src_blake3": "deadbeef",
+            "direct_dag_deps": [], "external_olean_deps": [], "expected_all_deps": [],
+            "extern_lib_digests": [], "pkg_config_digest": "",
+            "native_unsupported": Option::<String>::None, "link_unsupported": Option::<String>::None,
+        }))?;
+        let res = (|| -> Result<()> {
+            // Same-tick store (ctime within 50ms of stamp_ns) must NOT persist a racy stamp,
+            // even after sleeping past 50ms before lookup (Astra F1 racy-index invariant).
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "same-tick freshly written sidecar stamp must fail closed"
+            );
+            // Storing once files are older than 50ms persists a valid non-racy stamp.
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            assert!(
+                is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "aged clean sidecars must hit sidecar_clean_v1 stamp"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", false),
+                "allow_shm=false must fail closed"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-2", "dig-1", true),
+                "mod_key mismatch must fail closed"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-2", true),
+                "dig mismatch must fail closed"
+            );
+            // Stale `.c.hash` when `!needs_c` must fail closed.
+            fs::write(&c_hash, b"0000000000000000\n")?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "stale .c.hash when !needs_c must fail closed"
+            );
+            fs::remove_file(&c_hash)?;
+            assert!(is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true));
+            // Mutating `.trace` must fail closed.
+            fs::write(&trace_path, b"{\"depHash\":\"tampered\"}")?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "mutated .trace must fail closed"
+            );
+            // Re-stamping after aging hits again.
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            assert!(is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true));
+            // Deleting `.setup.json` must fail closed.
+            fs::remove_file(&setup_path)?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "missing .setup.json must fail closed"
+            );
+            // Switching `needs_c = true` must fail closed.
+            fs::write(&setup_path, b"{\"name\":\"Demo\"}")?;
+            node.needs_c = true;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "needs_c change must fail closed"
+            );
+            Ok(())
+        })();
+        match prev_home {
+            Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
+            None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
 }
