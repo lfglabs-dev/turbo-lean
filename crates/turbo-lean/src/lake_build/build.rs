@@ -3072,11 +3072,13 @@ fn run_build(
     // so warm no-op builds never walk dependency packages, and before config/DAG/worker startup so
     // `TURBO_LEAN_ALLOWED_CSIMP` is updated single-threaded. `noop_pre_env_digest` was captured
     // above from entry state so published receipts match pre-preflight caller env.
+    let t_csimp = std::time::Instant::now();
     preflight_zero_config_csimp_import_policy(
         &canon_dir,
         CsimpPreflightScope::AllDependencyPackages,
         true,
     )?;
+    let csimp_ms = t_csimp.elapsed().as_millis();
     // Capture root config file stats BEFORE `resolve_output_config` so any concurrent edit to
     // `lakefile.*` / `lean-toolchain` / `turbo-lean*.toml` during config resolution is caught.
     let noop_pre_cfg_stats = if !effective_audit && !is_untrusted && !preserve && !seed_shards && effective_trust_domain == "local_unaudited" {
@@ -3229,11 +3231,20 @@ fn run_build(
         None
     };
     let t_def_plan = std::time::Instant::now();
-    let (mut coverage, planned_dag) = BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?;
+    let (mut coverage, planned_dag) = if !effective_audit && !seed_shards && !is_untrusted {
+        let dag = crate::module_builder::build_module_dag_with_trust(cfg, &module_prep_targets, false)?;
+        if dag.nodes.values().any(|n| !n.external_olean_deps.is_empty()) {
+            (BuildCoverage { unsupported: true, ..Default::default() }, dag)
+        } else {
+            BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, Some(dag))?
+        }
+    } else {
+        BuildCoverage::plan_with_dag(cfg, &module_prep_targets, effective_audit, trusted_audit, None)?
+    };
     if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
         eprintln!(
-            "[turbo-lean][profile] pre_native_default: plan_dag={}ms total={}ms",
-            t_def_plan.elapsed().as_millis(), t0.elapsed().as_millis()
+            "[turbo-lean][profile] pre_native_default: csimp={}ms plan_dag={}ms total={}ms",
+            csimp_ms, t_def_plan.elapsed().as_millis(), t0.elapsed().as_millis()
         );
     }
     if !targets.is_empty() {
