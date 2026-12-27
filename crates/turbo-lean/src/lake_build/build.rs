@@ -3057,6 +3057,15 @@ fn run_build(
         }
         remove_noop_receipts(&canon_dir);
     }
+    // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): run after `try_hit_noop_fastpath`
+    // so warm no-op builds never walk dependency packages, and before config/DAG/worker startup so
+    // `TURBO_LEAN_ALLOWED_CSIMP` is updated single-threaded. `noop_pre_env_digest` was captured
+    // above from entry state so published receipts match pre-preflight caller env.
+    preflight_zero_config_csimp_import_policy(
+        &canon_dir,
+        CsimpPreflightScope::AllDependencyPackages,
+        true,
+    )?;
     // Capture root config file stats BEFORE `resolve_output_config` so any concurrent edit to
     // `lakefile.*` / `lean-toolchain` / `turbo-lean*.toml` during config resolution is caught.
     let noop_pre_cfg_stats = if !effective_audit && !is_untrusted && !preserve && !seed_shards && effective_trust_domain == "local_unaudited" {
