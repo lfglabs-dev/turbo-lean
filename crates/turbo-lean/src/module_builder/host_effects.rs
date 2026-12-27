@@ -407,12 +407,15 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, &analysis.blake3).is_some() {
         return false;
     }
-    let reads_host = if clean_pinned {
-        analysis.pinned_reads_host_state
+    let base_reads_host = if clean_pinned {
+        analysis.pinned_reads_host_state_non_audited
     } else {
-        analysis.reads_host_state
+        analysis.reads_host_state_non_audited
     };
-    if reads_host {
+    let invokes_untrusted_audit = analysis.invoked_audited_modules.iter().any(|m| {
+        cfg.is_untrusted || !crate::splitter::host_effects_trusted(m)
+    });
+    if base_reads_host || invokes_untrusted_audit {
         census_cause(module_name, "host_read");
         return true;
     }
@@ -628,11 +631,15 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, blake3::hash(src_raw.as_bytes()).as_bytes()).is_some() {
         return false;
     }
-    let reads_host = if clean_pinned {
-        crate::splitter::pinned_dep_source_may_read_host_state(src_raw)
+    let base_reads_host = if clean_pinned {
+        crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(src_raw)
     } else {
-        crate::splitter::source_may_read_host_state(src_raw)
+        crate::splitter::source_may_read_host_state_excluding_audited(src_raw)
     };
+    let invokes_untrusted_audit = crate::splitter::invoked_audited_syntax_modules(src_raw)
+        .iter()
+        .any(|m| cfg.is_untrusted || !crate::splitter::host_effects_trusted(m));
+    let reads_host = base_reads_host || invokes_untrusted_audit;
     reads_host
         || !(std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
@@ -776,7 +783,7 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
 ) -> bool {
     let refused = source_has_disallowed_elab_host_effects_from_analysis_inner(cfg, pkg_root, is_root_pkg, is_git_pinned, module_name, src_path, analysis);
     // W1.5-WARM-A: on refusal, retain all direct causes derivable from the frozen analysis.
-    if census_enabled() && refused { census_note_analysis_causes(module_name, analysis, is_git_pinned); }
+    if census_enabled() && refused { census_note_analysis_causes(module_name, analysis, is_git_pinned, cfg.is_untrusted); }
     refused
 }
 
@@ -1505,10 +1512,16 @@ pub(crate) fn census_whole_build_hit(elapsed_ms: u128, linked: usize) {
 /// recorded only for elaboration host effects *beyond* pure `@[csimp]`/`@[implemented_by]`/
 /// `@[extern]` (those carry their own policy/extern causes), and the pinned-read signal only for
 /// nodes not exempt from the pinned rules.
-fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis, is_git_pinned: bool) {
+fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis, is_git_pinned: bool, is_untrusted: bool) {
     let f = analysis.root_runtime_flags;
     if analysis.hygiene.waived_as_test_module(module_name) || crate::splitter::hygiene_negative_control_module(module_name) { census_cause(module_name, "test_or_waiver"); }
-    if analysis.reads_host_state || (analysis.pinned_reads_host_state && !is_git_pinned) { census_cause(module_name, "host_read"); }
+    let untrusted_audit = analysis.invoked_audited_modules.iter().any(|m| is_untrusted || !crate::splitter::host_effects_trusted(m));
+    if analysis.reads_host_state_non_audited
+        || (analysis.pinned_reads_host_state_non_audited && !is_git_pinned)
+        || untrusted_audit
+    {
+        census_cause(module_name, "host_read");
+    }
     if analysis.elab_host_effects_allow_pure_macros && !(f.has_csimp || f.has_implemented_by || f.has_extern_or_unsafe_io) { census_cause(module_name, "elab_effect"); }
     if f.has_extern_or_unsafe_io { census_cause(module_name, "extern_or_unsafe_io"); }
     if f.has_csimp && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { census_cause(module_name, "policy_csimp"); }

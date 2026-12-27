@@ -990,13 +990,44 @@ fn policy_identity_of(kernel_policy: &str) -> String {
 /// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax, or
 /// can resolve one of its host-interacting helpers (names it and every segment of its namespace,
 /// anywhere in the file: fail closed).
-fn invokes_audited_host_effects(unquoted: &str) -> bool {
-    audited_pinned_modules().iter().any(|a| {
-        a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
-            || a.host_helpers.iter().any(|(name, ns)| {
-                contains_lean_ident_segment(unquoted, name) && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
-            })
+fn audited_entry_syntax_invoked(unquoted: &str, a: &AuditedPinnedModule) -> bool {
+    a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
+}
+
+fn audited_entry_helper_called(unquoted: &str, a: &AuditedPinnedModule) -> bool {
+    a.host_helpers.iter().any(|(name, ns)| {
+        contains_lean_ident_segment(unquoted, name)
+            && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
     })
+}
+
+fn calls_audited_host_helpers(unquoted: &str) -> bool {
+    audited_pinned_modules().iter().any(|a| audited_entry_helper_called(unquoted, a))
+}
+
+fn invokes_audited_host_effects(unquoted: &str) -> bool {
+    audited_pinned_modules()
+        .iter()
+        .any(|a| audited_entry_syntax_invoked(unquoted, a) || audited_entry_helper_called(unquoted, a))
+}
+
+/// Deduplicated names of audited pinned modules whose `invoked_by` syntax appears in `src`
+/// (after comment, string, guillemet, and isolated-stream scrubbing).
+/// Direct calls to raw `host_helpers` are NOT included here and ALWAYS taint via
+/// `calls_audited_host_helpers` in `*_excluding_audited` (so `[host_effects] trust`
+/// can clear trusted syntax like `says` without ever letting callers run raw IO helpers).
+pub(crate) fn invoked_audited_syntax_modules(src: &str) -> Vec<String> {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted_raw, _) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    let mut out: Vec<String> = Vec::new();
+    for a in audited_pinned_modules() {
+        if audited_entry_syntax_invoked(&unquoted, a) && !out.iter().any(|m| m == a.module) {
+            out.push(a.module.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
@@ -5280,11 +5311,26 @@ fn scrub_with_isolated_streams(src: &str) -> std::borrow::Cow<'_, str> {
 /// trigger (`elab`, `#eval`, `#guard_msgs`, `initialize`, `simproc`, `@[command_elab]`, etc.)
 /// remain allowed unless [`binds_host_reader`] finds a reader importers can call.
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
+    source_may_read_host_state_impl(src, true)
+}
+
+/// Same as [`source_may_read_host_state`] without the `invokes_audited_host_effects` term
+/// (still checking `calls_audited_host_helpers`), so policy-aware callers can evaluate
+/// [`invoked_audited_syntax_modules`] against `[host_effects] trust`.
+pub(crate) fn source_may_read_host_state_excluding_audited(src: &str) -> bool {
+    source_may_read_host_state_impl(src, false)
+}
+
+fn source_may_read_host_state_impl(src: &str, include_audited_invokers: bool) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
     let unquoted = scrub_with_isolated_streams(&unquoted_raw);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) || invokes_audited_host_effects(&unquoted) {
+    if has_unterminated_guillemet
+        || binds_host_reader(&unquoted, false)
+        || calls_audited_host_helpers(&unquoted)
+        || (include_audited_invokers && invokes_audited_host_effects(&unquoted))
+    {
         return true;
     }
     if ["#eval", "#eval!"]
@@ -5532,11 +5578,26 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
 ///   chunk.
 /// * Out-of-package `include_str`/`include_bin` and any `#eval` still taint unconditionally.
 pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
+    pinned_dep_source_may_read_host_state_impl(src, true)
+}
+
+/// Same as [`pinned_dep_source_may_read_host_state`] without the `invokes_audited_host_effects`
+/// term (still checking `calls_audited_host_helpers`), so policy-aware callers can evaluate
+/// [`invoked_audited_syntax_modules`] against `[host_effects] trust`.
+pub(crate) fn pinned_dep_source_may_read_host_state_excluding_audited(src: &str) -> bool {
+    pinned_dep_source_may_read_host_state_impl(src, false)
+}
+
+fn pinned_dep_source_may_read_host_state_impl(src: &str, include_audited_invokers: bool) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
     let unquoted = scrub_with_isolated_streams(&unquoted_raw);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) || invokes_audited_host_effects(&unquoted) {
+    if has_unterminated_guillemet
+        || binds_host_reader(&unquoted, true)
+        || calls_audited_host_helpers(&unquoted)
+        || (include_audited_invokers && invokes_audited_host_effects(&unquoted))
+    {
         return true;
     }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
@@ -5579,7 +5640,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let unq_chunks = top_level_command_chunks(&unquoted);
     if cf_chunks.len() != unq_chunks.len() {
         // Chunking diverged between views: fall back to the whole-file detector (fail closed).
-        return source_may_read_host_state(src);
+        return source_may_read_host_state_impl(src, include_audited_invokers);
     }
     let reads_directly = |i: usize| -> bool {
         let unq = &unq_chunks[i];
@@ -5588,7 +5649,9 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
         } else {
             std::borrow::Cow::Owned(format!("{open_io_header}\n{unq}"))
         };
-        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open) || invokes_audited_host_effects(&with_open)
+        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open)
+            || calls_audited_host_helpers(&with_open)
+            || (include_audited_invokers && invokes_audited_host_effects(&with_open))
     };
     let executes = |chunk: &str| -> bool {
         unquoted_has_elab_exec_trigger(chunk)
