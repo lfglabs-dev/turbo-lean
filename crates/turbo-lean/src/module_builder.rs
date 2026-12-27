@@ -26308,4 +26308,55 @@ lean_lib «Analysis» where
         assert!(batched_seals < kill_seals, "one batch flush must seal strictly fewer epoch packs than per-module kill-switch commits: batched_seals={batched_seals} kill_seals={kill_seals}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn lake_hash_accepts_unpadded_short_hex_and_rejects_malformed() -> Result<()> {
+        // Trace input hashes remain strict 16-hex.
+        assert_eq!(lake_input_hash(&serde_json::json!("0123456789abcdef"))?, 0x0123_4567_89ab_cdef);
+        assert!(lake_input_hash(&serde_json::json!("123456789abcdef")).is_err());
+
+        // Sidecar verification accepts unpadded 1..=15-hex (such as `leantar`'s decimal round-trip
+        // stripping leading zeros from all-digit hashes like `"0012345678901234"` -> `"12345678901234"`)
+        // when `recorded_h == actual_h`, and rejects mismatched/malformed sidecars.
+        assert_eq!(u64::from_str_radix("12345678901234", 16)?, 0x0012_3456_7890_1234);
+        let dir = make_temp_test_dir("short_hex_sidecar");
+        let art = dir.join("Mod.olean");
+        let hash_file = dir.join("Mod.olean.hash");
+        // Find a 40-byte valid `.olean` header whose `lake_hash_bytes` has a leading zero nibble (< 16 hex chars).
+        let mut payload = b"olean_______________________________0000".to_vec();
+        let mut actual_h = lake_hash_bytes(&payload);
+        for n in 0u32..1024 {
+            payload[36..40].copy_from_slice(&n.to_le_bytes());
+            actual_h = lake_hash_bytes(&payload);
+            if (actual_h >> 60) == 0 {
+                break;
+            }
+        }
+        assert_eq!(actual_h >> 60, 0, "expected a leading-zero hash within 1024 tries");
+        fs::write(&art, &payload)?;
+        let unpadded = format!("{actual_h:x}");
+        assert!(unpadded.len() <= 15, "unpadded hash `{unpadded}` must be <= 15 chars");
+        fs::write(&hash_file, format!("{unpadded}\n"))?;
+        assert_eq!(verify_and_hash_artifact_bytes(&art, true, true)?, actual_h);
+        // Padded 16-hex still passes.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, format!("{actual_h:016x}\n"))?;
+        assert_eq!(verify_and_hash_artifact_bytes(&art, true, true)?, actual_h);
+        // Mismatched short hex must fail closed.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, format!("{:x}\n", actual_h ^ 1))?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        // Empty, non-hex, and 17-char sidecars must fail closed.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "123456789abcdeg\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "0123456789abcdef0\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -1475,8 +1475,12 @@ pub(super) fn verify_and_hash_artifact_bytes(
                     format!("Non-UTF8 hash in sidecar `{}`", hash_path.display())
                 })?;
                 let trimmed = raw.trim();
-                if trimmed.len() != 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    anyhow::bail!("Malformed 16-hex hash in sidecar `{}`", hash_path.display());
+                // `leantar` stores all-digit <=20-byte `.hash` files as decimal `u64` and unpacks
+                // them without leading zeros, turning leading-zero all-digit 16-hex sidecars (e.g.
+                // Mathlib's `Commutator.olean.hash`) into 1..=15 hex chars; accept 1..=16 ASCII
+                // hex digits and verify exact `u64` equality against `actual_h`.
+                if trimmed.is_empty() || trimmed.len() > 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    anyhow::bail!("Malformed 1..=16-hex hash in sidecar `{}`", hash_path.display());
                 }
                 let recorded_h = u64::from_str_radix(trimmed, 16)?;
                 if recorded_h != actual_h {
