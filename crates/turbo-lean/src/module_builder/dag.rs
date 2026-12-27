@@ -12461,14 +12461,230 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
     Ok(resolved)
 }
 
-pub fn build_module_dag_with_trust(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-) -> Result<ModuleDag> {
+const SHM_PERSISTENT_DAG_NAMESPACE: &str = "dag_graph_v14";
+const PERSISTENT_DAG_MAX_DIRS: usize = 4096;
+pub(crate) static PERSISTENT_DAG_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub(super) static TEST_BEFORE_DAG_STORE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_AFTER_DAG_STAT_CAPTURE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_AFTER_DAG_EXT_VERIFY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistentValidatedDag { epoch: String, key_digest: String, stamp_ns: i128, dag: ModuleDag, dir_stats: Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, node_src_stats: Vec<(String, PathBuf, crate::zygote::OleanFileStatSig, bool)>, ext_file_stats: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>, ext_mod_specs: Vec<(String, PathBuf, String, PathBuf)>, ext_tc_imports: Vec<String>, pinned_dep_roots: Vec<PathBuf> }
+fn persistent_dag_cfg_eligible(cfg: &ProjectConfig) -> bool { std::env::var("TURBO_LEAN_PERSISTENT_DAG").ok().is_none_or(|v| v.trim() != "0") && crate::splitter::cli_exclude_patterns().is_empty() && !cfg.is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active() && crate::shm_cache::path_is_on_local_fs(&cfg.root_pkg.pkg_root) && dep_cone_set_for(cfg, false).is_empty() && !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root) }
+fn compute_effective_targets(cfg: &ProjectConfig, targets: &[String]) -> Vec<String> { let mut v = if targets.is_empty() { default_targets_excluding_cli(&cfg.root_pkg) } else { normalize_build_targets(cfg, targets) }; v.dedup(); v }
+fn target_selects_non_root_or_exe(cfg: &ProjectConfig, raw_target: &str) -> bool {
+    let (raw, root) = (raw_target.trim(), &cfg.root_pkg);
+    let (exp_pkg, exp_ws) = (raw.starts_with('@'), !raw.starts_with('@') && raw.starts_with('+'));
+    let base = raw.strip_prefix('@').unwrap_or(raw).split(':').next().unwrap_or("").trim();
+    let ws = || std::iter::once(root).chain(cfg.dep_pkgs.iter());
+    let by_base = |s: &str| if s.is_empty() { Some(root) } else { ws().find(|p| pkg_matches_cli_spec(p, s)) };
+    let root_has_exe = |it: &str| root.exes.iter().any(|e| e.name == it);
+    let def_has_exe = || root.default_targets.iter().any(|d| root_has_exe(d));
+    match base.split('/').collect::<Vec<_>>().as_slice() {
+        [pf, item] => by_base(pf.trim().strip_prefix('@').unwrap_or(pf.trim())).is_none_or(|p| p.pkg_root != root.pkg_root)
+            || (item.trim().is_empty() && def_has_exe()) || (!item.trim().starts_with('+') && lake_module_ident(item.trim()).map_or(true, |nm| root_has_exe(&nm))),
+        [only] => {
+            let (item, body) = (only.trim(), only.trim().strip_prefix('+').unwrap_or(only.trim()));
+            if exp_pkg { return item.starts_with('+') || by_base(item).is_none_or(|p| p.pkg_root != root.pkg_root) || def_has_exe(); }
+            if item.is_empty() { return def_has_exe(); }
+            let Ok(nm) = (if exp_ws { lake_module_name(body) } else { lake_module_ident(body) }) else { return true; };
+            let find_mod = |n: &str| ws().find(|p| resolve_module_in_package(p, p.pkg_root == root.pkg_root, n).is_some());
+            if !exp_ws && ws().find(|p| pkg_declares_target(p, &nm)).is_none() && by_base(body).is_some_and(|p| p.pkg_root == root.pkg_root) { return def_has_exe(); }
+            (if exp_ws { find_mod(&nm) } else { ws().find(|p| pkg_declares_target(p, &nm)).or_else(|| by_base(body)).or_else(|| find_mod(&nm)) }).is_none_or(|p| p.pkg_root != root.pkg_root) || (!exp_ws && root_has_exe(&nm))
+        }
+        _ => true,
+    }
+}
+fn capture_persistent_dag_key(cfg: &ProjectConfig, targets: &[String]) -> Option<(String, Vec<String>, bool)> {
+    if !persistent_dag_cfg_eligible(cfg) { return None; }
+    let lean_path_dirs = try_trusted_lean_path_dirs(cfg).ok()?;
+    if !lean_path_dirs.is_empty() { return None; }
+    let (eff_targets, emit_c) = (compute_effective_targets(cfg, targets), global_emit_c_enabled());
+    if eff_targets.iter().any(|nt| target_selects_non_root_or_exe(cfg, nt)) { return None; }
+    let (inputs_dig, mut h) = (workspace_lake_inputs_digest(cfg).ok()?, blake3::Hasher::new());
+    h.update(b"turbo-lean-persistent-dag-v7\n");
+    for b in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), cfg.root_pkg.pkg_root.as_os_str().as_encoded_bytes(), cfg.toolchain.as_bytes(), cfg.lean_githash.as_bytes(), cfg.lean_bin.as_os_str().as_encoded_bytes(), cfg.canonical_config_digest.as_bytes(), inputs_dig.as_bytes()] { update_hasher_lp(&mut h, b); }
+    h.update(&[u8::from(emit_c), u8::from(cfg.is_untrusted), u8::from(targets.is_empty())]);
+    for d in &lean_path_dirs { update_hasher_lp(&mut h, d.as_os_str().as_encoded_bytes()); }
+    for t in targets.iter().chain(&eff_targets) { update_hasher_lp(&mut h, t.as_bytes()); }
+    for ax in crate::splitter::allowed_axioms() { update_hasher_lp(&mut h, ax.as_bytes()); }
+    for pat in crate::splitter::active_pure_elab_trust_patterns() { update_hasher_lp(&mut h, pat.as_bytes()); }
+    update_hasher_lp(&mut h, crate::splitter::current_policy_identity().as_bytes());
+    for env_k in ["TURBO_LEAN_TRUSTED_HOST_EFFECTS", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_SKIP_LAKE_CHECK", "TURBO_LEAN_NATIVE_LINK", "TURBO_LEAN_NO_DEP_CONES", "TURBO_LEAN_PACK_TRUSTED_PUBKEY", "TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] {
+        update_hasher_lp(&mut h, env_k.as_bytes()); update_hasher_lp(&mut h, std::env::var(env_k).unwrap_or_default().as_bytes());
+    }
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        for b in [pkg.name.as_bytes(), pkg.pkg_root.as_os_str().as_encoded_bytes(), pkg.config_digest.as_bytes()] { update_hasher_lp(&mut h, b); }
+        h.update(&[u8::from(pkg.precompile_modules), u8::from(pkg.recipes_deferred.is_some())]);
+    }
+    Some((h.finalize().to_hex().to_string(), eff_targets, emit_c))
+}
+fn stat_dir_nofollow(p: &Path) -> Option<crate::zygote::OleanFileStatSig> {
+    fs::symlink_metadata(p).ok().filter(|m| m.file_type().is_dir()).map(|m| crate::zygote::OleanFileStatSig::from_meta(&m)).filter(crate::zygote::dev_records_subsecond_timestamps)
+}
+fn collect_watched_subdirs(root: &Path, skip_exact: &[PathBuf], out: &mut std::collections::BTreeSet<PathBuf>) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if out.len() >= PERSISTENT_DAG_MAX_DIRS { return false; }
+        if !out.insert(d.clone()) { continue; }
+        let Ok(rd) = fs::read_dir(&d) else { return false };
+        for ent in rd {
+            let Ok(ent) = ent else { return false };
+            let (ep, Ok(ft)) = (ent.path(), ent.file_type()) else { return false };
+            if !skip_exact.iter().any(|s| s == &ep) { if ft.is_symlink() { return false; } if ft.is_dir() { stack.push(ep); } }
+        }
+    }
+    true
+}
+fn stat_optional_regular_nofollow(p: &Path) -> std::result::Result<Option<crate::zygote::OleanFileStatSig>, ()> {
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(m) if m.file_type().is_file() => crate::zygote::dev_records_subsecond_timestamps(&crate::zygote::OleanFileStatSig::from_meta(&m)).then(|| Some(crate::zygote::OleanFileStatSig::from_meta(&m))).ok_or(()),
+        _ => Err(()),
+    }
+}
+fn verify_slice_parallel<T: Sync, F: Fn(&T) -> bool + Sync>(items: &[T], check_one: F) -> bool {
+    if items.len() < 32 { return items.iter().all(&check_one); }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16).min(items.len());
+    let (failed, chunk) = (std::sync::atomic::AtomicBool::new(false), items.len().div_ceil(workers));
+    std::thread::scope(|s| { for part in items.chunks(chunk) { let (f, c) = (&failed, &check_one); s.spawn(move || { for it in part { if f.load(Ordering::Relaxed) { return; } if !c(it) { f.store(true, Ordering::Relaxed); return; } } }); } });
+    !failed.load(Ordering::Relaxed)
+}
+#[inline(never)]
+fn try_load_persistent_dag_incremental(cfg: &ProjectConfig, key_digest: &str) -> Option<ModuleDag> {
+    let now_ns = crate::zygote::wall_clock_ns();
+    if now_ns <= 0 { return None; }
+    let mut snap: PersistentValidatedDag = serde_json::from_slice(&crate::shm_cache::read_verified_private_shm_file(SHM_PERSISTENT_DAG_NAMESPACE, &format!("{}.json", &key_digest[..32]))?).ok()?;
+    if snap.epoch != crate::TURBO_LEAN_BUILD_EPOCH || snap.key_digest != key_digest || snap.stamp_ns <= 0
+        || !snap.dag.nodes.iter().all(|(m, n)| n.is_root_pkg && !n.is_exe_target && resolve_module_in_package(&cfg.root_pkg, true, m).is_some_and(|sp| !sp.is_exe_target && sp.src_path == n.src_path))
+        || !snap.pinned_dep_roots.iter().all(|r| cfg.dep_pkgs.iter().find(|d| &d.pkg_root == r).is_some_and(|dp| is_clean_git_pinned_pkg(cfg, false, &dp.name, &dp.base_name, &dp.pkg_root)))
+    { return None; }
+    let cutoff_ns = if cfg!(test) && std::env::var_os("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG").is_some() { snap.stamp_ns.min(now_ns) + 1_000_000_000 } else { snap.stamp_ns.min(now_ns) - crate::zygote::STAT_TRUST_WINDOW_NS };
+    if !verify_slice_parallel(&snap.dir_stats, |(p, exp)| stat_dir_nofollow(p).is_some_and(|s| s == *exp && s.ctime_ns() < cutoff_ns))
+        || !verify_slice_parallel(&snap.ext_file_stats, |(p, exp)| matches!((stat_optional_regular_nofollow(p), exp), (Ok(None), None) | (Ok(Some(_)), Some(_)))
+            && exp.as_ref().is_none_or(|e| stat_optional_regular_nofollow(p).ok().flatten().is_some_and(|s| s == *e && s.ctime_ns() < cutoff_ns)))
+    { return None; }
+    let mut changed: Vec<(String, PathBuf, bool)> = Vec::new();
+    for (m, sp, exp, ce) in &snap.node_src_stats { let cur = path_regular_stat_sig_nofollow(sp)?; if cur != *exp || cur.ctime_ns() >= cutoff_ns { changed.push((m.clone(), sp.clone(), *ce)); } }
+    for (mod_name, src_path, old_has_c_export) in &changed {
+        let (Some(node), Ok(src)) = (snap.dag.nodes.get_mut(mod_name), fs::read_to_string(src_path)) else { return None; };
+        if !node.is_root_pkg || splitter::reject_checking_weakening_for_module(mod_name, &src).is_err() { return None; }
+        let hdr = parse_header_info(&src);
+        if hdr.header_error.is_some() || hdr.import_specs != node.import_specs || hdr.is_module != node.is_module || hdr.has_prelude != node.has_prelude || hdr.has_c_export != *old_has_c_export || source_uses_include_str(&src) != node.uses_include_str { return None; }
+        let b3 = blake3::hash(src.as_bytes()).to_hex().to_string();
+        let (pub_dig, priv_dig) = compute_module_source_split_digests(&src, &hdr, &b3);
+        (node.src_blake3, node.public_export_digest, node.private_body_digest) = (b3, pub_dig, priv_dig);
+    }
+    if !changed.is_empty() {
+        let dag_files: Vec<PathBuf> = snap.dag.topological_order.iter().filter_map(|m| snap.dag.nodes.get(m)).map(|n| n.src_path.clone()).collect();
+        if super::reject_imported_macro_trigger_invocations_with_cfg_opts(Some(cfg), Some(&cfg.root_pkg.pkg_root), &dag_files, None, None, true).is_err() { return None; }
+    }
+    if validate_materialized_artifacts(cfg).is_err() || reject_non_test_importers_of_waived_modules(&snap.dag).is_err() { return None; }
+    let search_dirs: Vec<PathBuf> = std::env::split_paths(&build_lean_search_path(cfg, false).0).collect();
+    let spec_map: BTreeMap<&str, &Path> = snap.ext_mod_specs.iter().map(|(m, p, _, _)| (m.as_str(), p.as_path())).collect();
+    if spec_map.len() != snap.ext_mod_specs.len() || !snap.dag.nodes.values().all(|n| n.external_olean_deps.iter().all(|(em, ep)| spec_map.get(em.as_str()) == Some(&ep.as_path()))) { return None; }
+    if !verify_slice_parallel(&snap.ext_mod_specs, |(m, ext_p, exp_tgt, exp_src)| {
+        if resolve_importable_module_in_package(&cfg.root_pkg, true, m).is_some() { return false; }
+        let mut it = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, m));
+        matches!((it.next(), it.next()), (Some(sp), None) if &sp.target_name == exp_tgt && &sp.src_path == exp_src && ext_p.starts_with(&sp.pkg_root) && earlier_pkg_lib_shadows(cfg, Some(&sp.build_lib_lean_dir), m).is_none())
+    }) { return None; }
+    let mut checked_tc: HashSet<&str> = HashSet::new();
+    for m in snap.dag.nodes.values().flat_map(|n| n.import_specs.iter().map(|i| i.module.as_str())).filter(|m| !snap.dag.nodes.contains_key(*m) && !spec_map.contains_key(m)).chain(snap.ext_tc_imports.iter().map(String::as_str)) {
+        if checked_tc.insert(m) && !is_unshadowed_toolchain_olean_import(cfg, &search_dirs, m, false) { return None; }
+    }
+    PERSISTENT_DAG_HITS.fetch_add(1, Ordering::Relaxed);
+    Some(snap.dag)
+}
+#[inline(never)]
+fn store_persistent_dag(cfg: &ProjectConfig, targets: &[String], captured: &(String, Vec<String>, bool), dag: &ModuleDag, pre_build_ns: i128) {
+    if pre_build_ns <= 0 || !dag.nodes.values().all(|n| n.is_root_pkg && !n.is_exe_target) || capture_persistent_dag_key(cfg, targets).as_ref() != Some(captured) { return; }
+    let key_digest = &captured.0;
+    let cutoff_ns = if cfg!(test) && std::env::var_os("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG").is_some() { pre_build_ns + 1_000_000_000 } else { pre_build_ns - crate::zygote::STAT_TRUST_WINDOW_NS };
+    let clean_join = |b: &Path, r: &Path| -> PathBuf { (if r.is_absolute() { r.to_path_buf() } else { b.join(r) }).components().filter(|c| *c != std::path::Component::CurDir).collect() };
+    let pkg_clean = clean_join(&cfg.root_pkg.pkg_root, Path::new(""));
+    let skip_exact = [pkg_clean.join(".git"), pkg_clean.join(".lake"), clean_join(&cfg.root_pkg.build_root(), Path::new(""))];
+    let touches_skip = |p: &Path| skip_exact.iter().any(|sk| p.starts_with(sk) || sk.starts_with(p));
+    let root_src = clean_join(&pkg_clean, &cfg.root_pkg.src_dir);
+    let mut lib_roots = vec![root_src.clone()];
+    for lib in &cfg.root_pkg.libs { if let Some(ref sd) = lib.src_dir { lib_roots.push(clean_join(&root_src, sd)); } }
+    if lib_roots.iter().any(|lr| skip_exact.iter().any(|sk| lr.starts_with(sk)) || dag.nodes.keys().any(|m| touches_skip(&lr.join(module_first_rel_segment(m)))))
+        || cfg.root_pkg.libs.iter().any(|lib| {
+            let lr = lib.src_dir.as_ref().map_or_else(|| root_src.clone(), |sd| clean_join(&root_src, sd));
+            let gs: Vec<GlobSpec> = if lib.globs.is_empty() { lib.roots.iter().cloned().map(GlobSpec::One).collect() } else { lib.globs.clone() };
+            gs.iter().any(|g| { let (GlobSpec::One(m) | GlobSpec::Submodules(m) | GlobSpec::AndSubmodules(m)) = g; touches_skip(&lr.join(module_name_to_rel_slash(m))) })
+        })
+    { return; }
+    let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    if !lib_roots.iter().all(|lr| collect_watched_subdirs(lr, &skip_exact, &mut dirs)) { return; }
+    let (mut node_src_stats, mut ext_paths, mut uniq_ext) = (Vec::with_capacity(dag.nodes.len()), std::collections::BTreeSet::new(), BTreeMap::new());
+    for exe in &cfg.root_pkg.exes { ext_paths.insert(exe.src_dir.as_ref().map_or_else(|| root_src.clone(), |sd| clean_join(&root_src, sd)).join(format!("{}.lean", module_name_to_rel_slash(&exe.root)))); }
+    for dp in &cfg.dep_pkgs { ext_paths.insert(dp.build_root().join(".turbo_verified_sources.json")); ext_paths.insert(dp.pkg_root.join(".lake/build/.turbo_verified_sources.json")); }
+    for (mod_name, node) in &dag.nodes {
+        if let Some(parent) = node.src_path.parent() { dirs.insert(parent.to_path_buf()); }
+        let (Some(sig), Ok(src_bytes)) = (path_regular_stat_sig_nofollow(&node.src_path).filter(crate::zygote::dev_records_subsecond_timestamps), fs::read(&node.src_path)) else { return; };
+        if blake3::hash(&src_bytes).to_hex().as_str() != node.src_blake3 || path_regular_stat_sig_nofollow(&node.src_path) != Some(sig) { return; }
+        let Ok(src_s) = std::str::from_utf8(&src_bytes) else { return; };
+        node_src_stats.push((mod_name.clone(), node.src_path.clone(), sig, parse_header_info(src_s).has_c_export));
+        for (ext_mod, ext_p) in &node.external_olean_deps { if let Some(prev) = uniq_ext.get(ext_mod) { if prev != ext_p { return; } } else { uniq_ext.insert(ext_mod.clone(), ext_p.clone()); } }
+    }
+    let (mut ext_tc_set, mut pinned_roots, mut ext_mod_specs, mut ext_check_specs, mut req_ext) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), Vec::with_capacity(uniq_ext.len()), Vec::with_capacity(uniq_ext.len()), std::collections::BTreeSet::new());
+    for (ext_mod, ext_p) in &uniq_ext {
+        if resolve_importable_module_in_package(&cfg.root_pkg, true, ext_mod).is_some() || path_regular_stat_sig_nofollow(ext_p).is_none() { return; }
+        let mut it = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, ext_mod));
+        let (Some(sp), None) = (it.next(), it.next()) else { return; };
+        if !ext_p.starts_with(&sp.pkg_root) { return; }
+        if let Some(ep_par) = ext_p.parent() { dirs.insert(ep_par.to_path_buf()); }
+        let is_git = is_git_pinned_manifest_package(cfg, &sp); if is_git { pinned_roots.insert(sp.pkg_root.clone()); }
+        let req_c = captured.2 || dag.nodes.values().any(|n| n.precompile_modules && n.external_olean_deps.iter().any(|(m, _)| m == ext_mod));
+        let Ok(ext_src) = fs::read_to_string(&sp.src_path) else { return; };
+        let hdr = parse_header_info(&ext_src);
+        if hdr.header_error.is_some() { return; }
+        let (is_mod, has_c_exp, need_irs) = (hdr.is_module, hdr.has_c_export, olean_requires_ir_sig(ext_p));
+        for imp in hdr.imports { if !uniq_ext.contains_key(&imp) && !dag.nodes.contains_key(&imp) { ext_tc_set.insert(imp); } }
+        ext_mod_specs.push((ext_mod.clone(), ext_p.clone(), sp.target_name.clone(), sp.src_path.clone()));
+        let c_p = sp.build_ir_dir.join(format!("{}.c", module_name_to_rel_slash(ext_mod)));
+        if let Some(cp_par) = c_p.parent() { if cp_par.is_dir() { dirs.insert(cp_par.to_path_buf()); } }
+        for (base, must) in [(ext_p.clone(), true), (ext_p.with_extension("ilean"), true), (PathBuf::from(format!("{}.server", ext_p.display())), is_mod), (PathBuf::from(format!("{}.private", ext_p.display())), is_mod), (ext_p.with_extension("ir"), is_mod), (ext_p.with_extension("ir.sig"), is_mod && need_irs), (c_p.clone(), req_c)] {
+            let hp = PathBuf::from(format!("{}.hash", base.display())); if must { req_ext.insert(base.clone()); req_ext.insert(hp.clone()); } ext_paths.insert(hp); ext_paths.insert(base);
+        }
+        for mp in [ext_p.with_extension("trace"), sp.src_path.clone()] { req_ext.insert(mp.clone()); ext_paths.insert(mp); }
+        ext_check_specs.push((ext_mod.clone(), ext_p.clone(), sp, is_git, req_c, has_c_exp, c_p));
+    }
+    let (mut dir_stats, mut ext_file_stats, mut has_ext_sig, mut unit_info) = (Vec::with_capacity(dirs.len()), Vec::with_capacity(ext_paths.len()), std::collections::BTreeSet::new(), BTreeMap::new());
+    for d in dirs { let Some(sig) = stat_dir_nofollow(&d).filter(|s| s.ctime_ns() < cutoff_ns) else { return; }; dir_stats.push((d, sig)); }
+    for p in ext_paths { let Ok(opt_sig) = stat_optional_regular_nofollow(&p) else { return; }; if opt_sig.as_ref().is_some_and(|sig| sig.ctime_ns() >= cutoff_ns) { return; } if opt_sig.is_some() { has_ext_sig.insert(p.clone()); } ext_file_stats.push((p, opt_sig)); }
+    if !req_ext.is_subset(&has_ext_sig) { return; }
+    for (ext_mod, ext_p, sp, _, _, has_c_exp, c_p) in &ext_check_specs {
+        let (has_c, has_ch) = (has_ext_sig.contains(c_p), has_ext_sig.contains(&PathBuf::from(format!("{}.hash", c_p.display())))); if has_c != has_ch { return; }
+        let null_c_ok = !sp.precompile_modules && !sp.emit_c_default && !sp.is_exe_target && !*has_c_exp && fs::read(ext_p.with_extension("trace")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
+        unit_info.insert(ext_mod.as_str(), (has_ext_sig.contains(&sp.pkg_root.join(".lake/build/.turbo_verified_sources.json")), has_c, null_c_ok));
+    }
+    #[cfg(test)] if let Some(f) = TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+    let mut dc_memo = DepClosureMemo::new(cfg);
+    for dp in &cfg.dep_pkgs { if !has_ext_sig.contains(&dp.pkg_root.join(".lake/build/.turbo_verified_sources.json")) { for st in [false, true] { dc_memo.manifests.insert((dp.pkg_root.clone(), st), CachedPkgManifest { raw: None, validated: None }); dc_memo.lake_closure_cache.manifests.insert((dp.pkg_root.clone(), st), CachedPkgManifest { raw: None, validated: None }); } } }
+    for (ext_mod, ext_p, sp, is_git, req_c, _, _) in &ext_check_specs {
+        let cl_cov = |cl: &[(String, PathBuf)]| cl.iter().any(|(m, p)| m == ext_mod && p == ext_p) && cl.iter().all(|(m, p)| uniq_ext.get(m) == Some(p));
+        if !collect_fresh_dep_pkg_closure(cfg, sp, false, *req_c, &mut dc_memo).ok().flatten().is_some_and(|cl| cl_cov(&cl) && cl.iter().all(|(m, _)| unit_info.get(m.as_str()).is_some_and(|&(mf, hc, nc)| mf && (hc || (!*req_c && nc)))))
+            && !(*is_git && collect_prebuilt_dep_pkg_closure_for_statement(cfg, sp, false, *req_c, true, &mut dc_memo).ok().flatten().is_some_and(|cl| cl_cov(&cl) && cl.iter().all(|(m, _)| unit_info.get(m.as_str()).is_some_and(|&(_, hc, _)| !*req_c || hc)))) { return; }
+    }
+    #[cfg(test)] if let Some(f) = TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+    if !ext_file_stats.iter().all(|(p, exp)| stat_optional_regular_nofollow(p) == Ok(*exp)) || !dir_stats.iter().all(|(d, exp)| stat_dir_nofollow(d) == Some(*exp)) { return; }
+    let snap = PersistentValidatedDag { epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), key_digest: key_digest.clone(), stamp_ns: pre_build_ns, dag: dag.clone(), dir_stats, node_src_stats, ext_file_stats, ext_mod_specs, ext_tc_imports: ext_tc_set.into_iter().collect(), pinned_dep_roots: pinned_roots.into_iter().collect() };
+    if let Ok(bytes) = serde_json::to_vec(&snap) { let _ = crate::shm_cache::write_verified_private_shm_file(SHM_PERSISTENT_DAG_NAMESPACE, &format!("{}.json", &key_digest[..32]), &bytes); }
+}
+
+pub fn build_module_dag_with_trust(cfg: &ProjectConfig, targets: &[String], is_untrusted: bool) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
+    let captured = (!is_untrusted).then(|| capture_persistent_dag_key(cfg, targets)).flatten();
+    if let Some((ref key_dig, _, _)) = captured {
+        if let Some(dag) = try_load_persistent_dag_incremental(cfg, key_dig) { ensure_no_deferred_recipe_nodes(cfg, &dag)?; return Ok(dag); }
+    }
+    let pre_in = captured.as_ref().map(|(_, eff, ec)| (eff.as_slice(), *ec));
+    let (pre_build_ns, dag) = (crate::zygote::wall_clock_ns(), build_module_dag_inner_pre_norm(cfg, targets, pre_in, is_untrusted, false, false)?);
     ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    if let Some(ref cap) = captured {
+        #[cfg(test)] if let Some(f) = TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+        store_persistent_dag(cfg, targets, cap, &dag, pre_build_ns);
+    }
     Ok(dag)
 }
 
@@ -12522,21 +12738,11 @@ fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Resu
     Ok(())
 }
 
-pub(super) fn build_module_dag_inner(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-    allow_prebuilt_dep_pkgs: bool,
-    admit_materialized_recipes: bool,
-) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner_unchecked(
-        cfg,
-        targets,
-        is_untrusted,
-        allow_prebuilt_dep_pkgs,
-        admit_materialized_recipes,
-        false,
-    )?;
+pub(super) fn build_module_dag_inner(cfg: &ProjectConfig, targets: &[String], is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool) -> Result<ModuleDag> {
+    build_module_dag_inner_pre_norm(cfg, targets, None, is_untrusted, allow_prebuilt_dep_pkgs, admit_materialized_recipes)
+}
+fn build_module_dag_inner_pre_norm(cfg: &ProjectConfig, targets: &[String], pre_in: Option<(&[String], bool)>, is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool) -> Result<ModuleDag> {
+    let dag = build_module_dag_inner_unchecked(cfg, targets, pre_in, is_untrusted, allow_prebuilt_dep_pkgs, admit_materialized_recipes, false)?;
     reject_non_test_importers_of_waived_modules(&dag)?;
     Ok(dag)
 }
@@ -12584,19 +12790,12 @@ fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
 /// Keep trusted native planning, including shared-library scheduling, but
 /// require a source node for every non-toolchain import.
 pub(super) fn build_posture_source_dag(cfg: &ProjectConfig) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner_unchecked(cfg, &[], false, false, false, true)?;
+    let dag = build_module_dag_inner_unchecked(cfg, &[], None, false, false, false, true)?;
     reject_non_test_importers_of_waived_modules(&dag)?;
     Ok(dag)
 }
 
-fn build_module_dag_inner_unchecked(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-    allow_prebuilt_dep_pkgs: bool,
-    admit_materialized_recipes: bool,
-    source_only: bool,
-) -> Result<ModuleDag> {
+fn build_module_dag_inner_unchecked(cfg: &ProjectConfig, targets: &[String], pre_in: Option<(&[String], bool)>, is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool, source_only: bool) -> Result<ModuleDag> {
     if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
             std::iter::once(&cfg.root_pkg)
@@ -12622,14 +12821,9 @@ fn build_module_dag_inner_unchecked(
     let mut explicit_co_export_mods: HashSet<String> = HashSet::new();
     let mut explicit_dynlib_mods: HashSet<String> = HashSet::new();
     let mut exe_cone_roots: HashSet<String> = HashSet::new();
-    let global_emit_c = global_emit_c_enabled();
+    let global_emit_c = pre_in.map_or_else(global_emit_c_enabled, |(_, ec)| ec);
     let is_default_empty_targets = targets.is_empty();
-    let mut effective_targets: Vec<String> = if is_default_empty_targets {
-        default_targets_excluding_cli(root_pkg)
-    } else {
-        normalize_build_targets(cfg, targets)
-    };
-    effective_targets.dedup();
+    let effective_targets: Vec<String> = pre_in.map_or_else(|| compute_effective_targets(cfg, targets), |(eff, _)| eff.to_vec());
     let push_lib_specs = |target_pkg: &PackageConfig,
                           lib: &LeanLibConfig,
                           target_is_root: bool,
