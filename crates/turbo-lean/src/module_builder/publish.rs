@@ -5788,6 +5788,26 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
     })
 }
 
+/// Fail-closed primary + C-superset CAS lookup helper shared by parallel wave pre-pass
+/// and unit tests: any primary or fallback lookup error is propagated immediately without
+/// falling through to the alternate key or silently retrying.
+fn lookup_normal_cas_action_with<F>(
+    mod_key: &str,
+    fallback_c_key: Option<&str>,
+    mut get: F,
+) -> Result<Option<Vec<BlobEntry>>>
+where
+    F: FnMut(&str) -> Result<Option<Vec<BlobEntry>>>,
+{
+    match get(mod_key)? {
+        Some(outputs) => Ok(Some(outputs)),
+        None => match fallback_c_key {
+            Some(c_key) => get(c_key),
+            None => Ok(None),
+        },
+    }
+}
+
 /// Read-only on-disk verification of a single CAS-hit module under a caller-held
 /// `PUBLISH_LOCK` and shared per-package `PublishFlockGuard`.
 pub(super) fn verify_cas_outputs_on_disk_consistent(
@@ -8049,7 +8069,7 @@ fn build_project_modules_native_inner(
                             checked_outputs: Vec<BlobEntry>, trace_log: Vec<serde_json::Value>,
                             csimp_obs: Option<crate::kernel::CompiledModuleCsimpObservation>,
                         }
-                        let (mut wave_items, mut wave_fallback) = (Vec::new(), Vec::new());
+                        let (mut wave_items, mut wave_fallback) = (Vec::<ParCasItem>::new(), Vec::new());
                         while let Some(mod_name) = ready_to_evaluate.pop_front() {
                             if ext_blocked_mods.contains(&mod_name) || evaluated_mods.contains(&mod_name) { continue; }
                             let verified_ready = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
@@ -8070,21 +8090,17 @@ fn build_project_modules_native_inner(
                                 &cfg, node, &dep_digests_vec, node.needs_c, !node.needs_c, &dynlib_digests, dep_csimp_posture_digest.as_deref(),
                             ) else { wave_fallback.push(mod_name); continue; };
                             let t_cas_lookup = profile_phases.then(Instant::now);
-                            let cas_hit_outputs = match store.get_cached_action(&mod_key, trust_domain) {
-                                Ok(Some(outputs)) => Some(outputs),
-                                Ok(None) => match fallback_c_key_opt.as_deref() {
-                                    Some(k) => match store.get_cached_action(k, trust_domain) {
-                                        Ok(opt) => opt,
-                                        Err(_) => {
-                                            if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
-                                            wave_fallback.push(mod_name); continue;
-                                        }
-                                    },
-                                    None => None,
-                                },
-                                Err(_) => {
+                            let cas_hit_outputs = match lookup_normal_cas_action_with(
+                                &mod_key,
+                                fallback_c_key_opt.as_deref(),
+                                |k| store.get_cached_action(k, trust_domain),
+                            ) {
+                                Ok(opt) => opt,
+                                Err(e) => {
                                     if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
-                                    wave_fallback.push(mod_name); continue;
+                                    for item in wave_items.drain(..) { evaluated_mods.remove(&item.mod_name); }
+                                    fatal_err = Some(e);
+                                    break;
                                 }
                             };
                             if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
@@ -8159,9 +8175,12 @@ fn build_project_modules_native_inner(
                         serial_fallback.extend(wave_fallback);
                         if parallel_hits == 0 { break; }
                     }
-                    ready_to_evaluate.extend(serial_fallback);
+                    if fatal_err.is_none() {
+                        ready_to_evaluate.extend(serial_fallback);
+                    }
                 }
-                while let Some(mod_name) = ready_to_evaluate.pop_front() {
+                while fatal_err.is_none() {
+                    let Some(mod_name) = ready_to_evaluate.pop_front() else { break; };
                     if ext_blocked_mods.contains(&mod_name) {
                         continue;
                     }
@@ -11494,5 +11513,21 @@ mod w2_batch_cas_publish {
         assert!(matches!(&res[1], Ok(Some(_))));
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn v4_parallel_cas_lookup_propagates_one_shot_primary_error() {
+        let mut calls = 0usize;
+        let err = lookup_normal_cas_action_with("primary", Some("fallback_c"), |k| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(k, "primary");
+                Err(anyhow::anyhow!("transient sqlite error"))
+            } else {
+                Ok(Some(Vec::new()))
+            }
+        });
+        assert!(err.is_err(), "one-shot primary lookup error must propagate immediately");
+        assert_eq!(calls, 1, "must never fall through to fallback_c after primary Err");
     }
 }
