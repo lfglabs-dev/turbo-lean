@@ -7342,6 +7342,37 @@ root = "ExeB"
         fs::write(root.join(".lake/packages/dep/.git/refs/heads/current"), "ref: refs/heads/main\n")?;
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "chained symbolic ref must refuse noop_fastpath receipt");
+        // V3-NOOP-DIR-INPUTS: workspace-contained `input_dir` (like ProofWidgets `widget/src`)
+        // hits noop_fastpath, invalidates on file edit or file addition, and fails closed on symlinks.
+        let _ = fs::remove_dir_all(root.join(".lake/packages/dep/.git"));
+        let _ = fs::remove_file(root.join(".lake/packages/dep/lakefile.toml"));
+        fs::create_dir_all(root.join(".lake/packages/dep/widget/src"))?;
+        fs::write(root.join(".lake/packages/dep/widget/src/index.ts"), "export const v = 1;\n")?;
+        fs::write(
+            root.join(".lake/packages/dep/lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\n@[default_target] lean_lib Dep\ninput_dir widgetSrcs where\n  path := \"widget/src\"\n",
+        )?;
+        fs::write(
+            root.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "name": "dep", "dir": ".lake/packages/dep", "inherited": false, "configFile": "lakefile.lean"}]}"#,
+        )?;
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "dep input_dir must hit noop_fastpath");
+        fs::write(root.join(".lake/packages/dep/widget/src/index.ts"), "export const v = 2;\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "editing a file inside input_dir must invalidate noop_fastpath");
+        run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some(), "rebuild restores input_dir noop_fastpath hit");
+        fs::write(root.join(".lake/packages/dep/widget/src/extra.ts"), "export const x = 1;\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "adding a file inside input_dir must invalidate noop_fastpath");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join(".lake/packages/dep/widget/src/index.ts"),
+                root.join(".lake/packages/dep/widget/src/link.ts"),
+            )?;
+            run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+            assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "symlink inside input_dir must refuse noop_fastpath receipt");
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
