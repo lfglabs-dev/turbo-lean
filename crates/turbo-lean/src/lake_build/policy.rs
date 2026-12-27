@@ -597,6 +597,208 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
 /// instead of erroring here, so this preflight never fails on it and never exports scraped
 /// project-owned names as user authority.
 const CSIMP_DEP_CACHE_SCHEMA: &str = "csimp-dep-scrape-v1";
+const CSIMP_DEP_STAT_SHM_NS: &str = "csimp_dep_stat_v1";
+const CSIMP_DEP_STAT_MAX_DIRS: usize = 8192;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CsimpDepStatSnapshot {
+    epoch: String,
+    key_hash: String,
+    stamp_ns: i128,
+    dir_stats: Vec<(PathBuf, crate::zygote::OleanFileStatSig)>,
+    file_stats: Vec<(PathBuf, crate::zygote::OleanFileStatSig)>,
+    entries: Vec<(String, String)>,
+}
+
+fn csimp_stat_dir_nofollow(p: &Path) -> Option<crate::zygote::OleanFileStatSig> {
+    let meta = fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+    crate::zygote::dev_records_subsecond_timestamps(&sig).then_some(sig)
+}
+
+fn csimp_dep_stat_key(dp: &crate::module_builder::PackageConfig) -> String {
+    let src_base = dp.pkg_root.join(&dp.src_dir);
+    let mut h = blake3::Hasher::new();
+    for part in [
+        CSIMP_DEP_STAT_SHM_NS,
+        crate::TURBO_LEAN_BUILD_EPOCH,
+        &dp.name,
+        &dp.base_name,
+        &src_base.to_string_lossy(),
+        &dp.config_digest,
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn verify_csimp_stat_slice(
+    items: &[(PathBuf, crate::zygote::OleanFileStatSig)],
+    is_dir: bool,
+    cutoff_ns: i128,
+    workers: usize,
+) -> bool {
+    let check_one = |(p, expected): &(PathBuf, crate::zygote::OleanFileStatSig)| -> bool {
+        let cur = if is_dir {
+            csimp_stat_dir_nofollow(p)
+        } else {
+            crate::module_builder::path_regular_stat_sig_nofollow(p)
+        };
+        cur.is_some_and(|s| s == *expected && s.ctime_ns() < cutoff_ns)
+    };
+    if items.len() < 64 || workers <= 1 {
+        return items.iter().all(check_one);
+    }
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let w = workers.min(16).min(items.len());
+    let chunk = items.len().div_ceil(w);
+    std::thread::scope(|s| {
+        for part in items.chunks(chunk) {
+            let fref = &failed;
+            s.spawn(move || {
+                for item in part {
+                    if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if !check_one(item) {
+                        fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    !failed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn try_read_stat_validated_dep_csimp(
+    is_untrusted: bool,
+    dp: &crate::module_builder::PackageConfig,
+    workers: usize,
+) -> Option<Vec<(String, String)>> {
+    if is_untrusted
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || !crate::shm_cache::path_is_on_local_fs(&dp.pkg_root)
+    {
+        return None;
+    }
+    let now_ns = crate::zygote::wall_clock_ns();
+    if now_ns <= 0 {
+        return None;
+    }
+    let key_hash = csimp_dep_stat_key(dp);
+    let fname = format!("{}.json", &key_hash[..32]);
+    let bytes = crate::shm_cache::read_verified_private_shm_file(CSIMP_DEP_STAT_SHM_NS, &fname)?;
+    let snap: CsimpDepStatSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if snap.epoch != crate::TURBO_LEAN_BUILD_EPOCH
+        || snap.key_hash != key_hash
+        || snap.stamp_ns <= 0
+    {
+        return None;
+    }
+    let cutoff_ns = snap.stamp_ns.min(now_ns) - crate::zygote::STAT_TRUST_WINDOW_NS;
+    if !verify_csimp_stat_slice(&snap.dir_stats, true, cutoff_ns, workers)
+        || !verify_csimp_stat_slice(&snap.file_stats, false, cutoff_ns, workers)
+    {
+        return None;
+    }
+    Some(snap.entries)
+}
+
+fn store_stat_validated_dep_csimp(
+    is_untrusted: bool,
+    dp: &crate::module_builder::PackageConfig,
+    pre_scrape_ns: i128,
+    entries: &[(String, String)],
+) {
+    if is_untrusted
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || pre_scrape_ns <= 0
+        || !crate::shm_cache::path_is_on_local_fs(&dp.pkg_root)
+    {
+        return;
+    }
+    let cutoff_ns = pre_scrape_ns - crate::zygote::STAT_TRUST_WINDOW_NS;
+    let src_base = dp.pkg_root.join(&dp.src_dir);
+    let canon_pkg_root = dp.pkg_root.canonicalize().ok();
+    let mut stack = vec![src_base];
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dir_stats = Vec::new();
+    let mut file_stats = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if dir_stats.len() >= CSIMP_DEP_STAT_MAX_DIRS {
+            return;
+        }
+        let Some(dsig) = csimp_stat_dir_nofollow(&dir) else {
+            return;
+        };
+        if dsig.ctime_ns() >= cutoff_ns {
+            return;
+        }
+        if !seen_dirs.insert(dir.clone()) {
+            continue;
+        }
+        dir_stats.push((dir.clone(), dsig));
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return;
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return;
+            };
+            let name = ent.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".lake" || name_str == ".git" {
+                continue;
+            }
+            let Ok(ft) = ent.file_type() else {
+                return;
+            };
+            if ft.is_symlink() {
+                return;
+            }
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("lean") {
+                if name_str == "lakefile.lean"
+                    && p.parent().and_then(|par| par.canonicalize().ok()) == canon_pkg_root
+                {
+                    continue;
+                }
+                let Some(fsig) = crate::module_builder::path_regular_stat_sig_nofollow(&p) else {
+                    return;
+                };
+                if !crate::zygote::dev_records_subsecond_timestamps(&fsig)
+                    || fsig.ctime_ns() >= cutoff_ns
+                {
+                    return;
+                }
+                file_stats.push((p, fsig));
+            }
+        }
+    }
+    let key_hash = csimp_dep_stat_key(dp);
+    let snap = CsimpDepStatSnapshot {
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        key_hash: key_hash.clone(),
+        stamp_ns: pre_scrape_ns,
+        dir_stats,
+        file_stats,
+        entries: entries.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        let _ = crate::shm_cache::write_verified_private_shm_file(
+            CSIMP_DEP_STAT_SHM_NS,
+            &format!("{}.json", &key_hash[..32]),
+            &bytes,
+        );
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CsimpDepCacheEntry {
@@ -755,12 +957,20 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut entries = Vec::new();
             for dp in &cfg.dep_pkgs {
+                // Fast stat-validated private SHM cache: works even on partial/promisor clones or
+                // Git < 2.46 with zero git subprocesses, failing closed on any dir/file mutation.
+                if let Some(cached) = try_read_stat_validated_dep_csimp(cfg.is_untrusted, dp, workers) {
+                    entries.extend(cached);
+                    continue;
+                }
                 // Clean git-pinned dependencies (e.g. Mathlib's 10k `.lean` files) have an immutable
                 // source tree pinned to `rev` + `config_digest`: reuse the verified private cache
                 // instead of re-reading thousands of files on every build/check.
+                let pre_scrape_ns = crate::zygote::wall_clock_ns();
                 let cache_key = compute_clean_pinned_dep_csimp_key(&cfg, dp);
                 if let Some(ref k) = cache_key {
                     if let Some(cached) = read_cached_dep_csimp_entries(k) {
+                        store_stat_validated_dep_csimp(cfg.is_untrusted, dp, pre_scrape_ns, &cached);
                         entries.extend(cached);
                         continue;
                     }
@@ -782,6 +992,7 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
                         write_cached_dep_csimp_entries(k, &pkg_entries);
                     }
                 }
+                store_stat_validated_dep_csimp(cfg.is_untrusted, dp, pre_scrape_ns, &pkg_entries);
                 entries.extend(pkg_entries);
             }
             (BTreeSet::new(), entries)
@@ -1099,6 +1310,45 @@ attribute [csimp] late_priv
             write_cached_dep_csimp_entries(key2, &sample);
         }
         assert!(read_cached_dep_csimp_entries(key2).is_none(), "untrusted bypass must never write cache");
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
+            None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stat_validated_dep_csimp_cache_hit_and_invalidation() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "csimp-dep-stat-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let dep_root = dir.join("dep");
+        let shm_home = dir.join("tlhome");
+        fs::create_dir_all(&dep_root).unwrap();
+        fs::create_dir_all(&shm_home).unwrap();
+        let lean_file = dep_root.join("Foo.lean");
+        fs::write(&lean_file, "@[csimp] theorem foo_eq : 1 = 1 := rfl\n").unwrap();
+        fs::write(dep_root.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Foo\"\n").unwrap();
+        fs::write(dep_root.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n").unwrap();
+        let prev = std::env::var_os("TURBO_LEAN_HOME");
+        std::env::set_var("TURBO_LEAN_HOME", &shm_home);
+        // Age files past STAT_TRUST_WINDOW_NS (2s) so the stat snapshot is trusted.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        let cfg = crate::module_builder::resolve_project_config(&dep_root).unwrap();
+        let dp = &cfg.root_pkg;
+        let sample = vec![("Foo".to_string(), "foo_eq".to_string())];
+        assert!(try_read_stat_validated_dep_csimp(false, dp, 2).is_none());
+        let pre_ns = crate::zygote::wall_clock_ns();
+        store_stat_validated_dep_csimp(false, dp, pre_ns, &sample);
+        assert_eq!(try_read_stat_validated_dep_csimp(false, dp, 2), Some(sample.clone()));
+        // Modifying a .lean file invalidates immediately (fail-closed).
+        fs::write(&lean_file, "@[csimp] theorem foo_eq2 : 1 = 1 := rfl\n").unwrap();
+        assert!(try_read_stat_validated_dep_csimp(false, dp, 2).is_none());
+        // Untrusted project config never reads.
+        assert!(try_read_stat_validated_dep_csimp(true, dp, 2).is_none());
         match prev {
             Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
             None => std::env::remove_var("TURBO_LEAN_HOME"),

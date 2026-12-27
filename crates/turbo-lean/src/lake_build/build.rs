@@ -2658,22 +2658,39 @@ fn snapshot_noop_inputs(
 ) -> Option<Vec<NoopStatEntry>> {
     let all_pkgs = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     let check_native = !pure_olean_cone || !resolved_exe_targets.is_empty();
-    if noop_fastpath_disabled()
-        || has_out_of_tree_dep_build_dir(canon_dir)
-        || all_pkgs().any(|p| {
-            p.inputs.iter().any(|i| i.unsupported.is_some())
-                || (check_native
-                    && (p.link_unsupported.is_some()
-                        || p.libs.iter().any(|l| l.link_unsupported.is_some())
-                        || p.extern_libs.iter().any(|el| {
-                            el.is_dynamic_recipe
-                                || el.static_artifact_path.is_none()
-                                || el.static_artifact_blake3.is_none()
-                        })))
-        })
-        || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()))
-        || !crate::module_builder::try_trusted_lean_path_dirs(cfg).ok()?.is_empty()
-    {
+    let prof_miss = |why: &str| {
+        if std::env::var("TURBO_LEAN_PROFILE_PHASES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            eprintln!("[turbo-lean][profile] noop_snap_miss: {why}");
+        }
+    };
+    if noop_fastpath_disabled() { prof_miss("disabled"); return None; }
+    if has_out_of_tree_dep_build_dir(canon_dir) { prof_miss("out_of_tree_dep_build_dir"); return None; }
+    if let Some(p) = all_pkgs().find(|p| p.inputs.iter().any(|i| i.unsupported.is_some())) {
+        prof_miss(&format!("unsupported_input:{}", p.name));
+        return None;
+    }
+    if check_native {
+        if let Some(p) = all_pkgs().find(|p| {
+            p.link_unsupported.is_some()
+                || p.libs.iter().any(|l| l.link_unsupported.is_some())
+                || p.extern_libs.iter().any(|el| {
+                    el.is_dynamic_recipe
+                        || el.static_artifact_path.is_none()
+                        || el.static_artifact_blake3.is_none()
+                })
+        }) {
+            prof_miss(&format!("native_unsupported:{}", p.name));
+            return None;
+        }
+    }
+    if resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some())) {
+        prof_miss("exe_link_unsupported");
+        return None;
+    }
+    if !crate::module_builder::try_trusted_lean_path_dirs(cfg).ok()?.is_empty() {
+        prof_miss("trusted_lean_path_dirs");
         return None;
     }
     let mut entries: Vec<NoopStatEntry> = Vec::with_capacity(pre_cfg_stats.len() + 32);
