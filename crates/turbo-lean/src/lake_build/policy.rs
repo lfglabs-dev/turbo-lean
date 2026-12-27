@@ -599,6 +599,7 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
 const CSIMP_DEP_CACHE_SCHEMA: &str = "csimp-dep-scrape-v1";
 const CSIMP_DEP_STAT_SHM_NS: &str = "csimp_dep_stat_v1";
 const CSIMP_DEP_STAT_MAX_DIRS: usize = 8192;
+const CSIMP_DEP_STAT_MAX_FILES: usize = 65_536;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CsimpDepStatSnapshot {
@@ -659,17 +660,30 @@ fn verify_csimp_stat_slice(
     std::thread::scope(|s| {
         for part in items.chunks(chunk) {
             let fref = &failed;
-            s.spawn(move || {
+            if std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    for item in part {
+                        if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if !check_one(item) {
+                            fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                })
+                .is_err()
+            {
                 for item in part {
                     if fref.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
+                        break;
                     }
                     if !check_one(item) {
                         fref.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
+                        break;
                     }
                 }
-            });
+            }
         }
     });
     !failed.load(std::sync::atomic::Ordering::Relaxed)
@@ -727,6 +741,7 @@ fn store_stat_validated_dep_csimp(
     let canon_pkg_root = dp.pkg_root.canonicalize().ok();
     let mut stack = vec![src_base];
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut verified_devs: HashSet<u64> = HashSet::new();
     let mut dir_stats = Vec::new();
     let mut file_stats = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -737,6 +752,9 @@ fn store_stat_validated_dep_csimp(
             return;
         };
         if dsig.ctime_ns() >= cutoff_ns {
+            return;
+        }
+        if verified_devs.insert(dsig.dev) && !crate::shm_cache::path_is_on_local_fs(&dir) {
             return;
         }
         if !seen_dirs.insert(dir.clone()) {
@@ -770,12 +788,18 @@ fn store_stat_validated_dep_csimp(
                 {
                     continue;
                 }
+                if file_stats.len() >= CSIMP_DEP_STAT_MAX_FILES {
+                    return;
+                }
                 let Some(fsig) = crate::module_builder::path_regular_stat_sig_nofollow(&p) else {
                     return;
                 };
                 if !crate::zygote::dev_records_subsecond_timestamps(&fsig)
                     || fsig.ctime_ns() >= cutoff_ns
                 {
+                    return;
+                }
+                if verified_devs.insert(fsig.dev) && !crate::shm_cache::path_is_on_local_fs(&p) {
                     return;
                 }
                 file_stats.push((p, fsig));
@@ -1327,14 +1351,17 @@ attribute [csimp] late_priv
         ));
         let dep_root = dir.join("dep");
         let shm_home = dir.join("tlhome");
+        let shm_stage = dir.join("shm");
         fs::create_dir_all(&dep_root).unwrap();
         fs::create_dir_all(&shm_home).unwrap();
         let lean_file = dep_root.join("Foo.lean");
         fs::write(&lean_file, "@[csimp] theorem foo_eq : 1 = 1 := rfl\n").unwrap();
         fs::write(dep_root.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Foo\"\n").unwrap();
         fs::write(dep_root.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n").unwrap();
-        let prev = std::env::var_os("TURBO_LEAN_HOME");
+        let prev_home = std::env::var_os("TURBO_LEAN_HOME");
+        let prev_shm = std::env::var_os("TURBO_LEAN_STAGING_DIR");
         std::env::set_var("TURBO_LEAN_HOME", &shm_home);
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &shm_stage);
         // Age files past STAT_TRUST_WINDOW_NS (2s) so the stat snapshot is trusted.
         std::thread::sleep(std::time::Duration::from_millis(2200));
         let cfg = crate::module_builder::resolve_project_config(&dep_root).unwrap();
@@ -1344,14 +1371,26 @@ attribute [csimp] late_priv
         let pre_ns = crate::zygote::wall_clock_ns();
         store_stat_validated_dep_csimp(false, dp, pre_ns, &sample);
         assert_eq!(try_read_stat_validated_dep_csimp(false, dp, 2), Some(sample.clone()));
+        // Untrusted project config never reads even a valid snapshot.
+        assert!(try_read_stat_validated_dep_csimp(true, dp, 2).is_none());
+        // Adding a new .lean file invalidates immediately via parent dir stat.
+        let added = dep_root.join("Bar.lean");
+        fs::write(&added, "@[csimp] theorem bar_eq : 2 = 2 := rfl\n").unwrap();
+        assert!(try_read_stat_validated_dep_csimp(false, dp, 2).is_none());
+        let _ = fs::remove_file(&added);
         // Modifying a .lean file invalidates immediately (fail-closed).
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        store_stat_validated_dep_csimp(false, dp, crate::zygote::wall_clock_ns(), &sample);
+        assert_eq!(try_read_stat_validated_dep_csimp(false, dp, 2), Some(sample.clone()));
         fs::write(&lean_file, "@[csimp] theorem foo_eq2 : 1 = 1 := rfl\n").unwrap();
         assert!(try_read_stat_validated_dep_csimp(false, dp, 2).is_none());
-        // Untrusted project config never reads.
-        assert!(try_read_stat_validated_dep_csimp(true, dp, 2).is_none());
-        match prev {
+        match prev_home {
             Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
             None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
+        match prev_shm {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
         }
         let _ = fs::remove_dir_all(&dir);
     }

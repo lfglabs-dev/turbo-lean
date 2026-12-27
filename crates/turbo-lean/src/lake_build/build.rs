@@ -2689,9 +2689,10 @@ fn snapshot_noop_inputs(
         prof_miss("exe_link_unsupported");
         return None;
     }
-    if !crate::module_builder::try_trusted_lean_path_dirs(cfg).ok()?.is_empty() {
-        prof_miss("trusted_lean_path_dirs");
-        return None;
+    match crate::module_builder::try_trusted_lean_path_dirs(cfg) {
+        Ok(dirs) if dirs.is_empty() => {}
+        Ok(_) => { prof_miss("trusted_lean_path_dirs"); return None; }
+        Err(_) => { prof_miss("trusted_lean_path_err"); return None; }
     }
     let mut entries: Vec<NoopStatEntry> = Vec::with_capacity(pre_cfg_stats.len() + 32);
     let mut seen_walk: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
