@@ -625,6 +625,14 @@ enum Commands {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
     },
+    /// Internal persistent CoW build-zygote pool broker (Linux, opt-in via TURBO_LEAN_BUILD_ZYGOTE_PERSIST=1).
+    #[command(hide = true)]
+    BuildZygoteBroker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long, default_value_t = 180)]
+        idle_secs: u64,
+    },
     /// Register the MCP server with this machine's coding agents (Claude Code, Codex, OpenCode)
     Setup {
         /// Agent to configure (`auto` = every detected agent; `all` = try all three)
@@ -832,6 +840,9 @@ fn main() -> Result<()> {
         let note = zygote::ensure_worker_for_project(project_dir, cli.cache_dir.as_deref())?;
         eprintln!("turbo-lean: proof worker ready ({})", note.as_deref().unwrap_or("already built"));
         return Ok(());
+    }
+    if let Commands::BuildZygoteBroker { socket, idle_secs } = &cli.command {
+        return module_builder::build_zygote::run_persistent_broker(socket, *idle_secs);
     }
     match &cli.command {
         Commands::Setup {
@@ -3897,7 +3908,11 @@ fn run(cli: Cli) -> Result<()> {
             project_dir,
         } => mcp::run_telemetry_command(&action, project_dir.as_deref(), cli.json),
 
-        Commands::Daemon { .. } | Commands::PrewarmWorker { .. } => unreachable!("handled before opening SQLite store"),
+        Commands::Daemon { .. }
+        | Commands::PrewarmWorker { .. }
+        | Commands::BuildZygoteBroker { .. } => {
+            unreachable!("handled before opening SQLite store")
+        }
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),
         Commands::Setup { .. } | Commands::Doctor { .. } => {
             unreachable!("handled before opening SQLite store")
