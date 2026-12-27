@@ -287,14 +287,55 @@ pub(crate) fn zygote_context_is_still_fresh(ctx: &ResolvedZygoteContext) -> bool
     if !ctx.closure.complete {
         return false;
     }
-    ctx.closure.entries.values().all(|entry| match entry {
-        Some((olean_path, digest)) => {
-            super::closure::stat_olean_entry_matches(olean_path, digest, i128::MAX)
+    let items: Vec<&(PathBuf, super::closure::OleanEntryDigest)> = ctx
+        .closure
+        .entries
+        .values()
+        .filter_map(|e| e.as_ref())
+        .collect();
+    let check_one = |(olean_path, digest): &(PathBuf, super::closure::OleanEntryDigest)| -> bool {
+        super::closure::stat_olean_entry_matches(olean_path, digest, i128::MAX)
+    };
+    if items.len() < 64 {
+        return items.iter().all(|item| check_one(item));
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(items.len());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let chunk = items.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        for part in items.chunks(chunk) {
+            let fref = &failed;
+            if std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    for item in part {
+                        if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if !check_one(item) {
+                            fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                for item in part {
+                    if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if !check_one(item) {
+                        fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
         }
-        // When `closure.complete` holds, `None` entries are verified toolchain built-ins
-        // (`Init`, `Std`, `Lean`), which are immutable for the session.
-        None => true,
-    })
+    });
+    !failed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn reply_indicates_timeout_or_heartbeat(rep: &ZygoteEvalReply) -> bool {
