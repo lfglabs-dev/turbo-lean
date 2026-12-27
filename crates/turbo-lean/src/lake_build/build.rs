@@ -2890,12 +2890,27 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
+            let noop_pre_inputs = if let Some(ref pre_cfg_stats) = noop_pre_cfg_stats {
+                ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
+                let _ = fs::create_dir_all(canon_dir.join(".lake/build"));
+                snapshot_noop_inputs(&canon_dir, &cfg, &[], pre_cfg_stats)
+            } else {
+                None
+            };
             let (planned, planned_dag) = if !is_untrusted {
                 let (cov, dag) = BuildCoverage::plan_with_dag(&cfg, &targets, effective_audit, trusted_audit, None)?;
                 (Some(cov), Some((cfg.clone(), dag)))
             } else {
                 (None, None)
             };
+            let noop_dag_cone_artifacts: Option<(Vec<PathBuf>, Vec<PathBuf>)> = noop_pre_inputs.as_ref().and_then(|_| {
+                planned_dag.as_ref().map(|(_, dag)| {
+                    let cone = collect_workspace_target_cone_from_dag(&cfg, dag, &[]);
+                    let srcs: Vec<PathBuf> = cone.iter().map(|s| s.src_path.clone()).collect();
+                    let arts: Vec<PathBuf> = cone.iter().flat_map(|s| cone_module_artifact_candidates(&canon_dir, &cfg, s, true)).collect();
+                    (srcs, arts)
+                })
+            });
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
             let build_report = crate::module_builder::build_project_modules_native_with_audit_and_dag(
                 store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit, planned_dag,
@@ -2948,6 +2963,20 @@ fn run_build(
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
                     build_report.modules_cached, build_report.modules_compiled, dur_ms);
             }
+            if noop_pre_cfg_stats.is_some()
+                && (build_report.has_never_cache_modules || build_report.has_include_str_modules)
+            {
+                let _ = fs::remove_file(noop_receipt_path(&canon_dir));
+            } else if let Some(ref pre_inputs) = noop_pre_inputs {
+                if let Some((ref cone_srcs, ref cand_arts)) = noop_dag_cone_artifacts {
+                    let mut art_paths = build_report.noop_artifact_paths.clone();
+                    for p in cand_arts { art_paths.push((p.clone(), false)); }
+                    write_noop_fastpath_receipt(
+                        &canon_dir, &toolchain, &targets, build_report.modules_total, &build_report.config_digest,
+                        &noop_pre_env_digest, pre_inputs, cone_srcs, &art_paths, &[],
+                    );
+                }
+            }
             crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, None);
             return Ok(Some(build_report));
         }
@@ -2986,6 +3015,12 @@ fn run_build(
     let static_local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
         || super::native_link::native_link_enabled()
         || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty())
+        // V3-EXPLICIT-NOOP-AND-SKIP-DEP-FULLKEY: when a fast-local build reuses prebuilt external
+        // `.olean` deps (e.g. Mathlib's 9k+ files), skip the serial whole-workspace `.lean`
+        // interface-key scan (`compute_project_interface_key_fast_summary`) and rely on per-module
+        // CAS + `noop_fastpath` instead. Placed after `try_trusted_lean_path_dirs(cfg)?` so
+        // fallible `LEAN_PATH` validation is never bypassed.
+        || (!effective_audit && planned_dag.nodes.values().any(|n| !n.external_olean_deps.is_empty()))
         || (!resolved_exe_targets.is_empty()
             && (packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()))
                 || resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some()))));

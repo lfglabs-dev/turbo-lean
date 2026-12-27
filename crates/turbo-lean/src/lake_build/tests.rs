@@ -7314,9 +7314,16 @@ root = "ExeB"
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
         let hit = try_hit_noop_fastpath(&root, tc, &[]);
         assert!(hit.is_some(), "workspace-contained dep_pkg must hit noop_fastpath");
-        // Mutating a dependency `.lean` file must invalidate.
+        // Mutating a dependency `.lean` file must invalidate the default-target receipt.
         fs::write(root.join(".lake/packages/dep/Dep/Core.lean"), "def depVal : Nat := 42\n")?;
-        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dep source edit must invalidate noop_fastpath");
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "dep source edit must invalidate default-target noop_fastpath");
+        // Explicit library target (`App`) also publishes and hits `noop_fastpath` with dep_pkgs.
+        let exp_targets = vec!["App".to_string()];
+        run_build_command_with_diagnostics_and_audit(&mut store, true, exp_targets.clone(), root.clone(), "trusted".into(), 1, false, None, false)?;
+        assert!(try_hit_noop_fastpath(&root, tc, &exp_targets).is_some(), "explicit library target must hit noop_fastpath");
+        assert!(try_hit_noop_fastpath(&root, tc, &[]).is_none(), "default target must not match explicit-target receipt");
+        fs::write(root.join(".lake/packages/dep/Dep/Core.lean"), "def depVal : Nat := 43\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &exp_targets).is_none(), "dep source edit must invalidate explicit-target noop_fastpath");
         // Rebuild restores hit; mutating dep lakefile.toml must invalidate.
         run_build_command_with_diagnostics_and_audit(&mut store, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
         assert!(try_hit_noop_fastpath(&root, tc, &[]).is_some());
