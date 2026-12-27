@@ -7529,6 +7529,12 @@ fn build_project_modules_native_inner(
     let compile_work_cv_ref = &compile_work_cv;
     let compile_shutdown_ref = &compile_shutdown;
     let compile_cancel_ref = &compile_cancel;
+    let machine_total_lanes = std::thread::available_parallelism()
+        .map_or(compile_pool_size, |n| n.get())
+        .max(compile_pool_size);
+    let machine_lane_pool =
+        crate::machine_lanes::MachineLanePool::enter(&store.root, machine_total_lanes);
+    let machine_lane_pool_ref = machine_lane_pool.as_ref();
 
     let explicit_audit_batch_cfg = std::env::var("TURBO_LEAN_AUDIT_BATCH_SIZE")
         .ok()
@@ -7669,6 +7675,20 @@ fn build_project_modules_native_inner(
                             usize::MAX / 2
                         } else {
                             active_workers
+                        };
+                        let _machine_lane_guard = match machine_lane_pool_ref {
+                            Some(p) => match p.acquire(compile_cancel_ref) {
+                                Some(g) => Some(g),
+                                None => {
+                                    return (
+                                        Err(anyhow::anyhow!(
+                                            "Compilation cancelled while waiting for machine lane"
+                                        )),
+                                        None,
+                                    );
+                                }
+                            },
+                            None => None,
                         };
                         let compiled = compile_single_module_staged_with_priority(
                             cfg_ref,

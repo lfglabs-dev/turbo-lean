@@ -36,6 +36,7 @@ pub mod rbe;
 pub mod receipt;
 pub mod remote_prebuild;
 pub mod server;
+pub mod machine_lanes;
 pub mod shm_cache;
 mod splitter;
 mod trusted_tools;
