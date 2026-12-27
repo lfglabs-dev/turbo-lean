@@ -3183,6 +3183,7 @@ fn run(cli: Cli) -> Result<()> {
                 let single_worker_mb = (host_mb.saturating_mul(75) / 100).max(8192);
                 std::env::set_var("TURBO_LEAN_WORKER_RSS_LIMIT_MB", single_worker_mb.to_string());
             }
+            let _in_process_session = zygote::enter_in_process_zygote_session();
             let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
                 .ok()
                 .map(|cfg| {

@@ -9,6 +9,31 @@ use std::process::Command;
 
 use super::*;
 
+static IN_PROCESS_ZYGOTE_SESSION_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn in_process_zygote_session_active() -> bool {
+    IN_PROCESS_ZYGOTE_SESSION_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// RAII guard for long-lived single-process REPL sessions (`verify-batch`) so the
+/// in-process `ZygotePool` and fork masters stay warm even under `--no-daemon`,
+/// while still cleaning up every child worker deterministically when the session ends.
+pub struct InProcessZygoteSessionGuard;
+
+pub fn enter_in_process_zygote_session() -> InProcessZygoteSessionGuard {
+    IN_PROCESS_ZYGOTE_SESSION_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    InProcessZygoteSessionGuard
+}
+
+impl Drop for InProcessZygoteSessionGuard {
+    fn drop(&mut self) {
+        if IN_PROCESS_ZYGOTE_SESSION_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            cleanup_zygote_processes();
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) static ZYGOTE_VERIFIED_SHARD_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String, String, String), ZygoteEvalReply>>,
@@ -1558,7 +1583,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         if sandbox.is_none()
             && !lake_inputs_uncacheable
             && closure.label().is_some()
-            && !daemon_disabled()
+            && (!daemon_disabled() || in_process_zygote_session_active())
         {
             let masters = ZYGOTE_MASTERS.get_or_init(|| {
                 // Explicit CLI exits bypass OneShotGuard::drop and static destructors.
@@ -1693,7 +1718,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         std::collections::HashMap<(String, String, String), Vec<ZygoteWorkerProcess>>,
     >,
                                  mut w: ZygoteChild| {
-        if sandbox.is_some() || daemon_disabled() {
+        if sandbox.is_some() || (daemon_disabled() && !in_process_zygote_session_active()) {
             drop(w);
             return;
         }
