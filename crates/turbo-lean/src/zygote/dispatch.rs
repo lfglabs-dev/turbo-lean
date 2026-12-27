@@ -241,6 +241,48 @@ pub fn eval_with_zygote_pool_audit_all_modulo_sorry(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_with_zygote_pool_audit_all_with_context(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    shard_source: &str,
+    file_name: Option<&str>,
+    timeout_ms: Option<u64>,
+    lean_args: &[String],
+    allow_sorry: bool,
+    pre_resolved_context: Option<&ResolvedZygoteContext>,
+) -> Result<ZygoteEvalReply> {
+    eval_with_zygote_pool_inner_with_context_ext(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        shard_source,
+        false,
+        false,
+        file_name,
+        timeout_ms,
+        None,
+        lean_args,
+        &[],
+        &[],
+        true,
+        allow_sorry,
+        false,
+        pre_resolved_context,
+        None,
+    )
+    .map(|(rep, _, _)| rep)
+}
+
+pub(crate) fn split_imports_csv_for_batch(shard_source: &str) -> String {
+    split_shard_for_zygote(shard_source).0
+}
+
 pub fn reply_indicates_timeout_or_heartbeat(rep: &ZygoteEvalReply) -> bool {
     if rep.ok {
         return false;
