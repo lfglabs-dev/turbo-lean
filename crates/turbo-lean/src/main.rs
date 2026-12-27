@@ -1948,13 +1948,11 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9), CLI side: for interactive
-    // `check`/`build` runs, `@[csimp]` theorems declared by dependency packages are auto-allowed
-    // so imported batteries-style replacements get a verdict without a manual `[csimp] allow`
-    // flag. The effective allowlist is exported here (single-threaded startup, so the env write
-    // is race-free) before any worker spawns; project-owned entries stay gated by the
-    // freshness-preflight fail-closed check. `pr-verify`/`ci-verify` keep their pinned-revision
-    // policy machinery and do not opt in.
-    if matches!(&cli.command, Commands::Check { .. } | Commands::Build { .. }) {
+    // `check` runs, `@[csimp]` theorems declared by dependency packages are auto-allowed
+    // before any worker spawns (`build` runs the same preflight inside `run_build` immediately
+    // after `try_hit_noop_fastpath` so no-op builds avoid walking dependency packages).
+    // `pr-verify`/`ci-verify` keep their pinned-revision policy machinery and do not opt in.
+    if matches!(&cli.command, Commands::Check { .. }) {
         if let Some(ref dir) = dir {
             lake_build::preflight_zero_config_csimp_import_policy(
                 std::path::Path::new(dir),

@@ -596,6 +596,146 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
 /// `PendingSemantic` (W1.5-CSIMP-D): it routes to mandatory semantic verification at admission
 /// instead of erroring here, so this preflight never fails on it and never exports scraped
 /// project-owned names as user authority.
+const CSIMP_DEP_CACHE_SCHEMA: &str = "csimp-dep-scrape-v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CsimpDepCacheEntry {
+    schema: String,
+    key_hash: String,
+    entries: Vec<(String, String)>,
+    entry_blake3: String,
+}
+
+fn csimp_dep_cache_digest(schema: &str, key_hash: &str, entries: &[(String, String)]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(schema.as_bytes());
+    h.update(b"\0");
+    h.update(key_hash.as_bytes());
+    h.update(b"\0");
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (m, t) in entries {
+        h.update(&(m.len() as u64).to_le_bytes());
+        h.update(m.as_bytes());
+        h.update(&(t.len() as u64).to_le_bytes());
+        h.update(t.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_clean_pinned_dep_csimp_key(
+    cfg: &crate::module_builder::ProjectConfig,
+    dp: &crate::module_builder::PackageConfig,
+) -> Option<String> {
+    if cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return None;
+    }
+    let dp_canon = dp.pkg_root.canonicalize().ok()?;
+    if !crate::module_builder::pkg_root_is_clean_git_pinned_dep(cfg, &dp_canon) {
+        return None;
+    }
+    let rev = crate::module_builder::manifest_pinned_git_rev_for_pkg(
+        cfg,
+        &dp.name,
+        &dp.base_name,
+        &dp_canon,
+    )?;
+    // Fail closed if any ignored/excluded `.lean` file exists under the package (e.g. via
+    // `.git/info/exclude`), which `git status --porcelain` omits but `dep_package_sources` reads.
+    let ign = crate::trusted_tools::git(&dp_canon)
+        .ok()?
+        .arg("-C")
+        .arg(&dp_canon)
+        .args(["ls-files", "-o", "-i", "--exclude-standard", "--", "*.lean"])
+        .output()
+        .ok()?;
+    if !ign.status.success() || !ign.stdout.is_empty() {
+        return None;
+    }
+    // Bind the exact subdirectory prefix within the git repository (`subDir` disambiguation)
+    // and the committed tree object hash.
+    let pfx = crate::trusted_tools::git(&dp_canon)
+        .ok()?
+        .arg("-C")
+        .arg(&dp_canon)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()?;
+    if !pfx.status.success() {
+        return None;
+    }
+    let prefix = String::from_utf8(pfx.stdout).ok()?;
+    let tree_spec = if prefix.trim().is_empty() {
+        "HEAD^{tree}".to_string()
+    } else {
+        format!("HEAD:{}", prefix.trim().trim_end_matches('/'))
+    };
+    let tree = crate::trusted_tools::git(&dp_canon)
+        .ok()?
+        .arg("-C")
+        .arg(&dp_canon)
+        .args(["rev-parse", "--verify", &tree_spec])
+        .output()
+        .ok()?;
+    if !tree.status.success() {
+        return None;
+    }
+    let tree_oid = String::from_utf8(tree.stdout).ok()?;
+    let tree_oid = tree_oid.trim();
+    if tree_oid.is_empty() {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    for part in [
+        CSIMP_DEP_CACHE_SCHEMA,
+        crate::TURBO_LEAN_BUILD_EPOCH,
+        &dp.name,
+        &dp.base_name,
+        rev,
+        prefix.trim(),
+        tree_oid,
+        &dp.config_digest,
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn read_cached_dep_csimp_entries(key_hash: &str) -> Option<Vec<(String, String)>> {
+    if crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return None;
+    }
+    let fname = format!("{key_hash}.json");
+    let bytes = crate::shm_cache::read_verified_private_store_file(CSIMP_DEP_CACHE_SCHEMA, &fname)?;
+    let entry: CsimpDepCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.schema != CSIMP_DEP_CACHE_SCHEMA || entry.key_hash != key_hash {
+        return None;
+    }
+    let expected = csimp_dep_cache_digest(&entry.schema, &entry.key_hash, &entry.entries);
+    if entry.entry_blake3 != expected {
+        return None;
+    }
+    Some(entry.entries)
+}
+
+fn write_cached_dep_csimp_entries(key_hash: &str, entries: &[(String, String)]) {
+    if crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return;
+    }
+    let entry = CsimpDepCacheEntry {
+        schema: CSIMP_DEP_CACHE_SCHEMA.to_string(),
+        key_hash: key_hash.to_string(),
+        entries: entries.to_vec(),
+        entry_blake3: csimp_dep_cache_digest(CSIMP_DEP_CACHE_SCHEMA, key_hash, entries),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let fname = format!("{key_hash}.json");
+        let _ = crate::shm_cache::write_verified_private_store_file(CSIMP_DEP_CACHE_SCHEMA, &fname, &bytes);
+    }
+}
+
+/// Zero-config `csimp` import policy preflight: auto-allows dependency-declared `@[csimp]` theorems
+/// while keeping uncovered project-owned `@[csimp]` theorems in `PendingSemantic`.
 pub(crate) fn preflight_zero_config_csimp_import_policy(
     canon_dir: &Path,
     scope: CsimpPreflightScope,
@@ -615,6 +755,16 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut entries = Vec::new();
             for dp in &cfg.dep_pkgs {
+                // Clean git-pinned dependencies (e.g. Mathlib's 10k `.lean` files) have an immutable
+                // source tree pinned to `rev` + `config_digest`: reuse the verified private cache
+                // instead of re-reading thousands of files on every build/check.
+                let cache_key = compute_clean_pinned_dep_csimp_key(&cfg, dp);
+                if let Some(ref k) = cache_key {
+                    if let Some(cached) = read_cached_dep_csimp_entries(k) {
+                        entries.extend(cached);
+                        continue;
+                    }
+                }
                 // A Mathlib-sized dependency has thousands of sources: scrape them in parallel
                 // (input order preserved) rather than adding seconds to every `check`.
                 let srcs = dep_package_sources(dp);
@@ -624,7 +774,15 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
                         scrape_module_csimp_theorems(&module, &src_text)
                     })
                 });
-                entries.extend(scraped.into_iter().flatten().flatten());
+                let pkg_entries: Vec<(String, String)> =
+                    scraped.into_iter().flatten().flatten().collect();
+                if let Some(ref k) = cache_key {
+                    // Re-verify the dependency tree remained clean & pinned during scraping.
+                    if compute_clean_pinned_dep_csimp_key(&cfg, dp).as_deref() == Some(k.as_str()) {
+                        write_cached_dep_csimp_entries(k, &pkg_entries);
+                    }
+                }
+                entries.extend(pkg_entries);
             }
             (BTreeSet::new(), entries)
         }
@@ -905,6 +1063,46 @@ attribute [csimp] late_priv
             !msg.contains("[csimp] allow") && !msg.contains("TURBO_LEAN_ALLOWED_CSIMP"),
             "refusal must not suggest a name waiver for missing evidence: {msg}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csimp_dep_cache_round_trip_and_tamper_rejection() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "csimp-dep-cache-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TURBO_LEAN_HOME");
+        std::env::set_var("TURBO_LEAN_HOME", &dir);
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sample = vec![("Mathlib.Data.List".to_string(), "List.fastEq".to_string())];
+        assert!(read_cached_dep_csimp_entries(key).is_none());
+        write_cached_dep_csimp_entries(key, &sample);
+        assert_eq!(read_cached_dep_csimp_entries(key), Some(sample.clone()));
+        // Corrupting the stored file fails closed on BLAKE3 integrity check.
+        let p = dir.join(CSIMP_DEP_CACHE_SCHEMA).join(format!("{key}.json"));
+        assert!(p.exists(), "expected private store cache file at {}", p.display());
+        let mut raw = fs::read_to_string(&p).unwrap();
+        raw = raw.replace("List.fastEq", "List.evilEq");
+        fs::write(&p, raw).unwrap();
+        assert!(read_cached_dep_csimp_entries(key).is_none(), "corrupted cache entry must be rejected");
+        // Untrusted SHM bypass blocks both reads (even of a valid entry) and writes.
+        write_cached_dep_csimp_entries(key, &sample);
+        assert_eq!(read_cached_dep_csimp_entries(key), Some(sample.clone()));
+        let key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        {
+            let _untrusted = crate::shm_cache::enter_untrusted_shm_bypass();
+            assert!(read_cached_dep_csimp_entries(key).is_none(), "untrusted bypass must never read valid cache");
+            write_cached_dep_csimp_entries(key2, &sample);
+        }
+        assert!(read_cached_dep_csimp_entries(key2).is_none(), "untrusted bypass must never write cache");
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
+            None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
