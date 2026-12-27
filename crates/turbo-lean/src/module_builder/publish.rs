@@ -5835,53 +5835,59 @@ pub(super) fn verify_cas_outputs_on_disk_consistent(
 }
 
 /// Parallel read-only on-disk verification for a ready frontier of CAS-hit modules
-/// (`V4-PARALLEL-CAS-VERIFY`). Acquires `PUBLISH_LOCK` once and one shared package
-/// flock per distinct `pkg_root` (in sorted order to prevent deadlock), then verifies
-/// every module concurrently across up to 16 scoped threads with inline fallback on
-/// thread-spawn failure.
+/// (`V4-PARALLEL-CAS-VERIFY`). Groups by `pkg_root` so at most ONE shared package
+/// flock is held at a time (preventing cross-package hard-link flock cycles with
+/// concurrent publishers), captures/re-enters `ThreadShmScope` on every scoped worker,
+/// and falls back inline on thread-spawn failure.
 pub(super) fn verify_cas_batch_parallel(
     items: &[(&ModuleNode, &Path, &[BlobEntry])],
     max_lakefile_mtime: Option<std::time::SystemTime>,
     allow_shm_hash: bool,
 ) -> Result<Vec<Result<Option<ModuleArtifactTierDigests>>>> {
     if items.is_empty() { return Ok(Vec::new()); }
+    let shm_scope = crate::shm_cache::ThreadShmScope::capture();
+    let mut by_pkg: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
+    for (idx, (node, _, _)) in items.iter().enumerate() {
+        by_pkg.entry(node.pkg_root.as_path()).or_default().push(idx);
+    }
     let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
-    let pkg_roots: BTreeSet<&Path> = items.iter().map(|(n, _, _)| n.pkg_root.as_path()).collect();
-    let mut flocks: HashMap<&Path, crate::shm_cache::PublishFlockGuard> = HashMap::with_capacity(pkg_roots.len());
-    for root in pkg_roots { flocks.insert(root, acquire_publish_flock_mode(root, false, false)?); }
-    let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).min(items.len());
-    let chunk_size = items.len().div_ceil(n_workers);
     let mut out: Vec<Option<Result<Option<ModuleArtifactTierDigests>>>> = (0..items.len()).map(|_| None).collect();
-    let flocks_ref = &flocks;
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        let mut inline_chunks = Vec::new();
-        for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
-            let base = chunk_idx * chunk_size;
-            match std::thread::Builder::new().name(format!("tl-cas-verify-{chunk_idx}")).spawn_scoped(s, move || {
-                let res = chunk.iter().map(|(node, target_root, checked_outputs)| {
-                    let flock = flocks_ref.get(node.pkg_root.as_path()).expect("pkg flock");
-                    verify_cas_outputs_on_disk_consistent(flock, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash)
-                }).collect::<Vec<_>>();
-                (base, res)
-            }) {
-                Ok(h) => handles.push(h),
-                Err(_) => inline_chunks.push((base, chunk)),
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+    for (pkg_root, indices) in by_pkg {
+        let flock = acquire_publish_flock_mode(pkg_root, false, false)?;
+        let n_workers = max_threads.min(indices.len());
+        let chunk_size = indices.len().div_ceil(n_workers);
+        let flock_ref = &flock;
+        let shm_ref = &shm_scope;
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            let mut inline_chunks = Vec::new();
+            for (chunk_idx, chunk) in indices.chunks(chunk_size).enumerate() {
+                match std::thread::Builder::new().name(format!("tl-cas-verify-{chunk_idx}")).spawn_scoped(s, move || {
+                    let _shm_guard = shm_ref.enter();
+                    chunk.iter().map(|&idx| {
+                        let (node, target_root, checked_outputs) = items[idx];
+                        (idx, verify_cas_outputs_on_disk_consistent(flock_ref, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash))
+                    }).collect::<Vec<_>>()
+                }) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => inline_chunks.push(chunk),
+                }
             }
-        }
-        for (base, chunk) in inline_chunks {
-            for (offset, (node, target_root, checked_outputs)) in chunk.iter().enumerate() {
-                let flock = flocks_ref.get(node.pkg_root.as_path()).expect("pkg flock");
-                out[base + offset] = Some(verify_cas_outputs_on_disk_consistent(flock, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash));
+            for chunk in inline_chunks {
+                for &idx in chunk {
+                    let (node, target_root, checked_outputs) = items[idx];
+                    out[idx] = Some(verify_cas_outputs_on_disk_consistent(flock_ref, node, target_root, checked_outputs, max_lakefile_mtime, allow_shm_hash));
+                }
             }
-        }
-        for h in handles {
-            if let Ok((base, res)) = h.join() {
-                for (offset, r) in res.into_iter().enumerate() { out[base + offset] = Some(r); }
+            for h in handles {
+                if let Ok(res) = h.join() {
+                    for (idx, r) in res { out[idx] = Some(r); }
+                }
             }
-        }
-    });
+        });
+    }
     Ok(out.into_iter().map(|slot| slot.unwrap_or_else(|| Ok(None))).collect())
 }
 
@@ -8064,8 +8070,23 @@ fn build_project_modules_native_inner(
                                 &cfg, node, &dep_digests_vec, node.needs_c, !node.needs_c, &dynlib_digests, dep_csimp_posture_digest.as_deref(),
                             ) else { wave_fallback.push(mod_name); continue; };
                             let t_cas_lookup = profile_phases.then(Instant::now);
-                            let cas_hit_outputs = store.get_cached_action(&mod_key, trust_domain).ok().flatten()
-                                .or_else(|| fallback_c_key_opt.as_deref().and_then(|k| store.get_cached_action(k, trust_domain).ok().flatten()));
+                            let cas_hit_outputs = match store.get_cached_action(&mod_key, trust_domain) {
+                                Ok(Some(outputs)) => Some(outputs),
+                                Ok(None) => match fallback_c_key_opt.as_deref() {
+                                    Some(k) => match store.get_cached_action(k, trust_domain) {
+                                        Ok(opt) => opt,
+                                        Err(_) => {
+                                            if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
+                                            wave_fallback.push(mod_name); continue;
+                                        }
+                                    },
+                                    None => None,
+                                },
+                                Err(_) => {
+                                    if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
+                                    wave_fallback.push(mod_name); continue;
+                                }
+                            };
                             if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
                             let target_root = if node.pkg_root.starts_with(&canon_dir) { &canon_dir } else { &node.pkg_root };
                             let Some(outputs) = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node)) else {
@@ -11422,9 +11443,56 @@ mod w2_batch_cas_publish {
         let res = verify_cas_batch_parallel(&items, None, false)?;
         assert_eq!(res.len(), 3);
         assert!(res[0].as_ref().ok().and_then(|o| o.as_ref()).is_some(), "matching ModA must verify");
-        assert!(res[1].as_ref().ok().and_then(|o| o.as_ref()).is_none(), "mismatched ModB must fall back");
+        assert!(matches!(&res[1], Ok(None)), "mismatched ModB must return Ok(None), not Err");
         assert!(res[2].as_ref().ok().and_then(|o| o.as_ref()).is_some(), "matching ModC must verify");
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_parallel_cas_batch_verify_hardlinked_cross_pkg_locks_no_deadlock() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("v4parcas-hl-{}", crate::pack::next_tmp_id()));
+        let (pkg_a, pkg_b) = (base.join("pkg_a"), base.join("pkg_b"));
+        for p in [&pkg_a, &pkg_b] {
+            fs::create_dir_all(p.join(".lake/build/lib/lean"))?;
+            fs::create_dir_all(p.join(".lake/build/ir"))?;
+        }
+        let lock_a = pkg_a.join(".lake/build/.turbo_publish.lock");
+        let lock_b = pkg_b.join(".lake/build/.turbo_publish.lock");
+        fs::write(&lock_a, b"")?;
+        fs::hard_link(&lock_a, &lock_b)?;
+        let mk = |pkg: &Path, name: &str, bytes: &[u8]| -> Result<(ModuleNode, Vec<BlobEntry>)> {
+            let rel = format!(".lake/build/lib/lean/{name}.olean");
+            let irel = format!(".lake/build/lib/lean/{name}.ilean");
+            fs::write(pkg.join(&rel), bytes)?;
+            fs::write(pkg.join(&irel), b"{}")?;
+            let node = ModuleNode {
+                module_name: name.to_string(), pkg_name: "p".to_string(), pkg_base_name: "p".to_string(),
+                target_name: "p".to_string(), is_root_pkg: true, pkg_root: pkg.to_path_buf(), src_root: pkg.to_path_buf(),
+                src_path: pkg.join(format!("{name}.lean")), build_lib_lean_dir: pkg.join(".lake/build/lib/lean"),
+                build_native_lib_dir: pkg.join(".lake/build/lib"), build_ir_dir: pkg.join(".lake/build/ir"),
+                olean_path: pkg.join(&rel), ilean_path: pkg.join(&irel),
+                c_path: pkg.join(format!(".lake/build/ir/{name}.c")), is_module: false, uses_include_str: false,
+                has_prelude: true, needs_c: false, needs_co_export: false, needs_dynlib: false,
+                precompile_modules: false, is_exe_target: false, platform_independent: None,
+                import_specs: Vec::new(), lean_options: BTreeMap::new(), strong_args: Vec::new(),
+                weak_args: Vec::new(), src_blake3: String::new(), public_export_digest: String::new(),
+                private_body_digest: String::new(), direct_dag_deps: Vec::new(),
+                external_olean_deps: Vec::new(), prebuilt_olean_deps: Vec::new(),
+                expected_all_deps: Vec::new(), extern_lib_digests: Vec::new(),
+                pkg_config_digest: String::new(), native_unsupported: None, link_unsupported: None,
+            };
+            Ok((node, vec![
+                BlobEntry { rel_path: rel, kind: "olean".to_string(), blob_hash: blake3::hash(bytes).to_hex().to_string(), size_bytes: bytes.len() as u64 },
+                BlobEntry { rel_path: irel, kind: "ilean".to_string(), blob_hash: blake3::hash(b"{}").to_hex().to_string(), size_bytes: 2 },
+            ]))
+        };
+        let (na, oa) = mk(&pkg_a, "ModA", b"aa")?;
+        let (nb, ob) = mk(&pkg_b, "ModB", b"bb")?;
+        let res = verify_cas_batch_parallel(&[(&na, pkg_a.as_path(), oa.as_slice()), (&nb, pkg_b.as_path(), ob.as_slice())], None, false)?;
+        assert!(matches!(&res[0], Ok(Some(_))));
+        assert!(matches!(&res[1], Ok(Some(_))));
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
