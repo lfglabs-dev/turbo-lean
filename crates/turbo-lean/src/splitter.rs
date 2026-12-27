@@ -837,6 +837,70 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             diagnostics and build success) or the listed helpers, including their deprecated \
             `Batteries.Tactic.Lint` aliases; `#list_linters` only reads the linter extension.",
     },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Says",
+        source_blake3: "111f41061681a8db5ec8442c1c1d744c45236bcf48324ee8cdcbe86bfabc3f6c",
+        invoked_by: &["says"],
+        host_helpers: &[],
+        review: "mathlib 58f6e1ab (Lean v4.37.1). Own elaboration: no host read (`register_option`, \
+            `syntax (name := says)`, `elab_rules : tactic`, `initialize addIgnoreTacticKind` only). \
+            Direct read - `IO.getEnv \"CI\"` inside the `says` tactic elaborator only, selecting whether \
+            to re-verify `tac₁` against `tac₂` (`evalTacticCapturingTryThis`, throwing an error or \
+            adding a TryThis suggestion). Importers invoking `says` retain taint.",
+    },
+    AuditedPinnedModule {
+        module: "Plausible.Testable",
+        source_blake3: "fb50d6fbf6c8fbd5ef5d032cc072f0e1123ed019c703521eb89b8a2b38142ee4",
+        invoked_by: &["#test"],
+        host_helpers: &[("checkIO", "Plausible.Testable"), ("check", "Plausible.Testable")],
+        review: "plausible a8bf4891. Own elaboration: no host read (pure definitions, `scoped elab \
+            \"mk_decorations\"` purely inspects `Expr` via `MetaM`, and `macro \"#test \"` expands to \
+            `#eval Testable.check`). Host interaction (`stdGenRef` RNG / `IO` via `Testable.checkIO` and \
+            `Testable.check`) runs only when `#test` or the listed helpers are invoked.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.LoogleSyntax",
+        source_blake3: "142922731a42fbf809189cc2ebd4a6ea239ce8378bedbcd5b347b0828260dead",
+        invoked_by: &["#loogle"],
+        host_helpers: &[
+            ("getLoogleQueryJson", "LeanSearchClient"), ("loogleCache", "LeanSearchClient"),
+            ("loogleCmdImpl", "LeanSearchClient"), ("loogleTermImpl", "LeanSearchClient"),
+            ("loogleTacticImpl", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize loogleCache` \
+            allocates an empty `IO.Ref`). Direct reads - `IO.getEnv \"LEANSEARCHCLIENT_LOOGLE_API_URL\"` \
+            and network `curl` via `getLoogleQueryJson` run only inside `#loogle` elaborators or the \
+            listed helpers.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.Syntax",
+        source_blake3: "52ab58cd52ef706d412bd8ca70e1c39a8e30d386aca8b24f9e564d242657f75a",
+        invoked_by: &["#leansearch", "#statesearch", "#search"],
+        host_helpers: &[
+            ("getLeanSearchQueryJson", "LeanSearchClient"), ("getStateSearchQueryJson", "LeanSearchClient"),
+            ("queryLeanSearch", "LeanSearchClient"), ("queryStateSearch", "LeanSearchClient"),
+            ("leanSearchServer", "LeanSearchClient"), ("leanSearchCache", "LeanSearchClient"),
+            ("stateSearchCache", "LeanSearchClient"), ("leanSearchCommandImpl", "LeanSearchClient"),
+            ("searchCommandImpl", "LeanSearchClient"), ("leanSearchTermImpl", "LeanSearchClient"),
+            ("searchTermImpl", "LeanSearchClient"), ("leanSearchTacticImpl", "LeanSearchClient"),
+            ("stateSearchTacticImpl", "LeanSearchClient"), ("searchTacticImpl", "LeanSearchClient"),
+            ("getCommandSuggestions", "LeanSearchClient.SearchServer"),
+            ("getTermSuggestions", "LeanSearchClient.SearchServer"),
+            ("getTacticSuggestionGroups", "LeanSearchClient.SearchServer"),
+            ("searchCommandSuggestions", "LeanSearchClient.SearchServer"),
+            ("searchTermSuggestions", "LeanSearchClient.SearchServer"),
+            ("searchTacticSuggestions", "LeanSearchClient.SearchServer"),
+            ("query", "LeanSearchClient.SearchServer"),
+            ("SearchServer", "LeanSearchClient"),
+            ("instInhabitedSearchServer", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize leanSearchCache` \
+            and `initialize stateSearchCache` allocate empty `IO.Ref`s). Direct reads - \
+            `IO.getEnv \"LEANSEARCHCLIENT_LEANSEARCH_API_URL\"`, \
+            `IO.getEnv \"LEANSEARCHCLIENT_LEANSTATESEARCH_API_URL\"`, and `IO.Process.output` (`curl`) \
+            run only inside `#leansearch`/`#statesearch`/`#search` elaborators, the listed helpers, or \
+            `SearchServer.query` (including via `instance : Inhabited SearchServer := ⟨leanSearchServer⟩`).",
+    },
 ];
 
 #[cfg(test)]
