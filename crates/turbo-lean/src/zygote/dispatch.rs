@@ -9,6 +9,31 @@ use std::process::Command;
 
 use super::*;
 
+static IN_PROCESS_ZYGOTE_SESSION_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn in_process_zygote_session_active() -> bool {
+    IN_PROCESS_ZYGOTE_SESSION_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// RAII guard for long-lived single-process REPL sessions (`verify-batch`) so the
+/// in-process `ZygotePool` and fork masters stay warm even under `--no-daemon`,
+/// while still cleaning up every child worker deterministically when the session ends.
+pub struct InProcessZygoteSessionGuard;
+
+pub fn enter_in_process_zygote_session() -> InProcessZygoteSessionGuard {
+    IN_PROCESS_ZYGOTE_SESSION_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    InProcessZygoteSessionGuard
+}
+
+impl Drop for InProcessZygoteSessionGuard {
+    fn drop(&mut self) {
+        if IN_PROCESS_ZYGOTE_SESSION_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            cleanup_zygote_processes();
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) static ZYGOTE_VERIFIED_SHARD_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String, String, String), ZygoteEvalReply>>,
@@ -239,6 +264,103 @@ pub fn eval_with_zygote_pool_audit_all_modulo_sorry(
         false,
         None,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_with_zygote_pool_audit_all_with_context(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    shard_source: &str,
+    file_name: Option<&str>,
+    timeout_ms: Option<u64>,
+    lean_args: &[String],
+    allow_sorry: bool,
+    pre_resolved_context: Option<&ResolvedZygoteContext>,
+) -> Result<ZygoteEvalReply> {
+    eval_with_zygote_pool_inner_with_context_ext(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        shard_source,
+        false,
+        false,
+        file_name,
+        timeout_ms,
+        None,
+        lean_args,
+        &[],
+        &[],
+        true,
+        allow_sorry,
+        false,
+        pre_resolved_context,
+        None,
+    )
+    .map(|(rep, _, _)| rep)
+}
+
+pub(crate) fn split_imports_csv_for_batch(shard_source: &str) -> String {
+    split_shard_for_zygote(shard_source).0
+}
+
+pub(crate) fn zygote_context_is_still_fresh(ctx: &ResolvedZygoteContext) -> bool {
+    if !ctx.closure.complete {
+        return false;
+    }
+    let items: Vec<&(PathBuf, super::closure::OleanEntryDigest)> = ctx
+        .closure
+        .entries
+        .values()
+        .filter_map(|e| e.as_ref())
+        .collect();
+    let check_one = |(olean_path, digest): &(PathBuf, super::closure::OleanEntryDigest)| -> bool {
+        super::closure::stat_olean_entry_matches(olean_path, digest, i128::MAX)
+    };
+    if items.len() < 64 {
+        return items.iter().all(|item| check_one(item));
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(items.len());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let chunk = items.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        for part in items.chunks(chunk) {
+            let fref = &failed;
+            if std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    for item in part {
+                        if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if !check_one(item) {
+                            fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                for item in part {
+                    if fref.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if !check_one(item) {
+                        fref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    !failed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn reply_indicates_timeout_or_heartbeat(rep: &ZygoteEvalReply) -> bool {
@@ -1461,7 +1583,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         if sandbox.is_none()
             && !lake_inputs_uncacheable
             && closure.label().is_some()
-            && !daemon_disabled()
+            && (!daemon_disabled() || in_process_zygote_session_active())
         {
             let masters = ZYGOTE_MASTERS.get_or_init(|| {
                 // Explicit CLI exits bypass OneShotGuard::drop and static destructors.
@@ -1596,7 +1718,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         std::collections::HashMap<(String, String, String), Vec<ZygoteWorkerProcess>>,
     >,
                                  mut w: ZygoteChild| {
-        if sandbox.is_some() || daemon_disabled() {
+        if sandbox.is_some() || (daemon_disabled() && !in_process_zygote_session_active()) {
             drop(w);
             return;
         }

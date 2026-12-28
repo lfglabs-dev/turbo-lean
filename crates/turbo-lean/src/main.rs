@@ -3172,6 +3172,18 @@ fn run(cli: Cli) -> Result<()> {
             // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
             // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
             let env_vars = mcp::build_strict_soundness_env(&env_vars);
+            // `verify-batch` runs a single long-lived persistent worker for the whole session (not
+            // 16 parallel workers). Unless the caller explicitly capped worker RSS, raise the
+            // per-worker recycling hint to 60% of host RAM (at least 8 GiB) so a warm full-Mathlib
+            // worker (~5.6 GiB VmRSS including mmap'd oleans) is not killed after every candidate.
+            if std::env::var_os("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_none()
+                && std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB").is_none()
+            {
+                let host_mb = shm_cache::MemoryBudgetGovernor::detect().budget_mb;
+                let single_worker_mb = (host_mb.saturating_mul(75) / 100).max(8192);
+                std::env::set_var("TURBO_LEAN_WORKER_RSS_LIMIT_MB", single_worker_mb.to_string());
+            }
+            let _in_process_session = zygote::enter_in_process_zygote_session();
             let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
                 .ok()
                 .map(|cfg| {
@@ -3197,11 +3209,20 @@ fn run(cli: Cli) -> Result<()> {
                     .join("\n")
             };
             let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
+            let mut cached_ctx: Option<(String, zygote::ResolvedZygoteContext)> = None;
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
             if !current_imports.is_empty() {
                 let tw = std::time::Instant::now();
-                let warm_src = format!("{current_imports}\n");
-                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
+                let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
+                let ctx = zygote::try_resolve_zygote_context(
+                    &toolchain,
+                    &req_lp,
+                    &env_vars,
+                    &lean_bin,
+                    &raw_csv,
+                )?;
+                let rep = zygote::eval_with_zygote_pool_audit_all_with_context(
                     &store,
                     &toolchain,
                     &req_lp,
@@ -3212,7 +3233,9 @@ fn run(cli: Cli) -> Result<()> {
                     Some(timeout_ms.max(1000)),
                     &lean_args,
                     allow_sorry,
+                    Some(&ctx),
                 )?;
+                cached_ctx = Some((raw_csv, ctx));
                 let line = serde_json::json!({
                     "ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out,
                     "warmed": true,
@@ -3278,19 +3301,34 @@ fn run(cli: Cli) -> Result<()> {
                         continue;
                     };
                     current_imports = format_imports(&raw_imp);
-                    let warm_src = format!("{current_imports}\n");
-                    let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
-                        &store,
-                        &toolchain,
-                        &req_lp,
-                        &env_vars,
-                        &lean_bin,
-                        &warm_src,
-                        None,
-                        Some(req_timeout),
-                        &lean_args,
-                        allow_sorry,
-                    );
+                    // Explicit `imports` request always refreshes the cached context (Astra F1).
+                    cached_ctx = None;
+                    let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
+                    let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
+                    let rep = (|| -> Result<zygote::ZygoteEvalReply> {
+                        let ctx = zygote::try_resolve_zygote_context(
+                            &toolchain,
+                            &req_lp,
+                            &env_vars,
+                            &lean_bin,
+                            &raw_csv,
+                        )?;
+                        cached_ctx = Some((raw_csv.clone(), ctx));
+                        let ctx_ref = cached_ctx.as_ref().map(|(_, c)| c);
+                        zygote::eval_with_zygote_pool_audit_all_with_context(
+                            &store,
+                            &toolchain,
+                            &req_lp,
+                            &env_vars,
+                            &lean_bin,
+                            &warm_src,
+                            None,
+                            Some(req_timeout),
+                            &lean_args,
+                            allow_sorry,
+                            ctx_ref,
+                        )
+                    })();
                     let out = match rep {
                         Ok(r) => serde_json::json!({
                             "id": req_id,
@@ -3362,18 +3400,36 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!("{current_imports}\n{cmd_src}")
                 };
-                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
-                    &store,
-                    &toolchain,
-                    &req_lp,
-                    &env_vars,
-                    &lean_bin,
-                    &full_src,
-                    None,
-                    Some(req_timeout),
-                    &lean_args,
-                    allow_sorry,
-                );
+                let raw_csv = zygote::split_imports_csv_for_batch(&full_src);
+                let rep = (|| -> Result<zygote::ZygoteEvalReply> {
+                    if cached_ctx
+                        .as_ref()
+                        .is_none_or(|(k, c)| k != &raw_csv || !zygote::zygote_context_is_still_fresh(c))
+                    {
+                        let ctx = zygote::try_resolve_zygote_context(
+                            &toolchain,
+                            &req_lp,
+                            &env_vars,
+                            &lean_bin,
+                            &raw_csv,
+                        )?;
+                        cached_ctx = Some((raw_csv.clone(), ctx));
+                    }
+                    let ctx_ref = cached_ctx.as_ref().map(|(_, c)| c);
+                    zygote::eval_with_zygote_pool_audit_all_with_context(
+                        &store,
+                        &toolchain,
+                        &req_lp,
+                        &env_vars,
+                        &lean_bin,
+                        &full_src,
+                        None,
+                        Some(req_timeout),
+                        &lean_args,
+                        allow_sorry,
+                        ctx_ref,
+                    )
+                })();
                 let out = match rep {
                     Ok(r) => {
                         let has_sorry = r.used_sorry
@@ -3411,6 +3467,9 @@ fn run(cli: Cli) -> Result<()> {
                             "ok": accepted,
                             "sorry": has_sorry,
                             "timed_out": r.timed_out,
+                            "env_cache_hit": r.env_cache_hit,
+                            "import_us": r.import_us,
+                            "elab_us": r.elab_us,
                             "elapsed_ms": t_req.elapsed().as_millis() as u64,
                             "errors": errors,
                             "messages": r.messages,
