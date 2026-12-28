@@ -7691,6 +7691,7 @@ fn build_project_modules_native_inner(
     // `W2-FSYNC-BATCH`: bind this build's batch onto every scoped worker thread so their
     // publish/CAS funnels defer into the same build-local flush instead of barrier immediately.
     let build_batch_ref = &crate::db::current_dir_sync_batch();
+    let mut deferred_cas_hits: Vec<String> = Vec::new();
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -8258,19 +8259,19 @@ fn build_project_modules_native_inner(
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
-                                store.get_cached_action(&mod_key, trust_domain)?
+                                store.get_cached_action_deferred(&mod_key, trust_domain, &mut deferred_cas_hits)?
                             {
                                 cas_hit_outputs = Some(outputs);
                             } else if let Some(ref c_key) = fallback_c_key_opt {
                                 if let Some(outputs) =
-                                    store.get_cached_action(c_key, trust_domain)?
+                                    store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)?
                                 {
                                     cas_hit_outputs = Some(outputs);
                                 }
                             }
                         } else if let Some((lp_key, lf_key)) = &local_pair_opt {
-                            if let Some(outputs) = store.get_cached_action(lp_key, trust_domain)? { cas_hit_outputs = Some(outputs); }
-                            else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action(c_key, trust_domain)? { cas_hit_outputs = Some(outputs); } }
+                            if let Some(outputs) = store.get_cached_action_deferred(lp_key, trust_domain, &mut deferred_cas_hits)? { cas_hit_outputs = Some(outputs); }
+                            else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)? { cas_hit_outputs = Some(outputs); } }
                         }
                         if let Some(t) = t_cas_lookup {
                             prof_cas_lookup_us += t.elapsed().as_micros();
@@ -8296,12 +8297,12 @@ fn build_project_modules_native_inner(
                                 {
                                     replay_batch.refresh_replay_hmac_key(store);
                                     if let Some(outputs) =
-                                        store.get_cached_action(&mod_key, trust_domain)?
+                                        store.get_cached_action_deferred(&mod_key, trust_domain, &mut deferred_cas_hits)?
                                     {
                                         cas_hit_outputs = Some(outputs);
                                     } else if let Some(ref c_key) = fallback_c_key_opt {
                                         if let Some(outputs) =
-                                            store.get_cached_action(c_key, trust_domain)?
+                                            store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)?
                                         {
                                             cas_hit_outputs = Some(outputs);
                                         }
@@ -10621,6 +10622,7 @@ fn build_project_modules_native_inner(
         Ok(())
     });
     drop(_heartbeat_guard);
+    store.flush_deferred_action_hits(&mut deferred_cas_hits);
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {
