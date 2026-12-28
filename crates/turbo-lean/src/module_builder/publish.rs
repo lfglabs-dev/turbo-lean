@@ -7916,6 +7916,7 @@ fn build_project_modules_native_inner(
         let mut fatal_err: Option<anyhow::Error> = None;
         let mut mutated_mods: HashSet<String> = HashSet::new();
         let mut prof_cas_lookup_us: u128 = 0;
+        let mut deferred_cas_hits: Vec<(String, bool)> = Vec::new();
         let mut prof_cas_verify_us: u128 = 0;
         let mut prof_cas_finalize_us: u128 = 0;
         let mut prof_sidecar_skip: usize = 0;
@@ -8014,19 +8015,19 @@ fn build_project_modules_native_inner(
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
-                                store.get_cached_action(&mod_key, trust_domain)?
+                                store.get_cached_action_deferred(&mod_key, trust_domain, &mut deferred_cas_hits)?
                             {
                                 cas_hit_outputs = Some(outputs);
                             } else if let Some(ref c_key) = fallback_c_key_opt {
                                 if let Some(outputs) =
-                                    store.get_cached_action(c_key, trust_domain)?
+                                    store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)?
                                 {
                                     cas_hit_outputs = Some(outputs);
                                 }
                             }
                         } else if let Some((lp_key, lf_key)) = &local_pair_opt {
-                            if let Some(outputs) = store.get_cached_action(lp_key, trust_domain)? { cas_hit_outputs = Some(outputs); }
-                            else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action(c_key, trust_domain)? { cas_hit_outputs = Some(outputs); } }
+                            if let Some(outputs) = store.get_cached_action_deferred(lp_key, trust_domain, &mut deferred_cas_hits)? { cas_hit_outputs = Some(outputs); }
+                            else if let Some(ref c_key) = lf_key { if let Some(outputs) = store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)? { cas_hit_outputs = Some(outputs); } }
                         }
                         if let Some(t) = t_cas_lookup {
                             prof_cas_lookup_us += t.elapsed().as_micros();
@@ -8052,12 +8053,12 @@ fn build_project_modules_native_inner(
                                 {
                                     replay_batch.refresh_replay_hmac_key(store);
                                     if let Some(outputs) =
-                                        store.get_cached_action(&mod_key, trust_domain)?
+                                        store.get_cached_action_deferred(&mod_key, trust_domain, &mut deferred_cas_hits)?
                                     {
                                         cas_hit_outputs = Some(outputs);
                                     } else if let Some(ref c_key) = fallback_c_key_opt {
                                         if let Some(outputs) =
-                                            store.get_cached_action(c_key, trust_domain)?
+                                            store.get_cached_action_deferred(c_key, trust_domain, &mut deferred_cas_hits)?
                                         {
                                             cas_hit_outputs = Some(outputs);
                                         }
@@ -10377,6 +10378,7 @@ fn build_project_modules_native_inner(
         if let Some(err) = fatal_err {
             return Err(err);
         }
+        store.flush_deferred_action_hits(&mut deferred_cas_hits);
         if completed_mods.len() != dag.nodes.len() {
             anyhow::bail!(
                 "Native module scheduler terminated before completing all DAG modules ({} of {} accepted)",

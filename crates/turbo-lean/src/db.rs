@@ -2182,6 +2182,24 @@ impl TurboStore {
         action_key: &str,
         trust_domain: &str,
     ) -> Result<Option<Vec<BlobEntry>>> {
+        let mut deferred = Vec::new();
+        let res = self.get_cached_action_deferred(action_key, trust_domain, &mut deferred)?;
+        if !deferred.is_empty() {
+            self.flush_deferred_action_hits(&mut deferred);
+        }
+        Ok(res)
+    }
+
+    /// Read-only CAS action lookup that defers `hit_count` / `last_accessed` bookkeeping
+    /// into `deferred_hits` so a multi-module build commits all hit updates in a single
+    /// SQLite write transaction (`V4-BATCH-CAS-LOOKUP`) instead of one `BEGIN IMMEDIATE`
+    /// transaction per module.
+    pub fn get_cached_action_deferred(
+        &self,
+        action_key: &str,
+        trust_domain: &str,
+        deferred_hits: &mut Vec<(String, bool)>,
+    ) -> Result<Option<Vec<BlobEntry>>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT b.blob_hash, b.kind, b.size_bytes, ao.rel_path, b.last_accessed
              FROM actions a
@@ -2220,26 +2238,38 @@ impl TurboStore {
             return Ok(None);
         }
 
+        deferred_hits.push((action_key.to_string(), needs_touch));
+        Ok(Some(entries))
+    }
+
+    /// Flush all deferred CAS action hit-count and blob `last_accessed` updates in a
+    /// single SQLite write transaction.
+    pub fn flush_deferred_action_hits(&self, deferred_hits: &mut Vec<(String, bool)>) {
+        if deferred_hits.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(deferred_hits);
+        let now = now_unix();
         if let Ok(tx) = write_tx(&self.conn) {
-            if let Err(error) = tx.execute(
-                "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
-                params![action_key],
-            ) {
-                eprintln!(
-                    "Action hit-count update on cache hit for {action_key} failed: {error:#}"
-                );
-            }
-            if needs_touch {
-                let _ = tx.execute(
-                    "UPDATE blobs SET last_accessed = ?1
-                     WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
-                    params![now, action_key],
-                );
+            for (action_key, needs_touch) in batch {
+                if let Err(error) = tx.execute(
+                    "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
+                    params![action_key],
+                ) {
+                    eprintln!(
+                        "Action hit-count update on cache hit for {action_key} failed: {error:#}"
+                    );
+                }
+                if needs_touch {
+                    let _ = tx.execute(
+                        "UPDATE blobs SET last_accessed = ?1
+                         WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
+                        params![now, action_key],
+                    );
+                }
             }
             let _ = tx.commit();
         }
-
-        Ok(Some(entries))
     }
 
     /// Crash-safe Singleflight acquisition using OS kernel `flock` + monotonic fencing tokens.
@@ -15998,6 +16028,39 @@ mod w2_batch_cas {
         assert_eq!(blobs_dir_syncs, 1, "expected 1 deduplicated dir:blobs fsync for 16 blobs, got {blobs_dir_syncs}: {dir_syncs:?}");
         assert!(shard_dir_syncs >= 1 && shard_dir_syncs <= 16, "expected deduplicated shard dir barriers (never dropped) for 16 blobs, got {shard_dir_syncs}: {dir_syncs:?}");
         drop(leaders);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_batch_cas_lookup_defers_and_flushes_hits_in_one_tx() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v4batchhit-{}", crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 3, "v4h")?;
+        let _ = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        let keys: Vec<String> = leaders.iter().map(|(l, _)| l.action_key.clone()).collect();
+        drop(leaders);
+        let mut deferred = Vec::new();
+        for k in &keys {
+            let hit = store.get_cached_action_deferred(k, "trusted", &mut deferred)?;
+            assert!(hit.is_some(), "expected CAS hit for {k}");
+        }
+        assert_eq!(deferred.len(), 3, "hits should be buffered before flush");
+        let pre_hits: i64 = store.conn.query_row(
+            "SELECT SUM(hit_count) FROM actions",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(pre_hits, 0, "no per-lookup write transaction should have run yet");
+        store.flush_deferred_action_hits(&mut deferred);
+        assert!(deferred.is_empty(), "deferred queue must be drained on flush");
+        let post_hits: i64 = store.conn.query_row(
+            "SELECT SUM(hit_count) FROM actions",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(post_hits, 3, "all 3 hits must commit in the batched flush");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
