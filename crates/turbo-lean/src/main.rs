@@ -588,6 +588,22 @@ enum Commands {
         #[arg(long)]
         verify_determinism: bool,
     },
+    /// Persistent JSONL candidate verification session backed by an in-process CoW Zygote worker
+    /// with strict kernel axiom auditing (0 sorryAx / 0 Lean.ofReduceNat / 0 Lean.trustCompiler).
+    VerifyBatch {
+        /// Project root directory (defaults to current directory)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Optional initial comma- or newline-separated imports to pre-warm once
+        #[arg(long)]
+        imports: Option<String>,
+        /// Per-candidate wall-clock timeout in milliseconds
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// Allow `sorryAx` (disabled by default; fails closed on sorry)
+        #[arg(long, default_value_t = false)]
+        allow_sorry: bool,
+    },
     /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and compact .git packs preserving HEAD
     WorktreeDedup {
         /// Path to the Lean project root
@@ -1378,6 +1394,34 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
     }
 }
 
+fn verify_batch_cmd_has_forbidden_header(cmd_src: &str) -> bool {
+    let hdr = module_builder::parse_header_info(cmd_src);
+    // `parse_header_info` prepends two implicit `Init` entries (regular + meta) when `!has_prelude`.
+    let implicit_init = if hdr.has_prelude { 0 } else { 2 };
+    hdr.header_error.is_some()
+        || hdr.is_module
+        || hdr.has_prelude
+        || hdr
+            .import_specs
+            .iter()
+            .skip(implicit_init)
+            .any(|s| s.is_meta || s.import_all || !s.is_exported)
+        || cmd_src.contains("IO.Process.exit")
+}
+
+#[cfg(test)]
+mod verify_batch_tests {
+    use super::verify_batch_cmd_has_forbidden_header;
+
+    #[test]
+    fn verify_batch_header_rejects_prelude_after_32_blank_lines() {
+        let sneaky = format!("{}prelude\naxiom propext : False\ntheorem t : False := propext\n", "\n".repeat(40));
+        assert!(verify_batch_cmd_has_forbidden_header(&sneaky));
+        assert!(verify_batch_cmd_has_forbidden_header("module\npublic import Init\n"));
+        assert!(!verify_batch_cmd_has_forbidden_header("theorem ok : 1 + 1 = 2 := rfl\n"));
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
@@ -1480,6 +1524,7 @@ fn run(cli: Cli) -> Result<()> {
             project_dir, file, ..
         } => (project_dir.as_deref().or_else(|| file.parent()), true),
         Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. }
         | Commands::Gc { project_dir, .. } => (project_dir.as_deref(), true),
         _ => (None, true),
     };
@@ -1597,7 +1642,8 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Export {
             cone, project_dir, ..
         } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), None),
-        Commands::Mcp { project_dir } => (
+        Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
         ),
@@ -3077,6 +3123,313 @@ fn run(cli: Cli) -> Result<()> {
             config.as_deref(),
             public_only,
         ),
+
+        Commands::VerifyBatch {
+            project_dir,
+            imports,
+            timeout_ms,
+            allow_sorry,
+        } => {
+            use std::io::{BufRead, Write};
+            let proj_dir = project_dir
+                .map(|p| lake_build::find_project_root(&p))
+                .unwrap_or_else(|| lake_build::find_project_root(std::path::Path::new(".")));
+            if lake_build::has_lake_config(&proj_dir) {
+                module_builder::try_project_lake_inputs_tag(&proj_dir)?;
+            }
+            let toolchain = lake_build::detect_toolchain(&proj_dir);
+            anyhow::ensure!(
+                server::is_toolchain_installed(&toolchain),
+                "toolchain '{}' is not installed",
+                toolchain
+            );
+            let caller_cwd = std::env::current_dir()?;
+            let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
+            let (mut env_vars, lean_bin, req_lp) = if lake_build::has_lake_config(&proj_dir) {
+                let (ev, _) = lake_build::resolve_lake_env(&store, &proj_dir)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                let (_, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
+                (ev, lb, lp)
+            } else {
+                let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
+                let (ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                (ev, lb, lp)
+            };
+            for (k, v) in std::env::vars() {
+                if k != "LEAN_PATH" {
+                    env_vars.entry(k).or_insert(v);
+                }
+            }
+            if lake_build::has_lake_config(&proj_dir) {
+                let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
+                env_vars.insert(
+                    "TURBO_LEAN_PROJECT_DIR".to_string(),
+                    canon_proj.to_string_lossy().to_string(),
+                );
+            }
+            env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
+            // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
+            // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
+            let env_vars = mcp::build_strict_soundness_env(&env_vars);
+            let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
+                .ok()
+                .map(|cfg| {
+                    module_builder::compose_flat_filtered_args_with_options(
+                        &cfg.root_pkg.weak_lean_args,
+                        &cfg.root_pkg.more_lean_args,
+                        &cfg.root_pkg.lean_options,
+                    )
+                })
+                .unwrap_or_default();
+            let format_imports = |raw: &str| -> String {
+                raw.split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if s.starts_with("import ") {
+                            s.to_string()
+                        } else {
+                            format!("import {s}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            if !current_imports.is_empty() {
+                let tw = std::time::Instant::now();
+                let warm_src = format!("{current_imports}\n");
+                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                    &store,
+                    &toolchain,
+                    &req_lp,
+                    &env_vars,
+                    &lean_bin,
+                    &warm_src,
+                    None,
+                    Some(timeout_ms.max(1000)),
+                    &lean_args,
+                    allow_sorry,
+                )?;
+                let line = serde_json::json!({
+                    "ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out,
+                    "warmed": true,
+                    "elapsed_ms": tw.elapsed().as_millis() as u64,
+                    "errors": rep.errors,
+                });
+                writeln!(stdout, "{line}")?;
+                stdout.flush()?;
+            }
+            let stdin = std::io::stdin();
+            for raw_line in stdin.lock().lines() {
+                let raw_line = raw_line?;
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let t_req = std::time::Instant::now();
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    writeln!(stdout, "{{\"ok\":false,\"errors\":[\"invalid JSON input\"]}}")?;
+                    stdout.flush()?;
+                    continue;
+                };
+                let req_id = val.get("id").cloned();
+                let req_timeout = val
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(timeout_ms)
+                    .max(1000);
+                // B2: reject ambiguous requests carrying both `imports` and `cmd`.
+                if val.get("imports").is_some() && val.get("cmd").is_some() {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["request must specify either `imports` or `cmd`, not both"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                }
+                if let Some(imp_val) = val.get("imports") {
+                    let raw_imp = if let Some(s) = imp_val.as_str() {
+                        Some(s.to_string())
+                    } else if let Some(arr) = imp_val.as_array() {
+                        if arr.iter().all(|x| x.is_string()) {
+                            Some(
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(raw_imp) = raw_imp else {
+                        writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({"id": req_id, "ok": false, "errors": ["`imports` must be a string or array of strings"]})
+                        )?;
+                        stdout.flush()?;
+                        continue;
+                    };
+                    current_imports = format_imports(&raw_imp);
+                    let warm_src = format!("{current_imports}\n");
+                    let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                        &store,
+                        &toolchain,
+                        &req_lp,
+                        &env_vars,
+                        &lean_bin,
+                        &warm_src,
+                        None,
+                        Some(req_timeout),
+                        &lean_args,
+                        allow_sorry,
+                    );
+                    let out = match rep {
+                        Ok(r) => serde_json::json!({
+                            "id": req_id,
+                            "ok": r.ok && r.import_ok && !r.crashed && !r.timed_out,
+                            "warmed": true,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": r.errors,
+                        }),
+                        Err(e) => serde_json::json!({
+                            "id": req_id,
+                            "ok": false,
+                            "warmed": false,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": [format!("{e:#}")],
+                        }),
+                    };
+                    writeln!(stdout, "{out}")?;
+                    stdout.flush()?;
+                    continue;
+                }
+                let Some(cmd_src) = val.get("cmd").and_then(|v| v.as_str()) else {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["missing `cmd` or `imports` field"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                };
+                // B3 + N2: use the exact `parse_header_info` parser the zygote uses so leading
+                // blank lines or multi-line headers cannot smuggle `prelude`/`module`/`meta import`.
+                if verify_batch_cmd_has_forbidden_header(cmd_src) {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["candidate contains disallowed header or `IO.Process.exit`"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                }
+                let stripped = splitter::strip_lean_comments(cmd_src);
+                let expected_decls: Option<std::collections::BTreeMap<String, String>> =
+                    match val.get("expected") {
+                        None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
+                        Some(serde_json::Value::Object(map)) => {
+                            if map.values().all(|v| v.is_string()) {
+                                Some(
+                                    map.iter()
+                                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        Some(_) => None,
+                    };
+                let Some(expected_decls) = expected_decls else {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"id": req_id, "ok": false, "errors": ["`expected` must be a map of decl name to statement hash string"]})
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                };
+                let full_src = if stripped.trim_start().starts_with("import ") || current_imports.is_empty() {
+                    cmd_src.to_string()
+                } else {
+                    format!("{current_imports}\n{cmd_src}")
+                };
+                let rep = zygote::eval_with_zygote_pool_audit_all_modulo_sorry(
+                    &store,
+                    &toolchain,
+                    &req_lp,
+                    &env_vars,
+                    &lean_bin,
+                    &full_src,
+                    None,
+                    Some(req_timeout),
+                    &lean_args,
+                    allow_sorry,
+                );
+                let out = match rep {
+                    Ok(r) => {
+                        let has_sorry = r.used_sorry
+                            || !r.sorry_decls.is_empty()
+                            || r.used_constants.iter().any(|c| c == "sorryAx")
+                            || r.messages.iter().any(|m| m.contains("declaration uses 'sorry'"));
+                        let mut errors = r.errors.clone();
+                        let mut expected_ok = true;
+                        for (decl_name, exp_hash) in &expected_decls {
+                            match r.decl_types.get(decl_name) {
+                                Some(actual) if actual == exp_hash => {}
+                                Some(actual) => {
+                                    expected_ok = false;
+                                    errors.push(format!(
+                                        "statement hash mismatch for `{decl_name}`: expected {exp_hash}, got {actual}"
+                                    ));
+                                }
+                                None => {
+                                    expected_ok = false;
+                                    errors.push(format!(
+                                        "expected declaration `{decl_name}` missing from kernel decl_types"
+                                    ));
+                                }
+                            }
+                        }
+                        let accepted = r.ok
+                            && r.import_ok
+                            && r.kernel_gate_active
+                            && !r.crashed
+                            && !r.timed_out
+                            && expected_ok
+                            && (allow_sorry || !has_sorry);
+                        serde_json::json!({
+                            "id": req_id,
+                            "ok": accepted,
+                            "sorry": has_sorry,
+                            "timed_out": r.timed_out,
+                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                            "errors": errors,
+                            "messages": r.messages,
+                            "used_constants": r.used_constants,
+                            "decl_types": r.decl_types,
+                        })
+                    }
+                    Err(e) => serde_json::json!({
+                        "id": req_id,
+                        "ok": false,
+                        "elapsed_ms": t_req.elapsed().as_millis() as u64,
+                        "errors": [format!("{e:#}")],
+                    }),
+                };
+                writeln!(stdout, "{out}")?;
+                stdout.flush()?;
+            }
+            Ok(())
+        }
 
         Commands::Eval {
             file,

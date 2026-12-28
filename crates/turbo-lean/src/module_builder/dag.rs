@@ -7840,7 +7840,7 @@ pub(super) fn verification_lake_option(key: &LeanName, value: &LeanOptionValue) 
     }
 }
 
-pub(super) fn compose_flat_filtered_args_with_options(
+pub(crate) fn compose_flat_filtered_args_with_options(
     weak_args: &[String],
     strong_args: &[String],
     lean_options: &LeanOptionsMap,
