@@ -2283,7 +2283,7 @@ impl TurboStore {
                         params![delta, action_key],
                     ) {
                         eprintln!(
-                            "Batched action hit-count update for {action_key} failed: {error:#}"
+                            "Action hit-count update on cache hit for {action_key} failed: {error:#}"
                         );
                         stmt_err = true;
                         break;
