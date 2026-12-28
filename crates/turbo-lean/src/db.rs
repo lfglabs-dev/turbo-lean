@@ -2190,15 +2190,17 @@ impl TurboStore {
         Ok(res)
     }
 
-    /// Read-only CAS action lookup that defers `hit_count` / `last_accessed` bookkeeping
-    /// into `deferred_hits` so a multi-module build commits all hit updates in a single
-    /// SQLite write transaction (`V4-BATCH-CAS-LOOKUP`) instead of one `BEGIN IMMEDIATE`
-    /// transaction per module.
+    /// Read-only CAS action lookup that defers pure `hit_count` bookkeeping into
+    /// `deferred_hits` when all backing blobs have fresh `last_accessed` (`< 60s`),
+    /// so iterative multi-module builds commit all hit counts in a single SQLite write
+    /// transaction (`V4-BATCH-CAS-LOOKUP`) instead of one `BEGIN IMMEDIATE` per module.
+    /// When any blob has stale `last_accessed` (`>= 60s`), updates `hit_count` and
+    /// `last_accessed` immediately to preserve the exact pre-existing GC protection window.
     pub fn get_cached_action_deferred(
         &self,
         action_key: &str,
         trust_domain: &str,
-        deferred_hits: &mut Vec<(String, bool)>,
+        deferred_hits: &mut Vec<String>,
     ) -> Result<Option<Vec<BlobEntry>>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT b.blob_hash, b.kind, b.size_bytes, ao.rel_path, b.last_accessed
@@ -2238,20 +2240,8 @@ impl TurboStore {
             return Ok(None);
         }
 
-        deferred_hits.push((action_key.to_string(), needs_touch));
-        Ok(Some(entries))
-    }
-
-    /// Flush all deferred CAS action hit-count and blob `last_accessed` updates in a
-    /// single SQLite write transaction.
-    pub fn flush_deferred_action_hits(&self, deferred_hits: &mut Vec<(String, bool)>) {
-        if deferred_hits.is_empty() {
-            return;
-        }
-        let batch = std::mem::take(deferred_hits);
-        let now = now_unix();
-        if let Ok(tx) = write_tx(&self.conn) {
-            for (action_key, needs_touch) in batch {
+        if needs_touch {
+            if let Ok(tx) = write_tx(&self.conn) {
                 if let Err(error) = tx.execute(
                     "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                     params![action_key],
@@ -2260,15 +2250,69 @@ impl TurboStore {
                         "Action hit-count update on cache hit for {action_key} failed: {error:#}"
                     );
                 }
-                if needs_touch {
-                    let _ = tx.execute(
-                        "UPDATE blobs SET last_accessed = ?1
-                         WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
-                        params![now, action_key],
-                    );
+                let _ = tx.execute(
+                    "UPDATE blobs SET last_accessed = ?1
+                     WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
+                    params![now, action_key],
+                );
+                let _ = tx.commit();
+            }
+        } else {
+            deferred_hits.push(action_key.to_string());
+        }
+        Ok(Some(entries))
+    }
+
+    /// Flush all deferred CAS action `hit_count` updates in a single deduplicated SQLite
+    /// write transaction, falling back to per-key best-effort updates if the batch
+    /// transaction fails (preventing one transient error from discarding the batch).
+    pub fn flush_deferred_action_hits(&self, deferred_hits: &mut Vec<String>) {
+        if deferred_hits.is_empty() {
+            return;
+        }
+        let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for key in deferred_hits.drain(..) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        let batch_ok = match write_tx(&self.conn) {
+            Ok(tx) => {
+                let mut stmt_err = false;
+                for (action_key, delta) in &counts {
+                    if let Err(error) = tx.execute(
+                        "UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2",
+                        params![delta, action_key],
+                    ) {
+                        eprintln!(
+                            "Batched action hit-count update for {action_key} failed: {error:#}"
+                        );
+                        stmt_err = true;
+                        break;
+                    }
+                }
+                if stmt_err {
+                    false
+                } else if let Err(error) = tx.commit() {
+                    eprintln!("Batched action hit-count commit failed: {error:#}");
+                    false
+                } else {
+                    true
                 }
             }
-            let _ = tx.commit();
+            Err(error) => {
+                eprintln!("Batched action hit-count transaction start failed: {error:#}");
+                false
+            }
+        };
+        if !batch_ok {
+            for (action_key, delta) in counts {
+                if let Ok(tx) = write_tx(&self.conn) {
+                    let _ = tx.execute(
+                        "UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2",
+                        params![delta, action_key],
+                    );
+                    let _ = tx.commit();
+                }
+            }
         }
     }
 
@@ -16046,13 +16090,15 @@ mod w2_batch_cas {
             let hit = store.get_cached_action_deferred(k, "trusted", &mut deferred)?;
             assert!(hit.is_some(), "expected CAS hit for {k}");
         }
-        assert_eq!(deferred.len(), 3, "hits should be buffered before flush");
+        // Hit key 0 a second time to verify deduplicated delta aggregation.
+        assert!(store.get_cached_action_deferred(&keys[0], "trusted", &mut deferred)?.is_some());
+        assert_eq!(deferred.len(), 4, "fresh hits should be buffered before flush");
         let pre_hits: i64 = store.conn.query_row(
             "SELECT SUM(hit_count) FROM actions",
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(pre_hits, 0, "no per-lookup write transaction should have run yet");
+        assert_eq!(pre_hits, 0, "no per-lookup write transaction should have run for fresh blobs");
         store.flush_deferred_action_hits(&mut deferred);
         assert!(deferred.is_empty(), "deferred queue must be drained on flush");
         let post_hits: i64 = store.conn.query_row(
@@ -16060,7 +16106,21 @@ mod w2_batch_cas {
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(post_hits, 3, "all 3 hits must commit in the batched flush");
+        assert_eq!(post_hits, 4, "all 4 hits (including deduplicated key 0) must commit in the batched flush");
+        // Verify stale `last_accessed` (>= 60s old) touches immediately to preserve GC safety.
+        let stale_ts = now_unix() - 3600;
+        store.conn.execute(
+            "UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
+            params![stale_ts, &keys[1]],
+        )?;
+        assert!(store.get_cached_action_deferred(&keys[1], "trusted", &mut deferred)?.is_some());
+        assert!(deferred.is_empty(), "stale-blob hit must flush immediately, not defer");
+        let refreshed_ts: i64 = store.conn.query_row(
+            "SELECT MIN(b.last_accessed) FROM blobs b JOIN action_outputs ao ON ao.blob_hash = b.blob_hash WHERE ao.action_key = ?1",
+            params![&keys[1]],
+            |r| r.get(0),
+        )?;
+        assert!(refreshed_ts > stale_ts, "stale blob last_accessed must refresh immediately");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

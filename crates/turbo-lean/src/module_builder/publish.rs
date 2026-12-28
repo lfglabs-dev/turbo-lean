@@ -7568,6 +7568,7 @@ fn build_project_modules_native_inner(
     // `W2-FSYNC-BATCH`: bind this build's batch onto every scoped worker thread so their
     // publish/CAS funnels defer into the same build-local flush instead of barrier immediately.
     let build_batch_ref = &crate::db::current_dir_sync_batch();
+    let mut deferred_cas_hits: Vec<String> = Vec::new();
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -7916,7 +7917,6 @@ fn build_project_modules_native_inner(
         let mut fatal_err: Option<anyhow::Error> = None;
         let mut mutated_mods: HashSet<String> = HashSet::new();
         let mut prof_cas_lookup_us: u128 = 0;
-        let mut deferred_cas_hits: Vec<(String, bool)> = Vec::new();
         let mut prof_cas_verify_us: u128 = 0;
         let mut prof_cas_finalize_us: u128 = 0;
         let mut prof_sidecar_skip: usize = 0;
@@ -10378,7 +10378,6 @@ fn build_project_modules_native_inner(
         if let Some(err) = fatal_err {
             return Err(err);
         }
-        store.flush_deferred_action_hits(&mut deferred_cas_hits);
         if completed_mods.len() != dag.nodes.len() {
             anyhow::bail!(
                 "Native module scheduler terminated before completing all DAG modules ({} of {} accepted)",
@@ -10389,6 +10388,7 @@ fn build_project_modules_native_inner(
         Ok(())
     });
     drop(_heartbeat_guard);
+    store.flush_deferred_action_hits(&mut deferred_cas_hits);
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {
