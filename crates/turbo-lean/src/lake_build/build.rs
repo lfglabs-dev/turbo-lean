@@ -2593,8 +2593,7 @@ fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
 const NOOP_ROOT_CONFIG_FILES: [&str; 6] = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json", "turbo-lean.toml", "turbo-lean.local.toml"];
 
 fn noop_custom_config_filenames(cf: &str) -> Option<Vec<String>> {
-    let cf = cf.trim();
-    if cf.is_empty() || matches!(cf, "." | "..") || cf.contains(['/', '\\', '\0']) { return None; }
+    if cf != cf.trim() || cf.is_empty() || matches!(cf, "." | "..") || cf.contains(['/', '\\', '\0']) { return None; }
     Some(if Path::new(cf).extension().is_some() { vec![cf.to_string()] } else { vec![format!("{cf}.lean"), format!("{cf}.toml")] })
 }
 
@@ -2616,9 +2615,6 @@ fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopStatEntry>> {
         }
         Some(())
     };
-    // Pre-snapshot workspace-contained dependency config files BEFORE `resolve_output_config`
-    // (including `lake-manifest.json` `dir`/`subDir`/custom `packagesDir`/`configFile` entries
-    // and 2-level scoped `.lake/packages/<scope>/<name>` directories such as Verity's `evmyul/sha2`).
     let mut pkgs_dirs: Vec<PathBuf> = vec![canon_dir.join(".lake/packages")];
     if out[3].kind == NoopEntryKind::File {
         let manifest_bytes = fs::read(&out[3].path).ok()?;
@@ -2631,15 +2627,9 @@ fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopStatEntry>> {
             let raw_name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let mrel = crate::module_builder::module_name_to_rel_slash(raw_name).replace('/', ".");
             let dir_name = if mrel.is_empty() { crate::module_builder::clean_lake_ident(raw_name) } else { mrel };
-            let base_dir = if pkg.get("type").and_then(|v| v.as_str()).unwrap_or("git") == "path" {
-                pkg.get("dir").and_then(|v| v.as_str()).map(|d| canon_dir.join(d)).unwrap_or_else(|| canon_dir.join(pdir_str).join(&dir_name))
-            } else {
-                canon_dir.join(pdir_str).join(&dir_name)
-            };
+            let base_dir = (pkg.get("type").and_then(|v| v.as_str()).unwrap_or("git") == "path").then(|| pkg.get("dir").and_then(|v| v.as_str()).map(|d| canon_dir.join(d))).flatten().unwrap_or_else(|| canon_dir.join(pdir_str).join(&dir_name));
             let cand_dir = pkg.get("subDir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map_or(base_dir.clone(), |sd| base_dir.join(sd));
-            if let Ok(dep_canon) = cand_dir.canonicalize() {
-                snap_dep_dir(&dep_canon, pkg.get("configFile").and_then(|v| v.as_str()), &mut seen_paths, &mut out)?;
-            }
+            if let Ok(dep_canon) = cand_dir.canonicalize() { snap_dep_dir(&dep_canon, pkg.get("configFile").and_then(|v| v.as_str()), &mut seen_paths, &mut out)?; }
         }
     }
     for pkgs_dir in pkgs_dirs {
@@ -2654,9 +2644,7 @@ fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopStatEntry>> {
             if !p.join("lakefile.toml").is_file() && !p.join("lakefile.lean").is_file() {
                 for sub in fs::read_dir(&p).ok()? {
                     let sub = sub.ok()?;
-                    if !matches!(sub.file_name().to_str(), Some(".lake" | ".git")) && sub.file_type().ok()?.is_dir() {
-                        snap_dep_dir(&sub.path(), None, &mut seen_paths, &mut out)?;
-                    }
+                    if !matches!(sub.file_name().to_str(), Some(".lake" | ".git")) && sub.file_type().ok()?.is_dir() { snap_dep_dir(&sub.path(), None, &mut seen_paths, &mut out)?; }
                 }
             }
         }
@@ -2783,24 +2771,39 @@ fn snapshot_noop_inputs(
             // and workspace-confined submodule `.git` gitdir files).
             let git_entry = pkg_canon.join(".git");
             let resolved_git_dir = match stat_noop_entry(&git_entry) {
-                Some(gst) if gst.kind == NoopEntryKind::Dir => {
-                    if seen_walk.insert(git_entry.clone()) { entries.push(gst); }
-                    Some(git_entry)
-                }
+                Some(gst) if gst.kind == NoopEntryKind::Dir => { if seen_walk.insert(git_entry.clone()) { entries.push(gst); } Some(git_entry) }
                 Some(gst) if gst.kind == NoopEntryKind::File => {
                     let git_txt = fs::read_to_string(&git_entry).ok()?;
                     if stat_noop_entry(&git_entry).as_ref() != Some(&gst) { return None; }
-                    let Some(rel_gd) = git_txt.trim().strip_prefix("gitdir:") else { prof_miss("dep_gitfile_malformed"); return None; };
-                    let gd_canon = pkg_canon.join(rel_gd.trim()).canonicalize().ok()?;
-                    if !gd_canon.starts_with(canon_dir) { prof_miss("dep_gitdir_outside_workspace"); return None; }
-                    stat_confined_ancestors(canon_dir, &gd_canon, true, &mut seen_walk, &mut entries)?;
+                    let Some(rel_gd) = git_txt.trim().strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else { prof_miss("dep_gitfile_malformed"); return None; };
+                    let (mut cur, rel_iter_path) = if Path::new(rel_gd).is_absolute() {
+                        (canon_dir.to_path_buf(), Path::new(rel_gd).strip_prefix(canon_dir).ok()?)
+                    } else { (pkg_canon.clone(), Path::new(rel_gd)) };
+                    for comp in rel_iter_path.components() {
+                        match comp {
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => if !cur.pop() || !cur.starts_with(canon_dir) { prof_miss("dep_gitdir_outside"); return None; },
+                            std::path::Component::Normal(seg) => {
+                                cur.push(seg);
+                                let st = stat_noop_entry(&cur)?;
+                                if st.kind != NoopEntryKind::Dir { prof_miss("dep_gitdir_symlink_or_nondir"); return None; }
+                                if seen_walk.insert(cur.clone()) { entries.push(st); }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if !cur.starts_with(canon_dir) || cur.canonicalize().ok().as_ref() != Some(&cur) { return None; }
                     if seen_walk.insert(git_entry) { entries.push(gst); }
-                    Some(gd_canon)
+                    Some(cur)
                 }
                 Some(gst) if gst.kind == NoopEntryKind::Missing => None,
                 _ => { prof_miss("dep_git_invalid_kind"); return None; }
             };
             if let Some(git_dir) = resolved_git_dir {
+                let cd_p = git_dir.join("commondir");
+                let cd_st = stat_noop_entry(&cd_p)?;
+                if cd_st.kind != NoopEntryKind::Missing { prof_miss("dep_git_commondir"); return None; }
+                if seen_walk.insert(cd_p) { entries.push(cd_st); }
                 let head_p = git_dir.join("HEAD");
                 let head_st = stat_noop_entry(&head_p)?;
                 if !matches!(head_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
@@ -2959,17 +2962,8 @@ fn par_verify_noop_entries(entries: &[NoopStatEntry], recorded_at_sec: Option<i6
     let check_chunk = |chunk: &[NoopStatEntry], failed: &std::sync::atomic::AtomicBool| -> bool {
         for expected in chunk {
             if failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
-            let Some(cur) = stat_noop_entry(&expected.path) else {
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                return false;
-            };
-            let racy_coarse = recorded_at_sec.is_some_and(|rec_sec| {
-                expected.kind != NoopEntryKind::Missing
-                    && expected.mtime_nsec == 0
-                    && expected.ctime_nsec == 0
-                    && expected.mtime_sec >= rec_sec.saturating_sub(1)
-            });
-            if cur != *expected || racy_coarse {
+            let racy = recorded_at_sec.is_some_and(|s| expected.kind != NoopEntryKind::Missing && expected.mtime_nsec == 0 && expected.ctime_nsec == 0 && expected.mtime_sec >= s.saturating_sub(1));
+            if racy || stat_noop_entry(&expected.path).as_ref() != Some(expected) {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
@@ -2978,28 +2972,22 @@ fn par_verify_noop_entries(entries: &[NoopStatEntry], recorded_at_sec: Option<i6
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
-    if workers <= 1 || entries.len() < 128 {
-        check_chunk(entries, &failed)
-    } else {
-        let chunk_size = entries.len().div_ceil(workers).max(1);
-        std::thread::scope(|s| {
-            enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, bool>), Inline(bool) }
-            let work: Vec<Work<'_>> = entries.chunks(chunk_size).map(|chunk| {
-                let f = &failed;
-                match std::thread::Builder::new().spawn_scoped(s, move || check_chunk(chunk, f)) {
-                    Ok(jh) => Work::Spawned(jh),
-                    Err(_) => Work::Inline(check_chunk(chunk, f)),
-                }
-            }).collect();
-            work.into_iter().fold(true, |acc, w| {
-                let res = match w {
-                    Work::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                    Work::Inline(res) => res,
-                };
-                acc && res
-            })
+    if workers <= 1 || entries.len() < 128 { return check_chunk(entries, &failed); }
+    let chunk_size = entries.len().div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, bool>), Inline(bool) }
+        let work: Vec<Work<'_>> = entries.chunks(chunk_size).map(|chunk| {
+            let f = &failed;
+            match std::thread::Builder::new().spawn_scoped(s, move || check_chunk(chunk, f)) {
+                Ok(jh) => Work::Spawned(jh),
+                Err(_) => Work::Inline(check_chunk(chunk, f)),
+            }
+        }).collect();
+        work.into_iter().fold(true, |acc, w| acc && match w {
+            Work::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            Work::Inline(res) => res,
         })
-    }
+    })
 }
 
 pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> Option<NoopBuildReceipt> {
@@ -4408,25 +4396,54 @@ fn v5_noop_fastpath_covers_nested_scope_and_manifest_path_deps() -> Result<()> {
         (".lake/build/lib/lean/App.olean", "olean-mock"), (".lake/build/fake-lean", "bin"),
     ] { fs::write(root.join(p), s)?; }
     let res = (|| -> Result<()> {
-        let pre_cfg = snapshot_noop_root_configs(&root).context("pre_cfg must succeed")?;
+        let tc = "leanprover/lean4:v4.36.0";
         let mut cfg = crate::module_builder::resolve_project_config(&root)?;
         cfg.lean_bin = root.join(".lake/build/fake-lean");
-        let pre_inputs = snapshot_noop_inputs(&root, &cfg, &[], &pre_cfg, true).context("snapshot_noop_inputs must cover 2-level scope + path deps")?;
         let (env_dig, targets) = (noop_fastpath_env_digest(), vec!["App".to_string()]);
         let srcs = vec![root.join("App.lean"), root.join("vendor/d/Depd.lean"), root.join(".lake/packages/evmyul/sha2/Sha2.lean")];
         let arts = vec![(root.join(".lake/build/lib/lean/App.olean"), true)];
-        write_noop_fastpath_receipt(&root, "leanprover/lean4:v4.36.0", &targets, 3, &cfg.canonical_config_digest, &env_dig, &pre_inputs, &srcs, &arts, &[]);
-        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_some(), "receipt must hit");
-        // Mutating custom_d.toml must invalidate the receipt.
+        let publish_ok = |c: &crate::module_builder::ProjectConfig| -> Result<()> {
+            let pre_in = snapshot_noop_inputs(&root, c, &[], &snapshot_noop_root_configs(&root).context("pre_cfg")?, true).context("pre_inputs")?;
+            write_noop_fastpath_receipt(&root, tc, &targets, 3, &c.canonical_config_digest, &env_dig, &pre_in, &srcs, &arts, &[]);
+            anyhow::ensure!(try_hit_noop_fastpath(&root, tc, &targets).is_some(), "receipt must hit");
+            Ok(())
+        };
+        publish_ok(&cfg)?;
         fs::write(root.join("vendor/d/custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n# edited\n")?;
-        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_none(), "custom configFile edit must invalidate receipt");
-        // Re-snapshot and verify submodule git ref advance invalidates the receipt.
-        let pre_cfg2 = snapshot_noop_root_configs(&root).context("pre_cfg2")?;
-        let pre_inputs2 = snapshot_noop_inputs(&root, &cfg, &[], &pre_cfg2, true).context("pre_inputs2")?;
-        write_noop_fastpath_receipt(&root, "leanprover/lean4:v4.36.0", &targets, 3, &cfg.canonical_config_digest, &env_dig, &pre_inputs2, &srcs, &arts, &[]);
-        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_some());
+        assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none(), "custom configFile edit must invalidate receipt");
+        publish_ok(&cfg)?;
         fs::write(root.join(".git/modules/sha2/refs/heads/main"), "fedcba9876543210fedcba9876543210fedcba98\n")?;
-        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_none(), "submodule ref advance must invalidate receipt");
+        assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none(), "submodule ref advance must invalidate receipt");
+        // F1: leading-whitespace custom TOML filename in manifest + disk must disable fastpath.
+        let (orig_manifest, pre_before_f1) = (fs::read_to_string(root.join("lake-manifest.json"))?, snapshot_noop_root_configs(&root).context("pre_before_f1")?);
+        fs::write(root.join("vendor/d/ custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n")?;
+        fs::write(root.join("lake-manifest.json"), orig_manifest.replace("\"custom_d.toml\"", "\" custom_d.toml\""))?;
+        let mut ws_cfg = crate::module_builder::resolve_project_config(&root)?;
+        ws_cfg.lean_bin = root.join(".lake/build/fake-lean");
+        assert!(snapshot_noop_root_configs(&root).is_none() && snapshot_noop_inputs(&root, &ws_cfg, &[], &pre_before_f1, true).is_none());
+        fs::write(root.join("lake-manifest.json"), &orig_manifest)?;
+        // F3: linked-worktree fixture with private refs/heads + commondir + shared symbolic branch must refuse receipt and invalidate post-publish.
+        fs::create_dir_all(root.join(".git/refs/heads"))?;
+        fs::write(root.join(".git/refs/heads/shared_br"), "1111111111111111111111111111111111111111\n")?;
+        fs::write(root.join(".git/modules/sha2/HEAD"), "ref: refs/heads/shared_br\n")?;
+        publish_ok(&cfg)?;
+        fs::write(root.join(".git/modules/sha2/commondir"), "../..\n")?;
+        assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none() && snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_cfg3")?, true).is_none());
+        fs::remove_file(root.join(".git/modules/sha2/commondir"))?;
+        // F2: intermediate gitdir symlink refused at snapshot time, and swapping dir->symlink post-publish invalidates receipt.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join(".git/modules_b/sha2/refs/heads"))?;
+            fs::write(root.join(".git/modules_b/sha2/HEAD"), "ref: refs/heads/main\n")?;
+            std::os::unix::fs::symlink("../modules/sha2", root.join(".git/modules/alias_cur"))?;
+            fs::write(root.join(".lake/packages/evmyul/sha2/.git"), "gitdir: ../../../../.git/modules/alias_cur\n")?;
+            assert!(snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_cfg4")?, true).is_none());
+            fs::write(root.join(".lake/packages/evmyul/sha2/.git"), "gitdir: ../../../../.git/modules/sha2\n")?;
+            publish_ok(&cfg)?;
+            fs::rename(root.join(".git/modules/sha2"), root.join(".git/modules/sha2_orig"))?;
+            std::os::unix::fs::symlink("../modules_b/sha2", root.join(".git/modules/sha2"))?;
+            assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none());
+        }
         Ok(())
     })();
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }

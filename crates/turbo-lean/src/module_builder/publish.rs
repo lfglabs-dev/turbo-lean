@@ -8129,11 +8129,8 @@ fn build_project_modules_native_inner(
                             for entry in outputs.iter().filter(|e| e.rel_path == "thm:trace_log") {
                                 let mkey = (entry.blob_hash.clone(), entry.size_bytes);
                                 cas_trace_log = par_trace_memo.get(&mkey).cloned().or_else(|| {
-                                    let parsed = store.read_blob_verified(&entry.blob_hash).ok()
-                                        .filter(|b| b.len() as u64 == entry.size_bytes && blake3::hash(b).to_hex().as_str() == entry.blob_hash)
-                                        .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())?;
-                                    par_trace_memo.insert(mkey, parsed.clone());
-                                    Some(parsed)
+                                    let parsed = store.read_blob_verified(&entry.blob_hash).ok().filter(|b| b.len() as u64 == entry.size_bytes && blake3::hash(b).to_hex().as_str() == entry.blob_hash).and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())?;
+                                    par_trace_memo.insert(mkey, parsed.clone()); Some(parsed)
                                 });
                                 if cas_trace_log.is_none() { break; }
                             }
@@ -8154,20 +8151,16 @@ fn build_project_modules_native_inner(
                         }
                         if wave_items.len() < 2 {
                             for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); }
-                            serial_fallback.extend(wave_fallback);
-                            break;
+                            serial_fallback.extend(wave_fallback); break;
                         }
-                        let t_cas_verify = profile_phases.then(Instant::now);
-                        let allow_shm_hash = !crate::shm_cache::is_untrusted_shm_bypass_active();
+                        let (t_cas_verify, allow_shm_hash) = (profile_phases.then(Instant::now), !crate::shm_cache::is_untrusted_shm_bypass_active());
                         let batch_refs: Vec<(&ModuleNode, &Path, &[BlobEntry])> = wave_items.iter().map(|item| {
                             let node = dag.nodes.get(&item.mod_name).expect("node in dag");
-                            let target_root = if node.pkg_root.starts_with(&canon_dir) { canon_dir.as_path() } else { node.pkg_root.as_path() };
-                            (node, target_root, item.checked_outputs.as_slice())
+                            (node, if node.pkg_root.starts_with(&canon_dir) { canon_dir.as_path() } else { node.pkg_root.as_path() }, item.checked_outputs.as_slice())
                         }).collect();
                         let batch_res = verify_cas_batch_parallel(&batch_refs, max_lakefile_mtime, allow_shm_hash);
                         if let Some(t) = t_cas_verify { prof_cas_verify_us += t.elapsed().as_micros(); }
-                        let mut parallel_hits = 0usize;
-                        let mut consumed_hits: Vec<(String, bool)> = Vec::new();
+                        let (mut parallel_hits, mut consumed_hits) = (0usize, Vec::<(String, bool)>::new());
                         match batch_res {
                             Ok(results) => for (item, res) in wave_items.into_iter().zip(results) {
                                 if let Ok(Some(cas_tiers)) = res {
