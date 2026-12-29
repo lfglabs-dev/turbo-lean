@@ -2269,36 +2269,15 @@ pub(super) fn compile_single_module_staged_with_priority(
 /// of its dependency packages resolves unambiguously to a `.lean` source file whose directives
 /// satisfy checking-weakening and native-decide hygiene gates. Fails closed if a workspace or
 /// dependency package `.olean` artifact lacks a resolvable `.lean` source or fails source hygiene.
-pub(crate) fn verify_imported_package_module_source_hygiene(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-) -> Result<bool> {
-    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, false)
+pub(crate) struct PreCanonPkgDirs { pkg_dirs: Vec<(PathBuf, PathBuf)>, root_lib: PathBuf, root_pkg: PathBuf, packages: PathBuf }
+impl PreCanonPkgDirs {
+    pub(crate) fn new(cfg: &ProjectConfig) -> Self { let c = |p: PathBuf| p.canonicalize().unwrap_or(p); Self { pkg_dirs: std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).map(|p| (c(pkg_lean_lib_dir(p)), c(p.pkg_root.clone()))).collect(), root_lib: c(pkg_lean_lib_dir(&cfg.root_pkg)), root_pkg: c(cfg.root_pkg.pkg_root.clone()), packages: c(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)) } }
 }
-
-/// [`verify_imported_package_module_source_hygiene`] for a gate that kernel-replays every
-/// imported module and policy-audits only those it returns `true` for: root-package and
-/// FFI-admitted modules (as `check` / `pr-verify`), plus every dependency module that is NOT in
-/// a clean git-pinned manifest package and every `.olean` with no owning package.
-pub(crate) fn imported_module_needs_policy_audit(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-) -> Result<bool> {
-    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, true)
-}
-
-fn verify_package_module_source_hygiene(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-    allow_root_exe: bool,
-    audit_unpinned_deps: bool,
-) -> Result<bool> {
+pub(crate) fn verify_imported_package_module_source_hygiene(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String]) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, false, None) }
+pub(crate) fn verify_imported_package_module_source_hygiene_with_dirs(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], dirs: Option<&PreCanonPkgDirs>) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, false, dirs) }
+pub(crate) fn imported_module_needs_policy_audit(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String]) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, true, None) }
+fn verify_package_module_source_hygiene(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], allow_root_exe: bool, audit_unpinned_deps: bool) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, allow_root_exe, audit_unpinned_deps, None) }
+fn verify_package_module_source_hygiene_ext(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], allow_root_exe: bool, audit_unpinned_deps: bool, pre_dirs: Option<&PreCanonPkgDirs>) -> Result<bool> {
     let mut specs = Vec::new();
     let root_importable = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name);
     if let Some(root_spec) = root_importable.clone().or_else(|| {
@@ -2335,12 +2314,7 @@ fn verify_package_module_source_hygiene(
     }
     let canon_or_self = |p: PathBuf| p.canonicalize().unwrap_or(p);
     let canon_olean = canon_or_self(olean_path.to_path_buf());
-    let belongs_to_pkg = std::iter::once(&cfg.root_pkg)
-        .chain(cfg.dep_pkgs.iter())
-        .any(|pkg| {
-            canon_olean.starts_with(&canon_or_self(pkg_lean_lib_dir(pkg)))
-                || canon_olean.starts_with(&canon_or_self(pkg.pkg_root.clone()))
-        });
+    let belongs_to_pkg = match pre_dirs { Some(d) => d.pkg_dirs.iter().any(|(lib, root)| canon_olean.starts_with(lib) || canon_olean.starts_with(root)), None => std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).any(|pkg| canon_olean.starts_with(&canon_or_self(pkg_lean_lib_dir(pkg))) || canon_olean.starts_with(&canon_or_self(pkg.pkg_root.clone()))) };
     let check_src_hygiene = |src_path: &Path, is_git_pinned_dep: bool| -> Result<()> {
         let hygiene = load_source_hygiene_cached(src_path).with_context(|| {
             format!("Failed to read `.lean` source `{}` for imported module `{mod_name}`: fail-closed", src_path.display())
@@ -2368,11 +2342,10 @@ fn verify_package_module_source_hygiene(
             // Standalone root-package `.lean` files outside Lake library/exe globs (e.g.
             // `TurboLean.lean` alongside `TurboLean.+`, or auxiliary scripts compiled by
             // `stock_statement_build`) still resolve unambiguously under a root-package source dir.
-            let canon_root_lib = canon_or_self(pkg_lean_lib_dir(&cfg.root_pkg));
-            let canon_root_pkg = canon_or_self(cfg.root_pkg.pkg_root.clone());
-            let canon_packages = canon_or_self(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
-            if canon_olean.starts_with(&canon_root_lib)
-                || (canon_olean.starts_with(&canon_root_pkg) && !canon_olean.starts_with(&canon_packages))
+            let (rl_buf, rp_buf, pk_buf);
+            let (canon_root_lib, canon_root_pkg, canon_packages) = match pre_dirs { Some(d) => (&d.root_lib, &d.root_pkg, &d.packages), None => { rl_buf = canon_or_self(pkg_lean_lib_dir(&cfg.root_pkg)); rp_buf = canon_or_self(cfg.root_pkg.pkg_root.clone()); pk_buf = canon_or_self(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)); (&rl_buf, &rp_buf, &pk_buf) } };
+            if canon_olean.starts_with(canon_root_lib)
+                || (canon_olean.starts_with(canon_root_pkg) && !canon_olean.starts_with(canon_packages))
             {
                 if let Some(standalone_src) = resolve_standalone_root_pkg_source(cfg, mod_name) {
                     check_src_hygiene(&standalone_src, false)?;

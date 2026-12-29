@@ -10,6 +10,7 @@ pub struct NativeBuildReport {
     pub modules_compiled: usize,
     pub modules_cached: usize,
     pub modules_up_to_date_reused: usize,
+    #[serde(skip)] pub modules_dirty_cone_fastforwarded: usize,
     pub waves_count: usize,
     pub config_digest: String,
     pub compiled_modules: Vec<String>,
@@ -1535,6 +1536,91 @@ pub(super) fn verify_and_hash_artifact_bytes(
     Ok(actual_h)
 }
 
+struct PreverifiedExportLocal { tv: serde_json::Value, arts: (u64, u64, u64) }
+struct PreverifiedExportCtx { ext_map: HashMap<String, PathBuf>, locals: HashMap<(PathBuf, bool, Option<PathBuf>, bool), PreverifiedExportLocal> }
+
+fn resolve_export_module_paths(cfg: &ProjectConfig, dag: &ModuleDag, requester: &ModuleNode, mod_name: &str, ext_map: Option<&HashMap<String, PathBuf>>) -> Option<(Option<PathBuf>, PathBuf, Option<PathBuf>, bool)> {
+    if let Some(n) = dag.nodes.get(mod_name) { return Some((Some(n.src_path.clone()), n.olean_path.clone(), Some(n.c_path.clone()), true)); }
+    let external = match ext_map { Some(em) => em.get(mod_name), None => requester.external_olean_deps.iter().find(|(m, _)| m == mod_name).map(|(_, p)| p).or_else(|| dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(m, _)| m == mod_name).map(|(_, p)| p)) };
+    if let Some(sp) = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name).or_else(|| cfg.dep_pkgs.iter().find_map(|dp| resolve_importable_module_in_package(dp, false, mod_name))) {
+        let expected = spec_olean_path(&sp); let c = external.is_none_or(|p| p == &expected).then(|| sp.build_ir_dir.join(format!("{}.c", module_name_to_rel_slash(mod_name))));
+        Some((Some(sp.src_path), external.cloned().unwrap_or(expected), c, false))
+    } else if let Some(p) = external { Some((None, p.clone(), None, false)) } else if let ImportSite::Prebuilt(p) = resolve_import_site(cfg, mod_name) { Some((None, p, None, false)) } else { None }
+}
+
+fn build_preverified_export_ctx(cfg: &ProjectConfig, dag: &ModuleDag, requester: &ModuleNode, seed_imports: &[ParsedImport], memo: &HashMap<(String, bool), LakeModuleExportInfo>, allow_stale_src_in_dag: bool) -> PreverifiedExportCtx {
+    let mut ext_map: HashMap<String, PathBuf> = HashMap::new();
+    for n in dag.nodes.values() { for (m, p) in &n.external_olean_deps { ext_map.entry(m.clone()).or_insert_with(|| p.clone()); } }
+    for (m, p) in requester.external_olean_deps.iter().rev() { ext_map.insert(m.clone(), p.clone()); }
+    let ((memo_flag, allow_missing), mut seen) = ((requester.needs_c && !allow_stale_src_in_dag, allow_stale_src_in_dag || !requester.needs_c), HashSet::new());
+    let (mut frontier, mut work_set, mut work_items) = (seed_imports.iter().map(|i| i.module.clone()).filter(|m| seen.insert(m.clone())).collect::<Vec<_>>(), HashSet::new(), Vec::new());
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for mod_name in frontier {
+            if memo.contains_key(&(mod_name.clone(), memo_flag)) || (!memo_flag && memo.contains_key(&(mod_name.clone(), true))) { continue; }
+            let Some((src_opt, olean_path, c_path, _)) = resolve_export_module_paths(cfg, dag, requester, &mod_name, Some(&ext_map)) else { continue; };
+            let hdr_opt = src_opt.as_ref().filter(|p| p.is_file()).and_then(|sp| load_source_analysis_cached(sp).ok().map(|an| an.header.clone()).or_else(|| crate::lake_build::read_source_text_blake3_and_header_cached(sp).map(|(_, _, h)| h)));
+            let is_mod = hdr_opt.as_ref().map(|h| h.is_module).unwrap_or_else(|| PathBuf::from(format!("{}.server", olean_path.display())).is_file());
+            let key = (olean_path, is_mod, c_path, allow_missing); if work_set.insert(key.clone()) { work_items.push(key); }
+            if let Some(hdr) = hdr_opt { for sub in hdr.import_specs { if seen.insert(sub.module.clone()) { next_frontier.push(sub.module); } } }
+        }
+        frontier = next_frontier;
+    }
+    let mut locals = HashMap::new();
+    if work_items.len() >= 4 {
+        let (workers, next_idx, shm_scope, items_ref) = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16).min(work_items.len()), std::sync::atomic::AtomicUsize::new(0), crate::shm_cache::ThreadShmScope::capture(), work_items.as_slice());
+        let pairs: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| {
+                let (idx_ref, shm) = (&next_idx, shm_scope.clone());
+                s.spawn(move || {
+                    let (_shm, mut out) = (shm.enter(), Vec::new());
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed); if i >= items_ref.len() { break; }
+                        let (ref op, is_mod, ref cp, allow_miss) = items_ref[i];
+                        let tv_res = if let Some(ref c) = cp { verify_trace_outputs_against_artifacts_ext(op, is_mod, Some((c.as_path(), false)), allow_miss) } else { verify_trace_outputs_against_artifacts_with_existing_c_ext(op, is_mod, allow_miss) };
+                        if let (Ok(tv), Ok(arts)) = (tv_res, compute_module_arts_traces(op, is_mod, true)) { out.push((items_ref[i].clone(), PreverifiedExportLocal { tv, arts })); }
+                    }
+                    out
+                })
+            }).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        locals.extend(pairs);
+    }
+    PreverifiedExportCtx { ext_map, locals }
+}
+
+pub(crate) fn verify_external_deps_hygiene_and_digests(cfg: &ProjectConfig, canon_dir: &Path, unique_ext_paths: &[(String, PathBuf)], allowed_axioms: &[String], preserve_project: bool, max_jobs: usize, olean_digests: &mut HashMap<String, String>, tier_digests: &mut HashMap<String, ModuleArtifactTierDigests>) -> Result<HashSet<String>> {
+    let (pre_pkg_dirs, mut ext_needs_audit) = (super::host_effects::PreCanonPkgDirs::new(cfg), HashSet::new());
+    if unique_ext_paths.len() >= 2 && max_jobs > 1 {
+        let (workers, next_idx, shm_scope) = (max_jobs.min(8).min(unique_ext_paths.len()), std::sync::atomic::AtomicUsize::new(0), crate::shm_cache::ThreadShmScope::capture());
+        let mut computed: Vec<(usize, String, Result<bool>, Option<Result<ModuleArtifactTierDigests>>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| {
+                let (idx_ref, dirs_r, shm) = (&next_idx, &pre_pkg_dirs, shm_scope.clone());
+                s.spawn(move || {
+                    let (_shm, mut local) = (shm.enter(), Vec::new());
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed); if i >= unique_ext_paths.len() { break; }
+                        let (ref m, ref p) = unique_ext_paths[i];
+                        let h = super::host_effects::verify_imported_package_module_source_hygiene_with_dirs(cfg, m, p, allowed_axioms, Some(dirs_r));
+                        let td = h.is_ok().then(|| compute_module_artifact_tier_digests_parallel_safe(p, preserve_project || !p.starts_with(canon_dir)));
+                        local.push((i, m.clone(), h, td));
+                    }
+                    local
+                })
+            }).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|_| vec![(0, String::new(), Err(anyhow::anyhow!("External `.olean` digest worker panicked")), None)])).collect()
+        });
+        computed.sort_by_key(|(i, _, _, _)| *i); let mut td_items = Vec::with_capacity(computed.len());
+        for (_, m, h, td) in computed { if h? { ext_needs_audit.insert(m.clone()); } td_items.push((m, td.unwrap())); }
+        for (m, td_res) in td_items { let td = td_res?; olean_digests.insert(m.clone(), td.full.clone()); tier_digests.insert(m, td); }
+    } else {
+        for (m, p) in unique_ext_paths { if super::host_effects::verify_imported_package_module_source_hygiene_with_dirs(cfg, m, p, allowed_axioms, Some(&pre_pkg_dirs))? { ext_needs_audit.insert(m.clone()); } }
+        for (m, p) in unique_ext_paths { let td = compute_module_artifact_tier_digests_with_policy(p, preserve_project || !p.starts_with(canon_dir))?; olean_digests.insert(m.clone(), td.full.clone()); tier_digests.insert(m.clone(), td); }
+    }
+    Ok(ext_needs_audit)
+}
+
 pub(crate) fn compute_lake_export_info(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -1543,7 +1629,7 @@ pub(crate) fn compute_lake_export_info(
     memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
     visiting: &mut HashSet<String>,
 ) -> Result<LakeModuleExportInfo> {
-    compute_lake_export_info_opts(cfg, dag, requester, mod_name, memo, visiting, false)
+    compute_lake_export_info_opts_ext(cfg, dag, requester, mod_name, memo, visiting, false, None)
 }
 
 pub(super) fn compute_lake_export_info_opts(
@@ -1554,6 +1640,20 @@ pub(super) fn compute_lake_export_info_opts(
     memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
     visiting: &mut HashSet<String>,
     allow_stale_src_in_dag: bool,
+) -> Result<LakeModuleExportInfo> {
+    compute_lake_export_info_opts_ext(cfg, dag, requester, mod_name, memo, visiting, allow_stale_src_in_dag, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_lake_export_info_opts_ext(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    requester: &ModuleNode,
+    mod_name: &str,
+    memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
+    visiting: &mut HashSet<String>,
+    allow_stale_src_in_dag: bool,
+    pre_ctx: Option<&PreverifiedExportCtx>,
 ) -> Result<LakeModuleExportInfo> {
     let memo_key = (
         mod_name.to_string(),
@@ -1572,44 +1672,11 @@ pub(super) fn compute_lake_export_info_opts(
             mod_name
         );
     }
-    let node = dag.nodes.get(mod_name);
-    let is_in_dag = node.is_some();
-    let (src_opt, olean_path, c_path) = if let Some(n) = node {
-        (Some(n.src_path.clone()), n.olean_path.clone(), Some(n.c_path.clone()))
-    } else {
-        let external = requester
-            .external_olean_deps
-            .iter()
-            .find(|(m, _)| m == mod_name)
-            .or_else(|| {
-                dag.nodes
-                    .values()
-                    .flat_map(|n| n.external_olean_deps.iter())
-                    .find(|(m, _)| m == mod_name)
-            })
-            .map(|(_, p)| p);
-        let spec = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name)
-            .or_else(|| {
-                cfg.dep_pkgs
-                    .iter()
-                    .find_map(|dp| resolve_importable_module_in_package(dp, false, mod_name))
-            });
-        if let Some(sp) = spec {
-            // A flattened import may point elsewhere. Only pair this package's C
-            // output with its own olean, including during recursive resolution.
-            let expected = spec_olean_path(&sp);
-            let c = external.is_none_or(|p| p == &expected).then(|| {
-                sp.build_ir_dir.join(format!("{}.c", module_name_to_rel_slash(mod_name)))
-            });
-            (Some(sp.src_path), external.cloned().unwrap_or(expected), c)
-        } else if let Some(p) = external {
-            (None, p.clone(), None)
-        } else if let ImportSite::Prebuilt(p) = resolve_import_site(cfg, mod_name) {
-            (None, p, None)
-        } else {
-            visiting.remove(mod_name);
-            anyhow::bail!("Unresolved workspace/package import `{}`", mod_name);
-        }
+    let Some((src_opt, olean_path, c_path, is_in_dag)) =
+        resolve_export_module_paths(cfg, dag, requester, mod_name, pre_ctx.map(|c| &c.ext_map))
+    else {
+        visiting.remove(mod_name);
+        anyhow::bail!("Unresolved workspace/package import `{}`", mod_name);
     };
     let srv_path = PathBuf::from(format!("{}.server", olean_path.display()));
     let dep_src_info = match src_opt {
@@ -1642,13 +1709,14 @@ pub(super) fn compute_lake_export_info_opts(
         .map(|(_, _, h)| h.is_module)
         .unwrap_or_else(|| srv_path.is_file());
     let allow_missing = allow_stale_src_in_dag || !requester.needs_c;
-    let tv = if let Some(c) = c_path {
-        verify_trace_outputs_against_artifacts_ext(&olean_path, is_mod, Some((&c, false)), allow_missing)
+    let pre_local = pre_ctx.and_then(|ctx| ctx.locals.get(&(olean_path.clone(), is_mod, c_path.clone(), allow_missing)));
+    let (tv, (arts_trace, meta_arts_trace, all_arts_trace)) = if let Some(loc) = pre_local {
+        (loc.tv.clone(), loc.arts)
     } else {
-        verify_trace_outputs_against_artifacts_with_existing_c_ext(&olean_path, is_mod, allow_missing)
-    }?;
-    let (arts_trace, meta_arts_trace, all_arts_trace) =
-        compute_module_arts_traces(&olean_path, is_mod, true)?;
+        let tv = if let Some(c) = c_path { verify_trace_outputs_against_artifacts_ext(&olean_path, is_mod, Some((&c, false)), allow_missing) }
+            else { verify_trace_outputs_against_artifacts_with_existing_c_ext(&olean_path, is_mod, allow_missing) }?;
+        (tv, compute_module_arts_traces(&olean_path, is_mod, true)?)
+    };
     if !is_in_dag && dep_src_info.is_some() && lake_trace_is_synthetic(&tv) {
         visiting.remove(mod_name);
         anyhow::bail!(
@@ -1686,16 +1754,13 @@ pub(super) fn compute_lake_export_info_opts(
     if let Some((_, _, ref dh)) = dep_src_info {
         let mut import_entries = Vec::new();
         for sub_imp in &dh.import_specs {
+            let in_ext = match pre_ctx {
+                Some(ctx) => ctx.ext_map.contains_key(&sub_imp.module),
+                None => requester.external_olean_deps.iter().any(|(m, _)| m == &sub_imp.module)
+                    || dag.nodes.values().any(|n| n.external_olean_deps.iter().any(|(m, _)| m == &sub_imp.module)),
+            };
             let is_ws_or_pkg = dag.nodes.contains_key(&sub_imp.module)
-                || requester
-                    .external_olean_deps
-                    .iter()
-                    .any(|(m, _)| m == &sub_imp.module)
-                || dag.nodes.values().any(|n| {
-                    n.external_olean_deps
-                        .iter()
-                        .any(|(m, _)| m == &sub_imp.module)
-                })
+                || in_ext
                 || resolve_importable_module_in_package(&cfg.root_pkg, true, &sub_imp.module)
                     .is_some()
                 || cfg.dep_pkgs.iter().any(|dp| {
@@ -1714,7 +1779,7 @@ pub(super) fn compute_lake_export_info_opts(
             {
                 continue;
             }
-            let sub_exp = compute_lake_export_info_opts(
+            let sub_exp = compute_lake_export_info_opts_ext(
                 cfg,
                 dag,
                 requester,
@@ -1722,6 +1787,7 @@ pub(super) fn compute_lake_export_info_opts(
                 memo,
                 visiting,
                 allow_stale_src_in_dag,
+                pre_ctx,
             )?;
             if !is_in_dag {
                 import_entries.extend(lake_import_trace_entries(is_mod, sub_imp, &sub_exp));
@@ -2313,16 +2379,10 @@ pub(super) fn write_lake_module_hashes_and_trace_lockless(
     let mut dep_trace_fresh = header.header_error.is_none() && header.is_module == node.is_module;
     let mut visiting = HashSet::new();
     if dep_trace_fresh {
+        let pre_ctx = build_preverified_export_ctx(cfg, dag, node, &header.import_specs, exp_memo, false);
         for imp in &header.import_specs {
             let is_ws_or_pkg = dag.nodes.contains_key(&imp.module)
-                || node
-                    .external_olean_deps
-                    .iter()
-                    .any(|(m, _)| m == &imp.module)
-                || dag
-                    .nodes
-                    .values()
-                    .any(|n| n.external_olean_deps.iter().any(|(m, _)| m == &imp.module))
+                || pre_ctx.ext_map.contains_key(&imp.module)
                 || resolve_importable_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
                 || cfg.dep_pkgs.iter().any(|dp| {
                     resolve_importable_module_in_package(dp, false, &imp.module).is_some()
@@ -2342,7 +2402,7 @@ pub(super) fn write_lake_module_hashes_and_trace_lockless(
                 dep_trace_fresh = false;
                 break;
             }
-            match compute_lake_export_info(cfg, dag, node, &imp.module, exp_memo, &mut visiting) {
+            match compute_lake_export_info_opts_ext(cfg, dag, node, &imp.module, exp_memo, &mut visiting, false, Some(&pre_ctx)) {
                 Ok(exp_info) => {
                     import_entries.extend(lake_import_trace_entries(
                         node.is_module,
@@ -5673,6 +5733,7 @@ pub(super) fn compute_module_b_levels(
         preserve_project,
         ext_tier_digests,
         &empty_ext_csimp,
+        None,
     )
     .unwrap()
     .into_iter()
@@ -5691,6 +5752,7 @@ fn compute_module_priorities(
     preserve_project: bool,
     ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
     ext_csimp_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
+    skip_mods: Option<&HashSet<String>>,
 ) -> Result<HashMap<String, (usize, u64)>> {
     use crate::dag_scheduler::{admitted_order, CriticalPathWeightScheduler, ScheduleNode};
     let mut memo_on_disk_digests: HashMap<String, Option<ModuleArtifactTierDigests>> =
@@ -5701,8 +5763,9 @@ fn compute_module_priorities(
     let ids: HashMap<_, _> = names.iter().enumerate().map(|(id, name)| (*name, id)).collect();
     let mut nodes = Vec::with_capacity(names.len());
     for (mod_name, node) in &dag.nodes {
-        let mut cached_dur: Option<u64> = None;
-        if !tainted_elab_host_effect_mods.contains(mod_name) {
+        let skipped = skip_mods.is_some_and(|s| s.contains(mod_name));
+        let mut cached_dur: Option<u64> = skipped.then_some(1);
+        if !skipped && !tainted_elab_host_effect_mods.contains(mod_name) {
             if let Some((mod_key, fallback_c_key)) = try_compute_initial_module_action_keys(
                 store,
                 cfg,
@@ -6644,6 +6707,27 @@ pub(crate) fn build_project_modules_native_with_audit_and_dag(
     kernel_audit: bool,
     precomputed_dag: Option<(ProjectConfig, ModuleDag)>,
 ) -> Result<NativeBuildReport> {
+    build_project_modules_native_with_audit_dag_and_clean(
+        store, project_dir, targets, trust_domain, pin_level, is_untrusted, json_output, file_hashes_opt, kernel_audit, precomputed_dag, None,
+    )
+}
+
+pub(crate) struct VerifiedCleanMods { pub(crate) mods: HashSet<String>, pub(crate) revalidate: Box<dyn Fn() -> bool + Send + Sync> }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_project_modules_native_with_audit_dag_and_clean(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    targets: &[String],
+    trust_domain: &str,
+    pin_level: i64,
+    is_untrusted: bool,
+    json_output: bool,
+    file_hashes_opt: Option<&BTreeMap<String, String>>,
+    kernel_audit: bool,
+    precomputed_dag: Option<(ProjectConfig, ModuleDag)>,
+    verified_clean_mods: Option<VerifiedCleanMods>,
+) -> Result<NativeBuildReport> {
     // `W2-FSYNC-BATCH`: one build-local batch collects publish/CAS directory barriers from the
     // scheduler and every worker thread it spawns, deduped and flushed once here (fail-closed)
     // instead of once per published file. On an early build error the scope's drop flushes
@@ -6664,6 +6748,7 @@ pub(crate) fn build_project_modules_native_with_audit_and_dag(
         false,
         kernel_audit,
         precomputed_dag,
+        verified_clean_mods,
     )
     .and_then(|report| batch_scope.finish().map(|()| report))
 }
@@ -6931,6 +7016,7 @@ pub(crate) fn build_project_modules_native_with_options(
         allow_prebuilt_dep_pkgs,
         true,
         None,
+        None,
     )
 }
 
@@ -6948,6 +7034,7 @@ fn build_project_modules_native_inner(
     allow_prebuilt_dep_pkgs: bool,
     kernel_audit: bool,
     precomputed_dag: Option<(ProjectConfig, ModuleDag)>,
+    verified_clean_mods: Option<VerifiedCleanMods>,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
     validate_audit_domain(trust_domain, kernel_audit)?;
@@ -7010,7 +7097,7 @@ fn build_project_modules_native_inner(
         modules_total: dag.nodes.len(),
         modules_compiled: 0,
         modules_cached: 0,
-        modules_up_to_date_reused: 0,
+        modules_up_to_date_reused: 0, modules_dirty_cone_fastforwarded: 0,
         waves_count: dag.waves.len(),
         config_digest: cfg.canonical_config_digest.clone(),
         compiled_modules: Vec::new(),
@@ -7111,67 +7198,7 @@ fn build_project_modules_native_inner(
         }
     }
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let mut ext_needs_audit: HashSet<String> = HashSet::new();
-    for (ext_mod, ext_path) in &unique_ext_paths {
-        if verify_imported_package_module_source_hygiene(&cfg, ext_mod, ext_path, &allowed_axioms)? {
-            ext_needs_audit.insert(ext_mod.clone());
-        }
-    }
-    if unique_ext_paths.len() >= 2 && max_jobs > 1 {
-        let workers = max_jobs.min(8).min(unique_ext_paths.len());
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let items_ref = unique_ext_paths.as_slice();
-        let computed: Vec<Result<(String, ModuleArtifactTierDigests)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let idx_ref = &next_idx;
-                    let canon_ref = canon_dir.as_path();
-                    s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= items_ref.len() {
-                                break;
-                            }
-                            let (ref m, ref p) = items_ref[i];
-                            local.push(
-                                compute_module_artifact_tier_digests_parallel_safe(
-                                    p,
-                                    preserve_project || !p.starts_with(canon_ref),
-                                )
-                                .map(|td| (m.clone(), td)),
-                            );
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        vec![Err(anyhow::anyhow!(
-                            "External `.olean` digest worker panicked"
-                        ))]
-                    })
-                })
-                .collect()
-        });
-        for item in computed {
-            let (m, td) = item?;
-            olean_digests.insert(m.clone(), td.full.clone());
-            tier_digests.insert(m, td);
-        }
-    } else {
-        for (ext_mod, ext_path) in &unique_ext_paths {
-            let td = compute_module_artifact_tier_digests_with_policy(
-                ext_path,
-                preserve_project || !ext_path.starts_with(&canon_dir),
-            )?;
-            olean_digests.insert(ext_mod.clone(), td.full.clone());
-            tier_digests.insert(ext_mod.clone(), td);
-        }
-    }
+    let ext_needs_audit = verify_external_deps_hygiene_and_digests(&cfg, &canon_dir, &unique_ext_paths, &allowed_axioms, preserve_project, max_jobs, &mut olean_digests, &mut tier_digests)?;
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
@@ -7209,29 +7236,25 @@ fn build_project_modules_native_inner(
     let t_ext_replay = std::time::Instant::now();
     // Collect cached external `.olean` `@[csimp]` posture from `TurboStore`, and identify any
     // external modules whose compiled `@[csimp]` posture is not yet cached.
-    let mut initial_ext_csimp_obs: BTreeMap<
-        String,
-        crate::kernel::CompiledModuleCsimpObservation,
-    > = BTreeMap::new();
+    let mut initial_ext_csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> = BTreeMap::new();
     let mut uncached_ext_csimp_mods: BTreeSet<String> = BTreeSet::new();
-    for (ext_mod, _) in &unique_ext_paths {
-        let cached = olean_digests.get(ext_mod).and_then(|dig| {
-            let ck = crate::zygote::csimp_observation_cache_action_key(dig);
-            store
-                .get_cached_action(&ck, trust_domain)
-                .ok()
-                .flatten()
-                .and_then(|outs| {
-                    crate::zygote::read_cached_csimp_posture_blob(store, &outs)
-                        .ok()
-                        .flatten()
-                })
-        });
-        if let Some(obs) = cached {
-            initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
-        } else if kernel_audit {
-            uncached_ext_csimp_mods.insert(ext_mod.clone());
+    {
+        let ext_ck_pairs: Vec<(&str, String)> = unique_ext_paths.iter().filter_map(|(m, _)| olean_digests.get(m).map(|dig| (m.as_str(), crate::zygote::csimp_observation_cache_action_key(dig)))).collect();
+        let ck_refs: Vec<&str> = ext_ck_pairs.iter().map(|(_, ck)| ck.as_str()).collect();
+        let batch_raw = store.get_cached_actions_batch_raw(&ck_refs, trust_domain).unwrap_or_default();
+        let mut ext_def_hits: Vec<String> = Vec::new();
+        let mut consumed: Vec<(&str, bool)> = Vec::new();
+        let ck_by_mod: HashMap<&str, &str> = ext_ck_pairs.iter().map(|(m, ck)| (*m, ck.as_str())).collect();
+        for (ext_mod, _) in &unique_ext_paths {
+            let cached = ck_by_mod.get(ext_mod.as_str()).and_then(|&ck| {
+                let (outs, nt) = batch_raw.get(ck)?;
+                let obs = crate::zygote::read_cached_csimp_posture_blob(store, outs).ok().flatten()?;
+                consumed.push((ck, *nt)); Some(obs)
+            });
+            if let Some(obs) = cached { initial_ext_csimp_obs.insert(ext_mod.clone(), obs); }
+            else if kernel_audit { uncached_ext_csimp_mods.insert(ext_mod.clone()); }
         }
+        if !consumed.is_empty() { store.record_cached_action_hits(consumed, &mut ext_def_hits); store.flush_deferred_action_hits(&mut ext_def_hits); }
     }
     let unverified_ext_count = unverified_external_deps.len() + unverified_external_audit_deps.len();
     let need_ext_csimp_dump =
@@ -7406,6 +7429,37 @@ fn build_project_modules_native_inner(
     // publish the `local_unaudited` CAS under its wrapped key (never in audit/untrusted modes).
     let cache_eligibility = compute_cache_eligibility(&cfg, &dag, kernel_audit);
     report.has_never_cache_modules = cache_eligibility.values().any(|e| matches!(e, CacheEligibility::Never(_)));
+    let mut fast_forwarded_clean: HashSet<String> = HashSet::new();
+    if !kernel_audit && !is_untrusted && !preserve_project && trust_domain == "local_unaudited" && !report.has_never_cache_modules && !dag.nodes.values().any(|n| n.uses_include_str) {
+        if let Some(clean_bundle) = verified_clean_mods {
+            let cands: Vec<(&String, &Path)> = clean_bundle.mods.iter().filter_map(|m| dag.nodes.get(m).filter(|n| !package_is_read_only(&canon_dir, &n.pkg_root)).map(|n| (m, n.olean_path.as_path()))).collect();
+            if !cands.is_empty() {
+                let (workers, next_idx, shm_scope, cands_ref) = (max_jobs.min(8).min(cands.len()).max(1), std::sync::atomic::AtomicUsize::new(0), crate::shm_cache::ThreadShmScope::capture(), cands.as_slice());
+                let td_vec: Vec<(String, Option<ModuleArtifactTierDigests>)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..workers).map(|_| {
+                        let (idx_ref, shm) = (&next_idx, shm_scope.clone());
+                        s.spawn(move || {
+                            let (_shm, mut out) = (shm.enter(), Vec::new());
+                            loop { let i = idx_ref.fetch_add(1, Ordering::Relaxed); if i >= cands_ref.len() { break; } let (m, op) = cands_ref[i]; out.push((m.clone(), compute_module_artifact_tier_digests_parallel_safe(op, false).ok())); }
+                            out
+                        })
+                    }).collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                });
+                if td_vec.len() == cands.len() && td_vec.iter().all(|(_, td)| td.is_some()) && (clean_bundle.revalidate)() {
+                    for (m, td_opt) in td_vec {
+                        let td = td_opt.unwrap(); olean_digests.insert(m.clone(), td.full.clone()); probe_olean_digests.insert(m.clone(), td.full.clone());
+                        tier_digests.insert(m.clone(), td.clone()); probe_tier_digests.insert(m.clone(), td); evaluated_mods.insert(m.clone()); fast_forwarded_clean.insert(m);
+                    }
+                    for m in &fast_forwarded_clean {
+                        if let Some(children) = dependents.get(m) { for c in children { if let Some(d) = in_degree.get_mut(c) { *d = d.saturating_sub(1); } if let Some(sd) = spec_in_degree.get_mut(c) { *sd = sd.saturating_sub(1); } } }
+                        if census_enabled() { census_update(m, serde_json::json!({ "outcome": "up_to_date", "published": false, "publish_reason": "dirty_cone_fastpath" })); }
+                    }
+                    report.modules_dirty_cone_fastforwarded += fast_forwarded_clean.len(); report.modules_up_to_date_reused += fast_forwarded_clean.len();
+                }
+            }
+        }
+    }
     let local_reuse = super::freshness::local_reuse_active(kernel_audit, trust_domain);
     let cache_eligibility_ref = &cache_eligibility;
     let cache_excluded_mods: HashSet<String> = cache_eligibility.iter()
@@ -7420,6 +7474,7 @@ fn build_project_modules_native_inner(
         preserve_project,
         &tier_digests,
         &initial_ext_csimp_obs,
+        (!fast_forwarded_clean.is_empty()).then_some(&fast_forwarded_clean),
     )?;
     if profile_phases {
         eprintln!(
@@ -7490,7 +7545,7 @@ fn build_project_modules_native_inner(
         raw_items: StagedCasBlobItems,
     }
 
-    let mut completed_mods: HashSet<String> = HashSet::new();
+    let mut completed_mods: HashSet<String> = fast_forwarded_clean.clone();
     let mut compiled_csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
         initial_ext_csimp_obs.clone();
     let mut compiled_csimp_raw: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
@@ -7504,7 +7559,7 @@ fn build_project_modules_native_inner(
     let cached_ws_inputs_digest: Option<String> = workspace_lake_inputs_digest(&cfg).ok();
     let mut ready_to_evaluate: VecDeque<String> = VecDeque::new();
     for (mod_name, &deg) in &in_degree {
-        if deg == 0 && !ext_blocked_mods.contains(mod_name) {
+        if deg == 0 && !ext_blocked_mods.contains(mod_name) && !completed_mods.contains(mod_name) {
             ready_to_evaluate.push_back(mod_name.clone());
         }
     }
