@@ -2775,7 +2775,8 @@ fn snapshot_noop_inputs(
                 Some(gst) if gst.kind == NoopEntryKind::File => {
                     let git_txt = fs::read_to_string(&git_entry).ok()?;
                     if stat_noop_entry(&git_entry).as_ref() != Some(&gst) { return None; }
-                    let Some(rel_gd) = git_txt.trim().strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else { prof_miss("dep_gitfile_malformed"); return None; };
+                    let line = git_txt.strip_suffix('\n').unwrap_or(&git_txt).strip_suffix('\r').unwrap_or(git_txt.strip_suffix('\n').unwrap_or(&git_txt));
+                    let Some(rel_gd) = line.strip_prefix("gitdir: ").filter(|s| !s.is_empty() && *s == s.trim() && !s.contains(['\r', '\n', '\0'])) else { prof_miss("dep_gitfile_malformed"); return None; };
                     let (mut cur, rel_iter_path) = if Path::new(rel_gd).is_absolute() {
                         (canon_dir.to_path_buf(), Path::new(rel_gd).strip_prefix(canon_dir).ok()?)
                     } else { (pkg_canon.clone(), Path::new(rel_gd)) };
@@ -4430,18 +4431,19 @@ fn v5_noop_fastpath_covers_nested_scope_and_manifest_path_deps() -> Result<()> {
         fs::write(root.join(".git/modules/sha2/commondir"), "../..\n")?;
         assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none() && snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_cfg3")?, true).is_none());
         fs::remove_file(root.join(".git/modules/sha2/commondir"))?;
-        // F2: intermediate gitdir symlink refused at snapshot time, and swapping dir->symlink post-publish invalidates receipt.
+        // F2 & F5: intermediate gitdir symlink and trailing-space gitdir refused at snapshot time; swapping dir->symlink post-publish misses.
         #[cfg(unix)]
         {
-            fs::create_dir_all(root.join(".git/modules_b/sha2/refs/heads"))?;
+            for d in [".git/modules_b/sha2/refs/heads", ".git/modules/sha2 /refs/heads"] { fs::create_dir_all(root.join(d))?; }
             fs::write(root.join(".git/modules_b/sha2/HEAD"), "ref: refs/heads/main\n")?;
             std::os::unix::fs::symlink("../modules/sha2", root.join(".git/modules/alias_cur"))?;
-            fs::write(root.join(".lake/packages/evmyul/sha2/.git"), "gitdir: ../../../../.git/modules/alias_cur\n")?;
-            assert!(snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_cfg4")?, true).is_none());
+            for bad in ["gitdir: ../../../../.git/modules/alias_cur\n", "gitdir: ../../../../.git/modules/sha2 \n"] {
+                fs::write(root.join(".lake/packages/evmyul/sha2/.git"), bad)?;
+                assert!(snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_bad")?, true).is_none());
+            }
             fs::write(root.join(".lake/packages/evmyul/sha2/.git"), "gitdir: ../../../../.git/modules/sha2\n")?;
             publish_ok(&cfg)?;
-            fs::rename(root.join(".git/modules/sha2"), root.join(".git/modules/sha2_orig"))?;
-            std::os::unix::fs::symlink("../modules_b/sha2", root.join(".git/modules/sha2"))?;
+            let _ = (fs::rename(root.join(".git/modules/sha2"), root.join(".git/modules/sha2_orig"))?, std::os::unix::fs::symlink("../modules_b/sha2", root.join(".git/modules/sha2"))?);
             assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none());
         }
         Ok(())
