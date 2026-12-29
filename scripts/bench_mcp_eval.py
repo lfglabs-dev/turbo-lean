@@ -308,6 +308,8 @@ def summarize(xs) -> dict:
         }
     med = _require_finite(_median_clean(vals), "summarize.median", CorpusError)
     rs = _rel_spread_clean(vals, med)
+    if rs is not None:
+        rs = _require_finite(rs, "summarize.rel_spread", CorpusError)
     return {
         "n": len(vals),
         "median": round(med, 6),
@@ -1594,20 +1596,27 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
         unsound_accepts += ob_sound_failures
 
     n_obs = len(per_ob)
+    wall_med_all = _require_finite(_median_clean(walls), f"{side}.median_wall_ms", CompareError)
+    tok_med_all = _require_finite(_median_clean(tokens), f"{side}.median_total_tokens", CompareError)
+    tool_med_all = _require_finite(_median_clean(tools), f"{side}.median_tool_calls", CompareError)
+
+    def _opt_finite(val: float | None, label: str) -> float | None:
+        return None if val is None else _require_finite(val, label, CompareError)
+
     return {
         "per_ob": per_ob,
         "metrics": {
             "pass_at_1": _require_finite(sum(pass_rates) / n_obs, f"{side}.pass_at_1", CompareError),
             "sound_pass_rate": _require_finite(sum(sound_rates) / n_obs, f"{side}.sound_pass_rate", CompareError),
-            "median_wall_ms": _require_finite(_median_clean(walls), f"{side}.median_wall_ms", CompareError),
-            "median_total_tokens": _require_finite(_median_clean(tokens), f"{side}.median_total_tokens", CompareError),
-            "median_tool_calls": _require_finite(_median_clean(tools), f"{side}.median_tool_calls", CompareError),
+            "median_wall_ms": wall_med_all,
+            "median_total_tokens": tok_med_all,
+            "median_tool_calls": tool_med_all,
             "unsound_accepts": unsound_accepts,
         },
         "spread": {
-            "wall_ms_rel_spread": rel_spread(walls),
-            "total_tokens_rel_spread": rel_spread(tokens),
-            "tool_calls_rel_spread": rel_spread(tools),
+            "wall_ms_rel_spread": _opt_finite(_rel_spread_clean(walls, wall_med_all), f"{side}.wall_ms_rel_spread"),
+            "total_tokens_rel_spread": _opt_finite(_rel_spread_clean(tokens, tok_med_all), f"{side}.total_tokens_rel_spread"),
+            "tool_calls_rel_spread": _opt_finite(_rel_spread_clean(tools, tool_med_all), f"{side}.tool_calls_rel_spread"),
             "wall_ms_within_mad": _require_finite(sum(wall_mads) / n_obs, f"{side}.wall_ms_within_mad", CompareError),
             "total_tokens_within_mad": _require_finite(sum(token_mads) / n_obs, f"{side}.total_tokens_within_mad", CompareError),
             "tool_calls_within_mad": _require_finite(sum(tool_mads) / n_obs, f"{side}.tool_calls_within_mad", CompareError),
@@ -2310,6 +2319,14 @@ def run_self_test() -> int:
     ]
     _assert_raises(CompareError, lambda: compare_results(result, overflow_cand),
                    "compare_results rejects overflowing 2-sample per-obligation wall_ms median", failures)
+    _assert_raises(CorpusError, lambda: summarize([1e-310, 1e-310, 1.0]),
+                   "summarize rejects overflowing subnormal rel_spread", failures)
+    subnormal_cand = _deep_copy(result)
+    for idx_s, ob_row in enumerate(subnormal_cand["obligations"]):
+        w_s = 1.0 if idx_s == len(subnormal_cand["obligations"]) - 1 else 1e-310
+        ob_row["attempts"] = [dict(ob_row["attempts"][0], wall_ms=w_s)]
+    _assert_raises(CompareError, lambda: compare_results(result, subnormal_cand),
+                   "compare_results rejects overflowing subnormal wall_ms_rel_spread", failures)
 
     # median == 0 with nonzero outlier must NOT produce inf spread or inf/nan band.
     _assert(rel_spread([0.0, 0.0, 5.0]) is None, "rel_spread returns None (not inf) when median == 0", failures)
