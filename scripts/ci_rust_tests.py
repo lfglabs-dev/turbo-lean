@@ -54,17 +54,22 @@ SERIAL_INTEGRATION_TESTS: frozenset[str] = frozenset({
 # Note: `audit_spec` is mounted at `fast_check::audit_spec`, so `"fast_check::"`
 # covers all `fast_check::*` and `fast_check::audit_spec::*` tests without redundancy.
 BIN_SERIAL_FILTERS: tuple[str, ...] = (
+    "cache_sync::",
     "check::",
     "db::",
+    "funnel::",
     "global_cli_flag_tests::",
     "fast_check::",
     "invocation_receipt_tests::",
     "lake_build::",
     "matryoshka::",
     "mcp::",
+    "module_builder::dag::",
     "module_builder::freshness::",
     "module_builder::prefetch::",
+    "module_builder::publish::",
     "module_builder::tests::",
+    "onboarding::",
     "pack::",
     "pr_verify::",
     "receipt::",
@@ -73,6 +78,8 @@ BIN_SERIAL_FILTERS: tuple[str, ...] = (
     "shm_cache::",
     "splitter::",
     "trusted_tools::",
+    "verify_batch_tests::",
+    "zygote::audit::",
     "zygote::budget::",
     "zygote::closure::",
     "zygote::daemon::",
@@ -623,7 +630,7 @@ class CiRustTestsSelfTest(unittest.TestCase):
         self.assertEqual(set(par) & set(ser), set())
         self.assertEqual(set(par) | set(ser), set(sample))
         self.assertIn("phase_timing::tests::t1", par)
-        self.assertIn("module_builder::dag::tests::t4", par)
+        self.assertIn("module_builder::dag::tests::t4", ser)
         self.assertIn("zygote::worker::pool_queue_tests::t9", par)
         self.assertIn("pr_verify::pr_verify_tests::t6", ser)
         self.assertIn("invocation_receipt_tests::t7", ser)
