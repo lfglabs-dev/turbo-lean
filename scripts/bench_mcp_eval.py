@@ -30,6 +30,8 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -347,7 +349,7 @@ def noise_band(baseline_median: float, baseline_rel_spread: float | None, metric
     return _require_finite(band, f"{metric}.noise_band", CompareError)
 
 
-_BOOTSTRAP_CI_CACHE: dict[tuple[int, int, tuple[float, ...]], tuple[float, float, float]] = {}
+_BOOTSTRAP_CI_CACHE: dict[tuple[int, int | str | bytes, tuple[float, ...]], tuple[float, float, float]] = {}
 
 
 def paired_bootstrap_ci(
@@ -374,9 +376,9 @@ def paired_bootstrap_ci(
         )
     can_cache = (
         n <= 256
-        and _is_strict_int(n_boot)
+        and type(n_boot) is int
         and n_boot >= 1
-        and isinstance(seed, (int, str, bytes, type(None)))
+        and type(seed) in (int, str, bytes)
     )
     cache_key = (n_boot, seed, tuple(clean)) if can_cache else None
     if cache_key is not None and cache_key in _BOOTSTRAP_CI_CACHE:
@@ -430,23 +432,41 @@ def estimate_tokens(text: str) -> int:
 # ----------------------------------------------------------- git source check
 
 
-_GIT_REPO_CACHE: dict[tuple[Path, int, int], bool] = {}
-_GIT_BLOB_CACHE: dict[tuple[Path, int, int, str, str], str] = {}
-_GIT_EXTRACTED_DECL_CACHE: dict[tuple[Path, int, int, str, str, int], tuple[str | None, str]] = {}
+@dataclasses.dataclass
+class _GitValidationSession:
+    max_decls: int = 1024
+    repo_ok: dict[Path, bool] = dataclasses.field(default_factory=dict)
+    blobs: dict[tuple[Path, str, str], str] = dataclasses.field(default_factory=dict)
+    decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = dataclasses.field(default_factory=dict)
 
 
-def _git_cache_scope(root: Path) -> tuple[Path, int, int] | None:
-    resolved = root.resolve()
+_ACTIVE_GIT_SESSION: _GitValidationSession | None = None
+
+
+@contextlib.contextmanager
+def _git_validation_session(*, max_decls: int = 1024):
+    """Scoped Git blob/header memoization for controlled multi-validation sessions."""
+    global _ACTIVE_GIT_SESSION
+    prev = _ACTIVE_GIT_SESSION
+    session = _GitValidationSession(max_decls=max_decls)
+    _ACTIVE_GIT_SESSION = session
     try:
-        st = (resolved / ".git").stat()
-        return (resolved, st.st_dev, st.st_ino)
+        yield session
+    finally:
+        _ACTIVE_GIT_SESSION = prev
+
+
+def _safe_resolve_path(root: Path) -> Path | None:
+    try:
+        return root.resolve()
     except OSError:
         return None
 
 
 def _in_git_repo(root: Path) -> bool:
-    scope = _git_cache_scope(root)
-    if scope is not None and _GIT_REPO_CACHE.get(scope) is True:
+    session = _ACTIVE_GIT_SESSION
+    resolved = _safe_resolve_path(root) if session is not None else None
+    if session is not None and resolved is not None and session.repo_ok.get(resolved) is True:
         return True
     try:
         proc = subprocess.run(
@@ -456,8 +476,8 @@ def _in_git_repo(root: Path) -> bool:
             check=False,
         )
         ok = proc.returncode == 0
-        if ok and scope is not None:
-            _GIT_REPO_CACHE[scope] = True
+        if ok and session is not None and resolved is not None:
+            session.repo_ok[resolved] = True
         return ok
     except OSError:
         return False
@@ -468,13 +488,19 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
     unique = list(dict.fromkeys(specs))
     if not unique:
         return {}
-    scope = _git_cache_scope(root)
+    session = _ACTIVE_GIT_SESSION
+    resolved = _safe_resolve_path(root) if session is not None else None
     out: dict[tuple[str, str], str | None] = {}
     missing: list[tuple[str, str]] = []
     for spec in unique:
         commit, fpath = spec
-        if scope is not None and HEX40_RE.match(commit) and (*scope, commit, fpath) in _GIT_BLOB_CACHE:
-            out[spec] = _GIT_BLOB_CACHE[(*scope, commit, fpath)]
+        if (
+            session is not None
+            and resolved is not None
+            and HEX40_RE.match(commit)
+            and (resolved, commit, fpath) in session.blobs
+        ):
+            out[spec] = session.blobs[(resolved, commit, fpath)]
         else:
             missing.append(spec)
     if not missing:
@@ -508,10 +534,10 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
             decoded = blob.decode("utf-8", errors="replace")
             out[spec] = decoded
             commit, fpath = spec
-            if scope is not None and HEX40_RE.match(commit):
-                if len(_GIT_BLOB_CACHE) >= 512:
-                    _GIT_BLOB_CACHE.clear()
-                _GIT_BLOB_CACHE[(*scope, commit, fpath)] = decoded
+            if session is not None and resolved is not None and HEX40_RE.match(commit):
+                if len(session.blobs) >= 512:
+                    session.blobs.clear()
+                session.blobs[(resolved, commit, fpath)] = decoded
         else:
             out[spec] = None
     return out
@@ -867,12 +893,18 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
     if check_files and check_git and git_targets:
         root = repo_root()
         if _in_git_repo(root):
-            scope = _git_cache_scope(root)
+            session = _ACTIVE_GIT_SESSION
+            resolved = _safe_resolve_path(root) if session is not None else None
+            # F1 fix: snapshot cached declarations BEFORE computing uncached_targets and
+            # defer session cache eviction until after this validation pass finishes, so
+            # mid-pass eviction can never desynchronize `uncached_targets` / `namespaces`.
+            decl_snapshot = dict(session.decls) if (session is not None and resolved is not None) else {}
+            new_decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = {}
             blobs = _git_show_batch(root, git_specs)
             uncached_targets: dict[tuple[str, str], set[int]] = {}
             for _, ob in git_targets:
                 src = ob["source"]
-                if scope is None or (*scope, src["commit"], src["path"], src["line"]) not in _GIT_EXTRACTED_DECL_CACHE:
+                if resolved is None or (resolved, src["commit"], src["path"], src["line"]) not in decl_snapshot:
                     uncached_targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
             lines_cache: dict[tuple[str, str], list[str]] = {}
             namespaces: dict[tuple[str, str], dict[int, str]] = {}
@@ -884,8 +916,8 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                     errors.append(f"{label}: git show {src['commit']}:{src['path']} failed")
                     continue
                 line_no = src["line"]
-                decl_key = (*scope, src["commit"], src["path"], line_no) if scope is not None else None
-                cached_decl = _GIT_EXTRACTED_DECL_CACHE.get(decl_key) if decl_key is not None else None
+                decl_key = (resolved, src["commit"], src["path"], line_no) if resolved is not None else None
+                cached_decl = decl_snapshot.get(decl_key) if decl_key is not None else None
                 if cached_decl is not None:
                     extracted, expected_ns = cached_decl
                 else:
@@ -894,11 +926,10 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                         namespaces[key] = _active_lean_namespaces(lines_cache[key], uncached_targets[key])
                     lines = lines_cache[key]
                     extracted = _extract_lean_theorem_header(lines, line_no)
-                    expected_ns = namespaces[key].get(line_no, "")
+                    expected_ns = namespaces[key][line_no]
                     if decl_key is not None:
-                        if len(_GIT_EXTRACTED_DECL_CACHE) >= 1024:
-                            _GIT_EXTRACTED_DECL_CACHE.clear()
-                        _GIT_EXTRACTED_DECL_CACHE[decl_key] = (extracted, expected_ns)
+                        decl_snapshot[decl_key] = (extracted, expected_ns)
+                        new_decls[decl_key] = (extracted, expected_ns)
                 if extracted is None:
                     errors.append(
                         f"{label}: could not extract theorem header at {src['path']}:{line_no} "
@@ -916,6 +947,11 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                         f"{label}: namespace {actual_ns!r} does not match enclosing namespace "
                         f"{expected_ns!r} at {src['path']}:{line_no}"
                     )
+            if session is not None and new_decls:
+                if len(session.decls) + len(new_decls) > session.max_decls:
+                    session.decls.clear()
+                if len(new_decls) <= session.max_decls:
+                    session.decls.update(new_decls)
 
     missing_patterns = [p for p in ERROR_PATTERNS if p not in patterns]
     if missing_patterns:
@@ -2007,31 +2043,56 @@ def run_self_test() -> int:
     failures: list[str] = []
     path = corpus_path(None)
     doc = load_corpus(path)
-    errors = validate_corpus(doc, check_files=True, check_git=True)
-    _assert(errors == [], f"corpus failed validation: {errors[:3]}", failures)
-    _assert(len(doc["obligations"]) == 60, "expected 60 obligations", failures)
-    digest = corpus_digest(doc)
-    _assert(corpus_digest(_json_loads_strict(path.read_text(encoding="utf-8"))) == digest, "digest unstable", failures)
+    with _git_validation_session():
+        errors = validate_corpus(doc, check_files=True, check_git=True)
+        _assert(errors == [], f"corpus failed validation: {errors[:3]}", failures)
+        _assert(len(doc["obligations"]) == 60, "expected 60 obligations", failures)
+        digest = corpus_digest(doc)
+        _assert(corpus_digest(_json_loads_strict(path.read_text(encoding="utf-8"))) == digest, "digest unstable", failures)
 
-    lines = ["namespace A.B", "/- outer", "/- inner -/ end A.B", "-/",
-             "section S", "end S", "end B", "end A", "theorem outside : True := trivial"]
-    _assert(_active_lean_namespaces(lines, {9, 1, 8, 7, 5, 2}) ==
-            {1: "", 2: "A.B", 5: "A.B", 7: "A.B", 8: "A", 9: ""},
-            "batched namespace scan lost a scope boundary", failures)
+        lines = ["namespace A.B", "/- outer", "/- inner -/ end A.B", "-/",
+                 "section S", "end S", "end B", "end A", "theorem outside : True := trivial"]
+        _assert(_active_lean_namespaces(lines, {9, 1, 8, 7, 5, 2}) ==
+                {1: "", 2: "A.B", 5: "A.B", 7: "A.B", 8: "A", 9: ""},
+                "batched namespace scan lost a scope boundary", failures)
 
-    # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
-    if _in_git_repo(repo_root()):
-        bad_stmt_doc = _deep_copy(doc)
-        bad_stmt_doc["obligations"][9]["statement"] = f"theorem {bad_stmt_doc['obligations'][9]['name']} : True"
-        errs = validate_corpus(bad_stmt_doc, check_files=True, check_git=True)
-        _assert(any("statement does not match git show" in e for e in errs),
-                f"git source-check must reject tampered statement, got {errs}", failures)
+        # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
+        if _in_git_repo(repo_root()):
+            bad_stmt_doc = _deep_copy(doc)
+            bad_stmt_doc["obligations"][9]["statement"] = f"theorem {bad_stmt_doc['obligations'][9]['name']} : True"
+            errs = validate_corpus(bad_stmt_doc, check_files=True, check_git=True)
+            _assert(any("statement does not match git show" in e for e in errs),
+                    f"git source-check must reject tampered statement, got {errs}", failures)
 
-        bad_ns_doc = _deep_copy(doc)
-        bad_ns_doc["obligations"][0]["namespace"] = "WrongNamespace"
-        errs = validate_corpus(bad_ns_doc, check_files=True, check_git=True)
-        _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
-                f"git source-check must reject wrong namespace, got {errs}", failures)
+            bad_ns_doc = _deep_copy(doc)
+            bad_ns_doc["obligations"][0]["namespace"] = "WrongNamespace"
+            errs = validate_corpus(bad_ns_doc, check_files=True, check_git=True)
+            _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
+                    f"git source-check must reject wrong namespace, got {errs}", failures)
+
+            # Eviction regression (Astra F1): pre-seed 1 cached entry under max_decls=1, then
+            # validate across same-file + cross-file obligations and wrong-empty-namespace input.
+            with _git_validation_session(max_decls=1) as tiny_sess:
+                rroot = repo_root().resolve()
+                ns_idx = next(
+                    (i for i, o in enumerate(doc["obligations"])
+                     if o["source"].get("kind") == "repo_theorem" and o.get("namespace")),
+                    0,
+                )
+                seeded_ob = doc["obligations"][ns_idx]
+                ssrc = seeded_ob["source"]
+                tiny_sess.decls[(rroot, ssrc["commit"], ssrc["path"], ssrc["line"])] = (
+                    seeded_ob["statement"],
+                    seeded_ob.get("namespace", ""),
+                )
+                _assert(validate_corpus(doc, check_files=True, check_git=True) == [],
+                        "max_decls=1 eviction must not desynchronize namespace validation", failures)
+                if seeded_ob.get("namespace"):
+                    empty_ns_doc = _deep_copy(doc)
+                    empty_ns_doc["obligations"][ns_idx]["namespace"] = ""
+                    errs_ev = validate_corpus(empty_ns_doc, check_files=True, check_git=True)
+                    _assert(any("does not match enclosing namespace" in e for e in errs_ev),
+                            f"wrong empty namespace must fail validation after eviction, got {errs_ev}", failures)
 
     extra_root_doc = _deep_copy(doc)
     extra_root_doc["unexpected_key"] = 1
@@ -2308,12 +2369,33 @@ def run_self_test() -> int:
         failures,
     )
 
+    # Bootstrap seed=None (Astra F3) and unhashable seed subclass (Astra F4) bypass memo safely.
+    class _UnhashableSeed(int):
+        __hash__ = None  # type: ignore[assignment]
+
+    ci_unhash = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=_UnhashableSeed(7))
+    ci_plain7 = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=7)
+    _assert(ci_unhash == ci_plain7, "unhashable int seed subclass must match int seed", failures)
+    ci_none = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=None)
+    _assert(len(ci_none) == 3 and all(math.isfinite(v) for v in ci_none), "seed=None bootstrap", failures)
+    _assert(all(k[1] is not None for k in _BOOTSTRAP_CI_CACHE), "seed=None must never enter _BOOTSTRAP_CI_CACHE", failures)
+
     # Verify _McpStdioClient handles >128 KiB stderr without pipe-buffer deadlock.
     with tempfile.TemporaryDirectory(prefix="mcp_stderr_test_") as tmpdir:
         fake_bin = Path(tmpdir) / "fake_mcp_server.py"
-        fake_bin.write_text(
+        shebang = (
             f"#!{sys.executable} -S\n"
-            "import json, sys\n"
+            if (
+                isinstance(sys.executable, str)
+                and os.path.isabs(sys.executable)
+                and len(sys.executable) <= 96
+                and not any(ch.isspace() for ch in sys.executable)
+            )
+            else "#!/usr/bin/env python3\n"
+        )
+        fake_bin.write_text(
+            shebang
+            + "import json, sys\n"
             "def read_msg():\n"
             "    cl = None\n"
             "    while True:\n"
