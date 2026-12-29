@@ -2696,35 +2696,18 @@ fn snapshot_noop_inputs(
     let all_pkgs = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     let check_native = !pure_olean_cone || !resolved_exe_targets.is_empty();
     let prof_miss = |why: &str| {
-        if std::env::var("TURBO_LEAN_PROFILE_PHASES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        {
-            eprintln!("[turbo-lean][profile] noop_snap_miss: {why}");
-        }
+        if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) { eprintln!("[turbo-lean][profile] noop_snap_miss: {why}"); }
     };
     if noop_fastpath_disabled() { prof_miss("disabled"); return None; }
     if has_out_of_tree_dep_build_dir(canon_dir) { prof_miss("out_of_tree_dep_build_dir"); return None; }
-    if let Some(p) = all_pkgs().find(|p| p.inputs.iter().any(|i| i.unsupported.is_some())) {
-        prof_miss(&format!("unsupported_input:{}", p.name));
-        return None;
-    }
+    if let Some(p) = all_pkgs().find(|p| p.inputs.iter().any(|i| i.unsupported.is_some())) { prof_miss(&format!("unsupported_input:{}", p.name)); return None; }
     if check_native {
-        if let Some(p) = all_pkgs().find(|p| {
-            p.link_unsupported.is_some()
-                || p.libs.iter().any(|l| l.link_unsupported.is_some())
-                || p.extern_libs.iter().any(|el| {
-                    el.is_dynamic_recipe
-                        || el.static_artifact_path.is_none()
-                        || el.static_artifact_blake3.is_none()
-                })
-        }) {
-            prof_miss(&format!("native_unsupported:{}", p.name));
-            return None;
+        if let Some(p) = all_pkgs().find(|p| p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()) || p.extern_libs.iter().any(|el| el.is_dynamic_recipe || el.static_artifact_path.is_none() || el.static_artifact_blake3.is_none())) {
+            prof_miss(&format!("native_unsupported:{}", p.name)); return None;
         }
     }
     if resolved_exe_targets.iter().any(|t| find_resolved_exe_cfg(cfg, t).is_none_or(|(_, e)| e.link_unsupported.is_some())) {
-        prof_miss("exe_link_unsupported");
-        return None;
+        prof_miss("exe_link_unsupported"); return None;
     }
     match crate::module_builder::try_trusted_lean_path_dirs(cfg) {
         Ok(dirs) if dirs.is_empty() => {}
@@ -2809,24 +2792,21 @@ fn snapshot_noop_inputs(
                 let head_st = stat_noop_entry(&head_p)?;
                 if !matches!(head_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
                 if head_st.kind == NoopEntryKind::File {
+                    let is_hex_oid = |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+                    fn strip_eol(s: &str) -> &str { let t = s.strip_suffix('\n').unwrap_or(s); t.strip_suffix('\r').unwrap_or(t) }
                     let head_txt = fs::read_to_string(&head_p).ok()?;
                     if stat_noop_entry(&head_p).as_ref() != Some(&head_st) { return None; }
-                    if let Some(sym_ref) = head_txt.trim().strip_prefix("ref:") {
-                        let sym_ref = sym_ref.trim();
-                        let ref_p = clean_path(&git_dir.join(sym_ref));
-                        if !ref_p.starts_with(&git_dir) { return None; }
+                    let head_line = strip_eol(&head_txt);
+                    if let Some(sym_ref) = head_line.strip_prefix("ref: ") {
+                        if sym_ref.is_empty() || sym_ref != sym_ref.trim() || sym_ref.contains(['\r', '\n', '\0']) || sym_ref.starts_with('/') || sym_ref.ends_with('/') || sym_ref.contains("//") || !Path::new(sym_ref).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                            prof_miss("dep_head_symref_malformed"); return None;
+                        }
+                        let ref_p = git_dir.join(sym_ref);
                         stat_confined_ancestors(&git_dir, &ref_p, false, &mut seen_walk, &mut entries)?;
                         let ref_st = stat_noop_entry(&ref_p)?;
                         if !matches!(ref_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                        // Fail closed on chained symbolic refs (`ref:` inside a loose ref file).
-                        if ref_st.kind == NoopEntryKind::File {
-                            let ref_txt = fs::read_to_string(&ref_p).ok()?;
-                            if stat_noop_entry(&ref_p).as_ref() != Some(&ref_st)
-                                || ref_txt.trim().starts_with("ref:")
-                            {
-                                return None;
-                            }
-                        }
+                        // Require loose ref to hold a strict hex OID (rejecting chained symrefs or whitespace).
+                        if ref_st.kind == NoopEntryKind::File && fs::read_to_string(&ref_p).ok().filter(|_| stat_noop_entry(&ref_p).as_ref() == Some(&ref_st)).is_none_or(|t| !is_hex_oid(strip_eol(&t))) { return None; }
                         if seen_walk.insert(ref_p) { entries.push(ref_st); }
                         let packed_p = git_dir.join("packed-refs");
                         if seen_walk.insert(packed_p.clone()) {
@@ -2834,7 +2814,7 @@ fn snapshot_noop_inputs(
                             if !matches!(st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
                             entries.push(st);
                         }
-                    }
+                    } else if !is_hex_oid(head_line) { prof_miss("dep_head_non_oid"); return None; }
                 }
                 if seen_walk.insert(head_p) { entries.push(head_st); }
                 let idx_p = git_dir.join("index");
@@ -4406,29 +4386,28 @@ fn v5_noop_fastpath_covers_nested_scope_and_manifest_path_deps() -> Result<()> {
         let publish_ok = |c: &crate::module_builder::ProjectConfig| -> Result<()> {
             let pre_in = snapshot_noop_inputs(&root, c, &[], &snapshot_noop_root_configs(&root).context("pre_cfg")?, true).context("pre_inputs")?;
             write_noop_fastpath_receipt(&root, tc, &targets, 3, &c.canonical_config_digest, &env_dig, &pre_in, &srcs, &arts, &[]);
-            anyhow::ensure!(try_hit_noop_fastpath(&root, tc, &targets).is_some(), "receipt must hit");
-            Ok(())
+            anyhow::ensure!(try_hit_noop_fastpath(&root, tc, &targets).is_some(), "receipt must hit"); Ok(())
         };
-        publish_ok(&cfg)?;
-        fs::write(root.join("vendor/d/custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n# edited\n")?;
+        let _ = (publish_ok(&cfg)?, fs::write(root.join("vendor/d/custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n# edited\n")?);
         assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none(), "custom configFile edit must invalidate receipt");
-        publish_ok(&cfg)?;
-        fs::write(root.join(".git/modules/sha2/refs/heads/main"), "fedcba9876543210fedcba9876543210fedcba98\n")?;
+        let _ = (publish_ok(&cfg)?, fs::write(root.join(".git/modules/sha2/refs/heads/main"), "fedcba9876543210fedcba9876543210fedcba98\n")?);
         assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none(), "submodule ref advance must invalidate receipt");
         // F1: leading-whitespace custom TOML filename in manifest + disk must disable fastpath.
         let (orig_manifest, pre_before_f1) = (fs::read_to_string(root.join("lake-manifest.json"))?, snapshot_noop_root_configs(&root).context("pre_before_f1")?);
-        fs::write(root.join("vendor/d/ custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n")?;
-        fs::write(root.join("lake-manifest.json"), orig_manifest.replace("\"custom_d.toml\"", "\" custom_d.toml\""))?;
+        let _ = (fs::write(root.join("vendor/d/ custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n")?, fs::write(root.join("lake-manifest.json"), orig_manifest.replace("\"custom_d.toml\"", "\" custom_d.toml\""))?);
         let mut ws_cfg = crate::module_builder::resolve_project_config(&root)?;
         ws_cfg.lean_bin = root.join(".lake/build/fake-lean");
         assert!(snapshot_noop_root_configs(&root).is_none() && snapshot_noop_inputs(&root, &ws_cfg, &[], &pre_before_f1, true).is_none());
         fs::write(root.join("lake-manifest.json"), &orig_manifest)?;
-        // F3: linked-worktree fixture with private refs/heads + commondir + shared symbolic branch must refuse receipt and invalidate post-publish.
+        // F3 & F6: linked-worktree commondir and Unicode-whitespace-padded / tab-prefixed symbolic HEAD fail closed; detached hex OID works.
         fs::create_dir_all(root.join(".git/refs/heads"))?;
-        fs::write(root.join(".git/refs/heads/shared_br"), "1111111111111111111111111111111111111111\n")?;
-        fs::write(root.join(".git/modules/sha2/HEAD"), "ref: refs/heads/shared_br\n")?;
-        publish_ok(&cfg)?;
-        fs::write(root.join(".git/modules/sha2/commondir"), "../..\n")?;
+        for r in [".git/refs/heads/shared_br", ".git/modules/sha2/refs/heads/main\u{00a0}"] { fs::write(root.join(r), "1111111111111111111111111111111111111111\n")?; }
+        for bad_head in ["ref: refs/heads/main\u{00a0}\n", "ref:\trefs/heads/main\n", " ref: refs/heads/main\n", "not-an-oid\n"] {
+            fs::write(root.join(".git/modules/sha2/HEAD"), bad_head)?;
+            assert!(snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_f6")?, true).is_none());
+        }
+        let _ = (fs::write(root.join(".git/modules/sha2/HEAD"), "0123456789abcdef0123456789abcdef01234567\n")?, publish_ok(&cfg)?);
+        let _ = (fs::write(root.join(".git/modules/sha2/HEAD"), "ref: refs/heads/shared_br\n")?, publish_ok(&cfg)?, fs::write(root.join(".git/modules/sha2/commondir"), "../..\n")?);
         assert!(try_hit_noop_fastpath(&root, tc, &targets).is_none() && snapshot_noop_inputs(&root, &cfg, &[], &snapshot_noop_root_configs(&root).context("pre_cfg3")?, true).is_none());
         fs::remove_file(root.join(".git/modules/sha2/commondir"))?;
         // F2 & F5: intermediate gitdir symlink and trailing-space gitdir refused at snapshot time; swapping dir->symlink post-publish misses.

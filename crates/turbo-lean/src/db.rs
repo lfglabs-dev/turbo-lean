@@ -2276,57 +2276,43 @@ impl TurboStore {
         let unique_blobs: Vec<(String, u64)> = raw_entries.values().flat_map(|(es, _)| es.iter().map(|e| (e.blob_hash.clone(), e.size_bytes))).filter(|k| seen_blobs.insert(k.clone())).collect();
         let store_root = self.root.as_path();
         let probe_chunk = |chunk: &[(String, u64)]| -> Vec<bool> {
-            chunk.iter().map(|(h, sz)| {
-                let p = if canonical_digest(h) { store_root.join("blobs").join(&h[..2]).join(h) } else { PathBuf::new() };
-                matches!(probe_blob_digest(&p, h, *sz), BlobDisk::Intact)
-            }).collect()
+            chunk.iter().map(|(h, sz)| matches!(probe_blob_digest(&if canonical_digest(h) { store_root.join("blobs").join(&h[..2]).join(h) } else { PathBuf::new() }, h, *sz), BlobDisk::Intact)).collect()
         };
         let loose_ok: Vec<bool> = if unique_blobs.len() < 32 { probe_chunk(&unique_blobs) } else {
-            let shm_scope = crate::shm_cache::ThreadShmScope::capture();
-            let (shm_ref, workers) = (&shm_scope, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8));
-            let chunk_sz = unique_blobs.len().div_ceil(workers).max(1);
+            let (shm_scope, workers) = (crate::shm_cache::ThreadShmScope::capture(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8));
+            let (shm_ref, chunk_sz) = (&shm_scope, unique_blobs.len().div_ceil(workers).max(1));
             std::thread::scope(|s| {
                 enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, Vec<bool>>), Inline(Vec<bool>) }
-                let jobs: Vec<Work<'_>> = unique_blobs.chunks(chunk_sz).map(|chunk| {
-                    match std::thread::Builder::new().spawn_scoped(s, move || { let _g = shm_ref.enter(); probe_chunk(chunk) }) {
-                        Ok(jh) => Work::Spawned(jh), Err(_) => Work::Inline(probe_chunk(chunk)),
-                    }
+                let jobs: Vec<Work<'_>> = unique_blobs.chunks(chunk_sz).map(|chunk| match std::thread::Builder::new().spawn_scoped(s, move || { let _g = shm_ref.enter(); probe_chunk(chunk) }) {
+                    Ok(jh) => Work::Spawned(jh), Err(_) => Work::Inline(probe_chunk(chunk)),
                 }).collect();
                 jobs.into_iter().flat_map(|w| match w { Work::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), Work::Inline(v) => v }).collect()
             })
         };
-        let intact_map: std::collections::HashMap<(String, u64), bool> = unique_blobs.into_iter().zip(loose_ok)
-            .map(|((h, sz), ok)| { let full_ok = ok || self.read_blob_epoch(&h).is_some(); ((h, sz), full_ok) }).collect();
+        let intact_map: std::collections::HashMap<(String, u64), bool> = unique_blobs.into_iter().zip(loose_ok).map(|((h, sz), ok)| { let full = ok || self.read_blob_epoch(&h).is_some(); ((h, sz), full) }).collect();
         Ok(raw_entries.into_iter().filter(|(_, (es, _))| !es.is_empty() && es.iter().all(|e| intact_map.get(&(e.blob_hash.clone(), e.size_bytes)).copied().unwrap_or(false))).collect())
     }
 
     pub(crate) fn record_cached_action_hits<'a>(&self, hits: impl IntoIterator<Item = (&'a str, bool)>, deferred_hits: &mut Vec<String>) {
         let mut touch_counts: std::collections::BTreeMap<&'a str, i64> = std::collections::BTreeMap::new();
-        for (ak, needs_touch) in hits {
-            if needs_touch { *touch_counts.entry(ak).or_insert(0) += 1; } else { deferred_hits.push(ak.to_string()); }
-        }
+        for (ak, needs_touch) in hits { if needs_touch { *touch_counts.entry(ak).or_insert(0) += 1; } else { deferred_hits.push(ak.to_string()); } }
         if touch_counts.is_empty() { return; }
         let (now, touch_sql) = (now_unix(), "UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)");
-        let batch_ok = match write_tx(&self.conn) {
-            Ok(tx) => {
-                let mut stmt_err = false;
-                for (&ak, &delta) in &touch_counts {
-                    if let Err(error) = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]) {
-                        eprintln!("Action hit-count update on cache hit for {ak} failed: {error:#}");
-                        stmt_err = true; break;
-                    }
-                    if tx.execute(touch_sql, params![now, ak]).is_err() { stmt_err = true; break; }
+        let batch_ok = write_tx(&self.conn).ok().is_some_and(|tx| {
+            let mut stmt_err = false;
+            for (&ak, &delta) in &touch_counts {
+                if let Err(error) = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]) {
+                    eprintln!("Action hit-count update on cache hit for {ak} failed: {error:#}"); stmt_err = true; break;
                 }
-                !stmt_err && tx.commit().is_ok()
+                if tx.execute(touch_sql, params![now, ak]).is_err() { stmt_err = true; break; }
             }
-            Err(_) => false,
-        };
+            !stmt_err && tx.commit().is_ok()
+        });
         if !batch_ok {
             for (ak, delta) in touch_counts {
                 if let Ok(tx) = write_tx(&self.conn) {
                     let _ = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]);
-                    let _ = tx.execute(touch_sql, params![now, ak]);
-                    let _ = tx.commit();
+                    let _ = tx.execute(touch_sql, params![now, ak]); let _ = tx.commit();
                 }
             }
         }

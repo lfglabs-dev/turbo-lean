@@ -8198,12 +8198,7 @@ fn build_project_modules_native_inner(
                             },
                             Err(_) => for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); },
                         }
-                        if !consumed_hits.is_empty() {
-                            store.record_cached_action_hits(
-                                consumed_hits.iter().map(|(k, nt)| (k.as_str(), *nt)),
-                                &mut deferred_cas_hits,
-                            );
-                        }
+                        if !consumed_hits.is_empty() { store.record_cached_action_hits(consumed_hits.iter().map(|(k, nt)| (k.as_str(), *nt)), &mut deferred_cas_hits); }
                         serial_fallback.extend(wave_fallback);
                         if parallel_hits == 0 { break; }
                     }
