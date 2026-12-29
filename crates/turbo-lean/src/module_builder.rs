@@ -26645,4 +26645,127 @@ lean_lib «Analysis» where
         assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("Ambiguous module import") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h1);
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn inflight_module_singleflight_deduplicates_concurrent_peers_and_honors_cancel() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = make_temp_test_dir("inflight_singleflight");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let leaders = Arc::new(AtomicUsize::new(0));
+        let followers = Arc::new(AtomicUsize::new(0));
+        // Hold the leader lease on the main thread, spawn 7 concurrent followers, verify
+        // `has_waiter()` becomes true, then drop the leader lease and confirm all 7 wake.
+        let leader = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_abc",
+            &cancel,
+            true,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => {
+                leaders.fetch_add(1, Ordering::SeqCst);
+                l
+            }
+            _ => panic!("first acquirer must become leader"),
+        };
+        let mut handles = Vec::new();
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..7 {
+            let d = dir.clone();
+            let c = Arc::clone(&cancel);
+            let f = Arc::clone(&followers);
+            let st = Arc::clone(&started);
+            handles.push(std::thread::spawn(move || {
+                st.fetch_add(1, Ordering::SeqCst);
+                match publish::try_acquire_or_wait_inflight_module(
+                    &d,
+                    "local_unaudited",
+                    "mod_key_abc",
+                    &c,
+                    true,
+                ) {
+                    publish::InflightAcquireOutcome::FollowerWoke => {
+                        f.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => panic!("concurrent peer must wait as follower"),
+                }
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (started.load(Ordering::SeqCst) < 7 || !leader.has_waiter())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Give all 7 threads a brief moment to enter the `flock` wait loop before releasing.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Refresh-on-poll: deleting `.wait` while a follower is waiting is healed on the next poll.
+        let _ = fs::remove_file(dir.join("inflight_v1").join(format!(
+            "{}.wait",
+            blake3::hash(b"local_unaudited:mod_key_abc").to_hex()
+        )));
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !leader.has_waiter() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(leader.has_waiter(), "follower poll loop must recreate deleted .wait marker");
+        leader.mark_committed();
+        drop(leader);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(leaders.load(Ordering::SeqCst), 1);
+        assert_eq!(followers.load(Ordering::SeqCst), 7);
+        // Late-arriving peer sees `.done` and returns `FollowerWoke` instead of recompiling.
+        assert!(matches!(
+            publish::try_acquire_or_wait_inflight_module(
+                &dir,
+                "local_unaudited",
+                "mod_key_abc",
+                &cancel,
+                true,
+            ),
+            publish::InflightAcquireOutcome::FollowerWoke
+        ));
+        // Stale `.done` (after CAS miss / GC) with `allow_done_shortcut=false` clears `.done` and becomes Leader.
+        let leader_re = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_abc",
+            &cancel,
+            false,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => l,
+            _ => panic!("same-process re-acquire after release must become Leader"),
+        };
+        drop(leader_re);
+        // Cancel flag returns `Cancelled` (never `Bypass`) so cancelled followers never compile.
+        let leader2 = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_cancel",
+            &cancel,
+            true,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => l,
+            _ => panic!("expected leader2"),
+        };
+        let cancel2 = Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            publish::try_acquire_or_wait_inflight_module(
+                &dir,
+                "local_unaudited",
+                "mod_key_cancel",
+                &cancel2,
+                true,
+            ),
+            publish::InflightAcquireOutcome::Cancelled
+        ));
+        drop(leader2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

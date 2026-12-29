@@ -5982,6 +5982,88 @@ pub(super) fn verify_cas_batch_parallel(
     Ok(out.into_iter().map(|slot| slot.unwrap_or_else(|| Ok(None))).collect())
 }
 
+/// Cross-worktree pre-compile singleflight lease (`V4-CROSS-WORKTREE-SINGLEFLIGHT`).
+/// Uses `<store_root>/inflight_v1/<hash>.lock` (disjoint from `singleflight/` used during CAS
+/// commit) plus `.wait`/`.done` markers so waiting peer worktrees prompt immediate CAS flush.
+pub(super) struct InflightModuleLease {
+    lock_file: fs::File,
+    wait_path: PathBuf,
+    done_path: PathBuf,
+}
+
+impl InflightModuleLease {
+    pub(super) fn has_waiter(&self) -> bool { self.wait_path.exists() }
+    pub(super) fn mark_committed(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = fs::OpenOptions::new().create(true).write(true).mode(0o600).open(&self.done_path);
+        }
+    }
+}
+
+impl Drop for InflightModuleLease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.wait_path);
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::flock(self.lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub(super) enum InflightAcquireOutcome {
+    Leader(InflightModuleLease),
+    FollowerWoke,
+    Cancelled,
+    Bypass,
+}
+
+#[cfg(unix)]
+pub(super) fn try_acquire_or_wait_inflight_module(
+    store_root: &Path,
+    trust_domain: &str,
+    mod_key: &str,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    allow_done_shortcut: bool,
+) -> InflightAcquireOutcome {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    if cancel_flag.load(Ordering::SeqCst) { return InflightAcquireOutcome::Cancelled; }
+    let dir = store_root.join("inflight_v1");
+    if fs::create_dir_all(&dir).is_err() { return InflightAcquireOutcome::Bypass; }
+    let key_hex = blake3::hash(format!("{trust_domain}:{mod_key}").as_bytes()).to_hex().to_string();
+    let (lock_path, wait_path, done_path) = (dir.join(format!("{key_hex}.lock")), dir.join(format!("{key_hex}.wait")), dir.join(format!("{key_hex}.done")));
+    let Ok(file) = fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(&lock_path) else {
+        return InflightAcquireOutcome::Bypass;
+    };
+    let fd = file.as_raw_fd();
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if allow_done_shortcut && done_path.exists() {
+            unsafe { libc::flock(fd, libc::LOCK_UN); }
+            return InflightAcquireOutcome::FollowerWoke;
+        }
+        let _ = fs::remove_file(&done_path);
+        return InflightAcquireOutcome::Leader(InflightModuleLease { lock_file: file, wait_path, done_path });
+    }
+    while !cancel_flag.load(Ordering::SeqCst) {
+        if !wait_path.exists() {
+            let _ = fs::OpenOptions::new().create(true).write(true).mode(0o600).open(&wait_path);
+        }
+        if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            unsafe { libc::flock(fd, libc::LOCK_UN); }
+            return InflightAcquireOutcome::FollowerWoke;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    InflightAcquireOutcome::Cancelled
+}
+
+#[cfg(not(unix))]
+pub(super) fn try_acquire_or_wait_inflight_module(_: &Path, _: &str, _: &str, _: &std::sync::atomic::AtomicBool, _: bool) -> InflightAcquireOutcome {
+    InflightAcquireOutcome::Bypass
+}
+
 pub(super) fn commit_staged_module_cas_entry(
     store: &mut TurboStore,
     mod_action_key: &str,
@@ -7529,6 +7611,11 @@ fn build_project_modules_native_inner(
             res: Result<StagedModuleCompileOutput>,
             /// W2-RSS: the compile child's sampled peak RSS (KiB), when measured locally.
             peak_rss_kib: Option<u64>,
+            inflight_lease: Option<InflightModuleLease>,
+        },
+        InflightPeerReady {
+            mod_name: String,
+            epoch: u64,
         },
         AuditBatchFinished {
             batch_mods: Vec<(String, u64)>,
@@ -7709,7 +7796,7 @@ fn build_project_modules_native_inner(
         w2_rss_intersect_budgets(w2_rss_explicit_budget_mb(), crate::shm_cache::cgroup_capped_budget_mb()).map(w2_rss_anon_budget_mb)
     } else { None };
     let mut rss_admission = RssAdmissionState::new(if rss_anon_budget_mb.is_some() { w2_rss_live_memory_mb().unwrap_or(0) } else { 0 });
-    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, u64)>> =
+    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, u64, bool)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
     let compile_shutdown = std::sync::atomic::AtomicBool::new(false);
@@ -7780,7 +7867,7 @@ fn build_project_modules_native_inner(
                         guard.pop_front()
                     }
                 };
-                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path, prio_weight_ms)) =
+                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path, prio_weight_ms, allow_done_shortcut)) =
                     job_opt
                 else {
                     break;
@@ -7792,18 +7879,57 @@ fn build_project_modules_native_inner(
                         epoch,
                         res: Err(anyhow::anyhow!("Compilation cancelled after ancestor audit or build failure")),
                         peak_rss_kib: None,
+                        inflight_lease: None,
                     });
                     continue;
                 }
+                let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
+                let preserve_lake =
+                    preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
+                // V4-CROSS-WORKTREE-SINGLEFLIGHT: deduplicate identical in-flight module
+                // compilations across concurrent worktrees sharing `TURBO_LEAN_HOME`.
+                let inflight_lease = if !is_untrusted
+                    && !preserve_lake
+                    && !matches!(
+                        cache_eligibility_ref.get(&mod_name),
+                        Some(CacheEligibility::Never(_) | CacheEligibility::LocalOnly(_))
+                    )
+                    && !node_cache_excluded_for_mode(cfg_ref, node, kernel_audit)
+                {
+                    match try_acquire_or_wait_inflight_module(
+                        store_root_ref,
+                        trust_domain,
+                        &mod_key,
+                        compile_cancel_ref,
+                        allow_done_shortcut,
+                    ) {
+                        InflightAcquireOutcome::Leader(lease) => Some(lease),
+                        InflightAcquireOutcome::FollowerWoke => {
+                            let _ = tx.send(SchedulerEvent::InflightPeerReady { mod_name, epoch });
+                            continue;
+                        }
+                        InflightAcquireOutcome::Cancelled => {
+                            let _ = tx.send(SchedulerEvent::CompileFinished {
+                                mod_name,
+                                mod_key,
+                                epoch,
+                                res: Err(anyhow::anyhow!("Compilation cancelled after ancestor audit or build failure")),
+                                peak_rss_kib: None,
+                                inflight_lease: None,
+                            });
+                            continue;
+                        }
+                        InflightAcquireOutcome::Bypass => None,
+                    }
+                } else {
+                    None
+                };
                 // W2-RSS P1#2: a panicking compile worker still yields exactly ONE failed
                 // completion (no peak sample) below, so `in_flight_compiles` and the module's
                 // RSS reservation are always released and the scheduler cannot deadlock.
                 // W1.5-WARM-A census: compile spawn→exit (RBE attempt and local fallback incl.).
                 let census_compile_t = Instant::now();
                 let (res, peak_rss_kib) = w2_rss_catch_job_panic(|| {
-                let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
-                let preserve_lake =
-                    preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
                 let mut rbe_res: Option<Result<StagedModuleCompileOutput>> = None;
                 let mut used_rbe_fallback = false;
                 if let Some(rbe_ep) = rbe_endpoint_ref {
@@ -7894,6 +8020,7 @@ fn build_project_modules_native_inner(
                     epoch,
                     res,
                     peak_rss_kib,
+                    inflight_lease,
                 });
             });
         }
@@ -8094,6 +8221,8 @@ fn build_project_modules_native_inner(
             std::env::var("TURBO_LEAN_BATCH_CAS_COMMIT").ok().is_none_or(|v| v.trim() != "0");
         let mut pending_cas_commits: Vec<PendingCasCommit> = Vec::new();
         let mut pending_cas_bytes: usize = 0;
+        let mut active_inflight_leases: HashMap<String, InflightModuleLease> = HashMap::new();
+        let mut inflight_woken: HashSet<(String, u64)> = HashSet::new();
         let push_remote_enabled = kernel_audit && !is_untrusted && trust_domain == "trusted";
         let flush_pending = |store: &mut TurboStore, pending: Vec<PendingCasCommit>, remote_manifest_cache: &mut Option<crate::pack::DeltaManifest>| {
             if pending.is_empty() { return Ok(()); }
@@ -8911,6 +9040,7 @@ fn build_project_modules_native_inner(
                     {
                         let mut guard =
                             compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let allow_done_shortcut = !inflight_woken.contains(&(mod_name.clone(), epoch));
                         guard.push_back((
                             mod_name,
                             mod_key,
@@ -8918,6 +9048,7 @@ fn build_project_modules_native_inner(
                             active_workers,
                             is_critical_path,
                             prio.1,
+                            allow_done_shortcut,
                         ));
                     }
                     compile_work_cv.notify_one();
@@ -9177,26 +9308,104 @@ fn build_project_modules_native_inner(
                 break;
             }
 
-            let ev = match event_rx.recv() {
-                Ok(ev) => ev,
-                Err(_) => {
-                    if fatal_err.is_none() {
-                        fatal_err = Some(anyhow::anyhow!(
-                            "Native scheduler worker event channel closed prematurely"
-                        ));
+            let ev = if !pending_cas_commits.is_empty() && !active_inflight_leases.is_empty() {
+                match event_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Ok(ev) => ev,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if pending_cas_commits.iter().any(|p| {
+                            active_inflight_leases
+                                .get(&p.mod_name)
+                                .is_some_and(InflightModuleLease::has_waiter)
+                        }) {
+                            pending_cas_bytes = 0;
+                            let flushed: Vec<String> =
+                                pending_cas_commits.iter().map(|p| p.mod_name.clone()).collect();
+                            if let Err(e) = flush_pending(
+                                store,
+                                std::mem::take(&mut pending_cas_commits),
+                                &mut remote_manifest_cache,
+                            ) {
+                                fatal_err = Some(e);
+                                for m in flushed {
+                                    active_inflight_leases.remove(&m);
+                                }
+                            } else {
+                                for m in flushed {
+                                    if let Some(l) = active_inflight_leases.remove(&m) {
+                                        l.mark_committed();
+                                    }
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    break;
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if fatal_err.is_none() {
+                            fatal_err = Some(anyhow::anyhow!(
+                                "Native scheduler worker event channel closed prematurely"
+                            ));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                match event_rx.recv() {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        if fatal_err.is_none() {
+                            fatal_err = Some(anyhow::anyhow!(
+                                "Native scheduler worker event channel closed prematurely"
+                            ));
+                        }
+                        break;
+                    }
                 }
             };
 
             match ev {
+                SchedulerEvent::InflightPeerReady { mod_name, epoch } => {
+                    in_flight_compiles = in_flight_compiles.saturating_sub(1);
+                    if rss_sched {
+                        let epoch_current =
+                            module_epoch.get(&mod_name).copied().unwrap_or(0) == epoch;
+                        let _ = rss_admission.complete_result(
+                            &mod_name,
+                            epoch,
+                            epoch_current,
+                            false,
+                            None,
+                        );
+                    }
+                    if fatal_err.is_some()
+                        || module_epoch.get(&mod_name).copied().unwrap_or(0) != epoch
+                    {
+                        continue;
+                    }
+                    inflight_woken.insert((mod_name.clone(), epoch));
+                    unverified_published_mods.remove(&mod_name);
+                    compile_keys.remove(&mod_name);
+                    evaluated_mods.remove(&mod_name);
+                    ready_to_evaluate.push_front(mod_name);
+                }
                 SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
                     epoch,
                     res,
                     peak_rss_kib,
+                    inflight_lease,
                 } => {
+                    if res.is_ok()
+                        && fatal_err.is_none()
+                        && module_epoch.get(&mod_name).copied().unwrap_or(0) == epoch
+                    {
+                        if let Some(lease) = inflight_lease {
+                            active_inflight_leases.insert(mod_name.clone(), lease);
+                        }
+                    } else {
+                        drop(inflight_lease);
+                        active_inflight_leases.remove(&mod_name);
+                    }
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
                     if rss_sched {
                         // W2-RSS P1#3/P2#2 (Astra fix 4): unconditionally release THIS
@@ -9342,6 +9551,9 @@ fn build_project_modules_native_inner(
                             batch_res.outcomes
                         }
                         Err(e) => {
+                            for (m, _) in &batch_mods {
+                                active_inflight_leases.remove(m);
+                            }
                             fatal_err = Some(e);
                             continue;
                         }
@@ -9666,6 +9878,7 @@ fn build_project_modules_native_inner(
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
                                     *module_epoch.entry(mod_name.clone()).or_insert(0) += 1;
+                                    active_inflight_leases.remove(&mod_name);
                                     compile_keys.remove(&mod_name);
                                     spec_unlocked.remove(&mod_name);
                                     warm_spec_tainted.remove(&mod_name);
@@ -9678,6 +9891,7 @@ fn build_project_modules_native_inner(
                                     parked_for_compile.remove(&mod_name);
                                     for d in &to_invalidate {
                                         *module_epoch.entry(d.clone()).or_insert(0) += 1;
+                                        active_inflight_leases.remove(d);
                                         compile_keys.remove(d);
                                         probe_olean_digests.remove(d);
                                         probe_tier_digests.remove(d);
@@ -9926,6 +10140,7 @@ fn build_project_modules_native_inner(
                                             }
                                         }
                                         *module_epoch.entry(mod_name.clone()).or_insert(0) += 1;
+                                    active_inflight_leases.remove(&mod_name);
                                         compile_keys.remove(&mod_name);
                                         probe_olean_digests.remove(&mod_name);
                                         probe_tier_digests.remove(&mod_name);
@@ -9936,6 +10151,7 @@ fn build_project_modules_native_inner(
                                         warm_spec_tainted.insert(mod_name.clone());
                                         for d in &to_invalidate {
                                             *module_epoch.entry(d.clone()).or_insert(0) += 1;
+                                        active_inflight_leases.remove(d);
                                             compile_keys.remove(d);
                                             probe_olean_digests.remove(d);
                                             probe_tier_digests.remove(d);
@@ -10446,21 +10662,26 @@ fn build_project_modules_native_inner(
                                                 if cas_tx.send(CasHashJob { mod_name: mod_name.clone(), mod_key: cas_write_key, dur_ms: cas_dur_ms, raw_items }).is_ok() {
                                                     in_flight_cas += 1;
                                                 } else {
+                                                    active_inflight_leases.remove(&mod_name);
                                                     fatal_err = Some(anyhow::anyhow!("Background CAS hashing worker terminated unexpectedly"));
                                                     break;
                                                 }
                                             } else {
                                                 // W1.5-WARM-C: the write was refused (identity drift
-                                                // or collection refusal), so the census must not claim
-                                                // `published: true / cas_store` for this module.
+                                                // or collection refusal), so release any inflight
+                                                // lease immediately and do not claim published.
+                                                active_inflight_leases.remove(&mod_name);
                                                 census_update(&mod_name, serde_json::json!({"outcome": "compiled", "published": false, "publish_reason": "local_identity_refused"}));
                                             }
                                         }
                                         Err(e) => {
+                                            active_inflight_leases.remove(&mod_name);
                                             fatal_err = Some(e);
                                             break;
                                         }
                                     }
+                                } else {
+                                    active_inflight_leases.remove(&mod_name);
                                 }
                                 let accepted_tiers = if let Some(td) = precomputed_tiers {
                                     td
@@ -10601,10 +10822,25 @@ fn build_project_modules_native_inner(
                         Ok(hashed_items) => {
                             if batch_cas_commit_enabled {
                                 pending_cas_bytes += hashed_items.iter().map(|i| i.1.len()).sum::<usize>();
+                                let has_waiter = active_inflight_leases
+                                    .get(&mod_name)
+                                    .is_some_and(InflightModuleLease::has_waiter);
                                 pending_cas_commits.push(PendingCasCommit { mod_name, mod_key, dur_ms, hashed_items });
-                                if pending_cas_commits.len() >= W2_CAS_BATCH_MAX_MODULES || pending_cas_bytes >= W2_CAS_BATCH_MAX_BYTES {
+                                if has_waiter || pending_cas_commits.len() >= W2_CAS_BATCH_MAX_MODULES || pending_cas_bytes >= W2_CAS_BATCH_MAX_BYTES {
                                     pending_cas_bytes = 0;
-                                    if let Err(e) = flush_pending(store, std::mem::take(&mut pending_cas_commits), &mut remote_manifest_cache) { fatal_err = Some(e); }
+                                    let flushed: Vec<String> = pending_cas_commits.iter().map(|p| p.mod_name.clone()).collect();
+                                    if let Err(e) = flush_pending(store, std::mem::take(&mut pending_cas_commits), &mut remote_manifest_cache) {
+                                        fatal_err = Some(e);
+                                        for m in flushed {
+                                            active_inflight_leases.remove(&m);
+                                        }
+                                    } else {
+                                        for m in flushed {
+                                            if let Some(l) = active_inflight_leases.remove(&m) {
+                                                l.mark_committed();
+                                            }
+                                        }
+                                    }
                                 }
                             } else if let Err(e) = commit_staged_module_cas_entry(
                                 store,
@@ -10615,13 +10851,18 @@ fn build_project_modules_native_inner(
                                 dur_ms,
                                 hashed_items,
                             ) {
+                                active_inflight_leases.remove(&mod_name);
                                 fatal_err = Some(e);
-                            } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
-                                if let Some(ref rem_url) = remote_cache_url {
-                                    let replay_dig = dag.nodes.get(&mod_name).and_then(|n| {
-                                        compute_replayed_olean_ilean_digest(&n.olean_path).ok()
-                                    });
-                                    let _ = crate::pack::try_push_remote_module_action(
+                            } else {
+                                if let Some(l) = active_inflight_leases.remove(&mod_name) {
+                                    l.mark_committed();
+                                }
+                                if kernel_audit && !is_untrusted && trust_domain == "trusted" {
+                                    if let Some(ref rem_url) = remote_cache_url {
+                                        let replay_dig = dag.nodes.get(&mod_name).and_then(|n| {
+                                            compute_replayed_olean_ilean_digest(&n.olean_path).ok()
+                                        });
+                                        let _ = crate::pack::try_push_remote_module_action(
                                         store,
                                         rem_url,
                                         remote_cache_token.as_deref(),
@@ -10632,10 +10873,12 @@ fn build_project_modules_native_inner(
                                         trust_domain,
                                         is_untrusted,
                                     );
+                                    }
                                 }
                             }
                         }
                         Err(e) => {
+                            active_inflight_leases.remove(&mod_name);
                             fatal_err = Some(e);
                         }
                     }
@@ -10695,6 +10938,7 @@ fn build_project_modules_native_inner(
         if fatal_err.is_none() && !pending_cas_commits.is_empty() {
             if let Err(e) = flush_pending(store, std::mem::take(&mut pending_cas_commits), &mut remote_manifest_cache) { fatal_err = Some(e); }
         }
+        active_inflight_leases.clear();
 
         flush_all_verified_dep_manifests(&mut verified_manifest_cache);
 
