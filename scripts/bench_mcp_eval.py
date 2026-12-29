@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -136,16 +137,41 @@ def _json_dumps_strict(obj, **kwargs) -> str:
     return json.dumps(obj, allow_nan=False, **kwargs)
 
 
-def _check_no_nonfinite(obj, path: str = "root", exc_cls=CompareError) -> None:
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise exc_cls(f"non-finite float at {path}: {obj!r}")
-    elif isinstance(obj, dict):
+_TRIVIALLY_FINITE_TYPES = (int, str, bool, type(None))
+
+
+def _find_nonfinite_float(obj) -> tuple[list[str], float] | None:
+    t = type(obj)
+    if t in _TRIVIALLY_FINITE_TYPES:
+        return None
+    if t is float or isinstance(obj, float):
+        return None if math.isfinite(obj) else ([], obj)
+    if t is dict or isinstance(obj, dict):
         for k, v in obj.items():
-            _check_no_nonfinite(v, f"{path}.{k}", exc_cls)
-    elif isinstance(obj, list):
+            hit = _find_nonfinite_float(v)
+            if hit is not None:
+                hit[0].append(f".{k}")
+                return hit
+    elif t is list or isinstance(obj, list):
         for idx, v in enumerate(obj):
-            _check_no_nonfinite(v, f"{path}[{idx}]", exc_cls)
+            hit = _find_nonfinite_float(v)
+            if hit is not None:
+                hit[0].append(f"[{idx}]")
+                return hit
+    return None
+
+
+def _check_no_nonfinite(obj, path: str = "root", exc_cls=CompareError) -> None:
+    try:
+        json.dumps(obj, allow_nan=False)
+        return
+    except (ValueError, TypeError):
+        pass
+    hit = _find_nonfinite_float(obj)
+    if hit is not None:
+        trail, bad = hit
+        full_path = f"{path}{''.join(reversed(trail))}"
+        raise exc_cls(f"non-finite float at {full_path}: {bad!r}")
 
 
 def utc_now_iso() -> str:
@@ -159,8 +185,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return _REPO_ROOT
 
 
 def corpus_path(explicit: str | None) -> Path:
@@ -179,11 +208,44 @@ def _validate_numeric_seq(xs, label: str = "values") -> list[float]:
     return vals
 
 
+def _median_clean(vals: list[float]) -> float:
+    n = len(vals)
+    if n == 1:
+        return vals[0]
+    if n == 2:
+        return 0.5 * (vals[0] + vals[1])
+    return float(statistics.median(vals))
+
+
+def _mad_clean(vals: list[float], med: float) -> float:
+    if len(vals) == 1:
+        return 0.0
+    return _median_clean([abs(x - med) for x in vals])
+
+
+def _iqr_clean(vals: list[float]) -> float:
+    if len(vals) < 2:
+        return 0.0
+    # Same quartile method as scripts/bench_rust_parity.py.
+    q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
+    return float(q3 - q1)
+
+
+def _rel_spread_clean(vals: list[float], med: float) -> float | None:
+    if len(vals) < 2:
+        return 0.0
+    lo = min(vals)
+    hi = max(vals)
+    if med == 0.0:
+        return 0.0 if hi == lo else None
+    return (hi - lo) / abs(med)
+
+
 def median(xs) -> float:
     vals = _validate_numeric_seq(xs, "median")
     if not vals:
         raise CorpusError("median requires at least one finite value")
-    return float(statistics.median(vals))
+    return _median_clean(vals)
 
 
 def mad(xs) -> float:
@@ -191,18 +253,13 @@ def mad(xs) -> float:
     vals = _validate_numeric_seq(xs, "mad")
     if not vals:
         raise CorpusError("mad requires at least one finite value")
-    med = float(statistics.median(vals))
-    return float(statistics.median([abs(x - med) for x in vals]))
+    return _mad_clean(vals, _median_clean(vals))
 
 
 def iqr(xs) -> float:
     """Inclusive Tukey IQR (Q3 - Q1). 0.0 below two points."""
     vals = _validate_numeric_seq(xs, "iqr")
-    if len(vals) < 2:
-        return 0.0
-    # Same quartile method as scripts/bench_rust_parity.py.
-    q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
-    return float(q3 - q1)
+    return _iqr_clean(vals)
 
 
 def percentile(xs, q: float) -> float:
@@ -232,22 +289,31 @@ def rel_spread(xs) -> float | None:
     vals = _validate_numeric_seq(xs, "rel_spread")
     if len(vals) < 2:
         return 0.0
-    med = float(statistics.median(vals))
-    if med == 0.0:
-        return 0.0 if max(vals) == min(vals) else None
-    return (max(vals) - min(vals)) / abs(med)
+    return _rel_spread_clean(vals, _median_clean(vals))
 
 
 def summarize(xs) -> dict:
     vals = _validate_numeric_seq(xs, "summarize")
-    rs = None if not vals else rel_spread(vals)
+    if not vals:
+        return {
+            "n": 0, "median": None, "mad": None, "iqr": None,
+            "min": None, "max": None, "rel_spread": None, "values": [],
+        }
+    if len(vals) == 1:
+        v0 = round(vals[0], 6)
+        return {
+            "n": 1, "median": v0, "mad": 0.0, "iqr": 0.0,
+            "min": v0, "max": v0, "rel_spread": 0.0, "values": [v0],
+        }
+    med = _median_clean(vals)
+    rs = _rel_spread_clean(vals, med)
     return {
         "n": len(vals),
-        "median": None if not vals else round(median(vals), 6),
-        "mad": None if not vals else round(mad(vals), 6),
-        "iqr": None if not vals else round(iqr(vals), 6),
-        "min": None if not vals else round(min(vals), 6),
-        "max": None if not vals else round(max(vals), 6),
+        "median": round(med, 6),
+        "mad": round(_mad_clean(vals, med), 6),
+        "iqr": round(_iqr_clean(vals), 6),
+        "min": round(min(vals), 6),
+        "max": round(max(vals), 6),
         "rel_spread": None if rs is None else round(rs, 6),
         "values": [round(v, 6) for v in vals],
     }
@@ -281,6 +347,9 @@ def noise_band(baseline_median: float, baseline_rel_spread: float | None, metric
     return _require_finite(band, f"{metric}.noise_band", CompareError)
 
 
+_BOOTSTRAP_CI_CACHE: dict[tuple[int, int, tuple[float, ...]], tuple[float, float, float]] = {}
+
+
 def paired_bootstrap_ci(
     deltas: list[float],
     *,
@@ -303,16 +372,34 @@ def paired_bootstrap_ci(
             _require_finite(mean_d, "paired_delta.ci_low", CompareError),
             _require_finite(mean_d, "paired_delta.ci_high", CompareError),
         )
+    can_cache = (
+        n <= 256
+        and _is_strict_int(n_boot)
+        and n_boot >= 1
+        and isinstance(seed, (int, str, bytes, type(None)))
+    )
+    cache_key = (n_boot, seed, tuple(clean)) if can_cache else None
+    if cache_key is not None and cache_key in _BOOTSTRAP_CI_CACHE:
+        return _BOOTSTRAP_CI_CACHE[cache_key]
     rng = random.Random(seed)
-    means = [sum(rng.choices(clean, k=n)) / n for _ in range(n_boot)]
+    rand = rng.random
+    _int = int
+    _repeat = itertools.repeat
+    _sum = sum
+    means = [_sum([clean[_int(rand() * n)] for _ in _repeat(None, n)]) / n for _ in range(n_boot)]
     means.sort()
     lo_idx = int(0.025 * (n_boot - 1))
     hi_idx = int(0.975 * (n_boot - 1))
-    return (
+    res = (
         _require_finite(mean_d, "paired_delta.mean", CompareError),
         _require_finite(means[lo_idx], "paired_delta.ci_low", CompareError),
         _require_finite(means[hi_idx], "paired_delta.ci_high", CompareError),
     )
+    if cache_key is not None:
+        if len(_BOOTSTRAP_CI_CACHE) >= 128:
+            _BOOTSTRAP_CI_CACHE.clear()
+        _BOOTSTRAP_CI_CACHE[cache_key] = res
+    return res
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -343,7 +430,24 @@ def estimate_tokens(text: str) -> int:
 # ----------------------------------------------------------- git source check
 
 
+_GIT_REPO_CACHE: dict[tuple[Path, int, int], bool] = {}
+_GIT_BLOB_CACHE: dict[tuple[Path, int, int, str, str], str] = {}
+_GIT_EXTRACTED_DECL_CACHE: dict[tuple[Path, int, int, str, str, int], tuple[str | None, str]] = {}
+
+
+def _git_cache_scope(root: Path) -> tuple[Path, int, int] | None:
+    resolved = root.resolve()
+    try:
+        st = (resolved / ".git").stat()
+        return (resolved, st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
 def _in_git_repo(root: Path) -> bool:
+    scope = _git_cache_scope(root)
+    if scope is not None and _GIT_REPO_CACHE.get(scope) is True:
+        return True
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-dir"],
@@ -351,7 +455,10 @@ def _in_git_repo(root: Path) -> bool:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        return proc.returncode == 0
+        ok = proc.returncode == 0
+        if ok and scope is not None:
+            _GIT_REPO_CACHE[scope] = True
+        return ok
     except OSError:
         return False
 
@@ -361,7 +468,18 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
     unique = list(dict.fromkeys(specs))
     if not unique:
         return {}
-    req = "".join(f"{commit}:{fpath}\n" for commit, fpath in unique).encode("utf-8")
+    scope = _git_cache_scope(root)
+    out: dict[tuple[str, str], str | None] = {}
+    missing: list[tuple[str, str]] = []
+    for spec in unique:
+        commit, fpath = spec
+        if scope is not None and HEX40_RE.match(commit) and (*scope, commit, fpath) in _GIT_BLOB_CACHE:
+            out[spec] = _GIT_BLOB_CACHE[(*scope, commit, fpath)]
+        else:
+            missing.append(spec)
+    if not missing:
+        return out
+    req = "".join(f"{commit}:{fpath}\n" for commit, fpath in missing).encode("utf-8")
     proc = subprocess.run(
         ["git", "-C", str(root), "cat-file", "--batch"],
         input=req,
@@ -370,11 +488,12 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
         check=False,
     )
     if proc.returncode != 0:
-        return {spec: None for spec in unique}
+        for spec in missing:
+            out[spec] = None
+        return out
     data = proc.stdout
     pos = 0
-    out: dict[tuple[str, str], str | None] = {}
-    for spec in unique:
+    for spec in missing:
         nl = data.find(b"\n", pos)
         if nl == -1:
             out[spec] = None
@@ -386,7 +505,13 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
             size = int(parts[2])
             blob = data[pos : pos + size]
             pos += size + 1  # trailing newline after object payload
-            out[spec] = blob.decode("utf-8", errors="replace")
+            decoded = blob.decode("utf-8", errors="replace")
+            out[spec] = decoded
+            commit, fpath = spec
+            if scope is not None and HEX40_RE.match(commit):
+                if len(_GIT_BLOB_CACHE) >= 512:
+                    _GIT_BLOB_CACHE.clear()
+                _GIT_BLOB_CACHE[(*scope, commit, fpath)] = decoded
         else:
             out[spec] = None
     return out
@@ -742,11 +867,13 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
     if check_files and check_git and git_targets:
         root = repo_root()
         if _in_git_repo(root):
+            scope = _git_cache_scope(root)
             blobs = _git_show_batch(root, git_specs)
-            targets: dict[tuple[str, str], set[int]] = {}
+            uncached_targets: dict[tuple[str, str], set[int]] = {}
             for _, ob in git_targets:
                 src = ob["source"]
-                targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
+                if scope is None or (*scope, src["commit"], src["path"], src["line"]) not in _GIT_EXTRACTED_DECL_CACHE:
+                    uncached_targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
             lines_cache: dict[tuple[str, str], list[str]] = {}
             namespaces: dict[tuple[str, str], dict[int, str]] = {}
             for label, ob in git_targets:
@@ -756,12 +883,22 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                 if content is None:
                     errors.append(f"{label}: git show {src['commit']}:{src['path']} failed")
                     continue
-                if key not in lines_cache:
-                    lines_cache[key] = content.splitlines()
-                    namespaces[key] = _active_lean_namespaces(lines_cache[key], targets[key])
-                lines = lines_cache[key]
                 line_no = src["line"]
-                extracted = _extract_lean_theorem_header(lines, line_no)
+                decl_key = (*scope, src["commit"], src["path"], line_no) if scope is not None else None
+                cached_decl = _GIT_EXTRACTED_DECL_CACHE.get(decl_key) if decl_key is not None else None
+                if cached_decl is not None:
+                    extracted, expected_ns = cached_decl
+                else:
+                    if key not in lines_cache:
+                        lines_cache[key] = content.splitlines()
+                        namespaces[key] = _active_lean_namespaces(lines_cache[key], uncached_targets[key])
+                    lines = lines_cache[key]
+                    extracted = _extract_lean_theorem_header(lines, line_no)
+                    expected_ns = namespaces[key].get(line_no, "")
+                    if decl_key is not None:
+                        if len(_GIT_EXTRACTED_DECL_CACHE) >= 1024:
+                            _GIT_EXTRACTED_DECL_CACHE.clear()
+                        _GIT_EXTRACTED_DECL_CACHE[decl_key] = (extracted, expected_ns)
                 if extracted is None:
                     errors.append(
                         f"{label}: could not extract theorem header at {src['path']}:{line_no} "
@@ -773,7 +910,6 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                     errors.append(
                         f"{label}: statement does not match git show {src['commit'][:12]}:{src['path']}:{line_no}"
                     )
-                expected_ns = namespaces[key][line_no]
                 actual_ns = ob.get("namespace", "")
                 if isinstance(actual_ns, str) and actual_ns != expected_ns:
                     errors.append(
@@ -1390,14 +1526,14 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
                 ob_sound_failures += 1
 
         n_att = len(attempts)
-        ob_pass_at_1 = pass_at_k(n_att, ob_correct, 1)
+        ob_pass_at_1 = 1.0 if (n_att == 1 and ob_correct == 1) else (0.0 if (n_att == 1 and ob_correct == 0) else pass_at_k(n_att, ob_correct, 1))
         ob_sound_rate = ob_sound / n_att
-        ob_wall_med = median(ob_walls)
-        ob_tok_med = median(ob_tokens)
-        ob_tool_med = median(ob_tools)
-        ob_wall_mad = mad(ob_walls)
-        ob_tok_mad = mad(ob_tokens)
-        ob_tool_mad = mad(ob_tools)
+        ob_wall_med = _median_clean(ob_walls)
+        ob_tok_med = _median_clean(ob_tokens)
+        ob_tool_med = _median_clean(ob_tools)
+        ob_wall_mad = _mad_clean(ob_walls, ob_wall_med)
+        ob_tok_mad = _mad_clean(ob_tokens, ob_tok_med)
+        ob_tool_mad = _mad_clean(ob_tools, ob_tool_med)
 
         per_ob[oid] = {
             "id": oid,
@@ -1421,20 +1557,23 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
         unsound_accepts += ob_sound_failures
 
     n_obs = len(per_ob)
+    wall_med_all = _median_clean(walls)
+    tok_med_all = _median_clean(tokens)
+    tool_med_all = _median_clean(tools)
     return {
         "per_ob": per_ob,
         "metrics": {
             "pass_at_1": sum(pass_rates) / n_obs,
             "sound_pass_rate": sum(sound_rates) / n_obs,
-            "median_wall_ms": median(walls),
-            "median_total_tokens": median(tokens),
-            "median_tool_calls": median(tools),
+            "median_wall_ms": wall_med_all,
+            "median_total_tokens": tok_med_all,
+            "median_tool_calls": tool_med_all,
             "unsound_accepts": unsound_accepts,
         },
         "spread": {
-            "wall_ms_rel_spread": rel_spread(walls),
-            "total_tokens_rel_spread": rel_spread(tokens),
-            "tool_calls_rel_spread": rel_spread(tools),
+            "wall_ms_rel_spread": _rel_spread_clean(walls, wall_med_all),
+            "total_tokens_rel_spread": _rel_spread_clean(tokens, tok_med_all),
+            "tool_calls_rel_spread": _rel_spread_clean(tools, tool_med_all),
             "wall_ms_within_mad": sum(wall_mads) / n_obs,
             "total_tokens_within_mad": sum(token_mads) / n_obs,
             "tool_calls_within_mad": sum(tool_mads) / n_obs,
@@ -2173,7 +2312,7 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="mcp_stderr_test_") as tmpdir:
         fake_bin = Path(tmpdir) / "fake_mcp_server.py"
         fake_bin.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable} -S\n"
             "import json, sys\n"
             "def read_msg():\n"
             "    cl = None\n"
