@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import dataclasses
 import hashlib
 import itertools
 import json
@@ -307,13 +306,13 @@ def summarize(xs) -> dict:
             "n": 1, "median": v0, "mad": 0.0, "iqr": 0.0,
             "min": v0, "max": v0, "rel_spread": 0.0, "values": [v0],
         }
-    med = _median_clean(vals)
+    med = _require_finite(_median_clean(vals), "summarize.median", CorpusError)
     rs = _rel_spread_clean(vals, med)
     return {
         "n": len(vals),
         "median": round(med, 6),
-        "mad": round(_mad_clean(vals, med), 6),
-        "iqr": round(_iqr_clean(vals), 6),
+        "mad": round(_require_finite(_mad_clean(vals, med), "summarize.mad", CorpusError), 6),
+        "iqr": round(_require_finite(_iqr_clean(vals), "summarize.iqr", CorpusError), 6),
         "min": round(min(vals), 6),
         "max": round(max(vals), 6),
         "rel_spread": None if rs is None else round(rs, 6),
@@ -432,12 +431,14 @@ def estimate_tokens(text: str) -> int:
 # ----------------------------------------------------------- git source check
 
 
-@dataclasses.dataclass
 class _GitValidationSession:
-    max_decls: int = 1024
-    repo_ok: dict[Path, bool] = dataclasses.field(default_factory=dict)
-    blobs: dict[tuple[Path, str, str], str] = dataclasses.field(default_factory=dict)
-    decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = dataclasses.field(default_factory=dict)
+    __slots__ = ("max_decls", "repo_ok", "blobs", "decls")
+
+    def __init__(self, *, max_decls: int = 1024) -> None:
+        self.max_decls = max_decls
+        self.repo_ok: dict[Path, bool] = {}
+        self.blobs: dict[tuple[Path, str, str], str] = {}
+        self.decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = {}
 
 
 _ACTIVE_GIT_SESSION: _GitValidationSession | None = None
@@ -926,16 +927,16 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                         namespaces[key] = _active_lean_namespaces(lines_cache[key], uncached_targets[key])
                     lines = lines_cache[key]
                     extracted = _extract_lean_theorem_header(lines, line_no)
+                    if extracted is None:
+                        errors.append(
+                            f"{label}: could not extract theorem header at {src['path']}:{line_no} "
+                            f"(commit {src['commit'][:12]})"
+                        )
+                        continue
                     expected_ns = namespaces[key][line_no]
                     if decl_key is not None:
                         decl_snapshot[decl_key] = (extracted, expected_ns)
                         new_decls[decl_key] = (extracted, expected_ns)
-                if extracted is None:
-                    errors.append(
-                        f"{label}: could not extract theorem header at {src['path']}:{line_no} "
-                        f"(commit {src['commit'][:12]})"
-                    )
-                    continue
                 stmt = ob.get("statement")
                 if isinstance(stmt, str) and _normalize_ws(stmt) != _normalize_ws(extracted):
                     errors.append(
@@ -1564,12 +1565,12 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
         n_att = len(attempts)
         ob_pass_at_1 = 1.0 if (n_att == 1 and ob_correct == 1) else (0.0 if (n_att == 1 and ob_correct == 0) else pass_at_k(n_att, ob_correct, 1))
         ob_sound_rate = ob_sound / n_att
-        ob_wall_med = _median_clean(ob_walls)
-        ob_tok_med = _median_clean(ob_tokens)
-        ob_tool_med = _median_clean(ob_tools)
-        ob_wall_mad = _mad_clean(ob_walls, ob_wall_med)
-        ob_tok_mad = _mad_clean(ob_tokens, ob_tok_med)
-        ob_tool_mad = _mad_clean(ob_tools, ob_tool_med)
+        ob_wall_med = _require_finite(_median_clean(ob_walls), f"{side}.{oid}.wall_ms_median", CompareError)
+        ob_tok_med = _require_finite(_median_clean(ob_tokens), f"{side}.{oid}.total_tokens_median", CompareError)
+        ob_tool_med = _require_finite(_median_clean(ob_tools), f"{side}.{oid}.tool_calls_median", CompareError)
+        ob_wall_mad = _require_finite(_mad_clean(ob_walls, ob_wall_med), f"{side}.{oid}.wall_ms_mad", CompareError)
+        ob_tok_mad = _require_finite(_mad_clean(ob_tokens, ob_tok_med), f"{side}.{oid}.total_tokens_mad", CompareError)
+        ob_tool_mad = _require_finite(_mad_clean(ob_tools, ob_tool_med), f"{side}.{oid}.tool_calls_mad", CompareError)
 
         per_ob[oid] = {
             "id": oid,
@@ -1593,26 +1594,23 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
         unsound_accepts += ob_sound_failures
 
     n_obs = len(per_ob)
-    wall_med_all = _median_clean(walls)
-    tok_med_all = _median_clean(tokens)
-    tool_med_all = _median_clean(tools)
     return {
         "per_ob": per_ob,
         "metrics": {
-            "pass_at_1": sum(pass_rates) / n_obs,
-            "sound_pass_rate": sum(sound_rates) / n_obs,
-            "median_wall_ms": wall_med_all,
-            "median_total_tokens": tok_med_all,
-            "median_tool_calls": tool_med_all,
+            "pass_at_1": _require_finite(sum(pass_rates) / n_obs, f"{side}.pass_at_1", CompareError),
+            "sound_pass_rate": _require_finite(sum(sound_rates) / n_obs, f"{side}.sound_pass_rate", CompareError),
+            "median_wall_ms": _require_finite(_median_clean(walls), f"{side}.median_wall_ms", CompareError),
+            "median_total_tokens": _require_finite(_median_clean(tokens), f"{side}.median_total_tokens", CompareError),
+            "median_tool_calls": _require_finite(_median_clean(tools), f"{side}.median_tool_calls", CompareError),
             "unsound_accepts": unsound_accepts,
         },
         "spread": {
-            "wall_ms_rel_spread": _rel_spread_clean(walls, wall_med_all),
-            "total_tokens_rel_spread": _rel_spread_clean(tokens, tok_med_all),
-            "tool_calls_rel_spread": _rel_spread_clean(tools, tool_med_all),
-            "wall_ms_within_mad": sum(wall_mads) / n_obs,
-            "total_tokens_within_mad": sum(token_mads) / n_obs,
-            "tool_calls_within_mad": sum(tool_mads) / n_obs,
+            "wall_ms_rel_spread": rel_spread(walls),
+            "total_tokens_rel_spread": rel_spread(tokens),
+            "tool_calls_rel_spread": rel_spread(tools),
+            "wall_ms_within_mad": _require_finite(sum(wall_mads) / n_obs, f"{side}.wall_ms_within_mad", CompareError),
+            "total_tokens_within_mad": _require_finite(sum(token_mads) / n_obs, f"{side}.total_tokens_within_mad", CompareError),
+            "tool_calls_within_mad": _require_finite(sum(tool_mads) / n_obs, f"{side}.tool_calls_within_mad", CompareError),
         },
     }
 
@@ -2070,6 +2068,12 @@ def run_self_test() -> int:
             _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
                     f"git source-check must reject wrong namespace, got {errs}", failures)
 
+            eof_line_doc = _deep_copy(doc)
+            eof_line_doc["obligations"][0]["source"]["line"] = 999999
+            errs_eof = validate_corpus(eof_line_doc, check_files=True, check_git=True)
+            _assert(any("could not extract theorem header" in e for e in errs_eof),
+                    f"out-of-range source.line must return validation error without KeyError, got {errs_eof}", failures)
+
             # Eviction regression (Astra F1): pre-seed 1 cached entry under max_decls=1, then
             # validate across same-file + cross-file obligations and wrong-empty-namespace input.
             with _git_validation_session(max_decls=1) as tiny_sess:
@@ -2296,6 +2300,16 @@ def run_self_test() -> int:
     nan_cand["obligations"][0]["attempts"][0]["wall_ms"] = float("inf")
     _assert_raises(CompareError, lambda: compare_results(result, nan_cand),
                    "compare_results rejects Inf wall_ms", failures)
+
+    # Derived per-obligation median overflow (Astra F7: two 1e308 wall_ms values sum to inf)
+    # must fail closed even when masked by finite medians on the majority of obligations.
+    overflow_cand = _deep_copy(result)
+    overflow_cand["obligations"][-1]["attempts"] = [
+        dict(overflow_cand["obligations"][-1]["attempts"][0], wall_ms=1e308),
+        dict(overflow_cand["obligations"][-1]["attempts"][0], wall_ms=1e308),
+    ]
+    _assert_raises(CompareError, lambda: compare_results(result, overflow_cand),
+                   "compare_results rejects overflowing 2-sample per-obligation wall_ms median", failures)
 
     # median == 0 with nonzero outlier must NOT produce inf spread or inf/nan band.
     _assert(rel_spread([0.0, 0.0, 5.0]) is None, "rel_spread returns None (not inf) when median == 0", failures)
