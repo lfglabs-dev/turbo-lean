@@ -486,6 +486,182 @@ def _in_git_repo(root: Path) -> bool:
         return False
 
 
+_GIT_NO_LAZY_FETCH_CAP_CACHE: dict[str, bool] = {}
+
+
+def _probe_git_no_lazy_fetch_support() -> bool:
+    """Verify Git >= 2.45 or distro backport of ``e6d5479e7a`` (``GIT_NO_LAZY_FETCH``)."""
+    path_key = os.environ.get("PATH", "")
+    cached = _GIT_NO_LAZY_FETCH_CAP_CACHE.get(path_key)
+    if cached is not None:
+        return cached
+    p = subprocess.run(["git", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    m = re.search(r"(\d+)\.(\d+)", p.stdout if p.returncode == 0 else "")
+    ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if ver >= (2, 45):
+        _GIT_NO_LAZY_FETCH_CAP_CACHE[path_key] = True
+        return True
+    supported = False
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_env.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "HOME": td,
+                "XDG_CONFIG_HOME": td,
+            })
+            if subprocess.run(["git", "init", "-q", td], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False).returncode == 0:
+                subprocess.run(["git", "-C", td, "config", "protocol.allow", "never"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                subprocess.run(["git", "-C", td, "config", "remote.origin.promisor", "true"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                subprocess.run(["git", "-C", td, "config", "remote.origin.url", os.devnull], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                pr = subprocess.run(
+                    ["git", "-C", td, "cat-file", "-t", "1111111111111111111111111111111111111111"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**clean_env, "GIT_NO_LAZY_FETCH": "not-a-bool"}, check=False,
+                )
+                supported = "GIT_NO_LAZY_FETCH" in pr.stderr
+    except OSError:
+        supported = False
+    _GIT_NO_LAZY_FETCH_CAP_CACHE[path_key] = supported
+    return supported
+
+
+def _ensure_git_supports_no_lazy_fetch() -> None:
+    if not _probe_git_no_lazy_fetch_support():
+        raise CorpusError("git >= 2.45 (or backported e6d5479e7a GIT_NO_LAZY_FETCH support) is required")
+
+
+def _find_promisor_remotes(root: Path) -> list[str]:
+    """Return configured promisor remote names using Git's native ``--type=bool`` parser."""
+    promisors: list[str] = []
+    cfg = subprocess.run(
+        ["git", "-C", str(root), "config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    if cfg.returncode == 0:
+        for line in cfg.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip() == "true":
+                cand = parts[0].removeprefix("remote.").removesuffix(".promisor")
+                if cand and not cand.startswith("-") and cand not in promisors:
+                    promisors.append(cand)
+    else:
+        raw_cfg = subprocess.run(
+            ["git", "-C", str(root), "config", "--name-only", "--get-regexp", r"^remote\..*\.promisor$"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if raw_cfg.returncode == 0:
+            for key in dict.fromkeys(k.strip() for k in raw_cfg.stdout.splitlines() if k.strip()):
+                one = subprocess.run(
+                    ["git", "-C", str(root), "config", "--type=bool", "--get", key],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                if one.returncode == 0 and one.stdout.strip() == "true":
+                    cand = key.removeprefix("remote.").removesuffix(".promisor")
+                    if cand and not cand.startswith("-") and cand not in promisors:
+                        promisors.append(cand)
+    return promisors
+
+
+def _parse_git_native_bool(raw: str) -> bool | None:
+    """Delegate boolean parsing to Git's own ``git config --type=bool`` C parser."""
+    p = subprocess.run(
+        ["git", "-c", f"tl.bool={raw}", "config", "--type=bool", "tl.bool"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    if p.returncode != 0:
+        return None
+    s = p.stdout.strip()
+    return True if s == "true" else (False if s == "false" else None)
+
+
+def _git_no_lazy_fetch_state() -> bool | None:
+    """Return True if offline, False if online, or None if malformed ``GIT_NO_LAZY_FETCH``."""
+    val = os.environ.get("GIT_NO_LAZY_FETCH")
+    return False if val is None else _parse_git_native_bool(val)
+
+
+def _prefetch_promisor_blobs(root: Path, specs: list[tuple[str, str]]) -> tuple[bool, list[str]]:
+    """Batch-fetch missing promisor blobs in one packfile on partial clones (`filter: blob:none`)."""
+    _ensure_git_supports_no_lazy_fetch()
+    if _git_no_lazy_fetch_state() is not False:
+        return (False, [])
+    promisors = _find_promisor_remotes(root)
+    if not promisors:
+        return (False, [])
+    promisor = promisors[0]
+    env_nl = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    by_commit: dict[str, set[str]] = {}
+    for commit, fpath in specs:
+        if commit and not commit.startswith("-") and fpath:
+            by_commit.setdefault(commit, set()).add(fpath)
+    oids: list[str] = []
+    seen_oids: set[str] = set()
+    for commit, fpaths in by_commit.items():
+        lt = subprocess.run(
+            ["git", "--literal-pathspecs", "-C", str(root), "ls-tree", "-r", "-z", commit, "--", *sorted(fpaths)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_nl, check=False,
+        )
+        if lt.returncode != 0:
+            continue
+        for raw_entry in lt.stdout.split(b"\0"):
+            if not raw_entry or b"\t" not in raw_entry:
+                continue
+            meta_b, path_b = raw_entry.split(b"\t", 1)
+            entry_path = path_b.decode("utf-8", errors="surrogateescape")
+            meta_parts = meta_b.decode("ascii", errors="replace").split(" ")
+            if (
+                entry_path in fpaths
+                and len(meta_parts) == 3
+                and meta_parts[1] == "blob"
+                and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", meta_parts[2])
+                and meta_parts[2] not in seen_oids
+            ):
+                seen_oids.add(meta_parts[2])
+                oids.append(meta_parts[2])
+    if oids:
+        subprocess.run(
+            [
+                "git", "-C", str(root), "-c", "fetch.negotiationAlgorithm=noop",
+                "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
+                "--", promisor, *oids,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+    return (True, oids)
+
+
+def _parse_cat_file_batch(
+    data: bytes, specs: list[tuple[str, str]]
+) -> tuple[dict[tuple[str, str], str | None], list[tuple[str, str]]]:
+    """Parse ``git cat-file --batch`` output, consuming non-blob payloads without desync."""
+    parsed: dict[tuple[str, str], str | None] = {}
+    missing_specs: list[tuple[str, str]] = []
+    pos = 0
+    for spec in specs:
+        nl = data.find(b"\n", pos)
+        if nl == -1:
+            missing_specs.append(spec)
+            continue
+        header = data[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        parts = header.split(" ")
+        if len(parts) == 3 and parts[2].isdigit():
+            size = int(parts[2])
+            end = pos + size
+            if end >= len(data) or data[end : end + 1] != b"\n":
+                missing_specs.append(spec)
+                pos = len(data)
+                continue
+            payload = data[pos:end]
+            pos = end + 1  # trailing newline after object payload
+            parsed[spec] = payload.decode("utf-8", errors="replace") if parts[1] == "blob" else None
+        else:
+            missing_specs.append(spec)
+    return (parsed, missing_specs)
+
+
 def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str, str], str | None]:
     """Fetch ``commit:path`` blobs in one ``git cat-file --batch`` call."""
     unique = list(dict.fromkeys(specs))
@@ -508,41 +684,68 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
             missing.append(spec)
     if not missing:
         return out
+    def _record(spec: tuple[str, str], val: str | None) -> None:
+        out[spec] = val
+        commit, fpath = spec
+        if val is not None and session is not None and resolved is not None and HEX40_RE.match(commit):
+            if len(session.blobs) >= 512:
+                session.blobs.clear()
+            session.blobs[(resolved, commit, fpath)] = val
+
+    _ensure_git_supports_no_lazy_fetch()
     req = "".join(f"{commit}:{fpath}\n" for commit, fpath in missing).encode("utf-8")
+    nl_state = _git_no_lazy_fetch_state()
+    if nl_state is None:
+        proc_raw = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input=req, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if proc_raw.returncode != 0:
+            for spec in missing:
+                out[spec] = None
+            return out
+        parsed_raw, raw_missing = _parse_cat_file_batch(proc_raw.stdout, missing)
+        for spec, val in parsed_raw.items():
+            _record(spec, val)
+        for spec in raw_missing:
+            out[spec] = None
+        return out
     proc = subprocess.run(
         ["git", "-C", str(root), "cat-file", "--batch"],
         input=req,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
         check=False,
     )
-    if proc.returncode != 0:
-        for spec in missing:
+    parsed_1, unresolved = _parse_cat_file_batch(proc.stdout, missing)
+    for spec, val in parsed_1.items():
+        _record(spec, val)
+    if not unresolved:
+        return out
+    if nl_state is True:
+        for spec in unresolved:
             out[spec] = None
         return out
-    data = proc.stdout
-    pos = 0
-    for spec in missing:
-        nl = data.find(b"\n", pos)
-        if nl == -1:
+    _prefetch_promisor_blobs(root, unresolved)
+    req_2 = "".join(f"{commit}:{fpath}\n" for commit, fpath in unresolved).encode("utf-8")
+    proc_2 = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        input=req_2,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "0"},
+        check=False,
+    )
+    if proc_2.returncode != 0:
+        for spec in unresolved:
             out[spec] = None
-            continue
-        header = data[pos:nl].decode("utf-8", errors="replace")
-        pos = nl + 1
-        parts = header.split(" ")
-        if len(parts) == 3 and parts[1] == "blob":
-            size = int(parts[2])
-            blob = data[pos : pos + size]
-            pos += size + 1  # trailing newline after object payload
-            decoded = blob.decode("utf-8", errors="replace")
-            out[spec] = decoded
-            commit, fpath = spec
-            if session is not None and resolved is not None and HEX40_RE.match(commit):
-                if len(session.blobs) >= 512:
-                    session.blobs.clear()
-                session.blobs[(resolved, commit, fpath)] = decoded
-        else:
-            out[spec] = None
+        return out
+    parsed_2, still_missing = _parse_cat_file_batch(proc_2.stdout, unresolved)
+    for spec, val in parsed_2.items():
+        _record(spec, val)
+    for spec in still_missing:
+        out[spec] = None
     return out
 
 
@@ -2462,6 +2665,152 @@ def run_self_test() -> int:
             _assert(parsed_resp.get("ok") is True, f"large stderr MCP roundtrip failed: {parsed_resp}", failures)
         finally:
             client.close()
+
+        # Partial-clone (`filter: blob:none`) single-pack promisor prefetch, offline semantics,
+        # literal pathspec isolation, and non-blob (tree) batch-stream synchronization checks.
+        p_src, p_dst, up_log = Path(tmpdir) / "prom_src", Path(tmpdir) / "prom_dst", Path(tmpdir) / "up.log"
+        up_wrap = Path(tmpdir) / "up_wrap.py"
+        up_wrap.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"open({str(up_log)!r}, 'a', encoding='utf-8').write('fetch\\n')\n"
+            "os.execvp('git-upload-pack', ['git-upload-pack', *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        up_wrap.chmod(0o755)
+        subprocess.run(["git", "init", "-q", str(p_src)], check=True)
+        subprocess.run(["git", "-C", str(p_src), "config", "uploadpack.allowFilter", "true"], check=True)
+        subprocess.run(["git", "-C", str(p_src), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+        (p_src / "sub/dir").mkdir(parents=True)
+        (p_src / "sub/dir/a.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/b.lean").write_text("theorem b : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/unrequested.lean").write_text("theorem u : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/unrequested2.lean").write_text("theorem u2 : True := trivial\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p_src), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(p_src), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"], check=True)
+        p_c1 = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", "HEAD"], text=True).strip()
+        oid_a = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", f"{p_c1}:sub/dir/a.lean"], text=True).strip()
+        oid_b = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", f"{p_c1}:sub/b.lean"], text=True).strip()
+        # F4: tree response before valid blob must not desynchronize batch stream.
+        got_tree = _git_show_batch(p_src, [(p_c1, "sub"), (p_c1, "sub/b.lean")])
+        _assert(
+            got_tree[(p_c1, "sub")] is None and got_tree[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n",
+            "tree entry desynchronized cat-file --batch stream",
+            failures,
+        )
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{p_src}", str(p_dst)], check=True)
+        subprocess.run(["git", "-C", str(p_dst), "config", "protocol.file.allow", "always"], check=True)
+        subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.uploadpack", str(up_wrap)], check=True)
+        test_specs = [(p_c1, "sub"), (p_c1, "sub/dir/a.lean"), (p_c1, "sub/b.lean"), (p_c1, ":(glob)sub/*")]
+        saved_nl = os.environ.get("GIT_NO_LAZY_FETCH")
+        try:
+            # F2 & F6: native Git boolean parser check (`0x1`, `1k`, `0x0`, `0k`, malformed `08`, `2147483648`).
+            _assert(
+                _parse_git_native_bool("0x1") is True
+                and _parse_git_native_bool("1k") is True
+                and _parse_git_native_bool("0x0") is False
+                and _parse_git_native_bool("0k") is False
+                and _parse_git_native_bool("08") is None
+                and _parse_git_native_bool("2147483648") is None,
+                "native Git boolean parser mismatch",
+                failures,
+            )
+            for off_val in ("1", "yes", "0x1", "1k"):
+                os.environ["GIT_NO_LAZY_FETCH"] = off_val
+                got_off = _git_show_batch(p_dst, test_specs)
+                _assert(
+                    all(got_off[s] is None for s in test_specs) and not up_log.exists(),
+                    f"offline partial-clone lookup ({off_val}) did not stay offline",
+                    failures,
+                )
+            # F1, F3, F5, F6: extended Git numeric promisor (`0x1`, `1k`) + false `GIT_NO_LAZY_FETCH` (`0x0`, `0k`)
+            # must batch-fetch exact 2 blob OIDs in 1 upload-pack round-trip.
+            subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.promisor", "0x1"], check=True)
+            os.environ["GIT_NO_LAZY_FETCH"] = "0x0"
+            got_prom = _git_show_batch(p_dst, test_specs)
+            fetches_after_cold = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            # Verify unrequested blob was NOT fetched by `:(glob)sub/*` or tree `sub`, and `promisor=1k` + `GIT_NO_LAZY_FETCH=0k` works.
+            os.environ["GIT_NO_LAZY_FETCH"] = "1"
+            got_warm = _git_show_batch(p_dst, [*test_specs, (p_c1, "sub/unrequested.lean")])
+            fetches_after_warm = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.promisor", "1k"], check=True)
+            os.environ["GIT_NO_LAZY_FETCH"] = "0k"
+            got_third = _git_show_batch(p_dst, [(p_c1, "sub/unrequested.lean")])
+            fetches_after_third = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            os.environ["GIT_NO_LAZY_FETCH"] = "08"
+            got_malformed = _git_show_batch(p_dst, [(p_c1, "sub/unrequested2.lean")])
+            os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            # F7: execute real runtime capability probe against a simulated unbackported pre-2.45 git binary
+            # that reports `git version 2.44.0` and ignores `GIT_NO_LAZY_FETCH`.
+            real_git = shutil.which("git")
+            old_bin_dir = Path(tmpdir) / "old_git_bin"
+            old_bin_dir.mkdir()
+            fake_old_git = old_bin_dir / "git"
+            fake_old_git.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('git version 2.44.0'); raise SystemExit(0)\n"
+                "os.environ.pop('GIT_NO_LAZY_FETCH', None)\n"
+                f"os.execv({str(real_git)!r}, [{str(real_git)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            fake_old_git.chmod(0o755)
+            saved_path = os.environ.get("PATH", "")
+            saved_git_cfg = {k: os.environ.get(k) for k in (
+                "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2",
+                "GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3",
+            )}
+            unsupported_rejected = False
+            try:
+                os.environ["PATH"] = f"{old_bin_dir}:{saved_path}"
+                os.environ["GIT_NO_LAZY_FETCH"] = "1"
+                # F8: inject an inherited instrumented promisor remote (`remote.other.*`) to prove
+                # capability detection runs in an isolated Git config with zero transport access.
+                os.environ.update({
+                    "GIT_CONFIG_COUNT": "4",
+                    "GIT_CONFIG_KEY_0": "remote.other.promisor", "GIT_CONFIG_VALUE_0": "true",
+                    "GIT_CONFIG_KEY_1": "remote.other.url", "GIT_CONFIG_VALUE_1": f"file://{p_src}",
+                    "GIT_CONFIG_KEY_2": "remote.other.uploadpack", "GIT_CONFIG_VALUE_2": str(up_wrap),
+                    "GIT_CONFIG_KEY_3": "protocol.file.allow", "GIT_CONFIG_VALUE_3": "always",
+                })
+                _GIT_NO_LAZY_FETCH_CAP_CACHE.pop(os.environ["PATH"], None)
+                _git_show_batch(p_dst, [(p_c1, "sub/unrequested2.lean")])
+            except CorpusError:
+                unsupported_rejected = True
+            finally:
+                os.environ["PATH"] = saved_path
+                os.environ.pop("GIT_NO_LAZY_FETCH", None)
+                for k, v in saved_git_cfg.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            fetches_after_unsupported = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            _assert(
+                got_prom[(p_c1, "sub")] is None
+                and got_prom[(p_c1, "sub/dir/a.lean")] == "theorem a : True := trivial\n"
+                and got_prom[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n"
+                and got_prom[(p_c1, ":(glob)sub/*")] is None
+                and fetches_after_cold == 1
+                and fetches_after_warm == 1
+                and got_warm[(p_c1, "sub/dir/a.lean")] == "theorem a : True := trivial\n"
+                and got_warm[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n"
+                and got_warm[(p_c1, "sub/unrequested.lean")] is None
+                and got_third[(p_c1, "sub/unrequested.lean")] == "theorem u : True := trivial\n"
+                and fetches_after_third == 2
+                and got_malformed[(p_c1, "sub/unrequested2.lean")] is None
+                and unsupported_rejected
+                and fetches_after_unsupported == 2
+                and _probe_git_no_lazy_fetch_support()
+                and len({oid_a, oid_b}) == 2,
+                f"partial-clone single-pack batch prefetch assertion failed (cold={fetches_after_cold}, warm={fetches_after_warm}, third={fetches_after_third})",
+                failures,
+            )
+        finally:
+            if saved_nl is None:
+                os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            else:
+                os.environ["GIT_NO_LAZY_FETCH"] = saved_nl
 
     elapsed = time.perf_counter() - t0
     _assert(elapsed < 2.0, f"self-test exceeded 2s ({elapsed:.3f}s)", failures)
