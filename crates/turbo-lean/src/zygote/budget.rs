@@ -64,6 +64,25 @@ pub fn measure_process_rss_mb(pid: u32) -> u64 {
     0
 }
 
+/// Convert a parsed `/proc/<pid>/smaps_rollup` snapshot to rounded-up MiB, preferring nonzero
+/// PSS over rollup RSS (`None` when both are zero so callers fall back to `measure_process_rss_mb`).
+pub(super) fn rollup_pss_or_rss_mb(r: &super::ProcSmapsRollup) -> Option<u64> {
+    let bytes = if r.pss_bytes > 0 {
+        r.pss_bytes
+    } else {
+        r.rss_bytes
+    };
+    (bytes > 0).then(|| bytes.div_ceil(1024 * 1024).max(1))
+}
+
+/// Measure Proportional Set Size (PSS) in MiB on Linux via `/proc/<pid>/smaps_rollup`,
+/// falling back to [`measure_process_rss_mb`] when PSS is unavailable.
+pub fn measure_process_pss_or_rss_mb(pid: u32) -> u64 {
+    super::read_proc_smaps_rollup(pid)
+        .and_then(|r| rollup_pss_or_rss_mb(&r))
+        .unwrap_or_else(|| measure_process_rss_mb(pid))
+}
+
 /// `some avg10` stall percentage parsed from `/proc/pressure/memory` text (`None` when absent,
 /// malformed or negative — PSI percentages are `0.0..=100.0+`).
 pub fn parse_memory_pressure_some_avg10(text: &str) -> Option<f32> {
@@ -174,7 +193,7 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
                 if e.pid == 0 || unsafe { libc::kill(e.pid as i32, 0) != 0 } {
                     return false;
                 }
-                let rss = measure_process_rss_mb(e.pid);
+                let rss = measure_process_pss_or_rss_mb(e.pid);
                 if rss == 0 {
                     return false;
                 }

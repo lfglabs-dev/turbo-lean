@@ -710,6 +710,10 @@ impl MaterializedClosure {
     /// `0o500` mode (both by pathname and, on Linux, relative to the pinned `dir_fd`), and
     /// every verified `ctime` predates the fence.
     pub(super) fn binding(&self) -> ClosureBinding {
+        self.binding_with_workers(None)
+    }
+
+    pub(super) fn binding_with_workers(&self, workers_override: Option<usize>) -> ClosureBinding {
         let mut ordered = self.fence.is_some();
         #[cfg(unix)]
         for (anc, dev, ino, ctime_ns, has_subsec, check_ctime) in &self.ancestors {
@@ -752,57 +756,107 @@ impl MaterializedClosure {
         #[cfg(not(unix))]
         let _ = (&self.ancestors, self.taken_at_ns);
 
-        for (path, sig) in &self.dirs {
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return ClosureBinding::Changed;
-            };
+        let check_item = |(path, sig): &(PathBuf, OleanFileStatSig), is_dir: bool| -> Option<bool> {
+            let meta = fs::symlink_metadata(path).ok()?;
             #[cfg(unix)]
-            {
+            if is_dir {
                 use std::os::unix::fs::PermissionsExt;
                 if !meta.is_dir() || (meta.permissions().mode() & 0o777) != 0o500 {
-                    return ClosureBinding::Changed;
+                    return None;
                 }
             }
             if OleanFileStatSig::from_meta(&meta) != *sig {
-                return ClosureBinding::Changed;
+                return None;
             }
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::io::AsRawFd;
-                let Ok(rel) = path.strip_prefix(&self.dir) else {
-                    return ClosureBinding::Changed;
+                let rel = path.strip_prefix(&self.dir).ok()?;
+                let (fd_sig, fd_mode) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel)?;
+                let mode_ok = if is_dir {
+                    (fd_mode & libc::S_IFMT) == libc::S_IFDIR && (fd_mode & 0o777) == 0o500
+                } else {
+                    (fd_mode & libc::S_IFMT) == libc::S_IFREG
                 };
-                let Some((fd_sig, fd_mode)) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel) else {
-                    return ClosureBinding::Changed;
-                };
-                if (fd_mode & libc::S_IFMT) != libc::S_IFDIR
-                    || (fd_mode & 0o777) != 0o500
-                    || fd_sig != *sig
-                {
-                    return ClosureBinding::Changed;
+                if fd_sig != *sig || !mode_ok {
+                    return None;
                 }
             }
-            ordered &= self.fence.is_some_and(|f| sig.ctime_ns() < f);
-        }
-        for (path, sig) in &self.files {
-            let now = fs::symlink_metadata(path).map(|m| OleanFileStatSig::from_meta(&m));
-            if now.as_ref().ok() != Some(sig) {
+            Some(self.fence.is_some_and(|f| sig.ctime_ns() < f))
+        };
+        let total_items = self.dirs.len() + self.files.len();
+        let force_serial = {
+            #[cfg(test)]
+            {
+                digest_test_hooks::has_active_hooks()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let workers = workers_override
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .clamp(1, 16)
+            .min(total_items.max(1));
+        if force_serial || workers <= 1 || (workers_override.is_none() && total_items < 128) {
+            for item in &self.dirs {
+                let Some(ord) = check_item(item, true) else {
+                    return ClosureBinding::Changed;
+                };
+                ordered &= ord;
+            }
+            for item in &self.files {
+                let Some(ord) = check_item(item, false) else {
+                    return ClosureBinding::Changed;
+                };
+                ordered &= ord;
+            }
+        } else {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let changed = AtomicBool::new(false);
+            let all_ord = AtomicBool::new(ordered);
+            let chunk = total_items.div_ceil(workers);
+            let run_slice = |lo: usize, hi: usize| {
+                for idx in lo..hi {
+                    if changed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = if idx < self.dirs.len() {
+                        check_item(&self.dirs[idx], true)
+                    } else {
+                        check_item(&self.files[idx - self.dirs.len()], false)
+                    };
+                    match res {
+                        Some(true) => {}
+                        Some(false) => all_ord.store(false, Ordering::Relaxed),
+                        None => {
+                            changed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            };
+            std::thread::scope(|s| {
+                for w in 0..workers {
+                    let (lo, hi) = (w * chunk, ((w + 1) * chunk).min(total_items));
+                    if lo < hi
+                        && std::thread::Builder::new()
+                            .spawn_scoped(s, move || run_slice(lo, hi))
+                            .is_err()
+                    {
+                        run_slice(lo, hi);
+                    }
+                }
+            });
+            if changed.load(Ordering::Relaxed) {
                 return ClosureBinding::Changed;
             }
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::io::AsRawFd;
-                let Ok(rel) = path.strip_prefix(&self.dir) else {
-                    return ClosureBinding::Changed;
-                };
-                let Some((fd_sig, fd_mode)) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel) else {
-                    return ClosureBinding::Changed;
-                };
-                if (fd_mode & libc::S_IFMT) != libc::S_IFREG || fd_sig != *sig {
-                    return ClosureBinding::Changed;
-                }
-            }
-            ordered &= self.fence.is_some_and(|f| sig.ctime_ns() < f);
+            ordered &= all_ord.load(Ordering::Relaxed);
         }
         if ordered {
             ClosureBinding::Bound

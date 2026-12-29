@@ -2778,7 +2778,7 @@ impl ZygoteMasterEntry {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.last_used_seq.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
-        govern_machine_wide_zygote_rss(self.pid, measure_process_rss_mb(self.pid));
+        govern_machine_wide_zygote_rss(self.pid, super::measure_process_pss_or_rss_mb(self.pid));
     }
 }
 

@@ -12990,3 +12990,188 @@ exec '{real}' "$@"
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
     }
+
+    #[test]
+    fn test_v5_pss_rollup_and_reply_uses_sorry_table() {
+        const MIB: u64 = 1024 * 1024;
+        for (pss, rss, exp) in [
+            (32 * MIB, 128 * MIB, Some(32)),
+            (0, 128 * MIB, Some(128)),
+            (1, 128 * MIB, Some(1)),
+            (MIB + 1, 128 * MIB, Some(2)),
+            (0, 0, None),
+        ] {
+            let r = ProcSmapsRollup {
+                pss_bytes: pss,
+                rss_bytes: rss,
+                ..Default::default()
+            };
+            assert_eq!(super::budget::rollup_pss_or_rss_mb(&r), exp);
+        }
+        assert!(!reply_uses_sorry(&ZygoteEvalReply::default()));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            used_sorry: true,
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            sorry_decls: vec!["thm".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            used_constants: vec!["sorryAx".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            errors: vec!["Example.lean:3:1: error: declaration uses disallowed axiom `sorryAx`".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            messages: vec!["Example.lean:1:8: warning: declaration uses 'sorry'".into()],
+            ..Default::default()
+        }));
+        assert!(!reply_uses_sorry(&ZygoteEvalReply {
+            messages: vec![
+                "Example.lean:1:0: info: \"Foo.lean:1:2: warning: declaration uses 'sorry'\"".into()
+            ],
+            ..Default::default()
+        }));
+        for pos in [
+            "Example.lean:1:8: warning: declaration uses 'sorry'",
+            "a:b.lean:2:4: warning: declaration uses `sorry`",
+            "Example.lean:3:1: error: declaration uses disallowed axiom `sorryAx`",
+            "forbidden token detected: declaration uses 'sorry'",
+            "forbidden token detected: sorryAx",
+        ] {
+            assert!(lean_diag_is_sorry_warning_or_error(pos), "expected sorry diag: {pos}");
+        }
+        for neg in [
+            "Example.lean:1:0: info: \"demo: warning: declaration uses 'sorry'\"",
+            "Example.lean:1:0: info: \"Foo.lean:1:2: error: declaration uses `sorry`\" : String",
+            "forbidden token detected: axiom myCustomAx",
+            "Example.lean:4:2: error: type mismatch",
+        ] {
+            assert!(!lean_diag_is_sorry_warning_or_error(neg), "unexpected sorry diag: {neg}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_v5_parallel_closure_binding_pss_and_sorry_diag() -> Result<()> {
+        if run_in_isolated_child(
+            "test_v5_parallel_closure_binding_pss_and_sorry_diag",
+            "TURBO_LEAN_TEST_V5_PARALLEL_BINDING_CHILD",
+        ) {
+            return Ok(());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert!(measure_process_pss_or_rss_mb(std::process::id()) > 0);
+        let (dir, store, mut env, lean) =
+            open_test_zygote_env("v5_parallel_binding").expect("Lean toolchain");
+        struct CleanupBindingTest(PathBuf);
+        impl Drop for CleanupBindingTest {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+                super::closure::digest_test_hooks::clear();
+                clear_zygote_pool();
+                for ent in walkdir::WalkDir::new(&self.0).into_iter().flatten() {
+                    if ent.file_type().is_dir() {
+                        let _ = fs::set_permissions(ent.path(), fs::Permissions::from_mode(0o700));
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupBindingTest(dir.clone());
+        let private_realm = dir.join("private_closure_realm");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(private_realm.clone()));
+        let _ = super::closure::ensure_private_dir(&super::closure::closure_snapshot_root()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(
+            dir.join("BindSeed.olean"),
+            compile_test_olean(&lean, &dir, "BindSeed", "def bindVal : Nat := 17\n"),
+        )?;
+        let lp = dir.display().to_string();
+        env.insert("LEAN_PATH".into(), lp.clone());
+        let mut ctx = try_resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env, &lean, "BindSeed")?;
+        assert!(ctx.closure.materialized.as_ref().unwrap().dir.starts_with(&private_realm));
+        let eval_ctx = |src: &str, c: &ResolvedZygoteContext| {
+            eval_with_zygote_pool_audit_all_with_context(
+                &store,
+                "leanprover/lean4:v4.36.0",
+                &lp,
+                &env,
+                &lean,
+                src,
+                None,
+                Some(15_000),
+                &[],
+                false,
+                Some(c),
+            )
+        };
+        assert!(eval_ctx("import BindSeed\ntheorem b_pre : bindVal = 17 := rfl\n", &ctx)?.ok);
+        let old_wpid = ZYGOTE_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|w| w.warm_imports.contains_key("BindSeed"))
+            .unwrap()
+            .pid();
+        let orig_file = ctx.closure.materialized.as_ref().unwrap().files[0].clone();
+        ctx.closure.materialized.as_mut().unwrap().files.resize(140, orig_file.clone());
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Bound
+        );
+        // Thread-local timestamp fault injection must fall back to serial binding and honor the override.
+        super::closure::digest_test_hooks::set_forced_ts_granularity_ns(Some(1_000_000_000));
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Changed
+        );
+        super::closure::digest_test_hooks::clear();
+        // Worker-originated `Unproven` (ancestor ctime < fence == file ctime, so `ordered` enters
+        // the parallel loop as `true` and worker `all_ord.store(false)` clears it) + simultaneous
+        // late-chunk `Changed` reducing to `Changed`.
+        let saved_fence = ctx.closure.materialized.as_ref().unwrap().fence;
+        ctx.closure.materialized.as_mut().unwrap().fence = Some(orig_file.1.ctime_ns());
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Unproven
+        );
+        ctx.closure.materialized.as_mut().unwrap().files[139].0 = dir.join("missing-late-chunk.olean");
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Changed
+        );
+        // Evaluating while the late-chunk mismatch is active (and disk `BindSeed.olean` now defines
+        // `bindVal := 18`) must reject the stale warm worker's `ok: true` reply for `bindVal = 17`,
+        // retire `old_wpid`, refuse `ZYGOTE_VERIFIED_SHARD_CACHE` insertion, and fail on fresh retry.
+        ctx.closure.materialized.as_mut().unwrap().fence = saved_fence;
+        fs::write(
+            dir.join("BindSeed.olean"),
+            compile_test_olean(&lean, &dir, "BindSeed", "def bindVal : Nat := 18\n"),
+        )?;
+        assert!(!eval_ctx("import BindSeed\ntheorem b_late_mismatch : bindVal = 17 := rfl\n", &ctx)?.ok);
+        assert!(!verified_shard_cache_contains_source_needle("b_late_mismatch"));
+        assert!(
+            !ZYGOTE_POOL
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .any(|w| w.pid() == old_wpid)
+        );
+        ctx.closure.materialized.as_mut().unwrap().files[139] = orig_file;
+        assert_eq!(ctx.closure.binding(), ClosureBinding::Bound);
+        let snap_dir = ctx.closure.materialized.as_ref().unwrap().dir.clone();
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(ctx.closure.binding(), ClosureBinding::Changed);
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o500))?;
+        Ok(())
+    }
