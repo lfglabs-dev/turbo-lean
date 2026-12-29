@@ -21,7 +21,7 @@ static SHM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Emit a diagnostic warning to `stderr` when `TURBO_LEAN_DEBUG=1` is set in the environment.
 pub fn debug_log_cache_err(context: &str, err: &dyn std::fmt::Display) {
     if std::env::var("TURBO_LEAN_DEBUG").as_deref() == Ok("1") {
-        eprintln!("[turbo-lean:shm-debug] {}: {}", context, err);
+        let _ = writeln!(std::io::stderr(), "[turbo-lean:shm-debug] {}: {}", context, err);
     }
 }
 
@@ -2922,6 +2922,135 @@ pub fn cgroup_hierarchical_memory_remaining_bytes_at(cgroup_root: &Path, rel: &s
 pub fn cgroup_hierarchical_memory_remaining_mb() -> Option<u64> {
     cgroup_hierarchical_memory_remaining_bytes_at(Path::new(CGROUP_V2_ROOT), &current_cgroup_v2_rel_path()?)
         .map(|bytes| bytes / (1024 * 1024))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CompileAnonLedgerEntry { pub pid: u32, pub start_ticks: u64, pub reserved_mb: u64, pub updated_ms: u64 }
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CompileAnonLedger { entries: Vec<CompileAnonLedgerEntry> }
+
+pub fn proc_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(") ")?.1;
+        (!rest.starts_with('Z')).then(|| rest.split_whitespace().nth(19)?.parse().ok()).flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = pid; None }
+}
+
+pub fn current_proc_identity_with(pid: u32, ticks_of: impl FnOnce(u32) -> Option<u64>) -> (u32, u64) {
+    (pid, ticks_of(pid).unwrap_or(0))
+}
+
+pub fn current_proc_identity() -> (u32, u64) {
+    current_proc_identity_with(std::process::id(), proc_start_ticks)
+}
+
+fn compile_anon_ledger_dir() -> Option<PathBuf> {
+    if let Some(dir) = ensure_verified_private_staging_dir(None) { return Some(dir); }
+    let root = persistent_cache_root()?;
+    let staging = root.join("staging");
+    #[cfg(unix)]
+    { ensure_trusted_cache_root(&root)?; verify_or_create_private_dir_one(&staging, true)?; }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&staging).ok()?;
+    Some(staging)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerTxnOutcome<R> { Committed(R), PublishFailed(R) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileAnonTxnResult<R> { Committed(R), Disabled(R), PreDecideDegraded(R), PublishFailed(R) }
+
+/// Execute `decide(peer_reserved_mb) -> (new_my_reserved_mb, out)` atomically under a STRICT
+/// `O_NOFOLLOW` exclusive `flock` on `compile_anon_ledger_v1.lock`. Pre-decision failures return
+/// `Err(decide)` with the unconsumed `FnOnce`; post-decision write failures return `PublishFailed`.
+pub fn transact_compile_anon_ledger_at<R, F: FnOnce(u64) -> (u64, R)>(
+    dir: &Path, my_pid: u32, my_ticks: u64, now_ms: u64, ticks_of: impl Fn(u32) -> Option<u64>, decide: F,
+) -> Result<LedgerTxnOutcome<R>, F> {
+    let (json_path, lock_path) = (dir.join("compile_anon_ledger_v1.json"), dir.join("compile_anon_ledger_v1.lock"));
+    let Some(_guard) = acquire_flock(&lock_path, true, false).ok().flatten() else { return Err(decide); };
+    let mut state: CompileAnonLedger = match open_staging_regular_nofollow(&json_path) {
+        Ok((mut f, meta)) => {
+            use std::io::Read;
+            if meta.len() > 4 * 1024 * 1024 { return Err(decide); }
+            let mut b = Vec::with_capacity(meta.len() as usize);
+            if f.read_to_end(&mut b).is_err() { return Err(decide); }
+            if b.is_empty() { CompileAnonLedger::default() } else {
+                let Ok(parsed) = serde_json::from_slice(&b) else { return Err(decide); };
+                parsed
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CompileAnonLedger::default(),
+        Err(_) => return Err(decide),
+    };
+    let mut peer_mb = 0u64;
+    state.entries.retain(|e| {
+        if (e.pid == my_pid && e.start_ticks == my_ticks) || e.reserved_mb == 0 { return false; }
+        // R3: Confirmed-live procfs peers (`e.start_ticks > 0`) never silently expire during >10m compiles.
+        let alive = if e.start_ticks > 0 { ticks_of(e.pid) == Some(e.start_ticks) }
+            else { my_ticks == 0 && now_ms.saturating_sub(e.updated_ms) <= 600_000 };
+        if alive { peer_mb = peer_mb.saturating_add(e.reserved_mb); }
+        alive
+    });
+    let (new_my_reserved_mb, out) = decide(peer_mb);
+    if new_my_reserved_mb > 0 {
+        state.entries.push(CompileAnonLedgerEntry { pid: my_pid, start_ticks: my_ticks, reserved_mb: new_my_reserved_mb, updated_ms: now_ms });
+    }
+    match serde_json::to_vec(&state).ok().and_then(|bytes| atomic_write_shm(&json_path, &bytes).ok()) {
+        Some(()) => Ok(LedgerTxnOutcome::Committed(out)),
+        None => Ok(LedgerTxnOutcome::PublishFailed(out)),
+    }
+}
+
+pub fn sync_compile_anon_ledger_at(
+    dir: &Path, my_pid: u32, my_ticks: u64, my_reserved_mb: u64, now_ms: u64, ticks_of: impl Fn(u32) -> Option<u64>,
+) -> u64 {
+    match transact_compile_anon_ledger_at(dir, my_pid, my_ticks, now_ms, ticks_of, |peer_mb| (my_reserved_mb, peer_mb)) {
+        Ok(LedgerTxnOutcome::Committed(p) | LedgerTxnOutcome::PublishFailed(p)) => p,
+        Err(_) => 0,
+    }
+}
+
+pub fn machine_anon_ledger_enabled() -> bool {
+    rss_sched_enabled() && !matches!(parse_relaxed_bool(&std::env::var("TURBO_LEAN_MACHINE_ANON_LEDGER").unwrap_or_default()), Some(false))
+}
+
+pub fn transact_compile_anon_ledger<R, F: FnOnce(u64) -> (u64, R)>(decide: F) -> CompileAnonTxnResult<R> {
+    if !machine_anon_ledger_enabled() { return CompileAnonTxnResult::Disabled(decide(0).1); }
+    let Some(dir) = compile_anon_ledger_dir() else { return CompileAnonTxnResult::PreDecideDegraded(decide(0).1); };
+    let (pid, ticks) = current_proc_identity();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    match transact_compile_anon_ledger_at(&dir, pid, ticks, now_ms, proc_start_ticks, decide) {
+        Ok(LedgerTxnOutcome::Committed(out)) => CompileAnonTxnResult::Committed(out),
+        Ok(LedgerTxnOutcome::PublishFailed(out)) => CompileAnonTxnResult::PublishFailed(out),
+        Err(unconsumed) => CompileAnonTxnResult::PreDecideDegraded(unconsumed(0).1),
+    }
+}
+
+pub fn sync_compile_anon_ledger_mb(my_reserved_mb: u64) -> u64 {
+    match transact_compile_anon_ledger(|peer_mb| (my_reserved_mb, peer_mb)) {
+        CompileAnonTxnResult::Committed(p) | CompileAnonTxnResult::Disabled(p)
+        | CompileAnonTxnResult::PreDecideDegraded(p) | CompileAnonTxnResult::PublishFailed(p) => p,
+    }
+}
+
+pub struct CompileAnonLedgerGuard(pub bool);
+impl Drop for CompileAnonLedgerGuard { fn drop(&mut self) { if self.0 { let _ = sync_compile_anon_ledger_mb(0); } } }
+
+/// Host `MemAvailable` (MiB) from `/proc/meminfo` (or `None` when unavailable), preserving valid
+/// critically low readings (`0..1023 kB` -> `Some(0)`) so extreme pressure never waives the gate (F3).
+pub fn parse_proc_memavailable_mb(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|l| Some(l.trim().strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()? / 1024))
+}
+
+pub fn host_mem_available_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")] { parse_proc_memavailable_mb(&fs::read_to_string("/proc/meminfo").ok()?) }
+    #[cfg(not(target_os = "linux"))] { None }
 }
 
 /// Live pre-flight guard: `TURBO_LEAN_MAX_MEMORY_MB` (`--max-memory-mb`) and the optional
@@ -6156,6 +6285,144 @@ mod tests {
             Some(v) => std::env::set_var("TURBO_LEAN_CACHE_DIR", v),
             None => std::env::remove_var("TURBO_LEAN_CACHE_DIR"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_machine_wide_compile_anon_ledger_sync_prune_and_symlink_safety() -> anyhow::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var("TL_TEST_ANON_B2_CHILD").as_deref() == Ok("1") {
+            use std::os::unix::io::AsRawFd;
+            let stg_c = PathBuf::from(std::env::var("TURBO_LEAN_STAGING_DIR").unwrap());
+            let json_c = stg_c.join("compile_anon_ledger_v1.json");
+            let expected = fs::read(&json_c)?;
+            let dev_full = fs::OpenOptions::new().write(true).open("/dev/full").expect("/dev/full required");
+            assert_eq!(unsafe { libc::dup2(dev_full.as_raw_fd(), 2) }, 2, "dup2 stderr -> /dev/full must succeed");
+            assert!(writeln!(std::io::stderr(), "probe").is_err(), "redirected stderr must fail writes");
+            let stg_hook = stg_c.clone();
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::set_permissions(&stg_hook, fs::Permissions::from_mode(0o777)).unwrap();
+                }));
+            });
+            let mut cb_calls = 0usize;
+            let only_once = Box::new(77u64);
+            let pub_res = super::transact_compile_anon_ledger(|peer_mb| { cb_calls += 1; (999, (peer_mb, *only_once)) });
+            assert_eq!(cb_calls, 1);
+            assert_eq!(pub_res, super::CompileAnonTxnResult::PublishFailed((512, 77)));
+            assert_eq!(fs::read(&json_c)?, expected, "failed publish must preserve original bytes without manual restore");
+            fs::set_permissions(&stg_c, fs::Permissions::from_mode(0o700))?;
+            drop(super::CompileAnonLedgerGuard(true));
+            assert_eq!(fs::metadata(&stg_c)?.permissions().mode() & 0o777, 0o777, "guard drop must reach atomic_write_shm hook");
+            assert_eq!(fs::read(&json_c)?, expected, "failed guard drop must preserve original bytes");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            fs::set_permissions(&stg_c, fs::Permissions::from_mode(0o700))?;
+            fs::write(stg_c.join("b2_child_done"), b"ok")?;
+            return Ok(());
+        }
+        let prev_stg = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let root = std::env::temp_dir().join(format!("tl_anon_ledger_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let stg = root.join("staging");
+        fs::create_dir_all(&stg)?;
+        fs::set_permissions(&stg, fs::Permissions::from_mode(0o700))?;
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &stg);
+        let ticks = |pid: u32| -> Option<u64> {
+            match pid {
+                101 => Some(1001),
+                102 => Some(1002),
+                103 => Some(9999), // PID reused (differs from recorded 1003)
+                _ => None,         // exited
+            }
+        };
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 512, 10_000, ticks), 0);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 768, 10_050, ticks), 512);
+        // Dead (104) and PID-reused (103 @ 1003 != 9999) entries are pruned immediately, while
+        // confirmed-live peers (101 @ 1001, 102 @ 1002) are RETAINED even past 10 minutes (t=700_000, R3).
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 103, 1003, 1024, 10_100, |p| match p { 101 => Some(1001), 102 => Some(1002), 103 => Some(1003), _ => None }), 1280);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 104, 1004, 2048, 10_110, |p| match p { 101 => Some(1001), 102 => Some(1002), 103 => Some(1003), 104 => Some(1004), _ => None }), 2304);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 600, 100_000, ticks), 768);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 600, 800_000, ticks), 768, "confirmed-live peer 102 must NOT expire after >10m");
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 400, 800_010, ticks), 600);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 0, 800_020, ticks), 400);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 0, 800_030, ticks), 0);
+        // (B1) Production procfs-failure fallback (`current_proc_identity_with` -> `0` sentinel) preserves
+        // peer reservations for 10m (600_000 ms) when procfs returns `None`, then expires them cleanly.
+        let ((p_a, tk_a), (p_b, tk_b)) = (super::current_proc_identity_with(201, |_| None), super::current_proc_identity_with(202, |_| None));
+        assert_eq!((tk_a, tk_b), (0, 0));
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_a, tk_a, 300, 1_000, |_| None), 0);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_b, tk_b, 0, 100_000, |_| None), 300);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_b, tk_b, 0, 700_000, |_| None), 0);
+        // (F2/F4) Symlinked `.lock`, symlinked `.json`, and malformed existing `.json` are all strictly fail-closed:
+        // existing ledger bytes stay byte-for-byte unchanged and no unlocked write occurs.
+        let mut live_peer = std::process::Command::new("sleep").arg("30").spawn()?;
+        let (lp_pid, lp_ticks) = (live_peer.id(), super::proc_start_ticks(live_peer.id()).unwrap());
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, lp_pid, lp_ticks, 512, 700_050, super::proc_start_ticks), 0);
+        let saved_ledger = fs::read(stg.join("compile_anon_ledger_v1.json"))?;
+        // (R1/B2.1/B2.2/B2.3) Run isolated broken-stderr (`/dev/full`) subprocess exercising real `atomic_write_shm`
+        // failure across BOTH `transact_compile_anon_ledger` AND `CompileAnonLedgerGuard::drop` with zero manual restore.
+        let b2_status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "shm_cache::tests::test_v5_machine_wide_compile_anon_ledger_sync_prune_and_symlink_safety", "--nocapture"])
+            .env("TL_TEST_ANON_B2_CHILD", "1")
+            .env("TURBO_LEAN_STAGING_DIR", &stg)
+            .env("TURBO_LEAN_DEBUG", "1")
+            .status()?;
+        let _ = live_peer.kill();
+        let _ = live_peer.wait();
+        assert!(b2_status.success(), "B2 broken-stderr subprocess failed: {b2_status}");
+        assert_eq!(fs::read(stg.join("b2_child_done"))?, b"ok", "B2 child must actually execute test body");
+        fs::remove_file(stg.join("b2_child_done"))?;
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, saved_ledger);
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep")?;
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.lock"));
+        symlink(&victim, stg.join("compile_anon_ledger_v1.lock"))?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 102, 1002, 700_060, ticks, |p| (999, p)).is_err());
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, saved_ledger, "symlinked lock must prevent ledger mutation");
+        fs::remove_file(stg.join("compile_anon_ledger_v1.lock"))?;
+        fs::write(stg.join("compile_anon_ledger_v1.json"), b"{malformed_json")?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 102, 1002, 700_070, ticks, |p| (999, p)).is_err());
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, b"{malformed_json", "malformed ledger must not be silently overwritten");
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.json"));
+        symlink(&victim, stg.join("compile_anon_ledger_v1.json"))?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 101, 1001, 700_100, ticks, |p| (512, p)).is_err());
+        assert!(fs::symlink_metadata(stg.join("compile_anon_ledger_v1.json"))?.file_type().is_symlink());
+        assert_eq!(fs::read(&victim)?, b"keep");
+
+        // (F1) Atomic concurrent admission across two schedulers: budget 2048 MiB, each holds 512 MiB,
+        // each simultaneously requests +768 MiB -> total if both admitted would be 2560 > 2048, so EXACTLY ONE wins!
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.json"));
+        let _ = super::sync_compile_anon_ledger_at(&stg, 101, 1001, 512, 700_200, ticks);
+        let _ = super::sync_compile_anon_ledger_at(&stg, 102, 1002, 512, 700_200, ticks);
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run_peer = |pid: u32, tk: u64, stg_p: PathBuf, b: std::sync::Arc<std::sync::Barrier>| {
+            std::thread::spawn(move || {
+                b.wait();
+                match super::transact_compile_anon_ledger_at(&stg_p, pid, tk, 700_210, |p| match p { 101 => Some(1001), 102 => Some(1002), _ => None }, |peer_mb| {
+                    let ok = 512u64 + peer_mb + 768 <= 2048;
+                    (if ok { 512 + 768 } else { 512 }, ok)
+                }) {
+                    Ok(super::LedgerTxnOutcome::Committed(v)) => v,
+                    _ => panic!("unexpected txn outcome"),
+                }
+            })
+        };
+        let t1 = run_peer(101, 1001, stg.clone(), bar.clone());
+        let t2 = run_peer(102, 1002, stg.clone(), bar);
+        let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+        assert_ne!(r1, r2, "atomic cross-scheduler transaction must admit exactly one of two simultaneous 768 MiB requests under 2048 MiB cap");
+
+        // (F3/F5) Sub-MiB and zero MemAvailable readings preserve Some(0), and live `/proc/self/stat` ticks parse nonzero.
+        assert_eq!(super::parse_proc_memavailable_mb("MemTotal: 16384000 kB\nMemAvailable: 8388608 kB\n"), Some(8192));
+        assert_eq!(super::parse_proc_memavailable_mb("MemAvailable: 1023 kB\n"), Some(0));
+        assert_eq!(super::parse_proc_memavailable_mb("MemAvailable: 0 kB\n"), Some(0));
+        assert_eq!(super::parse_proc_memavailable_mb("MemTotal: 1024 kB\n"), None);
+        assert!(super::proc_start_ticks(std::process::id()).is_some_and(|t| t > 0));
+        match prev_stg { Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v), None => std::env::remove_var("TURBO_LEAN_STAGING_DIR") }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[cfg(unix)]

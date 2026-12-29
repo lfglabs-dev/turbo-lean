@@ -6957,6 +6957,7 @@ fn w2_parallel_restore_enabled() -> bool {
 /// `TURBO_LEAN_COMPILE_ANON_BUDGET_PCT`). This is also the CoW-shared vs private accounting:
 /// shared parent / file-backed pages are charged once to the headroom, never per worker.
 fn w2_rss_anon_budget_mb(effective_budget_mb: u64) -> u64 {
+    if effective_budget_mb == 0 { return 0; }
     let pct = std::env::var("TURBO_LEAN_COMPILE_ANON_BUDGET_PCT").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&p| (1..=100).contains(&p)).unwrap_or(50);
     (effective_budget_mb.saturating_mul(pct) / 100).max(1)
 }
@@ -7043,7 +7044,28 @@ impl RssAdmissionState {
         match anon_budget_mb { None => true, Some(budget) => self.committed_mb(live_mb).saturating_add(next_est_mb) <= budget }
     }
 
+    fn admit_machine_wide(
+        &self, active_compiles: usize, next_est_mb: u64, live_mb: Option<u64>, psi_some_avg10: Option<f32>,
+        anon_budget_mb: Option<u64>, cgroup_remaining_mb: Option<u64>, peer_reserved_mb: u64, host_avail_mb: Option<u64>,
+    ) -> bool {
+        if active_compiles == 0 { return true; }
+        if !self.admit(active_compiles, next_est_mb, live_mb, psi_some_avg10, anon_budget_mb, cgroup_remaining_mb) { return false; }
+        let machine_res = self.reserved_total_mb().saturating_add(peer_reserved_mb).saturating_add(next_est_mb);
+        if cgroup_remaining_mb.is_some_and(|rem| machine_res > rem) { return false; }
+        match (anon_budget_mb, host_avail_mb) {
+            (Some(budget), _) => self.committed_mb(live_mb).saturating_add(peer_reserved_mb).saturating_add(next_est_mb) <= budget,
+            (None, Some(avail_mb)) => machine_res <= w2_rss_anon_budget_mb(avail_mb),
+            (None, None) => true,
+        }
+    }
+
     fn reserve(&mut self, mod_name: &str, epoch: u64, est_mb: u64, from_history: bool) { self.reserved.insert((mod_name.to_string(), epoch), (est_mb, from_history)); }
+
+    fn drain_queued_compiles<T, U>(&mut self, q: &mut VecDeque<(String, String, u64, usize, bool, T, U)>) -> usize {
+        let n = q.len();
+        for (m, _, ep, ..) in q.drain(..) { let _ = self.retire(&m, ep); }
+        n
+    }
 
     /// Unconditionally release the reservation of the finished generation `(mod_name, epoch)`;
     /// returns `Some(estimate_came_from_history)` when a matching reservation existed, `None`
@@ -7796,6 +7818,8 @@ fn build_project_modules_native_inner(
         w2_rss_intersect_budgets(w2_rss_explicit_budget_mb(), crate::shm_cache::cgroup_capped_budget_mb()).map(w2_rss_anon_budget_mb)
     } else { None };
     let mut rss_admission = RssAdmissionState::new(if rss_anon_budget_mb.is_some() { w2_rss_live_memory_mb().unwrap_or(0) } else { 0 });
+    let _anon_ledger_guard = crate::shm_cache::CompileAnonLedgerGuard(rss_sched);
+    if rss_sched { let _ = crate::shm_cache::sync_compile_anon_ledger_mb(0); }
     let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, u64, bool)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
@@ -8963,22 +8987,50 @@ fn build_project_modules_native_inner(
                     // re-runs this loop. Kill-switched entirely: `TURBO_LEAN_RSS_SCHED=0`
                     // performs zero estimation work (no metadata reads, no /proc probes).
                     let (mut next_est_mb, mut next_from_history) = (0, false);
+                    let mut admitted_in_ledger: Option<(String, u64)> = None;
                     if rss_sched {
                         let next_mod = match ready_compile_heap.peek() { Some((_, Reverse(m))) => m.clone(), None => break };
+                        if !compile_keys.contains_key(&next_mod) {
+                            let _ = ready_compile_heap.pop();
+                            continue;
+                        }
+                        let epoch = module_epoch.get(&next_mod).copied().unwrap_or(0);
                         let historical_mb = crate::shm_cache::read_module_peak_rss_mb(&canon_dir, &next_mod);
                         let (src_bytes, imports) = dag.nodes.get(&next_mod).map_or((0, 0), |n| (fs::metadata(&n.src_path).map(|m| m.len()).unwrap_or(0), n.direct_dag_deps.len()));
                         next_est_mb = rss_admission.module_estimate_mb(historical_mb, src_bytes, imports);
                         next_from_history = historical_mb.is_some();
                         let (live_mb, psi) = (rss_anon_budget_mb.is_some().then(w2_rss_live_memory_mb).flatten(), rss_sched.then(crate::zygote::memory_pressure_some_avg10).flatten());
-                        // Astra fix 2: hierarchical headroom — min(memory.max_i - memory.current_i)
-                        // across EVERY bounded ancestor, not the leaf current under the tightest max.
-                        if !rss_admission.admit(in_flight_compiles, next_est_mb, live_mb, psi, rss_anon_budget_mb, crate::shm_cache::cgroup_hierarchical_memory_remaining_mb()) { break; }
+                        let cg_rem = crate::shm_cache::cgroup_hierarchical_memory_remaining_mb();
+                        let host_avail = (rss_anon_budget_mb.is_none() && cg_rem.is_none() && crate::shm_cache::machine_anon_ledger_enabled()).then(crate::shm_cache::host_mem_available_mb).flatten();
+                        // Atomic check-and-reserve under the exclusive SHM ledger flock (F1/R1).
+                        let cur_res = rss_admission.reserved_total_mb();
+                        let admitted = match crate::shm_cache::transact_compile_anon_ledger(|peer_reserved_mb| {
+                            let ok = rss_admission.admit_machine_wide(in_flight_compiles, next_est_mb, live_mb, psi, rss_anon_budget_mb, cg_rem, peer_reserved_mb, host_avail);
+                            let next_total = if ok { cur_res.saturating_add(next_est_mb) } else { cur_res };
+                            (next_total, ok)
+                        }) {
+                            crate::shm_cache::CompileAnonTxnResult::Committed(ok)
+                            | crate::shm_cache::CompileAnonTxnResult::Disabled(ok) => ok,
+                            crate::shm_cache::CompileAnonTxnResult::PreDecideDegraded(ok)
+                            | crate::shm_cache::CompileAnonTxnResult::PublishFailed(ok) => ok && in_flight_compiles == 0,
+                        };
+                        if !admitted { break; }
+                        rss_admission.reserve(&next_mod, epoch, next_est_mb, next_from_history);
+                        admitted_in_ledger = Some((next_mod, epoch));
                     }
+                    let rollback_reserved = |adm: &mut RssAdmissionState, slot: &Option<(String, u64)>| {
+                        if let Some((ref m, ep)) = *slot {
+                            let _ = adm.retire(m, ep);
+                            let _ = crate::shm_cache::sync_compile_anon_ledger_mb(adm.reserved_total_mb());
+                        }
+                    };
                     let Some((prio, Reverse(mod_name))) = ready_compile_heap.pop() else {
+                        rollback_reserved(&mut rss_admission, &admitted_in_ledger);
                         break;
                     };
                     let Some(mod_key) = compile_keys.remove(&mod_name) else {
                         // Entry was invalidated/rolled back while queued in `ready_compile_heap`.
+                        rollback_reserved(&mut rss_admission, &admitted_in_ledger);
                         continue;
                     };
                     let epoch = module_epoch.get(&mod_name).copied().unwrap_or(0);
@@ -8987,6 +9039,7 @@ fn build_project_modules_native_inner(
                         .get(&mod_name)
                         .filter(|n| preserve_project || package_is_read_only(&canon_dir, &n.pkg_root))
                     {
+                        rollback_reserved(&mut rss_admission, &admitted_in_ledger);
                         fatal_err = Some(read_only_package_rebuild_error(
                             &canon_dir,
                             node,
@@ -8995,6 +9048,7 @@ fn build_project_modules_native_inner(
                         break;
                     }
                     if !cfg.lean_bin.is_file() {
+                        rollback_reserved(&mut rss_admission, &admitted_in_ledger);
                         fatal_err = Some(anyhow::anyhow!(
                             "Cannot compile uncached Lean module `{}` for {} because no `lean` compiler binary is installed on this host (requested toolchain `{}`)",
                             mod_name,
@@ -9004,6 +9058,7 @@ fn build_project_modules_native_inner(
                         break;
                     }
                     if is_untrusted && bwrap_bin.is_none() {
+                        rollback_reserved(&mut rss_admission, &admitted_in_ledger);
                         fatal_err = Some(anyhow::anyhow!(
                             "Untrusted module compilation requires a working bubblewrap (`bwrap`) sandbox: fail-closed sandbox gate"
                         ));
@@ -9034,8 +9089,9 @@ fn build_project_modules_native_inner(
                         drop(guard);
                         audit_work_cv.notify_one();
                     }
-                    if rss_sched {
+                    if rss_sched && admitted_in_ledger.is_none() {
                         rss_admission.reserve(&mod_name, epoch, next_est_mb, next_from_history);
+                        let _ = crate::shm_cache::sync_compile_anon_ledger_mb(rss_admission.reserved_total_mb());
                     }
                     {
                         let mut guard =
@@ -9278,12 +9334,16 @@ fn build_project_modules_native_inner(
                 compile_keys.clear();
                 pre_compile_local_pairs.clear();
                 pending_audit_queue.clear();
-                rss_admission.reserved.clear();
                 {
+                    // R2: Retire ONLY discarded queued compile jobs; retain active worker reservations
+                    // in `rss_admission.reserved` and the published ledger until `CompileFinished` arrives.
                     let mut guard = compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let dropped = guard.len();
-                    guard.clear();
+                    let dropped = rss_admission.drain_queued_compiles(&mut guard);
                     in_flight_compiles = in_flight_compiles.saturating_sub(dropped);
+                    drop(guard);
+                    if rss_sched && dropped > 0 {
+                        let _ = crate::shm_cache::sync_compile_anon_ledger_mb(rss_admission.reserved_total_mb());
+                    }
                 }
                 {
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -9419,6 +9479,7 @@ fn build_project_modules_native_inner(
                         if let Some(kib) = rss_admission.complete_result(&mod_name, epoch, epoch_current, res.is_ok() && fatal_err.is_none(), peak_rss_kib) {
                             crate::shm_cache::record_module_peak_rss_kib(&canon_dir, &mod_name, kib);
                         }
+                        let _ = crate::shm_cache::sync_compile_anon_ledger_mb(rss_admission.reserved_total_mb());
                     }
                     if fatal_err.is_some() {
                         continue;
@@ -11686,6 +11747,37 @@ mod w2_rss_tests {
         std::env::remove_var("TURBO_LEAN_MEM_BUDGET_MB"); assert_eq!(w2_rss_explicit_budget_mb(), Some(8192), "TURBO_LEAN_MAX_MEMORY_MB alone still honored");
         std::env::remove_var("TURBO_LEAN_MAX_MEMORY_MB"); assert_eq!(w2_rss_explicit_budget_mb(), None, "no env budgets -> cgroup/meminfo only");
         w2_rss_restore_env("TURBO_LEAN_MEM_BUDGET_MB", prev_b); w2_rss_restore_env("TURBO_LEAN_MAX_MEMORY_MB", prev_m);
+    }
+
+    #[test] fn v5_rss_machine_wide_peer_reservations_and_host_memavailable_admission() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        w2_rss_test_env();
+        let mut st = RssAdmissionState::new(0);
+        st.reserve("Local0", 0, 512, false);
+        // Zero active workers ALWAYS admit even when peer_reserved_mb saturates the machine budget.
+        assert!(st.admit_machine_wide(0, 512, None, Some(95.0), Some(1024), Some(256), 4096, Some(256)));
+        // Under a 2048 MiB anon budget: 512 local + 1024 peer + 512 next = 2048 fits, 1025 peer defers.
+        assert!(st.admit_machine_wide(1, 512, None, None, Some(2048), None, 1024, None));
+        assert!(!st.admit_machine_wide(1, 512, None, None, Some(2048), None, 1025, None));
+        // Under cgroup headroom 1600 MiB: 512 local + 512 peer + 512 next = 1536 fits, 600 peer defers.
+        assert!(st.admit_machine_wide(1, 512, None, None, None, Some(1600), 512, None));
+        assert!(!st.admit_machine_wide(1, 512, None, None, None, Some(1600), 600, None));
+        // Unbounded host (no explicit/cgroup budget) uses `w2_rss_anon_budget_mb(host_avail_mb)` (50% of 4096 = 2048 MiB),
+        // and critically low `Some(0)` host availability vetoes active>0 dispatches while still admitting active==0 (F3).
+        assert!(st.admit_machine_wide(1, 512, None, None, None, None, 1024, Some(4096)));
+        assert!(!st.admit_machine_wide(1, 512, None, None, None, None, 1025, Some(4096)));
+        assert!(!st.admit_machine_wide(1, 1, None, None, None, None, 0, Some(0)));
+        assert!(st.admit_machine_wide(0, 512, None, None, None, None, 0, Some(0)));
+        // R2: Fatal-error queue drain retires ONLY queued unstarted jobs, preserving active worker reservations until completion.
+        let mut st_drain = RssAdmissionState::new(0);
+        for (m, mb) in [("RunA", 768), ("RunB", 768), ("QueC", 512), ("QueD", 512)] { st_drain.reserve(m, 1, mb, false); }
+        let mut q = VecDeque::from([("QueC".into(), "k1".into(), 1u64, 2usize, false, 10u64, false), ("QueD".into(), "k2".into(), 1u64, 2usize, false, 9u64, false)]);
+        assert_eq!(st_drain.drain_queued_compiles(&mut q), 2);
+        assert_eq!(st_drain.reserved_total_mb(), 1536, "running workers' reservations must remain live during fatal drain");
+        let _ = st_drain.complete_result("RunA", 1, true, false, None);
+        assert_eq!(st_drain.reserved_total_mb(), 768);
+        let _ = st_drain.complete_result("RunB", 1, true, false, None);
+        assert_eq!(st_drain.reserved_total_mb(), 0);
     }
 
     #[test] fn w2_rss_catch_job_panic_maps_panic_to_one_failed_completion() {
