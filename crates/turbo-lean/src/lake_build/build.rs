@@ -2592,26 +2592,70 @@ fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
 
 const NOOP_ROOT_CONFIG_FILES: [&str; 6] = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json", "turbo-lean.toml", "turbo-lean.local.toml"];
 
+fn noop_custom_config_filenames(cf: &str) -> Option<Vec<String>> {
+    let cf = cf.trim();
+    if cf.is_empty() || matches!(cf, "." | "..") || cf.contains(['/', '\\', '\0']) { return None; }
+    Some(if Path::new(cf).extension().is_some() { vec![cf.to_string()] } else { vec![format!("{cf}.lean"), format!("{cf}.toml")] })
+}
+
 fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopStatEntry>> {
     if noop_fastpath_disabled() { return None; }
     let mut out: Vec<NoopStatEntry> = NOOP_ROOT_CONFIG_FILES.iter().map(|n| stat_noop_entry(&canon_dir.join(n))).collect::<Option<Vec<_>>>()?;
-    // Also pre-snapshot workspace-contained dependency config files under `.lake/packages/*`
-    // BEFORE `resolve_output_config` so any concurrent dep config mutation during resolution
-    // fails the coherence check just like root config files (Astra v1 Finding #1).
-    let pkgs_dir = canon_dir.join(".lake/packages");
-    if let Some(pst) = stat_noop_entry(&pkgs_dir) {
-        if pst.kind == NoopEntryKind::Dir {
-            for ent in fs::read_dir(&pkgs_dir).ok()? {
-                let ent = ent.ok()?;
-                let p = ent.path();
-                if ent.file_type().ok()?.is_dir() {
-                    let dst = stat_noop_entry(&p)?;
-                    if dst.kind != NoopEntryKind::Dir { return None; }
-                    for cfg_name in NOOP_ROOT_CONFIG_FILES {
-                        let cp = p.join(cfg_name);
-                        let cst = stat_noop_entry(&cp)?;
-                        if !matches!(cst.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                        out.push(cst);
+    let mut seen_paths: std::collections::HashSet<PathBuf> = out.iter().map(|e| e.path.clone()).collect();
+    let snap_dep_dir = |dep_canon: &Path, custom_cfg: Option<&str>, seen: &mut std::collections::HashSet<PathBuf>, out: &mut Vec<NoopStatEntry>| -> Option<()> {
+        if !dep_canon.starts_with(canon_dir) || dep_canon == canon_dir { return Some(()); }
+        if stat_noop_entry(dep_canon)?.kind != NoopEntryKind::Dir { return None; }
+        let extra = match custom_cfg { Some(cf) => noop_custom_config_filenames(cf)?, None => Vec::new() };
+        for cfg_name in NOOP_ROOT_CONFIG_FILES.iter().copied().chain(extra.iter().map(String::as_str)) {
+            let cp = dep_canon.join(cfg_name);
+            if seen.insert(cp.clone()) {
+                let cst = stat_noop_entry(&cp)?;
+                if !matches!(cst.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
+                out.push(cst);
+            }
+        }
+        Some(())
+    };
+    // Pre-snapshot workspace-contained dependency config files BEFORE `resolve_output_config`
+    // (including `lake-manifest.json` `dir`/`subDir`/custom `packagesDir`/`configFile` entries
+    // and 2-level scoped `.lake/packages/<scope>/<name>` directories such as Verity's `evmyul/sha2`).
+    let mut pkgs_dirs: Vec<PathBuf> = vec![canon_dir.join(".lake/packages")];
+    if out[3].kind == NoopEntryKind::File {
+        let manifest_bytes = fs::read(&out[3].path).ok()?;
+        if stat_noop_entry(&out[3].path).as_ref() != Some(&out[3]) { return None; }
+        let val: serde_json::Value = serde_json::from_slice(&manifest_bytes).ok()?;
+        let pdir_str = val.get("packagesDir").and_then(|v| v.as_str()).unwrap_or(".lake/packages");
+        let pdir_abs = clean_path(&canon_dir.join(pdir_str));
+        if pdir_abs.starts_with(canon_dir) && !pkgs_dirs.contains(&pdir_abs) { pkgs_dirs.push(pdir_abs); }
+        for pkg in val.get("packages").and_then(|v| v.as_array()).into_iter().flatten() {
+            let raw_name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let mrel = crate::module_builder::module_name_to_rel_slash(raw_name).replace('/', ".");
+            let dir_name = if mrel.is_empty() { crate::module_builder::clean_lake_ident(raw_name) } else { mrel };
+            let base_dir = if pkg.get("type").and_then(|v| v.as_str()).unwrap_or("git") == "path" {
+                pkg.get("dir").and_then(|v| v.as_str()).map(|d| canon_dir.join(d)).unwrap_or_else(|| canon_dir.join(pdir_str).join(&dir_name))
+            } else {
+                canon_dir.join(pdir_str).join(&dir_name)
+            };
+            let cand_dir = pkg.get("subDir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map_or(base_dir.clone(), |sd| base_dir.join(sd));
+            if let Ok(dep_canon) = cand_dir.canonicalize() {
+                snap_dep_dir(&dep_canon, pkg.get("configFile").and_then(|v| v.as_str()), &mut seen_paths, &mut out)?;
+            }
+        }
+    }
+    for pkgs_dir in pkgs_dirs {
+        if !stat_noop_entry(&pkgs_dir).is_some_and(|st| st.kind == NoopEntryKind::Dir) { continue; }
+        let Ok(pkgs_canon) = pkgs_dir.canonicalize() else { continue; };
+        if !pkgs_canon.starts_with(canon_dir) { return None; }
+        for ent in fs::read_dir(&pkgs_canon).ok()? {
+            let ent = ent.ok()?;
+            if matches!(ent.file_name().to_str(), Some(".lake" | ".git")) || !ent.file_type().ok()?.is_dir() { continue; }
+            let p = ent.path();
+            snap_dep_dir(&p, None, &mut seen_paths, &mut out)?;
+            if !p.join("lakefile.toml").is_file() && !p.join("lakefile.lean").is_file() {
+                for sub in fs::read_dir(&p).ok()? {
+                    let sub = sub.ok()?;
+                    if !matches!(sub.file_name().to_str(), Some(".lake" | ".git")) && sub.file_type().ok()?.is_dir() {
+                        snap_dep_dir(&sub.path(), None, &mut seen_paths, &mut out)?;
                     }
                 }
             }
@@ -2721,66 +2765,80 @@ fn snapshot_noop_inputs(
     }
     for pkg in all_pkgs() {
         let pkg_canon = pkg.pkg_root.canonicalize().ok()?;
-        if !pkg_canon.starts_with(canon_dir) { return None; }
+        if !pkg_canon.starts_with(canon_dir) { prof_miss("dep_outside_workspace"); return None; }
         stat_confined_ancestors(canon_dir, &pkg_canon, true, &mut seen_walk, &mut entries)?;
         if pkg_canon != canon_dir {
-            // Require every dependency config file to have been pre-snapshotted BEFORE
-            // `resolve_output_config` (and verified unchanged above), guaranteeing dep configs
-            // have the same pre-resolution coherence bound as root configs.
             for cfg_name in NOOP_ROOT_CONFIG_FILES {
                 let p = pkg_canon.join(cfg_name);
-                if !pre_cfg_map.contains_key(p.as_path()) { return None; }
+                if !pre_cfg_map.contains_key(p.as_path()) { prof_miss(&format!("dep_cfg_not_presnapped:{}", p.display())); return None; }
             }
-            // Pin `.git/HEAD`, `.git/index`, and (for symbolic `HEAD`) the referenced ref file
-            // plus `.git/packed-refs` so any git checkout, branch advance, or index change in a
-            // pinned dependency package invalidates the receipt.
-            let git_dir = pkg_canon.join(".git");
-            if let Some(gst) = stat_noop_entry(&git_dir) {
-                if gst.kind == NoopEntryKind::Dir {
-                    if seen_walk.insert(git_dir.clone()) { entries.push(gst); }
-                    let head_p = git_dir.join("HEAD");
-                    let head_st = stat_noop_entry(&head_p)?;
-                    if !matches!(head_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                    if head_st.kind == NoopEntryKind::File {
-                        let head_txt = fs::read_to_string(&head_p).ok()?;
-                        if stat_noop_entry(&head_p).as_ref() != Some(&head_st) { return None; }
-                        if let Some(sym_ref) = head_txt.trim().strip_prefix("ref:") {
-                            let sym_ref = sym_ref.trim();
-                            let ref_p = clean_path(&git_dir.join(sym_ref));
-                            if !ref_p.starts_with(&git_dir) { return None; }
-                            stat_confined_ancestors(&git_dir, &ref_p, false, &mut seen_walk, &mut entries)?;
-                            let ref_st = stat_noop_entry(&ref_p)?;
-                            if !matches!(ref_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                            // Fail closed on chained symbolic refs (`ref:` inside a loose ref file).
-                            if ref_st.kind == NoopEntryKind::File {
-                                let ref_txt = fs::read_to_string(&ref_p).ok()?;
-                                if stat_noop_entry(&ref_p).as_ref() != Some(&ref_st)
-                                    || ref_txt.trim().starts_with("ref:")
-                                {
-                                    return None;
-                                }
-                            }
-                            if seen_walk.insert(ref_p) { entries.push(ref_st); }
-                            let packed_p = git_dir.join("packed-refs");
-                            if seen_walk.insert(packed_p.clone()) {
-                                let st = stat_noop_entry(&packed_p)?;
-                                if !matches!(st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                                entries.push(st);
+            for cf in cfg.manifest_packages.iter().filter(|mp| mp.dir.canonicalize().ok().as_deref() == Some(pkg_canon.as_path())).filter_map(|mp| mp.config_file.as_deref()) {
+                let Some(names) = noop_custom_config_filenames(cf) else { prof_miss("dep_custom_cfg_invalid"); return None; };
+                for n in names {
+                    let p = pkg_canon.join(n);
+                    if !pre_cfg_map.contains_key(p.as_path()) { prof_miss(&format!("dep_custom_cfg_not_presnapped:{}", p.display())); return None; }
+                }
+            }
+            // Pin `.git/HEAD`, `.git/index`, and symbolic ref + `packed-refs` (both `.git` dirs
+            // and workspace-confined submodule `.git` gitdir files).
+            let git_entry = pkg_canon.join(".git");
+            let resolved_git_dir = match stat_noop_entry(&git_entry) {
+                Some(gst) if gst.kind == NoopEntryKind::Dir => {
+                    if seen_walk.insert(git_entry.clone()) { entries.push(gst); }
+                    Some(git_entry)
+                }
+                Some(gst) if gst.kind == NoopEntryKind::File => {
+                    let git_txt = fs::read_to_string(&git_entry).ok()?;
+                    if stat_noop_entry(&git_entry).as_ref() != Some(&gst) { return None; }
+                    let Some(rel_gd) = git_txt.trim().strip_prefix("gitdir:") else { prof_miss("dep_gitfile_malformed"); return None; };
+                    let gd_canon = pkg_canon.join(rel_gd.trim()).canonicalize().ok()?;
+                    if !gd_canon.starts_with(canon_dir) { prof_miss("dep_gitdir_outside_workspace"); return None; }
+                    stat_confined_ancestors(canon_dir, &gd_canon, true, &mut seen_walk, &mut entries)?;
+                    if seen_walk.insert(git_entry) { entries.push(gst); }
+                    Some(gd_canon)
+                }
+                Some(gst) if gst.kind == NoopEntryKind::Missing => None,
+                _ => { prof_miss("dep_git_invalid_kind"); return None; }
+            };
+            if let Some(git_dir) = resolved_git_dir {
+                let head_p = git_dir.join("HEAD");
+                let head_st = stat_noop_entry(&head_p)?;
+                if !matches!(head_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
+                if head_st.kind == NoopEntryKind::File {
+                    let head_txt = fs::read_to_string(&head_p).ok()?;
+                    if stat_noop_entry(&head_p).as_ref() != Some(&head_st) { return None; }
+                    if let Some(sym_ref) = head_txt.trim().strip_prefix("ref:") {
+                        let sym_ref = sym_ref.trim();
+                        let ref_p = clean_path(&git_dir.join(sym_ref));
+                        if !ref_p.starts_with(&git_dir) { return None; }
+                        stat_confined_ancestors(&git_dir, &ref_p, false, &mut seen_walk, &mut entries)?;
+                        let ref_st = stat_noop_entry(&ref_p)?;
+                        if !matches!(ref_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
+                        // Fail closed on chained symbolic refs (`ref:` inside a loose ref file).
+                        if ref_st.kind == NoopEntryKind::File {
+                            let ref_txt = fs::read_to_string(&ref_p).ok()?;
+                            if stat_noop_entry(&ref_p).as_ref() != Some(&ref_st)
+                                || ref_txt.trim().starts_with("ref:")
+                            {
+                                return None;
                             }
                         }
+                        if seen_walk.insert(ref_p) { entries.push(ref_st); }
+                        let packed_p = git_dir.join("packed-refs");
+                        if seen_walk.insert(packed_p.clone()) {
+                            let st = stat_noop_entry(&packed_p)?;
+                            if !matches!(st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
+                            entries.push(st);
+                        }
                     }
-                    if seen_walk.insert(head_p) { entries.push(head_st); }
-                    let idx_p = git_dir.join("index");
-                    if seen_walk.insert(idx_p.clone()) {
-                        let st = stat_noop_entry(&idx_p)?;
-                        if !matches!(st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
-                        entries.push(st);
-                    }
-                } else if gst.kind != NoopEntryKind::Missing {
-                    return None;
                 }
-            } else {
-                return None;
+                if seen_walk.insert(head_p) { entries.push(head_st); }
+                let idx_p = git_dir.join("index");
+                if seen_walk.insert(idx_p.clone()) {
+                    let st = stat_noop_entry(&idx_p)?;
+                    if !matches!(st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
+                    entries.push(st);
+                }
             }
         }
         for inp in &pkg.inputs {
@@ -2877,7 +2935,8 @@ fn snapshot_noop_inputs(
                 // Non-`.lean`, non-config regular-file symlinks (e.g. `docs/README.md`) are
                 // recorded as `IgnoredFileSymlink` so publication and lookup revalidate that the
                 // target remains a regular file (failing closed if it vanishes or becomes a dir).
-                let is_cfg = pkg_roots.contains(&dir) && ent.file_name().to_str().is_some_and(|n| NOOP_ROOT_CONFIG_FILES.contains(&n));
+                let is_cfg = pre_cfg_map.contains_key(p.as_path())
+                    || (pkg_roots.contains(&dir) && ent.file_name().to_str().is_some_and(|n| NOOP_ROOT_CONFIG_FILES.contains(&n)));
                 if is_cfg || p.extension().and_then(|s| s.to_str()) == Some("lean") { return None; }
                 let st = stat_noop_entry(&p)?;
                 if st.kind != NoopEntryKind::IgnoredFileSymlink { return None; }
@@ -2896,20 +2955,7 @@ fn snapshot_noop_inputs(
     Some(entries)
 }
 
-pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> Option<NoopBuildReceipt> {
-    if noop_fastpath_disabled() { return None; }
-    let ws_st = stat_noop_entry(canon_dir)?;
-    if ws_st.kind != NoopEntryKind::Dir { return None; }
-    let rec = decode_noop_receipt(&fs::read(noop_receipt_path(canon_dir)).ok()?)?;
-    if rec.version != 4 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
-        || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
-        || rec.toolchain != toolchain || rec.targets != targets
-        || rec.native_link != super::native_link::native_link_enabled()
-        || rec.env_digest != noop_fastpath_env_digest() || rec.entries.is_empty()
-    {
-        return None;
-    }
-    let recorded_at_sec = rec.recorded_at_sec;
+fn par_verify_noop_entries(entries: &[NoopStatEntry], recorded_at_sec: Option<i64>) -> bool {
     let check_chunk = |chunk: &[NoopStatEntry], failed: &std::sync::atomic::AtomicBool| -> bool {
         for expected in chunk {
             if failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
@@ -2917,10 +2963,13 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return false;
             };
-            if cur != *expected
-                || (expected.kind != NoopEntryKind::Missing && expected.mtime_nsec == 0 && expected.ctime_nsec == 0
-                    && expected.mtime_sec >= recorded_at_sec.saturating_sub(1))
-            {
+            let racy_coarse = recorded_at_sec.is_some_and(|rec_sec| {
+                expected.kind != NoopEntryKind::Missing
+                    && expected.mtime_nsec == 0
+                    && expected.ctime_nsec == 0
+                    && expected.mtime_sec >= rec_sec.saturating_sub(1)
+            });
+            if cur != *expected || racy_coarse {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
@@ -2929,13 +2978,13 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
-    let ok = if workers <= 1 || rec.entries.len() < 512 {
-        check_chunk(&rec.entries, &failed)
+    if workers <= 1 || entries.len() < 128 {
+        check_chunk(entries, &failed)
     } else {
-        let chunk_size = rec.entries.len().div_ceil(workers).max(1);
+        let chunk_size = entries.len().div_ceil(workers).max(1);
         std::thread::scope(|s| {
             enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, bool>), Inline(bool) }
-            let work: Vec<Work<'_>> = rec.entries.chunks(chunk_size).map(|chunk| {
+            let work: Vec<Work<'_>> = entries.chunks(chunk_size).map(|chunk| {
                 let f = &failed;
                 match std::thread::Builder::new().spawn_scoped(s, move || check_chunk(chunk, f)) {
                     Ok(jh) => Work::Spawned(jh),
@@ -2950,8 +2999,23 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
                 acc && res
             })
         })
-    };
-    ok.then_some(rec)
+    }
+}
+
+pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> Option<NoopBuildReceipt> {
+    if noop_fastpath_disabled() { return None; }
+    let ws_st = stat_noop_entry(canon_dir)?;
+    if ws_st.kind != NoopEntryKind::Dir { return None; }
+    let rec = decode_noop_receipt(&fs::read(noop_receipt_path(canon_dir)).ok()?)?;
+    if rec.version != 4 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH
+        || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
+        || rec.toolchain != toolchain || rec.targets != targets
+        || rec.native_link != super::native_link::native_link_enabled()
+        || rec.env_digest != noop_fastpath_env_digest() || rec.entries.is_empty()
+    {
+        return None;
+    }
+    par_verify_noop_entries(&rec.entries, Some(rec.recorded_at_sec)).then_some(rec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2985,11 +3049,9 @@ pub(super) fn write_noop_fastpath_receipt(
     // F1 coherence gate: re-verify EVERY pre-build input stat BEFORE publishing the receipt.
     // If any source, config, directory, or compiler binary changed while the build was running,
     // refuse publication so we can never bless stale artifacts.
-    for pre in pre_inputs {
-        if stat_noop_entry(&pre.path).as_ref() != Some(pre) {
-            remove_noop_receipts(canon_dir);
-            return;
-        }
+    if !par_verify_noop_entries(pre_inputs, None) {
+        remove_noop_receipts(canon_dir);
+        return;
     }
     let mut entries = pre_inputs.to_vec();
     let mut seen: std::collections::HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
@@ -4317,6 +4379,54 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
             assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
             fs::remove_file(&rogue)?;
         }
+        Ok(())
+    })();
+    match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[cfg(test)]
+#[test]
+fn v5_noop_fastpath_covers_nested_scope_and_manifest_path_deps() -> Result<()> {
+    let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("LEAN_PATH");
+    std::env::remove_var("LEAN_PATH");
+    let dir = std::env::temp_dir().join(format!("v5-noop-nested-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+    for d in ["ws/.lake/packages/evmyul/sha2", "ws/vendor/d", "ws/.git/modules/sha2/refs/heads", "ws/.lake/build/lib/lean"] {
+        fs::create_dir_all(dir.join(d))?;
+    }
+    let root = dir.join("ws").canonicalize()?;
+    for (p, s) in [
+        ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        ("lakefile.toml", "name = \"ws\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"d\"\npath = \"vendor/d\"\n[[require]]\nname = \"sha2\"\npath = \".lake/packages/evmyul/sha2\"\n"),
+        ("lake-manifest.json", "{\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"name\":\"d\",\"dir\":\"vendor/d\",\"configFile\":\"custom_d.toml\",\"inherited\":false},{\"type\":\"path\",\"name\":\"sha2\",\"dir\":\".lake/packages/evmyul/sha2\",\"configFile\":\"lakefile.toml\",\"inherited\":false}],\"name\":\"ws\"}\n"),
+        ("vendor/d/custom_d.toml", "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n"), ("vendor/d/Depd.lean", "def depVal : Nat := 7\n"),
+        (".lake/packages/evmyul/sha2/lakefile.toml", "name = \"sha2\"\n[[lean_lib]]\nname = \"Sha2\"\n"), (".lake/packages/evmyul/sha2/Sha2.lean", "def shaVal : Nat := 42\n"),
+        (".lake/packages/evmyul/sha2/.git", "gitdir: ../../../../.git/modules/sha2\n"), (".git/modules/sha2/HEAD", "ref: refs/heads/main\n"),
+        (".git/modules/sha2/refs/heads/main", "0123456789abcdef0123456789abcdef01234567\n"), ("App.lean", "import Depd\nimport Sha2\ndef appVal : Nat := depVal + shaVal\n"),
+        (".lake/build/lib/lean/App.olean", "olean-mock"), (".lake/build/fake-lean", "bin"),
+    ] { fs::write(root.join(p), s)?; }
+    let res = (|| -> Result<()> {
+        let pre_cfg = snapshot_noop_root_configs(&root).context("pre_cfg must succeed")?;
+        let mut cfg = crate::module_builder::resolve_project_config(&root)?;
+        cfg.lean_bin = root.join(".lake/build/fake-lean");
+        let pre_inputs = snapshot_noop_inputs(&root, &cfg, &[], &pre_cfg, true).context("snapshot_noop_inputs must cover 2-level scope + path deps")?;
+        let (env_dig, targets) = (noop_fastpath_env_digest(), vec!["App".to_string()]);
+        let srcs = vec![root.join("App.lean"), root.join("vendor/d/Depd.lean"), root.join(".lake/packages/evmyul/sha2/Sha2.lean")];
+        let arts = vec![(root.join(".lake/build/lib/lean/App.olean"), true)];
+        write_noop_fastpath_receipt(&root, "leanprover/lean4:v4.36.0", &targets, 3, &cfg.canonical_config_digest, &env_dig, &pre_inputs, &srcs, &arts, &[]);
+        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_some(), "receipt must hit");
+        // Mutating custom_d.toml must invalidate the receipt.
+        fs::write(root.join("vendor/d/custom_d.toml"), "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n# edited\n")?;
+        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_none(), "custom configFile edit must invalidate receipt");
+        // Re-snapshot and verify submodule git ref advance invalidates the receipt.
+        let pre_cfg2 = snapshot_noop_root_configs(&root).context("pre_cfg2")?;
+        let pre_inputs2 = snapshot_noop_inputs(&root, &cfg, &[], &pre_cfg2, true).context("pre_inputs2")?;
+        write_noop_fastpath_receipt(&root, "leanprover/lean4:v4.36.0", &targets, 3, &cfg.canonical_config_digest, &env_dig, &pre_inputs2, &srcs, &arts, &[]);
+        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_some());
+        fs::write(root.join(".git/modules/sha2/refs/heads/main"), "fedcba9876543210fedcba9876543210fedcba98\n")?;
+        assert!(try_hit_noop_fastpath(&root, "leanprover/lean4:v4.36.0", &targets).is_none(), "submodule ref advance must invalidate receipt");
         Ok(())
     })();
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
