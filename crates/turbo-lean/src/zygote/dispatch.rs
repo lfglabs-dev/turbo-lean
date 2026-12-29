@@ -308,6 +308,49 @@ pub(crate) fn split_imports_csv_for_batch(shard_source: &str) -> String {
     split_shard_for_zygote(shard_source).0
 }
 
+pub(crate) fn lean_diag_is_sorry_warning_or_error(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("forbidden token detected:") {
+        return rest.contains("sorry");
+    }
+    line.match_indices(": ")
+        .find_map(|(idx, _)| {
+            let after = &line[idx + 2..];
+            let (sev, body) = after
+                .strip_prefix("info: ")
+                .map(|b| ("info", b))
+                .or_else(|| after.strip_prefix("warning: ").map(|b| ("warning", b)))
+                .or_else(|| after.strip_prefix("error: ").map(|b| ("error", b)))?;
+            let (file_ln, col) = line[..idx].rsplit_once(':')?;
+            let (file, ln) = file_ln.rsplit_once(':')?;
+            let valid_loc = !file.is_empty()
+                && !ln.is_empty()
+                && ln.bytes().all(|b| b.is_ascii_digit())
+                && !col.is_empty()
+                && col.bytes().all(|b| b.is_ascii_digit());
+            valid_loc.then(|| {
+                sev != "info"
+                    && [
+                        "declaration uses 'sorry'",
+                        "declaration uses `sorry`",
+                        "declaration uses disallowed axiom `sorryAx`",
+                    ]
+                    .iter()
+                    .any(|p| body.starts_with(p))
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn reply_uses_sorry(r: &ZygoteEvalReply) -> bool {
+    r.used_sorry
+        || !r.sorry_decls.is_empty()
+        || r.used_constants.iter().any(|c| c == "sorryAx")
+        || r.errors
+            .iter()
+            .chain(&r.messages)
+            .any(|m| lean_diag_is_sorry_warning_or_error(m))
+}
+
 pub(crate) fn zygote_context_is_still_fresh(ctx: &ResolvedZygoteContext) -> bool {
     if !ctx.closure.complete {
         return false;
@@ -1739,7 +1782,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             drop(w);
             return;
         }
-        govern_machine_wide_zygote_rss(pid, worker_rss_mb);
+        govern_machine_wide_zygote_rss(pid, measure_process_pss_or_rss_mb(pid));
         if let Ok(mut pool) = pool_mutex.lock() {
             let mut total_idle: usize = pool.values().map(|v| v.len()).sum();
             if total_idle >= max_global_idle {

@@ -3432,10 +3432,7 @@ fn run(cli: Cli) -> Result<()> {
                 })();
                 let out = match rep {
                     Ok(r) => {
-                        let has_sorry = r.used_sorry
-                            || !r.sorry_decls.is_empty()
-                            || r.used_constants.iter().any(|c| c == "sorryAx")
-                            || r.messages.iter().any(|m| m.contains("declaration uses 'sorry'"));
+                        let has_sorry = zygote::reply_uses_sorry(&r);
                         let mut errors = r.errors.clone();
                         let mut expected_ok = true;
                         for (decl_name, exp_hash) in &expected_decls {
