@@ -170,6 +170,9 @@ enum Commands {
         /// Optional path to `lean-native` binary for hybrid native executable lowering (also `TURBO_LEAN_NATIVE_BIN`)
         #[arg(long)]
         lean_native: Option<PathBuf>,
+        /// Optional trust-isolated `slean` toolchain directory or `lean` binary for `--olean` module compilation (`SLEAN_PACK=0 SLEAN_CDN=0`; isolated in `slean_untrusted` CAS unless `--audit` replays every `.olean` through stock Lean's kernel)
+        #[arg(long, env = "TURBO_LEAN_SLEAN_BACKEND")]
+        slean_backend: Option<PathBuf>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -2902,6 +2905,7 @@ fn run(cli: Cli) -> Result<()> {
             remote,
             native_link,
             lean_native,
+            slean_backend,
             ..
         } => {
             if let Some(rem_url) = remote.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -2912,6 +2916,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(ln_bin) = lean_native.as_ref().filter(|p| !p.as_os_str().is_empty()) {
                 std::env::set_var(lake_build::LEAN_NATIVE_BIN_ENV, ln_bin);
+            }
+            if let Some(sb_bin) = slean_backend.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                std::env::set_var(module_builder::SLEAN_BACKEND_ENV, sb_bin);
             }
             lake_build::run_build_command_with_diagnostics_and_audit(
                 &mut store,

@@ -1253,6 +1253,7 @@ pub(super) fn wipe_existing_module_artifacts_except(
     let ltar_path = node.c_path.with_extension("ltar");
     let bc_path = node.c_path.with_extension("bc");
     let setup_path = module_setup_json_path(node);
+    let slean_marker = node.olean_path.with_extension("turbo_slean_untrusted");
     for p in [&node.olean_path, &node.ilean_path, &srv_path, &priv_path, &ir_path, &ir_sig_path, &node.c_path, &ltar_path, &bc_path] {
         for cand in [p.clone(), PathBuf::from(format!("{}.hash", p.display())), PathBuf::from(format!("{}.trace", p.display()))] {
             if !keep.contains(&cand) { crate::db::remove_artifact(&node.pkg_root, &cand)?; }
@@ -1269,6 +1270,9 @@ pub(super) fn wipe_existing_module_artifacts_except(
     }
     crate::db::remove_artifact(&node.pkg_root, &setup_path)?;
     crate::db::remove_artifact(&node.pkg_root, node.olean_path.with_extension("trace"))?;
+    if !keep.contains(&node.olean_path) {
+        crate::db::remove_artifact(&node.pkg_root, &slean_marker)?;
+    }
     Ok(())
 }
 
@@ -4184,7 +4188,26 @@ pub(super) fn create_fresh_file(p: &Path) -> std::io::Result<fs::File> {
     if fs::symlink_metadata(p).is_ok() {
         fs::remove_file(p)?;
     }
-    fs::OpenOptions::new().write(true).create_new(true).open(p)
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(p)
+}
+
+pub(super) fn sync_slean_untrusted_marker_locked(node: &ModuleNode, keep_marked: bool) -> Result<()> {
+    let marker = node.olean_path.with_extension("turbo_slean_untrusted");
+    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
+    let _flock = acquire_publish_flock(&node.pkg_root, false)?;
+    if keep_marked {
+        write_ephemeral_sidecar_atomic(&marker, b"1\n")
+    } else {
+        crate::db::remove_artifact(&node.pkg_root, &marker)
+    }
 }
 pub(super) fn sync_parent_dir(p: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -4429,11 +4452,15 @@ pub(super) fn publish_module_artifacts_atomic(
     let dst_bc = node.c_path.with_extension("bc");
     let dst_ltar_hash = PathBuf::from(format!("{}.hash", dst_ltar.display()));
     let dst_bc_hash = PathBuf::from(format!("{}.hash", dst_bc.display()));
+    let dst_slean = node.olean_path.with_extension("turbo_slean_untrusted");
     let tmp_ltar = tmp_c.with_extension("ltar");
     let tmp_bc = tmp_c.with_extension("bc");
     let tmp_ltar_hash = PathBuf::from(format!("{}.hash", tmp_ltar.display()));
     let tmp_bc_hash = PathBuf::from(format!("{}.hash", tmp_bc.display()));
-    let pairs: [(&Path, &Path, bool); 11] = [
+    let tmp_slean = tmp_olean.with_extension("turbo_slean_untrusted");
+    let mark_slean = tmp_slean.is_file();
+    let pairs: [(&Path, &Path, bool); 12] = [
+        (&tmp_slean, &dst_slean, mark_slean),
         (tmp_olean, &node.olean_path, true),
         (tmp_ilean, &node.ilean_path, true),
         (tmp_srv, &dst_srv, node.is_module),
@@ -4631,6 +4658,9 @@ pub(super) fn publish_staged_module_compile_output(
     let tmp_priv = PathBuf::from(format!("{}.private", tmp_olean.display()));
     let tmp_ir = tmp_olean.with_extension("ir");
     let tmp_ir_sig = PathBuf::from(format!("{}.sig", tmp_ir.display()));
+    if super::active_slean_backend_bin()?.is_some() {
+        fs::write(tmp_olean.with_extension("turbo_slean_untrusted"), b"1\n")?;
+    }
     publish_module_artifacts_atomic(
         tmp_dir,
         node,
@@ -7149,14 +7179,24 @@ fn build_project_modules_native_inner(
     verified_clean_mods: Option<VerifiedCleanMods>,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
+    let slean_backend_active = super::active_slean_backend_bin()?.is_some();
+    anyhow::ensure!(!slean_backend_active || !is_untrusted, "`--slean-backend` cannot be used in untrusted mode");
     validate_audit_domain(trust_domain, kernel_audit)?;
     if !kernel_audit {
-        anyhow::ensure!(
-            trust_domain == "local_unaudited",
-            "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{trust_domain}`)"
-        );
+        if slean_backend_active {
+            anyhow::ensure!(
+                trust_domain == super::SLEAN_UNTRUSTED_DOMAIN,
+                "unaudited `--slean-backend` build must only use `slean_untrusted` CAS trust domain (got `{trust_domain}`)"
+            );
+        } else {
+            anyhow::ensure!(
+                trust_domain == "local_unaudited",
+                "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{trust_domain}`)"
+            );
+        }
     }
-    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    let _untrusted_shm_guard = (is_untrusted || (slean_backend_active && !kernel_audit))
+        .then(crate::shm_cache::enter_untrusted_shm_bypass);
     // Clear dependency setup-info memo at the start of each native build so long-lived
     // daemon/MCP processes never reuse stale setup metadata across dep updates or cone installs.
     if let Some(m) = EXT_MODULE_SETUP_INFO_MEMO.get() {
@@ -7194,7 +7234,11 @@ fn build_project_modules_native_inner(
     };
     // W2-BUILD-ZYGOTE: select exact-header CoW groups up front (parents spawn lazily on first
     // dispatch; `None` = disabled or no eligible group — the stock path is used unchanged).
-    let build_zygote_pool = BuildZygotePool::select(&cfg, &dag, &store.root);
+    // Disabled when `--slean-backend` is active so compilation actually runs `slean` (while
+    // `--audit` replay still runs stock `cfg.lean_bin`).
+    let build_zygote_pool = (!slean_backend_active)
+        .then(|| BuildZygotePool::select(&cfg, &dag, &store.root))
+        .flatten();
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] after_dag: cfg={}ms dag={}ms dag_nodes={}",
@@ -7728,7 +7772,7 @@ fn build_project_modules_native_inner(
     let ld_ref = ld_library_path_env.as_str();
     let bwrap_ref = bwrap_bin.as_deref();
     let store_root_ref = store_root_buf.as_path();
-    let rbe_endpoint_opt = if !is_untrusted {
+    let rbe_endpoint_opt = if !is_untrusted && !slean_backend_active {
         crate::rbe::resolve_rbe_endpoint_from_env()
     } else {
         None
@@ -8279,7 +8323,7 @@ fn build_project_modules_native_inner(
                 // V4-PARALLEL-CAS-VERIFY + V5-BATCH-SQL-CAS: batch SQLite CAS lookups
                 // (`WHERE a.action_key IN (...)`) and read-only CAS on-disk verification across
                 // worker threads under one `PUBLISH_LOCK` + one shared flock per package.
-                if !preserve_project && !is_untrusted && !census_enabled() {
+                if !preserve_project && !is_untrusted && !slean_backend_active && !census_enabled() {
                     let mut serial_fallback: VecDeque<String> = VecDeque::new();
                     let mut par_trace_memo: HashMap<(String, u64), Vec<serde_json::Value>> = HashMap::new();
                     let mut par_csimp_memo: HashMap<(String, u64), crate::kernel::CompiledModuleCsimpObservation> = HashMap::new();
@@ -8403,7 +8447,7 @@ fn build_project_modules_native_inner(
                                     }
                                     pending_audit_meta.insert(item.mod_name.clone(), PendingAuditOrigin::CasRestored {
                                         dig, mod_key: item.mod_key, preserve_lake: false, materialized_freshly: false,
-                                        allow_sidecar_shm: true, trace_log: item.trace_log, csimp_obs: item.csimp_obs,
+                                        allow_sidecar_shm: !slean_backend_active || kernel_audit, trace_log: item.trace_log, csimp_obs: item.csimp_obs,
                                         csimp_posture_key: item.dep_csimp_posture_digest,
                                     });
                                     pending_audit_queue.push_back(item.mod_name);
@@ -8573,7 +8617,9 @@ fn build_project_modules_native_inner(
                         let census_restore_t = Instant::now();
                         if let Some(outputs) = cas_hit_outputs {
                             let t_cas_verify = profile_phases.then(Instant::now);
-                            let allow_sidecar_shm = local_pair_opt.is_none() && !is_untrusted;
+                            let allow_sidecar_shm = local_pair_opt.is_none()
+                                && !is_untrusted
+                                && (!slean_backend_active || kernel_audit);
                             let cas_restored_dig_opt = {
                                 let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
                                 let _guard = lock.lock().map_err(|_| {
@@ -8704,6 +8750,9 @@ fn build_project_modules_native_inner(
                                                     .is_ok_and(|h| h.stat.size == c_entry.size_bytes && blake3::Hash::from(h.blake3).to_hex().as_str() == c_entry.blob_hash)
                                             });
                                             wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set)?;
+                                            if slean_backend_active {
+                                                write_ephemeral_sidecar_atomic(&node.olean_path.with_extension("turbo_slean_untrusted"), b"1\n")?;
+                                            }
                                             shared_exp_memo.remove(&(mod_name.clone(), false));
                                             shared_exp_memo.remove(&(mod_name.clone(), true));
                                             match store.materialize_into_worktree(target_root, &project_name, &checked_outputs) {
@@ -8745,6 +8794,21 @@ fn build_project_modules_native_inner(
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
+                                } else if restored.is_some() && !preserve_lake {
+                                    let slean_marker = node.olean_path.with_extension("turbo_slean_untrusted");
+                                    if slean_backend_active && !slean_marker.is_file() {
+                                        if !reacquired_flock {
+                                            drop(_flock_guard);
+                                            _flock_guard = acquire_publish_flock_mode(&node.pkg_root, true, preserve_lake)?;
+                                        }
+                                        write_ephemeral_sidecar_atomic(&slean_marker, b"1\n")?;
+                                    } else if !slean_backend_active && !kernel_audit && slean_marker.exists() {
+                                        if !reacquired_flock {
+                                            drop(_flock_guard);
+                                            _flock_guard = acquire_publish_flock_mode(&node.pkg_root, true, preserve_lake)?;
+                                        }
+                                        crate::db::remove_artifact(&node.pkg_root, &slean_marker)?;
+                                    }
                                 }
                                 (restored, materialized_freshly)
                             };
@@ -8835,7 +8899,10 @@ fn build_project_modules_native_inner(
                                 ));
                             }
                         } else {
-                            if !is_untrusted && !node_has_elab_host_effects {
+                            if !is_untrusted
+                                && !node_has_elab_host_effects
+                                && (!slean_backend_active || kernel_audit)
+                            {
                                 let wait_for_import_sidecars = !kernel_audit
                                     && !verified_ready
                                     && node.olean_path.with_extension("trace").is_file();
@@ -9671,7 +9738,7 @@ fn build_project_modules_native_inner(
                         finalize_queue.drain(..).collect();
                     let mut w2_finalize_pre: HashMap<String, Result<String, anyhow::Error>> =
                         HashMap::new();
-                    if w2_parallel_restore_enabled() && w2_batch.len() > 1 {
+                    if w2_parallel_restore_enabled() && !slean_backend_active && w2_batch.len() > 1 {
                         let w2_wave: Vec<(String, String, Vec<serde_json::Value>)> = {
                             let mut jobs = Vec::new();
                             for (m, (mod_audit_res, snap_auth_opt)) in w2_batch.iter() {
@@ -10103,6 +10170,9 @@ fn build_project_modules_native_inner(
                                         &dig,
                                         true,
                                     );
+                                if !cas_preserve {
+                                    sync_slean_untrusted_marker_locked(node, slean_backend_active && !kernel_audit)?;
+                                }
                                 if !cas_preserve && emit_lake_sidecars && !w2_wave_emitted && !sidecars_already_clean {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
@@ -10330,6 +10400,9 @@ fn build_project_modules_native_inner(
                                 if !json_output {
                                     print_lake_trace_log(&existing_log);
                                 }
+                                if !preserve_lake {
+                                    sync_slean_untrusted_marker_locked(node, slean_backend_active && !kernel_audit)?;
+                                }
                                 if emit_lake_sidecars && !preserve_lake {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
@@ -10443,6 +10516,12 @@ fn build_project_modules_native_inner(
                                 if !json_output {
                                     print_lake_trace_log(&trace_log);
                                 }
+                                if !preserve_lake {
+                                    sync_slean_untrusted_marker_locked(
+                                        node,
+                                        slean_backend_active && (!kernel_audit || audit_exempt),
+                                    )?;
+                                }
                                 if emit_lake_sidecars && !preserve_lake {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
@@ -10470,6 +10549,7 @@ fn build_project_modules_native_inner(
                                         );
                                     }
                                     if !is_untrusted
+                                        && (!slean_backend_active || kernel_audit)
                                         && !local_write
                                         && !audit_exempt
                                         && !waived_test_closure(&dag, node)

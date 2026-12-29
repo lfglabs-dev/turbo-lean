@@ -3124,20 +3124,31 @@ pub(super) fn run_build(
         crate::mcp::emit_cli_telemetry_event(Some(&canon_dir), trust_domain == "trusted", ev, "turbo_lean_events.jsonl");
     };
     let (is_untrusted, preserve) = (trust_domain.starts_with("untrusted"), worktree_auto_link_disabled(&canon_dir));
+    let slean_bin_opt = crate::module_builder::active_slean_backend_bin()?;
+    anyhow::ensure!(slean_bin_opt.is_none() || !is_untrusted, "`--slean-backend` cannot be combined with `--trust-domain untrusted*`");
     let effective_audit = audit || is_untrusted;
     crate::module_builder::validate_audit_domain(&trust_domain, effective_audit)?;
     anyhow::ensure!(!is_untrusted || has_lake_config(&canon_dir), "untrusted builds require a Lake configuration");
     let audit_mode = if effective_audit { "kernel_replay" } else { "fast_local" };
     let effective_trust_domain = if !effective_audit {
-        match trust_domain.as_str() {
-            "trusted" | "local_unaudited" => "local_unaudited".to_string(),
-            other => anyhow::bail!("`turbo-lean build --trust-domain {other}` requires `--audit`; fast-local builds may only write to `local_unaudited`"),
+        if slean_bin_opt.is_some() {
+            match trust_domain.as_str() {
+                "trusted" | "local_unaudited" | crate::module_builder::SLEAN_UNTRUSTED_DOMAIN => crate::module_builder::SLEAN_UNTRUSTED_DOMAIN.to_string(),
+                other => anyhow::bail!("`turbo-lean build --slean-backend --trust-domain {other}` requires `--audit`; unaudited slean builds are isolated to `slean_untrusted`"),
+            }
+        } else {
+            match trust_domain.as_str() {
+                "trusted" | "local_unaudited" => "local_unaudited".to_string(),
+                other => anyhow::bail!("`turbo-lean build --trust-domain {other}` requires `--audit`; fast-local builds may only write to `local_unaudited`"),
+            }
         }
     } else {
         trust_domain.clone()
     };
     let trusted_audit = effective_audit && effective_trust_domain == "trusted";
-    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    let _untrusted_shm_guard = (is_untrusted || (slean_bin_opt.is_some() && !effective_audit))
+        .then(crate::shm_cache::enter_untrusted_shm_bypass);
+    if slean_bin_opt.is_some() { remove_noop_receipts(&canon_dir); }
     // Capture the process env digest BEFORE `resolve_output_config` or `build_project_modules_native`
     // can mutate in-process `LEAN_*`/`TURBO_LEAN_*` env vars, so published receipts match entry state.
     let noop_pre_env_digest = noop_fastpath_env_digest();
@@ -3357,6 +3368,7 @@ pub(super) fn run_build(
     // no `module_full` action can ever be published, so skip the hashing entirely and build
     // locally with empty cache keys.
     let static_local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
+        || slean_bin_opt.is_some()
         || super::native_link::native_link_enabled()
         || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty())
         // V3-EXPLICIT-NOOP-AND-SKIP-DEP-FULLKEY: when a fast-local build reuses prebuilt external

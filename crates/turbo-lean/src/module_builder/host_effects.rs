@@ -1912,6 +1912,13 @@ pub(super) fn build_module_compile_command_with_priority(
         poison_eval,
         require_plugin,
     )?;
+    let slean_bin = if is_untrusted { None } else { super::active_slean_backend_bin()? };
+    if slean_bin.is_some() && (require_plugin || poison_plugin.is_some()) {
+        anyhow::bail!(
+            "`--slean-backend` cannot compile module `{}` when `--allow-macro-cmd` / `PoisonGatePlugin` is required",
+            node.module_name
+        );
+    }
 
     let mut cmd = if is_untrusted {
         let bwrap_path = bwrap_bin.ok_or_else(|| {
@@ -2006,7 +2013,8 @@ pub(super) fn build_module_compile_command_with_priority(
         scrub_untrusted_env(&mut c);
         c
     } else {
-        let mut c = Command::new(&cfg.lean_bin);
+        let compiler_bin = slean_bin.as_deref().unwrap_or(&cfg.lean_bin);
+        let mut c = Command::new(compiler_bin);
         c.current_dir(&node.pkg_root);
         // W1.5-WARM-B (review 26582022): the trusted child inherits exactly the environment the
         // `local-policy-v1` identity hashes — the narrow volatile/secret/launcher scrubber
@@ -2020,12 +2028,22 @@ pub(super) fn build_module_compile_command_with_priority(
         // keeps 100% of its original parent env contract. The `LEAN_STACK_SIZE_KB` /
         // `LEAN_NUM_THREADS` overrides below are re-applied after the scrub.
         let ambient_scrub = if local_only { super::freshness::local_policy_env_scrubbed_local_only } else { super::freshness::local_policy_env_scrubbed };
-        for (k, _) in std::env::vars_os() { if ambient_scrub(&k.to_string_lossy()) { c.env_remove(&k); } }
-        c.env("PATH", verifier_path(&cfg.lean_bin))
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if ambient_scrub(&ks) || (slean_bin.is_some() && ks.to_ascii_uppercase().starts_with("SLEAN_")) {
+                c.env_remove(&k);
+            }
+        }
+        c.env("PATH", verifier_path(compiler_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
             .env("LEAN_STACK_SIZE_KB", &stack_kb)
             .env("LEAN_NUM_THREADS", &lean_threads_str);
+        if slean_bin.is_some() {
+            c.env("SLEAN_PACK", "0")
+                .env("SLEAN_CDN", "0")
+                .env("SLEAN_PROOF_CACHE", "0");
+        }
         c
     };
     // When `is_untrusted`, pass Lean's `-M 4096 -j <lean_threads>` (4096 MB internal allocator
