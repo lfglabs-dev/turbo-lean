@@ -8060,17 +8060,22 @@ fn build_project_modules_native_inner(
 
         loop {
             if fatal_err.is_none() {
-                // V4-PARALLEL-CAS-VERIFY: batch read-only CAS on-disk verification across
+                // V4-PARALLEL-CAS-VERIFY + V5-BATCH-SQL-CAS: batch SQLite CAS lookups
+                // (`WHERE a.action_key IN (...)`) and read-only CAS on-disk verification across
                 // worker threads under one `PUBLISH_LOCK` + one shared flock per package.
                 if !preserve_project && !is_untrusted && !census_enabled() {
                     let mut serial_fallback: VecDeque<String> = VecDeque::new();
+                    let mut par_trace_memo: HashMap<(String, u64), Vec<serde_json::Value>> = HashMap::new();
+                    let mut par_csimp_memo: HashMap<(String, u64), crate::kernel::CompiledModuleCsimpObservation> = HashMap::new();
                     while ready_to_evaluate.len() >= 2 {
+                        struct WaveCand { mod_name: String, mod_key: String, fallback_c_key_opt: Option<String>, dep_csimp_posture_digest: Option<String> }
                         struct ParCasItem {
-                            mod_name: String, mod_key: String, dep_csimp_posture_digest: Option<String>,
+                            mod_name: String, mod_key: String, hit_key: String, needs_touch: bool,
+                            dep_csimp_posture_digest: Option<String>,
                             checked_outputs: Vec<BlobEntry>, trace_log: Vec<serde_json::Value>,
                             csimp_obs: Option<crate::kernel::CompiledModuleCsimpObservation>,
                         }
-                        let (mut wave_items, mut wave_fallback) = (Vec::<ParCasItem>::new(), Vec::new());
+                        let (mut wave_cands, mut wave_fallback) = (Vec::<WaveCand>::new(), Vec::new());
                         while let Some(mod_name) = ready_to_evaluate.pop_front() {
                             if ext_blocked_mods.contains(&mod_name) || evaluated_mods.contains(&mod_name) { continue; }
                             let verified_ready = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
@@ -8090,57 +8095,77 @@ fn build_project_modules_native_inner(
                             let Ok((mod_key, fallback_c_key_opt)) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
                                 &cfg, node, &dep_digests_vec, node.needs_c, !node.needs_c, &dynlib_digests, dep_csimp_posture_digest.as_deref(),
                             ) else { wave_fallback.push(mod_name); continue; };
-                            let t_cas_lookup = profile_phases.then(Instant::now);
-                            let cas_hit_outputs = match lookup_normal_cas_action_with(
-                                &mod_key,
-                                fallback_c_key_opt.as_deref(),
-                                |k| store.get_cached_action(k, trust_domain),
-                            ) {
-                                Ok(opt) => opt,
-                                Err(e) => {
-                                    if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
-                                    for item in wave_items.drain(..) { evaluated_mods.remove(&item.mod_name); }
-                                    fatal_err = Some(e);
-                                    break;
-                                }
-                            };
-                            if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
-                            let target_root = if node.pkg_root.starts_with(&canon_dir) { &canon_dir } else { &node.pkg_root };
-                            let Some(outputs) = cas_hit_outputs.filter(|o| cas_outputs_bound_to_node(o, target_root, node)) else {
-                                wave_fallback.push(mod_name); continue;
-                            };
-                            let mut cas_trace_log: Option<Vec<serde_json::Value>> = Some(Vec::new());
-                            for entry in outputs.iter().filter(|e| e.rel_path == "thm:trace_log") {
-                                cas_trace_log = store.read_blob_verified(&entry.blob_hash).ok()
-                                    .filter(|b| b.len() as u64 == entry.size_bytes && blake3::hash(b).to_hex().as_str() == entry.blob_hash)
-                                    .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok());
-                                if cas_trace_log.is_none() { break; }
-                            }
-                            let cas_csimp_obs = crate::zygote::read_cached_csimp_posture_blob(store, &outputs).ok();
-                            let (Some(trace_log), Some(csimp_obs)) = (cas_trace_log, cas_csimp_obs) else { wave_fallback.push(mod_name); continue; };
-                            let checked_outputs: Vec<BlobEntry> = outputs.into_iter().filter(|e| !e.rel_path.starts_with("thm:") && (node.needs_c || e.kind != "c")).collect();
-                            evaluated_mods.insert(mod_name.clone());
-                            wave_items.push(ParCasItem { mod_name, mod_key, dep_csimp_posture_digest, checked_outputs, trace_log, csimp_obs });
+                            wave_cands.push(WaveCand { mod_name, mod_key, fallback_c_key_opt, dep_csimp_posture_digest });
                         }
-                        if wave_items.len() < 2 {
-                            for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); }
+                        if wave_cands.len() < 2 {
+                            serial_fallback.extend(wave_cands.into_iter().map(|c| c.mod_name));
                             serial_fallback.extend(wave_fallback);
                             break;
                         }
-                        let t_cas_verify = profile_phases.then(Instant::now);
-                        let allow_shm_hash = !crate::shm_cache::is_untrusted_shm_bypass_active();
+                        let t_cas_lookup = profile_phases.then(Instant::now);
+                        let primary_refs: Vec<&str> = wave_cands.iter().map(|c| c.mod_key.as_str()).collect();
+                        let batch_res = store.get_cached_actions_batch_raw(&primary_refs, trust_domain).and_then(|mut m| {
+                            let fb_refs: Vec<&str> = wave_cands.iter().filter(|c| !m.contains_key(&c.mod_key))
+                                .filter_map(|c| c.fallback_c_key_opt.as_deref()).collect();
+                            if !fb_refs.is_empty() { m.extend(store.get_cached_actions_batch_raw(&fb_refs, trust_domain)?); }
+                            Ok(m)
+                        });
+                        if let Some(t) = t_cas_lookup { prof_cas_lookup_us += t.elapsed().as_micros(); }
+                        let batch_hits = match batch_res {
+                            Ok(m) => m,
+                            Err(e) => { fatal_err = Some(e); break; }
+                        };
+                        let mut wave_items = Vec::<ParCasItem>::with_capacity(wave_cands.len());
+                        for cand in wave_cands {
+                            let node = dag.nodes.get(&cand.mod_name).expect("ready module in dag");
+                            let hit_pair = batch_hits.get(&cand.mod_key).cloned().map(|(o, nt)| (cand.mod_key.clone(), o, nt)).or_else(|| {
+                                cand.fallback_c_key_opt.as_ref().and_then(|ck| batch_hits.get(ck).cloned().map(|(o, nt)| (ck.clone(), o, nt)))
+                            });
+                            let target_root = if node.pkg_root.starts_with(&canon_dir) { &canon_dir } else { &node.pkg_root };
+                            let Some((hit_key, outputs, needs_touch)) = hit_pair.filter(|(_, o, _)| cas_outputs_bound_to_node(o, target_root, node)) else {
+                                wave_fallback.push(cand.mod_name); continue;
+                            };
+                            let mut cas_trace_log: Option<Vec<serde_json::Value>> = Some(Vec::new());
+                            for entry in outputs.iter().filter(|e| e.rel_path == "thm:trace_log") {
+                                let mkey = (entry.blob_hash.clone(), entry.size_bytes);
+                                cas_trace_log = par_trace_memo.get(&mkey).cloned().or_else(|| {
+                                    let parsed = store.read_blob_verified(&entry.blob_hash).ok().filter(|b| b.len() as u64 == entry.size_bytes && blake3::hash(b).to_hex().as_str() == entry.blob_hash).and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())?;
+                                    par_trace_memo.insert(mkey, parsed.clone()); Some(parsed)
+                                });
+                                if cas_trace_log.is_none() { break; }
+                            }
+                            let mut csimp_it = outputs.iter().filter(|e| e.rel_path == "thm:csimp_posture");
+                            let cas_csimp_obs = match (csimp_it.next(), csimp_it.next()) {
+                                (None, _) => Some(None),
+                                (Some(e), None) => par_csimp_memo.get(&(e.blob_hash.clone(), e.size_bytes)).cloned().map(Some).or_else(|| {
+                                    let obs_opt = crate::zygote::read_cached_csimp_posture_blob(store, &outputs).ok()?;
+                                    if let Some(ref obs) = obs_opt { par_csimp_memo.insert((e.blob_hash.clone(), e.size_bytes), obs.clone()); }
+                                    Some(obs_opt)
+                                }),
+                                _ => crate::zygote::read_cached_csimp_posture_blob(store, &outputs).ok(),
+                            };
+                            let (Some(trace_log), Some(csimp_obs)) = (cas_trace_log, cas_csimp_obs) else { wave_fallback.push(cand.mod_name); continue; };
+                            let checked_outputs: Vec<BlobEntry> = outputs.into_iter().filter(|e| !e.rel_path.starts_with("thm:") && (node.needs_c || e.kind != "c")).collect();
+                            evaluated_mods.insert(cand.mod_name.clone());
+                            wave_items.push(ParCasItem { mod_name: cand.mod_name, mod_key: cand.mod_key, hit_key, needs_touch, dep_csimp_posture_digest: cand.dep_csimp_posture_digest, checked_outputs, trace_log, csimp_obs });
+                        }
+                        if wave_items.len() < 2 {
+                            for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); }
+                            serial_fallback.extend(wave_fallback); break;
+                        }
+                        let (t_cas_verify, allow_shm_hash) = (profile_phases.then(Instant::now), !crate::shm_cache::is_untrusted_shm_bypass_active());
                         let batch_refs: Vec<(&ModuleNode, &Path, &[BlobEntry])> = wave_items.iter().map(|item| {
                             let node = dag.nodes.get(&item.mod_name).expect("node in dag");
-                            let target_root = if node.pkg_root.starts_with(&canon_dir) { canon_dir.as_path() } else { node.pkg_root.as_path() };
-                            (node, target_root, item.checked_outputs.as_slice())
+                            (node, if node.pkg_root.starts_with(&canon_dir) { canon_dir.as_path() } else { node.pkg_root.as_path() }, item.checked_outputs.as_slice())
                         }).collect();
                         let batch_res = verify_cas_batch_parallel(&batch_refs, max_lakefile_mtime, allow_shm_hash);
                         if let Some(t) = t_cas_verify { prof_cas_verify_us += t.elapsed().as_micros(); }
-                        let mut parallel_hits = 0usize;
+                        let (mut parallel_hits, mut consumed_hits) = (0usize, Vec::<(String, bool)>::new());
                         match batch_res {
                             Ok(results) => for (item, res) in wave_items.into_iter().zip(results) {
                                 if let Ok(Some(cas_tiers)) = res {
                                     parallel_hits += 1;
+                                    consumed_hits.push((item.hit_key, item.needs_touch));
                                     let dig = cas_tiers.full.clone();
                                     if let Some(ref obs) = item.csimp_obs { probe_csimp_obs.insert(item.mod_name.clone(), obs.clone()); }
                                     if !shared_lib_local_mods.contains(&item.mod_name) {
@@ -8173,6 +8198,7 @@ fn build_project_modules_native_inner(
                             },
                             Err(_) => for item in wave_items { evaluated_mods.remove(&item.mod_name); serial_fallback.push_back(item.mod_name); },
                         }
+                        if !consumed_hits.is_empty() { store.record_cached_action_hits(consumed_hits.iter().map(|(k, nt)| (k.as_str(), *nt)), &mut deferred_cas_hits); }
                         serial_fallback.extend(wave_fallback);
                         if parallel_hits == 0 { break; }
                     }

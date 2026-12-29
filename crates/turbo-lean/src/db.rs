@@ -2241,26 +2241,87 @@ impl TurboStore {
         }
 
         if needs_touch {
-            if let Ok(tx) = write_tx(&self.conn) {
-                if let Err(error) = tx.execute(
-                    "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
-                    params![action_key],
-                ) {
-                    eprintln!(
-                        "Action hit-count update on cache hit for {action_key} failed: {error:#}"
-                    );
-                }
-                let _ = tx.execute(
-                    "UPDATE blobs SET last_accessed = ?1
-                     WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
-                    params![now, action_key],
-                );
-                let _ = tx.commit();
-            }
+            self.record_cached_action_hits([(action_key, true)], deferred_hits);
         } else {
             deferred_hits.push(action_key.to_string());
         }
         Ok(Some(entries))
+    }
+
+    /// Batched read-only CAS action lookup for `action_keys` (`WHERE a.action_key IN (...)` in
+    /// bounded 64-key SQLite chunks) returning `(entries, needs_touch)` per hit without yet
+    /// bumping `hit_count`, so callers can commit hit accounting only for actions consumed.
+    pub(crate) fn get_cached_actions_batch_raw(&self, action_keys: &[&str], trust_domain: &str) -> Result<std::collections::HashMap<String, (Vec<BlobEntry>, bool)>> {
+        if action_keys.is_empty() { return Ok(std::collections::HashMap::new()); }
+        let mut seen_keys = std::collections::HashSet::with_capacity(action_keys.len());
+        let unique_keys: Vec<&str> = action_keys.iter().copied().filter(|&k| seen_keys.insert(k)).collect();
+        let (now, mut raw_entries) = (now_unix(), std::collections::HashMap::<String, (Vec<BlobEntry>, bool)>::with_capacity(unique_keys.len()));
+        for chunk in unique_keys.chunks(64) {
+            let ph = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT a.action_key, b.blob_hash, b.kind, b.size_bytes, ao.rel_path, b.last_accessed FROM actions a JOIN action_outputs ao ON ao.action_key = a.action_key JOIN blobs b ON b.blob_hash = ao.blob_hash WHERE a.action_key IN ({ph}) AND (a.trust_domain = ?1 OR (?1 = 'local_unaudited' AND a.trust_domain = 'trusted')) AND a.status = 'completed' AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted') ORDER BY a.action_key ASC, ao.rel_path ASC");
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+            bind_vals.push(&trust_domain);
+            bind_vals.extend(chunk.iter().map(|k| k as &dyn rusqlite::ToSql));
+            let mut rows = stmt.query(bind_vals.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let (ak, last_acc): (String, i64) = (row.get(0)?, row.get(5)?);
+                let slot = raw_entries.entry(ak).or_insert_with(|| (Vec::new(), false));
+                if now - last_acc >= 60 { slot.1 = true; }
+                slot.0.push(BlobEntry { blob_hash: row.get(1)?, kind: row.get(2)?, size_bytes: row.get::<_, i64>(3)? as u64, rel_path: row.get(4)? });
+            }
+        }
+        if raw_entries.is_empty() { return Ok(std::collections::HashMap::new()); }
+        let mut seen_blobs = std::collections::HashSet::new();
+        let unique_blobs: Vec<(String, u64)> = raw_entries.values().flat_map(|(es, _)| es.iter().map(|e| (e.blob_hash.clone(), e.size_bytes))).filter(|k| seen_blobs.insert(k.clone())).collect();
+        let store_root = self.root.as_path();
+        let probe_chunk = |chunk: &[(String, u64)]| -> Vec<bool> {
+            chunk.iter().map(|(h, sz)| matches!(probe_blob_digest(&if canonical_digest(h) { store_root.join("blobs").join(&h[..2]).join(h) } else { PathBuf::new() }, h, *sz), BlobDisk::Intact)).collect()
+        };
+        let loose_ok: Vec<bool> = if unique_blobs.len() < 32 { probe_chunk(&unique_blobs) } else {
+            let (shm_scope, workers) = (crate::shm_cache::ThreadShmScope::capture(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8));
+            let (shm_ref, chunk_sz) = (&shm_scope, unique_blobs.len().div_ceil(workers).max(1));
+            std::thread::scope(|s| {
+                enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, Vec<bool>>), Inline(Vec<bool>) }
+                let jobs: Vec<Work<'_>> = unique_blobs.chunks(chunk_sz).map(|chunk| match std::thread::Builder::new().spawn_scoped(s, move || { let _g = shm_ref.enter(); probe_chunk(chunk) }) {
+                    Ok(jh) => Work::Spawned(jh), Err(_) => Work::Inline(probe_chunk(chunk)),
+                }).collect();
+                jobs.into_iter().flat_map(|w| match w { Work::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), Work::Inline(v) => v }).collect()
+            })
+        };
+        let intact_map: std::collections::HashMap<(String, u64), bool> = unique_blobs.into_iter().zip(loose_ok).map(|((h, sz), ok)| { let full = ok || self.read_blob_epoch(&h).is_some(); ((h, sz), full) }).collect();
+        Ok(raw_entries.into_iter().filter(|(_, (es, _))| !es.is_empty() && es.iter().all(|e| intact_map.get(&(e.blob_hash.clone(), e.size_bytes)).copied().unwrap_or(false))).collect())
+    }
+
+    pub(crate) fn record_cached_action_hits<'a>(&self, hits: impl IntoIterator<Item = (&'a str, bool)>, deferred_hits: &mut Vec<String>) {
+        let mut touch_counts: std::collections::BTreeMap<&'a str, i64> = std::collections::BTreeMap::new();
+        for (ak, needs_touch) in hits { if needs_touch { *touch_counts.entry(ak).or_insert(0) += 1; } else { deferred_hits.push(ak.to_string()); } }
+        if touch_counts.is_empty() { return; }
+        let (now, touch_sql) = (now_unix(), "UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)");
+        let batch_ok = write_tx(&self.conn).ok().is_some_and(|tx| {
+            let mut stmt_err = false;
+            for (&ak, &delta) in &touch_counts {
+                if let Err(error) = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]) {
+                    eprintln!("Action hit-count update on cache hit for {ak} failed: {error:#}"); stmt_err = true; break;
+                }
+                if tx.execute(touch_sql, params![now, ak]).is_err() { stmt_err = true; break; }
+            }
+            !stmt_err && tx.commit().is_ok()
+        });
+        if !batch_ok {
+            for (ak, delta) in touch_counts {
+                if let Ok(tx) = write_tx(&self.conn) {
+                    let _ = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]);
+                    let _ = tx.execute(touch_sql, params![now, ak]); let _ = tx.commit();
+                }
+            }
+        }
+    }
+
+    pub fn get_cached_actions_batch_deferred(&self, action_keys: &[&str], trust_domain: &str, deferred_hits: &mut Vec<String>) -> Result<std::collections::HashMap<String, Vec<BlobEntry>>> {
+        let valid = self.get_cached_actions_batch_raw(action_keys, trust_domain)?;
+        self.record_cached_action_hits(action_keys.iter().filter_map(|&k| valid.get(k).map(|(_, t)| (k, *t))), deferred_hits);
+        Ok(valid.into_iter().map(|(k, (v, _))| (k, v)).collect())
     }
 
     /// Flush all deferred CAS action `hit_count` updates in a single deduplicated SQLite
@@ -16121,6 +16182,22 @@ mod w2_batch_cas {
             |r| r.get(0),
         )?;
         assert!(refreshed_ts > stale_ts, "stale blob last_accessed must refresh immediately");
+        // Verify multi-key `WHERE action_key IN (...)` batch lookup (>64 keys, dupes, misses, fresh + stale).
+        let extra = w2_batch_leaders(&mut store, 70, "v5b")?;
+        let _ = store.stage_and_publish_module_cas_batch(&extra, "local_unaudited", 0)?;
+        let mut req_keys: Vec<String> = extra.iter().map(|(l, _)| l.action_key.clone()).collect();
+        drop(extra);
+        let stale_batch_key = req_keys[5].clone();
+        store.conn.execute("UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)", params![stale_ts, &stale_batch_key])?;
+        req_keys.extend([req_keys[0].clone(), "nonexistent_action_key_v5".to_string()]);
+        let req_refs: Vec<&str> = req_keys.iter().map(String::as_str).collect();
+        let batch_map = store.get_cached_actions_batch_deferred(&req_refs, "local_unaudited", &mut deferred)?;
+        assert_eq!((batch_map.len(), deferred.len()), (70, 70));
+        store.flush_deferred_action_hits(&mut deferred);
+        let dup_hits: i64 = store.conn.query_row("SELECT hit_count FROM actions WHERE action_key = ?1", params![&req_keys[0]], |r| r.get(0))?;
+        let stale_hits: i64 = store.conn.query_row("SELECT hit_count FROM actions WHERE action_key = ?1", params![&stale_batch_key], |r| r.get(0))?;
+        let batch_refreshed_ts: i64 = store.conn.query_row("SELECT MIN(b.last_accessed) FROM blobs b JOIN action_outputs ao ON ao.blob_hash = b.blob_hash WHERE ao.action_key = ?1", params![&stale_batch_key], |r| r.get(0))?;
+        assert!(dup_hits == 2 && stale_hits == 1 && batch_refreshed_ts > stale_ts);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
