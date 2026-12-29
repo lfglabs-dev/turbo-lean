@@ -1065,7 +1065,9 @@ fn audit_axioms_chunk_script(mods: &[String], allowed: &[String]) -> String {
         .collect();
     let allowed_json: Vec<String> = allowed.iter().map(|a| format!("`{a}")).collect();
     format!(
-        r#"import Lean
+        r#"import Lean.CoreM
+import Lean.Util.CollectAxioms
+import Lean.Data.Json
 open Lean
 
 def main : IO UInt32 := do

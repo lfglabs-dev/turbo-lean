@@ -16743,6 +16743,15 @@ globs = ["Down.+"]
             });
 
         let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Pre-populate the one-time embedded `ZygoteWorker` binary (~30-45s cold `lean -c` +
+        // `leanc` bootstrap on a fresh 4-vCPU CI shard) before starting the 2s overlap window, so
+        // `trace1` tests scheduler compile/audit overlap rather than worker binary compilation.
+        let cfg0 = resolve_project_config(&proj_dir)?;
+        crate::zygote::ensure_zygote_binary_at(
+            &store.root,
+            &cfg0.lean_bin,
+            &crate::zygote::build_auditor_bootstrap_env(&cfg0),
+        )?;
         let trace1 = ScopedSchedulerTrace::start(Some(hook1));
         let rep1 = build_project_modules_native(
             &mut store,
