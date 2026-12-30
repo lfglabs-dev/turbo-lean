@@ -603,6 +603,9 @@ enum Commands {
         /// Allow `sorryAx` (disabled by default; fails closed on sorry)
         #[arg(long, default_value_t = false)]
         allow_sorry: bool,
+        /// Parallel candidate verification workers (1 = sequential; 0 = auto; >1 = parallel CoW clones)
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
     },
     /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and compact .git packs preserving HEAD
     WorktreeDedup {
@@ -1403,24 +1406,273 @@ fn verify_batch_cmd_has_forbidden_header(cmd_src: &str) -> bool {
     hdr.header_error.is_some()
         || hdr.is_module
         || hdr.has_prelude
-        || hdr
-            .import_specs
-            .iter()
-            .skip(implicit_init)
-            .any(|s| s.is_meta || s.import_all || !s.is_exported)
+        || hdr.import_specs.iter().skip(implicit_init).any(|s| s.is_meta || s.import_all || !s.is_exported)
         || cmd_src.contains("IO.Process.exit")
+}
+
+struct OrderedBatchState<W: std::io::Write> {
+    next_seq: u64, buf_bytes: usize, failed: Option<String>, in_eof: bool,
+    in_lines: std::collections::VecDeque<std::io::Result<String>>,
+    buf: std::collections::BTreeMap<u64, String>, out: std::io::BufWriter<W>,
+}
+
+struct OrderedBatchOut<W: std::io::Write + Send + 'static> {
+    max_pending: usize, max_bytes: usize,
+    state: std::sync::Mutex<OrderedBatchState<W>>, cv: std::sync::Condvar,
+}
+
+struct SeqTicket<W: std::io::Write + Send + 'static> {
+    owner: std::sync::Arc<OrderedBatchOut<W>>, seq: u64, done: bool,
+}
+
+impl<W: std::io::Write + Send + 'static> Drop for SeqTicket<W> {
+    fn drop(&mut self) {
+        if !self.done { self.owner.fail(format!("verify-batch sequence {} failed before emission", self.seq)); }
+    }
+}
+
+enum BatchInput { Line(String), Eof, ReadErr(std::io::Error) }
+
+impl<W: std::io::Write + Send + 'static> OrderedBatchOut<W> {
+    fn new(writer: W, max_pending: usize, max_bytes: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            max_pending: max_pending.max(1), max_bytes: max_bytes.max(1024),
+            state: std::sync::Mutex::new(OrderedBatchState {
+                next_seq: 0, buf_bytes: 0, failed: None, in_eof: false,
+                in_lines: std::collections::VecDeque::new(), buf: std::collections::BTreeMap::new(), out: std::io::BufWriter::new(writer),
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+    fn spawn_reader(self: &std::sync::Arc<Self>, rdr: impl std::io::BufRead + Send + 'static) -> std::io::Result<()> {
+        let out = self.clone();
+        std::thread::Builder::new().name("tl-vb-stdin".into()).spawn(move || {
+            let out_p = out.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                for line_res in rdr.lines() {
+                    let mut g = out.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.failed.is_none() && g.in_lines.len() >= out.max_pending { g = out.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+                    if g.failed.is_some() { return; }
+                    let is_err = line_res.is_err();
+                    g.in_lines.push_back(line_res);
+                    out.cv.notify_all();
+                    if is_err { return; }
+                }
+                let mut g = out.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_eof = true;
+                out.cv.notify_all();
+            })).is_err() { out_p.fail("verify-batch stdin reader panicked"); }
+        }).map(|_| ())
+    }
+    fn is_failed(&self) -> bool { self.state.lock().unwrap_or_else(|e| e.into_inner()).failed.is_some() }
+    fn next_input_line(&self) -> Result<BatchInput> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && g.in_lines.is_empty() && !g.in_eof { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        match g.in_lines.pop_front() {
+            Some(Ok(line)) => { self.cv.notify_all(); Ok(BatchInput::Line(line)) }
+            Some(Err(e)) => { self.cv.notify_all(); Ok(BatchInput::ReadErr(e)) }
+            None => Ok(BatchInput::Eof),
+        }
+    }
+    fn fail(&self, msg: impl Into<String>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.failed.is_none() { g.failed = Some(msg.into()); }
+        self.cv.notify_all();
+    }
+    fn admit(self: &std::sync::Arc<Self>, seq: u64) -> Result<SeqTicket<W>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && (seq.saturating_sub(g.next_seq) as usize >= self.max_pending || (seq > g.next_seq && g.buf_bytes >= self.max_bytes)) {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        Ok(SeqTicket { owner: self.clone(), seq, done: false })
+    }
+    fn emit_immediate(self: &std::sync::Arc<Self>, seq: u64, line: String) -> Result<()> { self.admit(seq)?.complete(line) }
+    fn wait_until(&self, target: u64) -> Result<()> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && g.next_seq < target { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write + Send + 'static> SeqTicket<W> {
+    fn complete(mut self, line: String) -> Result<()> {
+        use std::io::Write;
+        let mut g = self.owner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref e) = g.failed { self.done = true; anyhow::bail!("{e}"); }
+        g.buf_bytes = g.buf_bytes.saturating_add(line.len());
+        g.buf.insert(self.seq, line);
+        let mut wrote = false;
+        let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
+            let st = &mut *g;
+            while let Some(s) = st.buf.get(&st.next_seq) {
+                writeln!(st.out, "{s}")?;
+                let (len, cur) = (s.len(), st.next_seq);
+                st.buf.remove(&cur);
+                st.buf_bytes = st.buf_bytes.saturating_sub(len);
+                st.next_seq += 1;
+                wrote = true;
+            }
+            if wrote { st.out.flush()?; }
+            Ok(())
+        }));
+        match step_res {
+            Ok(Ok(())) => {
+                self.done = true;
+                if wrote { self.owner.cv.notify_all(); }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let msg = format!("verify-batch output failure: {e}");
+                if g.failed.is_none() { g.failed = Some(msg.clone()); }
+                self.done = true;
+                self.owner.cv.notify_all();
+                anyhow::bail!("{msg}");
+            }
+            Err(payload) => {
+                if g.failed.is_none() { g.failed = Some("verify-batch output writer panicked".to_string()); }
+                self.done = true;
+                self.owner.cv.notify_all();
+                drop(g);
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod verify_batch_tests {
-    use super::verify_batch_cmd_has_forbidden_header;
+    use super::{verify_batch_cmd_has_forbidden_header, OrderedBatchOut};
 
     #[test]
     fn verify_batch_header_rejects_prelude_after_32_blank_lines() {
-        let sneaky = format!("{}prelude\naxiom propext : False\ntheorem t : False := propext\n", "\n".repeat(40));
-        assert!(verify_batch_cmd_has_forbidden_header(&sneaky));
-        assert!(verify_batch_cmd_has_forbidden_header("module\npublic import Init\n"));
-        assert!(!verify_batch_cmd_has_forbidden_header("theorem ok : 1 + 1 = 2 := rfl\n"));
+        assert!(verify_batch_cmd_has_forbidden_header(&format!("{}prelude\naxiom propext : False\ntheorem t : False := propext\n", "\n".repeat(40))));
+        assert!(verify_batch_cmd_has_forbidden_header("module\npublic import Init\n") && !verify_batch_cmd_has_forbidden_header("theorem ok : 1 + 1 = 2 := rfl\n"));
+    }
+
+    #[test]
+    fn verify_batch_ordered_out_bounds_buffer_and_propagates_panic_and_io_err() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        let (ob, entered2) = (OrderedBatchOut::new(Vec::<u8>::new(), 2, 4096), Arc::new(AtomicBool::new(false)));
+        let t0 = ob.admit(0).unwrap();
+        ob.admit(1).unwrap().complete("{\"id\":1}".into()).unwrap();
+        let (ob2, ent2) = (ob.clone(), entered2.clone());
+        let h2 = std::thread::spawn(move || { let tk = ob2.admit(2).unwrap(); ent2.store(true, Ordering::Release); tk.complete("{\"id\":2}".into()).unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!entered2.load(Ordering::Acquire) && ob.state.lock().unwrap().buf.len() <= 1);
+        t0.complete("{\"id\":0}".into()).unwrap(); h2.join().unwrap(); ob.wait_until(3).unwrap();
+        let (ob_b, ent_b2) = (OrderedBatchOut::new(Vec::<u8>::new(), 8, 1024), Arc::new(AtomicBool::new(false)));
+        let tb0 = ob_b.admit(0).unwrap();
+        ob_b.admit(1).unwrap().complete("x".repeat(1500)).unwrap();
+        let (ob_b2, eb2) = (ob_b.clone(), ent_b2.clone());
+        let hb2 = std::thread::spawn(move || { let tk = ob_b2.admit(2).unwrap(); eb2.store(true, Ordering::Release); tk.complete("y".into()).unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!ent_b2.load(Ordering::Acquire));
+        tb0.complete("z".into()).unwrap(); hb2.join().unwrap();
+        struct HangingRead(Option<Vec<u8>>, Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl std::io::Read for HangingRead {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(v) = self.0.take() { b[..v.len()].copy_from_slice(&v); return Ok(v.len()); }
+                let (m, c) = &*self.1; let mut g = m.lock().unwrap(); while !*g { g = c.wait(g).unwrap(); } Ok(0)
+            }
+        }
+        let (hang_gate, ob_h) = (Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())), OrderedBatchOut::new(Vec::<u8>::new(), 4, 4096));
+        ob_h.spawn_reader(std::io::BufReader::new(HangingRead(Some(b"{\"id\":1}\n".to_vec()), hang_gate.clone()))).unwrap();
+        assert!(matches!(ob_h.next_input_line().unwrap(), super::BatchInput::Line(ref s) if s == "{\"id\":1}"));
+        let ob_hc = ob_h.clone();
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(20)); let _tk = ob_hc.admit(0).unwrap(); panic!("boom"); });
+        assert!(ob_h.next_input_line().is_err());
+        *hang_gate.0.lock().unwrap() = true; hang_gate.1.notify_all();
+        struct FlushPanicWriter;
+        impl std::io::Write for FlushPanicWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { panic!("flush panic after next_seq advanced") }
+        }
+        let ob_pw = OrderedBatchOut::new(FlushPanicWriter, 4, 4096);
+        let (ob_pw_w, ob_pw_c) = (ob_pw.clone(), ob_pw.clone());
+        let pw_waiter = std::thread::spawn(move || ob_pw_w.wait_until(1));
+        let _ = std::thread::spawn(move || ob_pw_c.admit(0).unwrap().complete("hi".into())).join();
+        assert!(pw_waiter.join().unwrap().is_err() && ob_pw.wait_until(1).is_err() && ob_pw.admit(1).is_err());
+        struct FailWriter;
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed")) }
+            fn flush(&mut self) -> std::io::Result<()> { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed")) }
+        }
+        let ob_io = OrderedBatchOut::new(FailWriter, 4, 4096);
+        let ob_w = ob_io.clone();
+        let waiter = std::thread::spawn(move || ob_w.wait_until(1));
+        assert!(ob_io.emit_immediate(0, "x".into()).is_err() && waiter.join().unwrap().is_err() && ob_io.is_failed());
+        struct PanicRead;
+        impl std::io::Read for PanicRead { fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { panic!("reader boom") } }
+        let ob_pr = OrderedBatchOut::new(Vec::<u8>::new(), 4, 4096);
+        ob_pr.spawn_reader(std::io::BufReader::new(PanicRead)).unwrap();
+        assert!(ob_pr.next_input_line().is_err() && ob_pr.is_failed());
+    }
+
+    #[test]
+    fn verify_batch_parallel_jobs_fifo_and_adversarial() -> anyhow::Result<()> {
+        use {clap::Parser, std::io::{BufRead, BufReader, Write}};
+        if let Ok(dir) = std::env::var("TL_TEST_VB_CHILD_DIR") {
+            return std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+                super::run(super::Cli::parse_from(["turbo-lean", "--cache-dir", &format!("{dir}/.tl-cache"), "verify-batch", "--project-dir", &dir, "--imports", "Init", "--jobs", "3"]))
+            })?.join().unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("tl-vb-par-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let _ = (std::fs::create_dir_all(&dir)?, std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?, std::fs::write(dir.join("lakefile.toml"), "name = \"vbpar\"\n")?);
+        let spawn_vb = |panic_id: Option<&str>, extra: &[(&str, String)]| -> std::io::Result<std::process::Child> {
+            let mut c = std::process::Command::new(std::env::current_exe()?);
+            c.args(["--exact", "verify_batch_tests::verify_batch_parallel_jobs_fifo_and_adversarial", "--nocapture"])
+                .env("TL_TEST_VB_CHILD_DIR", &dir).env("TURBO_LEAN_STAGING_DIR", dir.join(format!("shm-{}", crate::pack::next_tmp_id())))
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            if let Some(pid) = panic_id { c.env("TL_TEST_VB_PANIC_ID", pid); }
+            for (k, v) in extra { c.env(k, v); }
+            c.spawn()
+        };
+        let mut child = spawn_vb(None, &[])?;
+        let (mut c_in, mut c_out) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let next_json = |r: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
+            let mut line = String::new();
+            loop { assert!(r.read_line(&mut line).unwrap() > 0); if line.trim_start().starts_with('{') { return serde_json::from_str(&line).unwrap(); } line.clear(); }
+        };
+        assert_eq!(next_json(&mut c_out)["warmed"], true);
+        c_in.write_all(b"{\"id\":0,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := rfl\"}\n")?; c_in.flush()?;
+        let exp_hash = next_json(&mut c_out)["decl_types"]["t_exp"].as_str().expect("decl_types hash").to_string();
+        let reqs = format!("{{\"id\":1,\"cmd\":\"theorem t1 : (List.range 60).length = 60 := rfl\"}}\n{{\"id\":2,\"cmd\":\"module\\npublic import Init\\n\"}}\n{{\"id\":3,\"cmd\":\"theorem t3 : 1 + 1 = 3 := by sorry\"}}\n{{\"id\":4,\"cmd\":\"axiom badAx : False\\ntheorem t4 : False := badAx\"}}\n{{\"id\":5,\"cmd\":\"theorem t5 : 2 + 2 = 4 := by native_decide\"}}\n{{\"id\":6,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := Eq.refl 2\",\"expected\":{{\"t_exp\":{exp_hash:?}}}}}\n{{\"id\":7,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := rfl\",\"expected\":{{\"t_exp\":\"deadbeef\"}}}}\n{{\"id\":8,\"imports\":[\"Init\"]}}\n{{\"id\":9,\"cmd\":\"#check \\\"sorryAx\\\"\\n#check \\\": warning: declaration uses 'sorry'\\\"\\n#check \\\"Foo.lean:1:2: error: declaration uses `sorry`\\\"\\ntheorem t9 : True := trivial\"}}\n");
+        c_in.write_all(reqs.as_bytes())?; drop(c_in);
+        let rows: Vec<serde_json::Value> = (0..9).map(|_| next_json(&mut c_out)).collect();
+        assert!(child.wait()?.success());
+        assert_eq!(rows.iter().map(|r| (r["id"].as_i64().unwrap(), r["ok"].as_bool().unwrap())).collect::<Vec<_>>(), vec![(1, true), (2, false), (3, false), (4, false), (5, false), (6, true), (7, false), (8, true), (9, true)]);
+        assert!(rows[2]["sorry"] == true && rows[7]["warmed"] == true && rows[8]["sorry"] == false);
+        let mut pchild = spawn_vb(Some("99"), &[])?;
+        let (mut pin, mut pout) = (pchild.stdin.take().unwrap(), BufReader::new(pchild.stdout.take().unwrap()));
+        assert_eq!(next_json(&mut pout)["warmed"], true);
+        pin.write_all(b"{\"id\":99,\"cmd\":\"theorem tp : True := trivial\"}\n")?; pin.flush()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = pchild.try_wait()? { break st; }
+            assert!(std::time::Instant::now() < deadline, "F4.1: persistent child hung with stdin held open");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!status.success()); drop(pin);
+        let mut uchild = spawn_vb(None, &[])?;
+        uchild.stdin.take().unwrap().write_all(b"{\"id\":42,\"cmd\":\"theorem t_utf8 : (List.range 40).length = 40 := rfl\"}\n\xff\n")?;
+        let uout = uchild.wait_with_output()?;
+        let urows: Vec<serde_json::Value> = String::from_utf8_lossy(&uout.stdout).lines().filter(|l| l.trim_start().starts_with('{')).map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(!uout.status.success() && urows.len() == 2 && urows[0]["warmed"] == true && urows[1]["id"] == 42 && urows[1]["ok"] == true);
+        // F11: fatal worker failure after stdin EOF aborts teardown immediately without waiting for unrelated held evaluation (id=1 held 5s) or evaluating queued id=4.
+        let marker = dir.join("f11_id4_ran");
+        let mut fchild = spawn_vb(Some("3"), &[("TL_TEST_VB_HOLD_SPEC", "1:5000,2:150,3:40".into()), ("TL_TEST_VB_MARKER", format!("4:{}", marker.display()))])?;
+        let (mut fin, mut fout) = (fchild.stdin.take().unwrap(), BufReader::new(fchild.stdout.take().unwrap()));
+        assert_eq!(next_json(&mut fout)["warmed"], true);
+        let t_f11 = std::time::Instant::now();
+        fin.write_all(b"{\"id\":1,\"cmd\":\"theorem f1 : True := trivial\"}\n{\"id\":2,\"cmd\":\"theorem f2 : True := trivial\"}\n{\"id\":3,\"cmd\":\"theorem f3 : True := trivial\"}\n{\"id\":4,\"cmd\":\"theorem f4 : True := trivial\"}\n")?;
+        drop(fin);
+        let fst = fchild.wait()?;
+        assert!(!fst.success() && t_f11.elapsed() < std::time::Duration::from_millis(2_500) && !marker.exists(), "F11: st={fst:?} elapsed={:?}", t_f11.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
 
@@ -3131,8 +3383,8 @@ fn run(cli: Cli) -> Result<()> {
             imports,
             timeout_ms,
             allow_sorry,
+            jobs,
         } => {
-            use std::io::{BufRead, Write};
             let proj_dir = project_dir
                 .map(|p| lake_build::find_project_root(&p))
                 .unwrap_or_else(|| lake_build::find_project_root(std::path::Path::new(".")));
@@ -3174,10 +3426,9 @@ fn run(cli: Cli) -> Result<()> {
             // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
             // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
             let env_vars = mcp::build_strict_soundness_env(&env_vars);
-            // `verify-batch` runs a single long-lived persistent worker for the whole session (not
-            // 16 parallel workers). Unless the caller explicitly capped worker RSS, raise the
-            // per-worker recycling hint to 60% of host RAM (at least 8 GiB) so a warm full-Mathlib
-            // worker (~5.6 GiB VmRSS including mmap'd oleans) is not killed after every candidate.
+            // Raise the per-worker RSS recycling ceiling to 75% of host RAM (at least 8 GiB)
+            // unless explicitly configured so warm full-Mathlib workers (~5.6 GiB VmRSS including
+            // shared mmap/CoW pages) are retained across parallel `--jobs` candidate batches.
             if std::env::var_os("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_none()
                 && std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB").is_none()
             {
@@ -3185,7 +3436,10 @@ fn run(cli: Cli) -> Result<()> {
                 let single_worker_mb = (host_mb.saturating_mul(75) / 100).max(8192);
                 std::env::set_var("TURBO_LEAN_WORKER_RSS_LIMIT_MB", single_worker_mb.to_string());
             }
-            let _in_process_session = zygote::enter_in_process_zygote_session();
+            let eff_jobs = if jobs == 0 { shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(1024).clamp(1, 6) } else { jobs.clamp(1, 16) };
+            if eff_jobs > 4 && std::env::var_os("TURBO_LEAN_MAX_IDLE_ZYGOTES").is_none() { std::env::set_var("TURBO_LEAN_MAX_IDLE_ZYGOTES", eff_jobs.max(8).to_string()); }
+            if eff_jobs + 3 > 8 && std::env::var_os("TURBO_LEAN_MAX_ZYGOTE_PROCESSES").is_none() { std::env::set_var("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", (eff_jobs + 4).to_string()); }
+            let in_process_session = zygote::enter_in_process_zygote_session();
             let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
                 .ok()
                 .map(|cfg| {
@@ -3210,282 +3464,180 @@ fn run(cli: Cli) -> Result<()> {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
-            let mut cached_ctx: Option<(String, zygote::ResolvedZygoteContext)> = None;
-            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-            if !current_imports.is_empty() {
-                let tw = std::time::Instant::now();
-                let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
-                let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
-                let ctx = zygote::try_resolve_zygote_context(
-                    &toolchain,
-                    &req_lp,
-                    &env_vars,
-                    &lean_bin,
-                    &raw_csv,
-                )?;
-                let rep = zygote::eval_with_zygote_pool_audit_all_with_context(
-                    &store,
-                    &toolchain,
-                    &req_lp,
-                    &env_vars,
-                    &lean_bin,
-                    &warm_src,
-                    None,
-                    Some(timeout_ms.max(1000)),
-                    &lean_args,
-                    allow_sorry,
-                    Some(&ctx),
-                )?;
-                cached_ctx = Some((raw_csv, ctx));
-                let line = serde_json::json!({
-                    "ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out,
-                    "warmed": true,
-                    "elapsed_ms": tw.elapsed().as_millis() as u64,
-                    "errors": rep.errors,
-                });
-                writeln!(stdout, "{line}")?;
-                stdout.flush()?;
+            struct SharedBatchEnv {
+                _session: zygote::InProcessZygoteSessionGuard,
+                toolchain: String, req_lp: String, env_vars: std::collections::HashMap<String, String>, lean_bin: PathBuf,
+                lean_args: Vec<String>, allow_sorry: bool, out: std::sync::Arc<OrderedBatchOut<std::io::Stdout>>,
+                cached_ctx: std::sync::RwLock<Option<(String, std::sync::Arc<zygote::ResolvedZygoteContext>)>>,
             }
-            let stdin = std::io::stdin();
-            for raw_line in stdin.lock().lines() {
-                let raw_line = raw_line?;
+            impl SharedBatchEnv {
+                fn eval_cmd(&self, st: &db::TurboStore, full_src: &str, req_timeout: u64, req_id: Option<serde_json::Value>,
+                            expected_decls: &std::collections::BTreeMap<String, String>) -> String {
+                    #[cfg(test)]
+                    if let Some(rid) = req_id.as_ref().map(ToString::to_string) {
+                        if let Ok(s) = std::env::var("TL_TEST_VB_HOLD_SPEC") {
+                            for (k, ms) in s.split(',').filter_map(|p| p.split_once(':')) { if k == rid { if let Ok(d) = ms.parse::<u64>() { std::thread::sleep(std::time::Duration::from_millis(d)); } } }
+                        }
+                        if let Some((k, p)) = std::env::var("TL_TEST_VB_MARKER").ok().as_deref().and_then(|m| m.split_once(':')).map(|(k, p)| (k.to_string(), p.to_string())) { if k == rid { let _ = std::fs::write(p, b"1"); } }
+                        if std::env::var("TL_TEST_VB_PANIC_ID").ok().as_deref() == Some(rid.as_str()) { panic!("injected verify-batch worker panic"); }
+                    }
+                    let (t_req, raw_csv) = (std::time::Instant::now(), zygote::split_imports_csv_for_batch(full_src));
+                    let rep = (|| -> Result<zygote::ZygoteEvalReply> {
+                        let hit = self.cached_ctx.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, c)| k == &raw_csv && zygote::zygote_context_is_still_fresh(c)).map(|(_, c)| c.clone());
+                        let arc = match hit {
+                            Some(c) => c,
+                            None => {
+                                let mut wg = self.cached_ctx.write().unwrap_or_else(|e| e.into_inner());
+                                if let Some((_, c)) = wg.as_ref().filter(|(k, c)| k == &raw_csv && zygote::zygote_context_is_still_fresh(c)) { c.clone() } else {
+                                    let r = std::sync::Arc::new(zygote::try_resolve_zygote_context(&self.toolchain, &self.req_lp, &self.env_vars, &self.lean_bin, &raw_csv)?);
+                                    *wg = Some((raw_csv.clone(), r.clone())); r
+                                }
+                            }
+                        };
+                        zygote::eval_with_zygote_pool_audit_all_with_context(st, &self.toolchain, &self.req_lp, &self.env_vars, &self.lean_bin, full_src, None, Some(req_timeout), &self.lean_args, self.allow_sorry, Some(arc.as_ref()))
+                    })();
+                    match rep {
+                        Ok(r) => {
+                            let has_sorry = zygote::reply_uses_sorry(&r);
+                            let (mut errors, mut expected_ok) = (r.errors.clone(), true);
+                            for (decl_name, exp_hash) in expected_decls {
+                                match r.decl_types.get(decl_name) {
+                                    Some(actual) if actual == exp_hash => {}
+                                    Some(actual) => { expected_ok = false; errors.push(format!("statement hash mismatch for `{decl_name}`: expected {exp_hash}, got {actual}")); }
+                                    None => { expected_ok = false; errors.push(format!("expected declaration `{decl_name}` missing from kernel decl_types")); }
+                                }
+                            }
+                            let accepted = r.ok && r.import_ok && r.kernel_gate_active && !r.crashed && !r.timed_out && expected_ok && (self.allow_sorry || !has_sorry);
+                            serde_json::json!({"id": req_id, "ok": accepted, "sorry": has_sorry, "timed_out": r.timed_out, "env_cache_hit": r.env_cache_hit, "import_us": r.import_us, "elab_us": r.elab_us, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": errors, "messages": r.messages, "used_constants": r.used_constants, "decl_types": r.decl_types}).to_string()
+                        }
+                        Err(e) => serde_json::json!({"id": req_id, "ok": false, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": [format!("{e:#}")]}).to_string(),
+                    }
+                }
+            }
+            let max_pending = (eff_jobs * 4).max(8);
+            let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
+            // N1: 64 MiB admission threshold bounds out-of-order buffered replies before pausing admission.
+            let shared = std::sync::Arc::new(SharedBatchEnv {
+                _session: in_process_session,
+                toolchain, req_lp, env_vars, lean_bin, lean_args, allow_sorry, cached_ctx: std::sync::RwLock::new(None),
+                out: OrderedBatchOut::new(std::io::stdout(), max_pending, 64 * 1024 * 1024),
+            });
+            let mut next_seq = 0u64;
+            if !current_imports.is_empty() {
+                let (tw, warm_src) = (std::time::Instant::now(), format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n"));
+                let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
+                let resolved = std::sync::Arc::new(zygote::try_resolve_zygote_context(&shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &raw_csv)?);
+                let rep = zygote::eval_with_zygote_pool_audit_all_with_context(&store, &shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &warm_src, None, Some(timeout_ms.max(1000)), &shared.lean_args, allow_sorry, Some(resolved.as_ref()))?;
+                *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = Some((raw_csv, resolved));
+                shared.out.emit_immediate(next_seq, serde_json::json!({"ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out, "warmed": true, "elapsed_ms": tw.elapsed().as_millis() as u64, "errors": rep.errors}).to_string())?;
+                next_seq += 1;
+            }
+            type OwnedTask = (SeqTicket<std::io::Stdout>, String, u64, Option<serde_json::Value>, std::collections::BTreeMap<String, String>);
+            let (mut tx_opt, mut pool_workers) = (None, Vec::new());
+            if eff_jobs > 1 {
+                let stores: Vec<db::TurboStore> = (0..eff_jobs).map(|_| db::TurboStore::open(Some(&store.root))).collect::<Result<_>>()?;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<OwnedTask>(max_pending);
+                let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+                let shm = shm_cache::ThreadShmScope::capture();
+                for wst in stores {
+                    let (rx_c, sh_c, shm_c) = (rx.clone(), shared.clone(), shm.clone());
+                    pool_workers.push(std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+                        let _g = shm_c.enter();
+                        while let Ok((tk, src, tmo, rid, exp)) = { let r = rx_c.lock().unwrap_or_else(|e| e.into_inner()).recv(); r } {
+                            if sh_c.out.is_failed() { break; }
+                            let line = sh_c.eval_cmd(&wst, &src, tmo, rid, &exp);
+                            if tk.complete(line).is_err() { break; }
+                        }
+                    })?);
+                }
+                tx_opt = Some(tx);
+            }
+            shared.out.spawn_reader(std::io::BufReader::new(std::io::stdin()))?;
+            let mut deferred_input_err: Option<std::io::Error> = None;
+            loop {
+                let raw_line = match shared.out.next_input_line()? {
+                    BatchInput::Line(s) => s,
+                    BatchInput::Eof => break,
+                    BatchInput::ReadErr(e) => { deferred_input_err = Some(e); break; }
+                };
                 let trimmed = raw_line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let t_req = std::time::Instant::now();
+                let (seq, t_req) = (next_seq, std::time::Instant::now());
+                next_seq += 1;
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                    writeln!(stdout, "{{\"ok\":false,\"errors\":[\"invalid JSON input\"]}}")?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, "{\"ok\":false,\"errors\":[\"invalid JSON input\"]}".to_string())?;
                     continue;
                 };
-                let req_id = val.get("id").cloned();
-                let req_timeout = val
-                    .get("timeout_ms")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(timeout_ms)
-                    .max(1000);
-                // B2: reject ambiguous requests carrying both `imports` and `cmd`.
+                let (req_id, req_timeout) = (val.get("id").cloned(), val.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(timeout_ms).max(1000));
                 if val.get("imports").is_some() && val.get("cmd").is_some() {
-                    writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"id": req_id, "ok": false, "errors": ["request must specify either `imports` or `cmd`, not both"]})
-                    )?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["request must specify either `imports` or `cmd`, not both"]}).to_string())?;
                     continue;
                 }
                 if let Some(imp_val) = val.get("imports") {
-                    let raw_imp = if let Some(s) = imp_val.as_str() {
-                        Some(s.to_string())
-                    } else if let Some(arr) = imp_val.as_array() {
-                        if arr.iter().all(|x| x.is_string()) {
-                            Some(
-                                arr.iter()
-                                    .filter_map(|x| x.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let raw_imp = imp_val.as_str().map(str::to_string).or_else(|| {
+                        let arr = imp_val.as_array()?;
+                        arr.iter().all(|x| x.is_string()).then(|| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n"))
+                    });
                     let Some(raw_imp) = raw_imp else {
-                        writeln!(
-                            stdout,
-                            "{}",
-                            serde_json::json!({"id": req_id, "ok": false, "errors": ["`imports` must be a string or array of strings"]})
-                        )?;
-                        stdout.flush()?;
+                        shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["`imports` must be a string or array of strings"]}).to_string())?;
                         continue;
                     };
+                    shared.out.wait_until(seq)?;
                     current_imports = format_imports(&raw_imp);
-                    // Explicit `imports` request always refreshes the cached context (Astra F1).
-                    cached_ctx = None;
+                    *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = None;
                     let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
                     let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
                     let rep = (|| -> Result<zygote::ZygoteEvalReply> {
-                        let ctx = zygote::try_resolve_zygote_context(
-                            &toolchain,
-                            &req_lp,
-                            &env_vars,
-                            &lean_bin,
-                            &raw_csv,
-                        )?;
-                        cached_ctx = Some((raw_csv.clone(), ctx));
-                        let ctx_ref = cached_ctx.as_ref().map(|(_, c)| c);
-                        zygote::eval_with_zygote_pool_audit_all_with_context(
-                            &store,
-                            &toolchain,
-                            &req_lp,
-                            &env_vars,
-                            &lean_bin,
-                            &warm_src,
-                            None,
-                            Some(req_timeout),
-                            &lean_args,
-                            allow_sorry,
-                            ctx_ref,
-                        )
+                        let resolved = std::sync::Arc::new(zygote::try_resolve_zygote_context(&shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &raw_csv)?);
+                        let r = zygote::eval_with_zygote_pool_audit_all_with_context(&store, &shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &warm_src, None, Some(req_timeout), &shared.lean_args, allow_sorry, Some(resolved.as_ref()))?;
+                        *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = Some((raw_csv.clone(), resolved));
+                        Ok(r)
                     })();
                     let out = match rep {
-                        Ok(r) => serde_json::json!({
-                            "id": req_id,
-                            "ok": r.ok && r.import_ok && !r.crashed && !r.timed_out,
-                            "warmed": true,
-                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
-                            "errors": r.errors,
-                        }),
-                        Err(e) => serde_json::json!({
-                            "id": req_id,
-                            "ok": false,
-                            "warmed": false,
-                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
-                            "errors": [format!("{e:#}")],
-                        }),
+                        Ok(r) => serde_json::json!({"id": req_id, "ok": r.ok && r.import_ok && !r.crashed && !r.timed_out, "warmed": true, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": r.errors}),
+                        Err(e) => serde_json::json!({"id": req_id, "ok": false, "warmed": false, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": [format!("{e:#}")]}),
                     };
-                    writeln!(stdout, "{out}")?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, out.to_string())?;
                     continue;
                 }
                 let Some(cmd_src) = val.get("cmd").and_then(|v| v.as_str()) else {
-                    writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"id": req_id, "ok": false, "errors": ["missing `cmd` or `imports` field"]})
-                    )?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["missing `cmd` or `imports` field"]}).to_string())?;
                     continue;
                 };
-                // B3 + N2: use the exact `parse_header_info` parser the zygote uses so leading
-                // blank lines or multi-line headers cannot smuggle `prelude`/`module`/`meta import`.
                 if verify_batch_cmd_has_forbidden_header(cmd_src) {
-                    writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"id": req_id, "ok": false, "errors": ["candidate contains disallowed header or `IO.Process.exit`"]})
-                    )?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["candidate contains disallowed header or `IO.Process.exit`"]}).to_string())?;
                     continue;
                 }
                 let stripped = splitter::strip_lean_comments(cmd_src);
-                let expected_decls: Option<std::collections::BTreeMap<String, String>> =
-                    match val.get("expected") {
-                        None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
-                        Some(serde_json::Value::Object(map)) => {
-                            if map.values().all(|v| v.is_string()) {
-                                Some(
-                                    map.iter()
-                                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                                        .collect(),
-                                )
-                            } else {
-                                None
-                            }
-                        }
-                        Some(_) => None,
-                    };
+                let expected_decls = match val.get("expected") {
+                    None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
+                    Some(serde_json::Value::Object(map)) if map.values().all(|v| v.is_string()) => Some(map.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()),
+                    _ => None,
+                };
                 let Some(expected_decls) = expected_decls else {
-                    writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"id": req_id, "ok": false, "errors": ["`expected` must be a map of decl name to statement hash string"]})
-                    )?;
-                    stdout.flush()?;
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["`expected` must be a map of decl name to statement hash string"]}).to_string())?;
                     continue;
                 };
-                let full_src = if stripped.trim_start().starts_with("import ") || current_imports.is_empty() {
-                    cmd_src.to_string()
+                let full_src = if stripped.trim_start().starts_with("import ") || current_imports.is_empty() { cmd_src.to_string() } else { format!("{current_imports}\n{cmd_src}") };
+                if let Some(ref tx) = tx_opt {
+                    let tk = shared.out.admit(seq)?;
+                    tx.send((tk, full_src, req_timeout, req_id, expected_decls)).map_err(|_| anyhow::anyhow!("verify-batch worker pool exited unexpectedly"))?;
                 } else {
-                    format!("{current_imports}\n{cmd_src}")
-                };
-                let raw_csv = zygote::split_imports_csv_for_batch(&full_src);
-                let rep = (|| -> Result<zygote::ZygoteEvalReply> {
-                    if cached_ctx
-                        .as_ref()
-                        .is_none_or(|(k, c)| k != &raw_csv || !zygote::zygote_context_is_still_fresh(c))
-                    {
-                        let ctx = zygote::try_resolve_zygote_context(
-                            &toolchain,
-                            &req_lp,
-                            &env_vars,
-                            &lean_bin,
-                            &raw_csv,
-                        )?;
-                        cached_ctx = Some((raw_csv.clone(), ctx));
-                    }
-                    let ctx_ref = cached_ctx.as_ref().map(|(_, c)| c);
-                    zygote::eval_with_zygote_pool_audit_all_with_context(
-                        &store,
-                        &toolchain,
-                        &req_lp,
-                        &env_vars,
-                        &lean_bin,
-                        &full_src,
-                        None,
-                        Some(req_timeout),
-                        &lean_args,
-                        allow_sorry,
-                        ctx_ref,
-                    )
-                })();
-                let out = match rep {
-                    Ok(r) => {
-                        let has_sorry = zygote::reply_uses_sorry(&r);
-                        let mut errors = r.errors.clone();
-                        let mut expected_ok = true;
-                        for (decl_name, exp_hash) in &expected_decls {
-                            match r.decl_types.get(decl_name) {
-                                Some(actual) if actual == exp_hash => {}
-                                Some(actual) => {
-                                    expected_ok = false;
-                                    errors.push(format!(
-                                        "statement hash mismatch for `{decl_name}`: expected {exp_hash}, got {actual}"
-                                    ));
-                                }
-                                None => {
-                                    expected_ok = false;
-                                    errors.push(format!(
-                                        "expected declaration `{decl_name}` missing from kernel decl_types"
-                                    ));
-                                }
-                            }
-                        }
-                        let accepted = r.ok
-                            && r.import_ok
-                            && r.kernel_gate_active
-                            && !r.crashed
-                            && !r.timed_out
-                            && expected_ok
-                            && (allow_sorry || !has_sorry);
-                        serde_json::json!({
-                            "id": req_id,
-                            "ok": accepted,
-                            "sorry": has_sorry,
-                            "timed_out": r.timed_out,
-                            "env_cache_hit": r.env_cache_hit,
-                            "import_us": r.import_us,
-                            "elab_us": r.elab_us,
-                            "elapsed_ms": t_req.elapsed().as_millis() as u64,
-                            "errors": errors,
-                            "messages": r.messages,
-                            "used_constants": r.used_constants,
-                            "decl_types": r.decl_types,
-                        })
-                    }
-                    Err(e) => serde_json::json!({
-                        "id": req_id,
-                        "ok": false,
-                        "elapsed_ms": t_req.elapsed().as_millis() as u64,
-                        "errors": [format!("{e:#}")],
-                    }),
-                };
-                writeln!(stdout, "{out}")?;
-                stdout.flush()?;
+                    shared.out.emit_immediate(seq, shared.eval_cmd(&store, &full_src, req_timeout, req_id, &expected_decls))?;
+                }
             }
+            drop(tx_opt);
+            // F11: await ordered completion (which wakes immediately on any worker/output failure)
+            // BEFORE joining workers so unrelated long-running evaluations never delay fatal abort;
+            // `SharedBatchEnv` owns `_session`, keeping the zygote session alive until workers exit.
+            shared.out.wait_until(next_seq)?;
+            for h in pool_workers {
+                if h.join().is_err() { shared.out.fail("verify-batch worker panicked"); }
+            }
+            shared.out.wait_until(next_seq)?;
+            if let Some(e) = deferred_input_err { return Err(e.into()); }
             Ok(())
         }
 
