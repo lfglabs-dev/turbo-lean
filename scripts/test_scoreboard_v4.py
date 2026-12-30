@@ -37,6 +37,12 @@ class ScoreboardV4Tests(unittest.TestCase):
         self.assertEqual((c, noop, dag, len(fb)), (3, True, 310.0, 1))
         c2, _, _, _ = sb.parse_build_telemetry("lake", "✔ [1/2] Built Foo.A\n✔ [2/2] Built Foo.B\n", "")
         self.assertEqual(c2, 2)
+        c3, noop3, _, _ = sb.parse_build_telemetry("turbo-lean", "[turbo-lean] UP-TO-DATE Bat (206 modules, 6 ms)\n", "")
+        self.assertEqual((c3, noop3), (0, True))
+        c4, _, _, _ = sb.parse_build_telemetry("turbo-lean", "BUILT TARGET CONE foo (18 modules: 0 reused, 0 cached, 18 compiled in 450 ms)\n", "")
+        self.assertEqual(c4, 18)
+        c5, noop5, _, _ = sb.parse_build_telemetry("lake", "Build completed successfully (412 jobs).\n", "")
+        self.assertEqual((c5, noop5), (0, True))
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             m_fail = sb.run_timed_cmd(["/bin/false"], p, os.environ.copy(), "lake", "w", "s", 0)
