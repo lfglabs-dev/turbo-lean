@@ -34,7 +34,7 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
-mod build_zygote;
+pub(crate) mod build_zygote;
 pub(crate) use self::build_zygote::BuildZygotePool;
 mod prefetch;
 pub(crate) use self::prefetch::*;
