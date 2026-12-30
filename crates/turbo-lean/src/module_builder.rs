@@ -26479,4 +26479,170 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         res
     }
+
+    #[test]
+    fn test_persistent_dag_incremental_hit_and_fail_closed() -> Result<()> {
+        let _guard = BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ScopedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>, PathBuf, PathBuf);
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) { let _ = std::env::set_current_dir(&self.2); for (k, v) in &self.0 { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } } let _ = fs::remove_dir_all(&self.1); }
+        }
+        let dir = std::env::temp_dir().join(format!("turbo_lean_persistent_dag_test_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        let (shm_dir, proj, orig_cwd) = (dir.join("shm"), dir.join("proj"), std::env::current_dir()?);
+        let _env_restore = ScopedEnv(["TURBO_LEAN_HOME", "TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_NO_WORKTREE_LINK", "TURBO_LEAN_PERSISTENT_DAG", "TURBO_LEAN_EMIT_C", "TURBO_LEAN_LAKE_COMPAT", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV].into_iter().map(|k| (k, std::env::var_os(k))).collect(), dir.clone(), orig_cwd.clone());
+        for k in ["TURBO_LEAN_PERSISTENT_DAG", "TURBO_LEAN_NO_WORKTREE_LINK", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_EMIT_C", "TURBO_LEAN_LAKE_COMPAT", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] { std::env::remove_var(k); }
+        let _ = (fs::create_dir_all(&shm_dir)?, fs::create_dir_all(proj.join("Demo/.lake/Generated"))?);
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\"]\n"), ("Demo.lean", "import Demo.Leaf\ndef rootVal : Nat := leafVal\n"), ("Demo/Leaf.lean", "def leafVal : Nat := 1\n")] { fs::write(proj.join(p), s)?; }
+        let _ = (std::env::set_var("TURBO_LEAN_HOME", &shm_dir), std::thread::sleep(std::time::Duration::from_millis(2100)));
+        let cold_dag = |c: &ProjectConfig, t: &[String]| -> Result<ModuleDag> { std::env::set_var("TURBO_LEAN_PERSISTENT_DAG", "0"); let r = build_module_dag_with_trust(c, t, false); std::env::remove_var("TURBO_LEAN_PERSISTENT_DAG"); r };
+        let (cfg, targets, hits_before) = (resolve_project_config(&proj)?, vec!["Demo".to_string()], dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        let dag1 = build_module_dag_with_trust(&cfg, &targets, false)?; let old_leaf_b3 = dag1.nodes["Demo.Leaf"].src_blake3.clone();
+        assert_eq!((dag1.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (2, hits_before));
+        fs::write(proj.join("Demo/Leaf.lean"), "def leafVal : Nat := 2\n")?; let dag2 = build_module_dag_with_trust(&cfg, &targets, false)?;
+        assert!((dag2.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)) == (2, hits_before + 1) && dag2.nodes["Demo.Leaf"].src_blake3 != old_leaf_b3 && dag2.nodes["Demo"].src_blake3 == dag1.nodes["Demo"].src_blake3);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let (_, h_nl) = (build_module_dag_with_trust(&cfg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg, &targets, false)?.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (2, h_nl + 1));
+        fs::write(proj.join("Demo/.lake/Generated/Extra.lean"), "def nestedExtra : Nat := 5\n")?; let (dag_nl_warm, dag_nl_cold) = (build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_nl + 1 && dag_nl_warm.nodes.len() == 3 && serde_json::to_vec(&dag_nl_warm)? == serde_json::to_vec(&dag_nl_cold)?);
+        let _ = (fs::remove_dir_all(proj.join("Demo/.lake"))?, fs::write(proj.join("Demo/Leaf.lean"), "set_option debug.skipKernelTC true\ndef leafVal : Nat := 3\n")?); assert!(build_module_dag_with_trust(&cfg, &targets, false).is_err());
+        let _ = (fs::write(proj.join("Demo/Extra.lean"), "def extraVal : Nat := 9\n")?, fs::write(proj.join("Demo/Leaf.lean"), "import Demo.Extra\ndef leafVal : Nat := extraVal\n")?);
+        let dag3 = build_module_dag_with_trust(&cfg, &targets, false)?; assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_nl + 1 && dag3.nodes.len() == 3 && dag3.nodes.contains_key("Demo.Extra"));
+        std::env::set_var("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG", "1");
+        let (leaf_p, (_, h_emp)) = (proj.join("Demo/Leaf.lean"), (build_module_dag_with_trust(&cfg, &[], false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)));
+        assert_eq!((build_module_dag_with_trust(&cfg, &[], false)?.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (3, h_emp + 1));
+        let _ = (fs::create_dir_all(proj.join("Smoke"))?, fs::write(proj.join("Smoke/Extra.lean"), "def smokeVal : Nat := 1\n")?, fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\", \"Smoke.+\"]\n")?);
+        clear_project_config_memo(); let (cfg_ex, ex_link, ex_other) = (resolve_project_config(&proj)?, dir.join("ex_link"), dir.join("ex_other"));
+        let _ = (fs::create_dir_all(&ex_other)?, std::os::unix::fs::symlink(&proj, &ex_link)?);
+        let (_, h_ex0) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg_ex, &targets, false)?.nodes.contains_key("Smoke.Extra"), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (true, h_ex0 + 1));
+        let _ = (std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "Smoke"), std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &ex_link));
+        let (d_ex1_w, d_ex1_c, _) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?, build_module_dag_with_trust(&cfg_ex, &targets, false)?);
+        let _ = (fs::remove_file(&ex_link)?, std::os::unix::fs::symlink(&ex_other, &ex_link)?); let (d_ex2_w, d_ex2_c) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?);
+        let _ = (fs::remove_file(&ex_link)?, std::os::unix::fs::symlink(&proj, &ex_link)?); let (d_ex3_w, d_ex3_c) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?);
+        for k in [crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] { std::env::remove_var(k); }
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ex0 + 1 && !d_ex1_w.nodes.contains_key("Smoke.Extra") && d_ex2_w.nodes.contains_key("Smoke.Extra") && !d_ex3_w.nodes.contains_key("Smoke.Extra") && serde_json::to_vec(&d_ex1_w)? == serde_json::to_vec(&d_ex1_c)? && serde_json::to_vec(&d_ex2_w)? == serde_json::to_vec(&d_ex2_c)? && serde_json::to_vec(&d_ex3_w)? == serde_json::to_vec(&d_ex3_c)?);
+        let _ = (fs::remove_dir_all(proj.join("Smoke"))?, fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\"]\n")?, clear_project_config_memo());
+        *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(|| { std::env::set_var("TURBO_LEAN_EMIT_C", "1"); })); fs::write(&leaf_p, "import Demo.Extra\ndef leafVal : Nat := extraVal + 2\n")?;
+        let ((_, h_ec), (d_ec_w, d_ec_c)) = ((build_module_dag_with_trust(&cfg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?)); std::env::remove_var("TURBO_LEAN_EMIT_C");
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ec && d_ec_w.nodes["Demo"].needs_c && serde_json::to_vec(&d_ec_w)? == serde_json::to_vec(&d_ec_c)?);
+        fs::write(&leaf_p, "import Demo.Extra\ndef leafVal : Nat := extraVal + 1\n")?;
+        *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::write(&leaf_p, "import Demo.Extra\n@[export demo_c_sym]\ndef leafVal : Nat := extraVal + 1\n").unwrap(); }));
+        let (_, dag_ce_w, dag_ce_c) = (build_module_dag_with_trust(&cfg, &targets, false)?, build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?);
+        assert!(dag_ce_w.nodes["Demo.Leaf"].needs_c && serde_json::to_vec(&dag_ce_w)? == serde_json::to_vec(&dag_ce_c)?);
+        for d in ["A", "B", ".lake/gen_exe/Demo"] { fs::create_dir_all(proj.join(d))?; }
+        for (p, s) in [("A/Main.lean", "def aMain : Nat := 1\n"), ("B/Main.lean", "def bMain : Nat := 2\n"), ("Demo/Main.lean", "def main : IO Unit := pure ()\n")] { fs::write(proj.join(p), s)?; }
+        fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\", \"A.*\", \"B.*\"]\n[[lean_exe]]\nname = \"gencli\"\nroot = \"Demo.Main\"\nsrcDir = \".lake/gen_exe\"\n")?;
+        clear_project_config_memo(); let (cfg_kl, rel_t, b_cwd) = (resolve_project_config(&proj)?, vec!["Main.lean".to_string()], proj.join("B"));
+        std::env::set_current_dir(proj.join("A"))?; *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { std::env::set_current_dir(&b_cwd).unwrap(); }));
+        let ((_, h_race), (d_race_b_w, d_race_b_c)) = ((build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?));
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_race && d_race_b_w.nodes.contains_key("B.Main") && serde_json::to_vec(&d_race_b_w)? == serde_json::to_vec(&d_race_b_c)?);
+        std::env::set_current_dir(proj.join("A"))?; let (_, d_a_w, d_a_c) = (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?);
+        std::env::set_current_dir(proj.join("B"))?; let (d_b_w, d_b_c) = (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?);
+        std::env::set_current_dir(&orig_cwd)?; assert!(d_a_w.nodes.contains_key("A.Main") && d_b_w.nodes.contains_key("B.Main") && serde_json::to_vec(&d_a_w)? == serde_json::to_vec(&d_a_c)? && serde_json::to_vec(&d_b_w)? == serde_json::to_vec(&d_b_c)?);
+        let gen_t = vec!["gencli".to_string()]; let (_, h_gl) = (build_module_dag_with_trust(&cfg_kl, &gen_t, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg_kl, &gen_t, false)?.nodes.contains_key("Demo.Main"), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (true, h_gl));
+        fs::write(proj.join(".lake/gen_exe/Demo/Main.lean"), "def main : IO Unit := pure ()\n")?;
+        let (e_gl_w, e_gl_c) = (format!("{:#}", build_module_dag_with_trust(&cfg_kl, &gen_t, false).unwrap_err()), format!("{:#}", cold_dag(&cfg_kl, &gen_t).unwrap_err()));
+        assert!(e_gl_w.contains("shadows sibling library module") && e_gl_w == e_gl_c && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_gl);
+        for d in ["A", "B", ".lake/gen_exe"] { fs::remove_dir_all(proj.join(d))?; } fs::remove_file(proj.join("Demo/Main.lean"))?;
+        let (dep_a, dep_b) = (proj.join(".lake/packages/dep_a"), proj.join(".lake/packages/dep_b"));
+        let _ = (fs::create_dir_all(dep_a.join("DepA"))?, fs::create_dir_all(dep_b.join("DepB"))?);
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", "name = \"dep_a\"\ndefaultTargets = [\"DepA\"]\n[[lean_lib]]\nname = \"DepA\"\nglobs = [\"DepA.+\"]\n")] { fs::write(dep_a.join(p), s)?; }
+        for (p, s) in [("lake-manifest.json", "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_a\",\"configFile\":\"lakefile.toml\"}],\"name\":\"demo\",\"lakeDir\":\".lake\"}"), ("lakefile.toml", "name = \"demo\"\ndefaultTargets = [\"Demo\", \"DepA\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[lean_lib]]\nname = \"Demo\"\n")] { fs::write(proj.join(p), s)?; }
+        let _ = (clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let (cfg_eg, eg_t) = (resolve_project_config(&proj)?, vec!["Demo".to_string(), "dep_a/DepA".to_string()]);
+        let ((_, h_eg0), _) = ((build_module_dag_with_trust(&cfg_eg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), build_module_dag_with_trust(&cfg_eg, &targets, false)?);
+        for ts in [&eg_t[..], &[][..]] { let _ = (build_module_dag_with_trust(&cfg_eg, ts, false)?, build_module_dag_with_trust(&cfg_eg, ts, false)?); }
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_eg0 + 1); fs::write(dep_a.join("DepA/New.lean"), "def depNew : Nat := 42\n")?;
+        for ts in [&eg_t[..], &[][..]] { let (dw, dc) = (build_module_dag_with_trust(&cfg_eg, ts, false)?, cold_dag(&cfg_eg, ts)?); assert!(dw.nodes.contains_key("DepA.New") && serde_json::to_vec(&dw)? == serde_json::to_vec(&dc)?); }
+        let _ = (fs::remove_dir_all(dep_a.join("DepA"))?, fs::create_dir_all(dep_a.join("DepA"))?);
+        let ((_, h_eg1), _) = ((build_module_dag_with_trust(&cfg_eg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_eg, &targets, false)?, build_module_dag_with_trust(&cfg_eg, &eg_t, false)?, build_module_dag_with_trust(&cfg_eg, &[], false)?));
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_eg1 + 1); fs::remove_dir_all(dep_a.join("DepA"))?;
+        for ts in [&eg_t[..], &[][..]] { assert_eq!(format!("{:#}", build_module_dag_with_trust(&cfg_eg, ts, false).unwrap_err()), format!("{:#}", cold_dag(&cfg_eg, ts, ).unwrap_err())); }
+        let _ = (fs::create_dir_all(dep_a.join("DepA"))?, fs::remove_file(dep_a.join("lakefile.toml"))?);
+        let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".into());
+        let init_git_dep = |d: &Path, toml_s: &str, mod_rel: &str, src_s: &str| -> Result<String> {
+            for (p, s) in [(".gitignore", "/.lake\n/alt\n"), ("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", toml_s), (mod_rel, src_s)] { fs::write(d.join(p), s)?; }
+            assert!(std::process::Command::new("lake").arg("build").current_dir(d).status()?.success());
+            for ga in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(d).status()?.success()); }
+            Ok(String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(d).output()?.stdout)?.trim().to_string())
+        };
+        let dep_b_base = "name = \"dep_b\"\ndefaultTargets = [\"DepB\"]\n[[lean_lib]]\nname = \"DepB\"\nglobs = [\"DepB.+\"]\n";
+        let (mut rev_b, dep_a_inp_lean) = (init_git_dep(&dep_b, dep_b_base, "DepB/Inner.lean", "import Lean\nmacro \"sneaky_cmd\" : command => `(run_cmd pure ())\ndef innerVal : Nat := 7\n")?, "import Lake\nopen Lake DSL\npackage dep_a\ninput_file inp where\n  path := \"inp.txt\"\n@[default_target]\nlean_lib DepA where\n  globs := #[.submodules `DepA]\n  needs := #[`inp]\n");
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("inp.txt", "INP-V1\n"), ("lakefile.lean", dep_a_inp_lean), ("DepA/Entry.lean", "def entryVal : Nat := 8\n")] { fs::write(dep_a.join(p), s)?; }
+        for (p, s) in [("lake-manifest.json", format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_a\",\"configFile\":\"lakefile.lean\"}},{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}")), ("lakefile.toml", format!("name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"Demo\"\n")), ("Demo.lean", "import DepA.Entry\nimport Demo.Leaf\ndef rootVal : Nat := entryVal + leafVal\n".into())] { fs::write(proj.join(p), s)?; }
+        let _ = (clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let (cfg_unbuilt, hits_unb, shm_v14) = (resolve_project_config(&proj)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), crate::shm_cache::staging_shm_dir().join("dag_graph_v14"));
+        let (cnt_before, dag_unbuilt, _) = (fs::read_dir(&shm_v14).map(|r| r.count()).unwrap_or(0), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert!(dag_unbuilt.nodes.contains_key("DepA.Entry") && !dag_unbuilt.nodes["DepA.Entry"].is_root_pkg && fs::read_dir(&shm_v14).map(|r| r.count()).unwrap_or(0) == cnt_before && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hits_unb);
+        let (mut store, dep_a_tgts, dep_a_ol) = (TurboStore::open(Some(&dir.join("cas")))?, vec!["DepA".to_string()], dep_a.join(".lake/build/lib/lean/DepA/Entry.olean"));
+        let _ = (build_project_modules_native(&mut store, &dep_a, &dep_a_tgts, "trusted-internal", 1, false, true, None)?, reset_lake_inputs_tag_memo());
+        for ev_p in [dep_a.join(".lake/build/.turbo_verified_sources.json"), dep_a_ol.clone(), dep_a_ol.with_extension("trace")] {
+            let (saved, rm1, rm2, rs_p, rm3) = (fs::read(&ev_p)?, ev_p.clone(), ev_p.clone(), ev_p.clone(), ev_p.clone());
+            *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm1).unwrap(); }));
+            let ((_, h_rm), (dw, dc)) = ((build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, cold_dag(&cfg_unbuilt, &targets)?));
+            assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_rm && dw.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dw)? == serde_json::to_vec(&dc)?);
+            let (_, sv_tr) = (fs::write(&ev_p, &saved)?, saved.clone());
+            let _ = (*dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm2).unwrap(); })), *dag::TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::write(&rs_p, &sv_tr).unwrap(); })), *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm3).unwrap(); })));
+            let (_, h_tr, (dw2, dc2)) = ((build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, *dag::TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap() = None, *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = None, fs::remove_file(&ev_p)), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), (build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, cold_dag(&cfg_unbuilt, &targets)?));
+            assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_tr && dw2.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dw2)? == serde_json::to_vec(&dc2)?); fs::write(&ev_p, &saved)?;
+        }
+        assert!(!build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?.nodes.contains_key("DepA.Entry"));
+        let (h_path, _) = (dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?); assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_path + 1);
+        let _ = (std::env::set_var("TURBO_LEAN_NO_WORKTREE_LINK", "1"), std::thread::sleep(std::time::Duration::from_millis(20)), fs::write(dep_a.join("lakefile.lean"), dep_a_inp_lean)?, reset_lake_inputs_tag_memo());
+        let (h_opt, dag_opt1, dag_opt2) = (dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_opt && dag_opt1.nodes.contains_key("DepA.Entry") && dag_opt2.nodes.contains_key("DepA.Entry")); std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
+        let ((_, h_ih), _) = (((build_project_modules_native(&mut store, &dep_a, &dep_a_tgts, "trusted-internal", 1, false, true, None)?, reset_lake_inputs_tag_memo(), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_ih + 1);
+        let _ = (fs::write(dep_a.join("inp.txt"), b"INP-V2\n")?, clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let cfg_inp2 = resolve_project_config(&proj)?; let (dag_inp_warm, dag_inp_cold) = (build_module_dag_with_trust(&cfg_inp2, &targets, false)?, cold_dag(&cfg_inp2, &targets)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ih + 1 && dag_inp_warm.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dag_inp_warm)? == serde_json::to_vec(&dag_inp_cold)?);
+        let _ = (fs::remove_dir_all(dep_a.join(".lake")), fs::remove_file(dep_a.join("lakefile.lean")), fs::remove_file(dep_a.join("inp.txt")));
+        for (p, s) in [("DepA/Entry.lean", "import DepB.Inner\ndef entryVal : Nat := innerVal + 1\n"), (".gitignore", "/.lake\n/exepfx\n")] { fs::write(dep_a.join(p), s)?; }
+        let dep_a_toml_base = format!("name = \"dep_a\"\ndefaultTargets = [\"DepA\"]\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"DepA\"\nglobs = [\"DepA.+\"]\n");
+        for (p, s) in [("lake-manifest.json", format!("{{\"version\":\"1.1.0\",\"packagesDir\":\"..\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"dep_a\",\"lakeDir\":\".lake\"}}")), ("lakefile.toml", dep_a_toml_base.clone())] { fs::write(dep_a.join(p), s)?; }
+        assert!(std::process::Command::new("lake").arg("build").current_dir(&dep_a).status()?.success());
+        fs::write(dep_b.join("lakefile.toml"), format!("{dep_b_base}[[lean_lib]]\nname = \"DepBAlt\"\nsrcDir = \"alt\"\nglobs = [\"DepB.+\"]\n"))?;
+        for ga in [&["add", "."][..], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "alt"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(&dep_b).status()?.success()); }
+        rev_b = String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(&dep_b).output()?.stdout)?.trim().to_string();
+        fs::write(dep_a.join("lakefile.toml"), format!("{dep_a_toml_base}[[lean_lib]]\nname = \"DepBExtra\"\nglobs = [\"DepB.+\"]\n[[lean_lib]]\nname = \"ExePfx\"\nsrcDir = \"exepfx\"\nglobs = [\"CliPfx.+\"]\n"))?;
+        for ga in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(&dep_a).status()?.success()); }
+        let rev_a = String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(&dep_a).output()?.stdout)?.trim().to_string();
+        let git_manifest = format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_a.git\",\"rev\":\"{rev_a}\",\"inputRev\":\"{rev_a}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}},{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}");
+        let _ = (fs::create_dir_all(proj.join("CliPfx"))?, fs::write(proj.join("CliPfx/Main.lean"), "def main : IO Unit := pure ()\n")?, fs::write(proj.join("lake-manifest.json"), &git_manifest)?, fs::write(proj.join("lakefile.toml"), format!("name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[require]]\nname = \"dep_a\"\ngit = \"https://example.invalid/dep_a.git\"\nrev = \"{rev_a}\"\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"Demo\"\n[[lean_exe]]\nname = \"mycli\"\nroot = \"CliPfx.Main\"\n"))?);
+        let (cfg_ext, h0) = { let c = resolve_project_config(&proj)?; let d = build_module_dag_with_trust(&c, &targets, false)?; assert!(!d.nodes.contains_key("DepA.Entry") && !d.nodes.contains_key("DepB.Inner")); (c, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)) };
+        let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?; assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h0 + 1);
+        let hm = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        fs::write(proj.join("Demo.lean"), "import DepA.Entry\nimport Demo.Leaf\nsneaky_cmd\ndef rootVal : Nat := entryVal + leafVal\n")?;
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("sneaky_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hm);
+        fs::write(proj.join("Demo.lean"), "import DepA.Entry\nimport Demo.Leaf\ndef rootVal : Nat := entryVal + leafVal\n")?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let shadow_olean = dep_a.join(".lake/build/lib/lean/DepB/Inner.olean"); fs::create_dir_all(shadow_olean.parent().unwrap())?; fs::write(&shadow_olean, b"shadow")?;
+        let hs = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("DepB.Inner") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hs);
+        fs::remove_dir_all(shadow_olean.parent().unwrap())?;
+        let c_art = dep_b.join(".lake/build/ir/DepB/Inner.c"); let (orig_c, hc) = (fs::read(&c_art)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        fs::write(&c_art, b"/* tampered c */")?; assert!(build_module_dag_with_trust(&cfg_ext, &targets, false)?.nodes.contains_key("DepB.Inner") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hc);
+        fs::write(&c_art, &orig_c)?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let hf = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::create_dir_all(dep_b.join("alt/DepB"))?; fs::write(dep_b.join("alt/DepB/Inner.lean"), "def innerVal : Nat := 99\n")?;
+        assert!(build_module_dag_with_trust(&cfg_ext, &targets, false)?.nodes["DepB.Inner"].src_path.ends_with("alt/DepB/Inner.lean") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hf);
+        fs::remove_dir_all(dep_b.join("alt"))?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let (exe_targets, he) = (vec!["mycli".to_string()], dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert!(build_module_dag_with_trust(&cfg_ext, &exe_targets, false)?.nodes.contains_key("CliPfx.Main"));
+        fs::create_dir_all(dep_a.join("exepfx/CliPfx"))?; fs::write(dep_a.join("exepfx/CliPfx/Other.lean"), "def o : Nat := 1\n")?; reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &exe_targets, false).unwrap_err()).contains("shadows module prefix `CliPfx`") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == he);
+        fs::remove_dir_all(dep_a.join("exepfx"))?; reset_lake_inputs_tag_memo(); let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let hp = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::write(dep_b.join("untracked.txt"), b"dirty")?; reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("run_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hp);
+        fs::remove_file(dep_b.join("untracked.txt"))?; reset_lake_inputs_tag_memo(); let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let h_mf = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        fs::write(proj.join("lake-manifest.json"), format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_a.git\",\"rev\":\"{rev_a}\",\"inputRev\":\"{rev_a}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}},{{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_b\",\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}"))?;
+        clear_project_config_memo(); reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&resolve_project_config(&proj)?, &targets, false).unwrap_err()).contains("run_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_mf);
+        fs::write(proj.join("lake-manifest.json"), &git_manifest)?; clear_project_config_memo(); reset_lake_inputs_tag_memo();
+        let cfg_ext = resolve_project_config(&proj)?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let h1 = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::create_dir_all(dep_a.join("DepB"))?; fs::write(dep_a.join("DepB/Inner.lean"), "def innerVal : Nat := 8\n")?;
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("Ambiguous module import") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h1);
+        Ok(())
+    }
 }
