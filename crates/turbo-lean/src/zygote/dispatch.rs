@@ -1266,14 +1266,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
             ),
         }
     };
-    let prune_stale_pooled_vec = |vec: &mut Vec<ZygoteChild>, stale: &mut Vec<ZygoteChild>| {
+    let prune_stale_pooled_vec = |vec: &mut Vec<ZygoteChild>, stale: &mut Vec<super::worker::DroppingWorker>| {
         let mut i = 0;
         while i < vec.len() {
             let w = &vec[i];
             #[cfg(target_os = "linux")] let path_ok = w.pinned_snapshot_dir == expected_pinned_dir && (expected_pinned_dir.is_some() || w.spawn_lean_path == effective_lean_path);
             #[cfg(not(target_os = "linux"))] let path_ok = w.spawn_lean_path == effective_lean_path;
             let imp_ok = (w.warm_imports.is_empty() || (w.warm_imports.len() == 1 && w.warm_imports.contains_key(&imports_csv))) && w.warm_imports.get(&imports_csv).map(|d| d == &closure_pool_digest).unwrap_or(true);
-            if super::worker::proc_rpc_ready(w.pid(), w.start_ticks) && path_ok && imp_ok { i += 1; } else { stale.push(vec.swap_remove(i)); }
+            if super::worker::proc_rpc_ready(w.pid(), w.start_ticks) && path_ok && imp_ok { i += 1; } else { stale.push(super::worker::DroppingWorker::enter(vec.swap_remove(i))); }
         }
     };
     let spawn_zygote_worker_with_guard = |fanout_rlimit_mb: Option<u64>, pre_guard: Option<super::worker::ZygoteAdmissionGuard>| -> Result<ZygoteChild> {
@@ -1476,18 +1476,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             0
         }
     };
-    let max_global_idle = std::env::var("TURBO_LEAN_MAX_IDLE_ZYGOTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or_else(|| {
-            governor
-                .recommended_parallel_workers(1024)
-                .clamp(4, 8)
-                .max(budget_pool_width)
-        });
-    #[cfg(test)]
-    let max_global_idle = max_global_idle.max(64);
+    let max_global_idle = match std::env::var("TURBO_LEAN_MAX_IDLE_ZYGOTES").ok().and_then(|v| v.trim().parse::<usize>().ok()) { Some(n) => n, None => { let d = governor.recommended_parallel_workers(1024).clamp(4, 8).max(budget_pool_width); #[cfg(test)] { d.max(64) } #[cfg(not(test))] { d } } };
     // A fan-out batch returns all its workers under ONE pool key, so the per-key cap
     // must admit the budget width too, or the batch's warm workers are dropped at once
     // (r1 finding 6: the earlier comment claimed poolability this cap took away).
@@ -1639,7 +1628,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             // (every critical section only gets, inserts, or removes entries);
             // recover like the write sites below do instead of failing every
             // later request in the process.
-            let evict_master = |ev: &std::sync::Arc<ZygoteMasterEntry>| { ev.mark_retired(); let mut map = masters.lock().unwrap_or_else(|e| e.into_inner()); let removed = if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, ev)) { map.remove(&pool_key) } else { None }; drop((map, removed)); };
+            let evict_master = |ev: &std::sync::Arc<ZygoteMasterEntry>| { let sp = ev.detach_retire(); let mut map = masters.lock().unwrap_or_else(|e| e.into_inner()); let removed = if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, ev)) { map.remove(&pool_key).map(|x| super::worker::MasterDrainGuard::enter(x, false)) } else { None }; drop((map, sp, removed)); };
             let (mut clone_guard, mut entry) = (None, masters.lock().unwrap_or_else(|e| e.into_inner()).get(&pool_key).cloned());
             if entry.as_ref().is_some_and(|ex| !ex.matches_config(#[cfg(target_os = "linux")] expected_pinned_dir, &effective_lean_path, effective_cap(None))) { evict_master(entry.as_ref().unwrap()); entry = None; }
             if entry.is_none() {
@@ -1668,8 +1657,8 @@ pub(super) fn eval_with_zygote_pool_attempt(
                                             candidate.mark_retired(); raced_cand = Some(candidate); entry = Some(ex);
                                         } else {
                                             while map.len() >= max_cached && !map.is_empty() {
-                                                let key = map.iter().min_by_key(|(_, e)| (std::sync::Arc::strong_count(e) != 1, e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed))).unwrap().0.clone();
-                                                let ev = map.remove(&key).unwrap(); ev.mark_retired(); cap_evicted.push(ev);
+                                                let key = map.iter().min_by_key(|(_, e)| (e.fg_refs.load(std::sync::atomic::Ordering::Acquire) != 0, e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed))).unwrap().0.clone();
+                                                let ev = map.remove(&key).unwrap(); ev.retired.store(true, std::sync::atomic::Ordering::Release); cap_evicted.push(super::worker::MasterDrainGuard::enter(ev, false));
                                             }
                                             map.insert(pool_key.clone(), candidate.clone()); entry = Some(candidate);
                                         }
@@ -1684,18 +1673,44 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 }
             }
             if let Some(entry) = entry {
-                entry.touch();
-                let pss = measure_process_pss_or_rss_mb(entry.pid).max(1);
-                if let Some(guard) = clone_guard.take().or_else(|| super::worker::ZygoteAdmissionGuard::reserve(1, pss, true, true)) {
-                    match entry.worker.lock() {
-                        Ok(master) if !entry.matches_config(#[cfg(target_os = "linux")] expected_pinned_dir, &effective_lean_path, effective_cap(None)) => { entry.mark_retired(); drop((master, guard)); evict_master(&entry); }
-                        Ok(mut master) => match master.fork_clone_reserved(deadline, guard) {
-                            Ok(mut worker) => { mark_closure_snapshot_used(host_closure_digest); worker.cold_import_us = master.cold_import_us.take(); worker._master = Some(entry.clone()); return Ok(worker); }
-                            Err(e) => { entry.mark_retired(); drop(master); eprintln!("Zygote clone failed: {e:#}; evicting the master and starting a plain worker"); evict_master(&entry); }
+                struct FgHold(std::sync::Arc<ZygoteMasterEntry>); impl FgHold { fn new(e: &std::sync::Arc<ZygoteMasterEntry>) -> Self { e.fg_refs.fetch_add(1, std::sync::atomic::Ordering::AcqRel); Self(e.clone()) } } impl Drop for FgHold { fn drop(&mut self) { self.0.fg_refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); } }
+                let fg_hold = FgHold::new(&entry); entry.touch();
+                let take_valid_spare = |ent: &std::sync::Arc<ZygoteMasterEntry>| -> Option<ZygoteWorkerProcess> {
+                    let mut sp = ent.take_spare_for_drop()?; let pid = sp.as_ref().pid();
+                    #[cfg(target_os = "linux")] let pin_ok = sp.as_ref().pinned_snapshot_dir == expected_pinned_dir; #[cfg(not(target_os = "linux"))] let pin_ok = true;
+                    if !ent.retired.load(std::sync::atomic::Ordering::Acquire) && super::worker::proc_rpc_ready(pid, sp.as_ref().start_ticks) && pin_ok && sp.as_ref().spawn_lean_path == effective_lean_path && sp.as_ref().rlimit_mb == effective_cap(None) {
+                        let sp_pss = measure_process_pss_or_rss_mb(pid).max(1);
+                        if !sp.as_mut().admission.reconcile_pss_mb_excluding(sp_pss, true, false, Some(ent.pid)) { drop(sp); return None; }
+                        mark_closure_snapshot_used(host_closure_digest); govern_machine_wide_zygote_rss(pid, sp_pss);
+                        let w = sp.into_checked_out(ent); ZygoteMasterEntry::schedule_prefork(ent); Some(w)
+                    } else { drop(sp); None }
+                };
+                if let Some(sp) = take_valid_spare(&entry) { drop((clone_guard, fg_hold)); return Ok(sp); }
+                let (pss, wait_cap, mut drain_on_exit) = (measure_process_pss_or_rss_mb(entry.pid).max(1), deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(120)), false);
+                #[cfg(test)] let wait_t0 = std::time::Instant::now();
+                loop {
+                    if let Some(sp) = take_valid_spare(&entry) { drop((clone_guard, fg_hold)); return Ok(sp); }
+                    let Some(guard_now) = clone_guard.take().or_else(|| super::worker::ZygoteAdmissionGuard::reserve_excluding(1, pss, true, true, Some(entry.pid))) else {
+                        let st = entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.active && std::time::Instant::now() < deadline { let rem = deadline.saturating_duration_since(std::time::Instant::now()).min(std::time::Duration::from_millis(10)); let _ = entry.prefork_done_cv.wait_timeout(st, rem); continue; }
+                        drop(st); if let Some(sp) = take_valid_spare(&entry) { drop(fg_hold); return Ok(sp); }
+                        drain_on_exit = true; break;
+                    };
+                    match entry.worker.try_lock() {
+                        Ok(mut master) => if !entry.matches_config(#[cfg(target_os = "linux")] expected_pinned_dir, &effective_lean_path, effective_cap(None)) {
+                            let sp = entry.detach_retire(); drop(master); drop((sp, guard_now)); evict_master(&entry); break;
+                        } else {
+                            match master.fork_clone_reserved(deadline, guard_now) {
+                                Ok(mut worker) => { mark_closure_snapshot_used(host_closure_digest); worker.cold_import_us = master.cold_import_us.take(); worker.bind_master(&entry); drop((master, fg_hold)); ZygoteMasterEntry::schedule_prefork(&entry); return Ok(worker); }
+                                Err(e) => { let sp = entry.detach_retire(); drop(master); drop(sp); eprintln!("Zygote clone failed: {e:#}; evicting the master and starting a plain worker"); evict_master(&entry); break; }
+                            }
                         },
-                        Err(_) => { drop(guard); evict_master(&entry); }
+                        Err(std::sync::TryLockError::Poisoned(_)) => { drop(guard_now); evict_master(&entry); break; }
+                        Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < wait_cap => { clone_guard = Some(guard_now); std::thread::sleep(std::time::Duration::from_millis(2)); }
+                        Err(std::sync::TryLockError::WouldBlock) => { #[cfg(test)] super::worker::TEST_LAST_MASTER_WAIT_US.store(wait_t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::SeqCst); drop(guard_now); break; }
                     }
-                } else { evict_master(&entry); drop(entry); }
+                }
+                drop(fg_hold); if drain_on_exit { evict_master(&entry); entry.retire_and_drain(); } drop(entry);
             }
         }
         spawn_zygote_worker(fanout_rlimit_mb)
@@ -1706,7 +1721,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         std::collections::HashMap<(String, String, String), Vec<ZygoteWorkerProcess>>,
     >,
                                  mut w: ZygoteChild| {
-        if sandbox.is_some() || (daemon_disabled() && !in_process_zygote_session_active()) {
+        if max_pool_per_key == 0 || max_global_idle == 0 || sandbox.is_some() || (daemon_disabled() && !in_process_zygote_session_active()) {
             drop(w);
             return;
         }
@@ -1730,26 +1745,27 @@ pub(super) fn eval_with_zygote_pool_attempt(
         let worker_pss_mb = measure_process_pss_or_rss_mb(pid).max(1);
         if !w.admission.reconcile_pss_mb(worker_pss_mb, true, false) { drop(w); return; }
         govern_machine_wide_zygote_rss(pid, worker_pss_mb);
-        let mut victims = Vec::new();
+        let (mut victims, mut unpooled, mut scheduled_master) = (Vec::new(), None, None);
         if let Ok(mut pool) = pool_mutex.lock() {
             let mut total_idle: usize = pool.values().map(|v| v.len()).sum();
             if total_idle >= max_global_idle {
                 let other_keys: Vec<(String, String, String)> = pool.keys().filter(|k| **k != key).cloned().collect();
                 for ok in other_keys {
                     if total_idle < max_global_idle { break; }
-                    if let Some(evicted) = pool.get_mut(&ok).and_then(|v| v.pop()) { victims.push(evicted); total_idle = total_idle.saturating_sub(1); }
+                    if let Some(evicted) = pool.get_mut(&ok).and_then(|v| v.pop()) { victims.push(super::worker::DroppingWorker::enter(evicted)); total_idle = total_idle.saturating_sub(1); }
                 }
                 pool.retain(|_, v| !v.is_empty());
             }
             let vec = pool.entry(key).or_default();
             while (vec.len() >= max_pool_per_key || total_idle >= max_global_idle) && !vec.is_empty() {
                 let evict_idx = vec.iter().position(|cand| cand.warm_prefixes.is_empty()).unwrap_or(0);
-                victims.push(vec.remove(evict_idx));
+                victims.push(super::worker::DroppingWorker::enter(vec.remove(evict_idx)));
                 total_idle = total_idle.saturating_sub(1);
             }
-            if vec.len() < max_pool_per_key && total_idle < max_global_idle { vec.push(w); } else { victims.push(w); }
-        } else { victims.push(w); }
-        drop(victims);
+            if vec.len() < max_pool_per_key && total_idle < max_global_idle { scheduled_master = w._master.clone(); vec.push(w); } else { unpooled = Some(w); }
+        } else { unpooled = Some(w); }
+        drop((victims, unpooled));
+        if let Some(m) = scheduled_master { ZygoteMasterEntry::schedule_prefork(&m); }
     };
 
     let pool_mutex =
@@ -1872,7 +1888,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 take_keys.push(uniform_key);
             }
             let mut workers: Vec<ZygoteChild> = Vec::with_capacity(needed);
-            let mut stale_fanout: Vec<ZygoteChild> = Vec::new();
+            let mut stale_fanout = Vec::new();
             {
                 let mut pool = pool_mutex.lock().map_err(|_| anyhow::anyhow!("ZygotePool mutex poisoned"))?;
                 let matching_keys: Vec<(String, String, String)> = take_keys.clone();
@@ -2426,7 +2442,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
     let mut worker = if sandbox.is_some() {
         None
     } else {
-        let mut stale_idle: Vec<ZygoteChild> = Vec::new();
+        let mut stale_idle = Vec::new();
         let selected = {
             let (mut pool, mut selected, serial_pool_key) = (pool_mutex.lock().map_err(|_| anyhow::anyhow!("ZygotePool mutex poisoned"))?, None, cap_keyed_pool_key(effective_cap(None)));
             let matching_keys = vec![serial_pool_key.clone()];
@@ -5416,7 +5432,7 @@ fn ensure_cow_base_master(
     let dead_master = match ex1 { Some(ex) if cow_base_healthy(&ex) => { ex.master.touch(); return Ok(ex); } Some(ex) => { let dm = ex.master.clone(); evict_cow_base_entry(&ex); Some(dm) } None => None };
     let wt_slots: Vec<_> = COW_POOL_WORKTREES.get().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).values().filter_map(|a| a.lock().ok().map(|g| (g.active_fork_pid.clone(), g.fork_worker.clone()))).collect()).unwrap_or_default();
     for (pa, fw) in wt_slots {
-        let mut s = fw.lock().unwrap_or_else(|e| e.into_inner()); if s.as_ref().is_some_and(|f| !super::worker::proc_rpc_ready(f.pid, f.worker.start_ticks) || dead_master.as_ref().is_some_and(|dm| f.worker._master.as_ref().is_some_and(|m| std::sync::Arc::ptr_eq(m, dm)))) { let old = s.take().unwrap(); let _ = pa.compare_exchange(old.pid, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed); drop(s); drop(old); }
+        let mut s = fw.lock().unwrap_or_else(|e| e.into_inner()); if s.as_ref().is_some_and(|f| !super::worker::proc_rpc_ready(f.pid, f.worker.start_ticks) || dead_master.as_ref().is_some_and(|dm| f.worker._master.as_ref().is_some_and(|m| std::sync::Arc::ptr_eq(m, dm)))) { let old = s.take().unwrap(); let _ = pa.compare_exchange(old.pid, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed); let dw = super::worker::DroppingWorker::enter(old.worker); drop(s); drop(dw); }
     }
     drop(dead_master);
 
@@ -5481,22 +5497,19 @@ fn ensure_cow_base_master(
         master: master_entry,
         fork_count: std::sync::atomic::AtomicU64::new(0),
     });
-    bases
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry.clone());
+    let prev = bases.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry.clone()).map(|b| (b, super::worker::GlobalDrainGuard::enter()));
+    if let Some((b, gd)) = prev { b.master.mark_retired(); drop(b.take_standby()); drop(b); drop(gd); }
     Ok(entry)
 }
 
-fn evict_cow_base_entry(base_entry: &std::sync::Arc<CowBaseEntry>) {
-    base_entry.master.mark_retired();
-    let st = base_entry.standby_fork.lock().unwrap_or_else(|e| e.into_inner()).take();
+pub(super) fn evict_cow_base_entry(base_entry: &std::sync::Arc<CowBaseEntry>) {
+    base_entry.master.mark_retired(); let st = base_entry.take_standby(); #[cfg(test)] { let (tx, rx) = { let mut g = super::worker::TEST_AFTER_STANDBY_TAKE_HOOK.lock().unwrap_or_else(|p| p.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
     let removed = COW_POOL_BASES.get().and_then(|bases| {
         let mut map = bases.lock().unwrap_or_else(|e| e.into_inner());
         let k = (base_entry.toolchain_policy.clone(), base_entry.base_label.clone());
-        if map.get(&k).is_some_and(|e| std::sync::Arc::ptr_eq(e, base_entry)) { map.remove(&k) } else { None }
+        if map.get(&k).is_some_and(|e| std::sync::Arc::ptr_eq(e, base_entry)) { map.remove(&k).map(|b| (b, super::worker::GlobalDrainGuard::enter())) } else { None }
     });
-    drop((st, removed));
+    drop(st); if let Some((b, gd)) = removed { drop(b); drop(gd); }
 }
 
 pub(super) fn fork_worktree_child_from_base(
@@ -5508,21 +5521,11 @@ pub(super) fn fork_worktree_child_from_base(
     base_entry.master.touch();
     #[cfg(target_os = "linux")]
     {
-        // Reuse a live untouched standby CoW clone when no exited child needs reaping first;
-        // when `reap_before_fork` is set (replacing a dead/crashed fork), drop any old standby
-        // and call `master.fork_clone` directly so `reapClones` reaps exited children immediately.
         let mut need_reap = reap_before_fork;
-        if let Ok(mut standby) = base_entry.standby_fork.lock() {
-            if reap_before_fork {
-                let old = standby.take(); drop(standby); drop(old);
-            } else if let Some(worker) = standby.take() {
-                drop(standby);
-                let pid = worker.pid();
-                if super::worker::proc_rpc_ready(pid, worker.start_ticks) {
-                    return Ok(WorktreeForkSlot { worker, base_label: base_entry.base_label.clone(), toolchain_policy: base_entry.toolchain_policy.clone(), pid });
-                }
-                drop(worker); need_reap = true;
-            }
+        if reap_before_fork { drop(base_entry.take_standby()); } else if let Some(dw) = base_entry.take_standby() {
+            let (pid, ticks) = (dw.as_ref().pid(), dw.as_ref().start_ticks);
+            if super::worker::proc_rpc_ready(pid, ticks) { return Ok(WorktreeForkSlot { worker: dw.into_foreground(), base_label: base_entry.base_label.clone(), toolchain_policy: base_entry.toolchain_policy.clone(), pid }); }
+            drop(dw); need_reap = true;
         }
         let Some(cg) = super::worker::ZygoteAdmissionGuard::reserve(1, measure_process_pss_or_rss_mb(base_entry.master.pid).max(1), true, true) else {
             if need_reap { reap_or_retire_cow_base(base_entry); }
@@ -5536,7 +5539,7 @@ pub(super) fn fork_worktree_child_from_base(
             Ok(m) => { drop((m, cg)); evict_cow_base_entry(base_entry); anyhow::bail!("CoW base master retired"); }
             Err(_) => { drop(cg); evict_cow_base_entry(base_entry); anyhow::bail!("CoW base master mutex poisoned"); }
         };
-        worker._master = Some(base_entry.master.clone());
+        worker.bind_master(&base_entry.master);
         let pid = worker.pid();
         base_entry.fork_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         COW_POOL_METRICS.get_or_init(Default::default).total_forks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5565,15 +5568,15 @@ fn reap_or_retire_cow_base(base_entry: &std::sync::Arc<CowBaseEntry>) {
 #[cfg(target_os = "linux")]
 pub(super) fn reap_cow_base_master_clones(base_entry: &std::sync::Arc<CowBaseEntry>) {
     if base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) || !owned_process_alive(base_entry.master.pid) { return; }
-    let old = base_entry.standby_fork.lock().ok().and_then(|mut s| s.take()); drop(old);
+    drop(base_entry.take_standby());
     let Some(cg) = super::worker::ZygoteAdmissionGuard::reserve(1, measure_process_pss_or_rss_mb(base_entry.master.pid).max(1), false, false) else { reap_or_retire_cow_base(base_entry); return; };
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
     #[cfg(test)] super::worker::TEST_COW_LOCK_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let res = match base_entry.master.worker.lock() {
-        Ok(mut m) if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && owned_process_alive(base_entry.master.pid) => m.fork_clone_reserved(dl, cg).map(|mut w| { w._master = Some(base_entry.master.clone()); Some(w) }).map_err(|_| base_entry.master.mark_retired()),
+        Ok(mut m) if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && owned_process_alive(base_entry.master.pid) => m.fork_clone_reserved(dl, cg).map(|mut w| { w.bind_master(&base_entry.master); Some(w) }).map_err(|_| base_entry.master.mark_retired()),
         Ok(m) => { drop((m, cg)); Ok(None) } Err(_) => { base_entry.master.mark_retired(); drop(cg); Err(()) }
     };
-    match res { Err(()) => evict_cow_base_entry(base_entry), Ok(Some(w)) => { if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) { if let Ok(mut st) = base_entry.standby_fork.lock() { if st.is_none() { *st = Some(w); return; } } } drop(w); reap_or_retire_cow_base(base_entry); } Ok(None) => {} }
+    match res { Err(()) => evict_cow_base_entry(base_entry), Ok(Some(w)) => { let (mut parked, mut w_opt) = (false, Some(w)); if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) { if let Ok(mut st) = base_entry.standby_fork.lock() { if st.is_none() { *st = w_opt.take(); parked = true; } } } let lost = w_opt.is_some(); drop(w_opt); if parked && base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) { drop(base_entry.take_standby()); } else if lost { reap_or_retire_cow_base(base_entry); } } Ok(None) => {} }
 }
 
 fn attach_worktree_internal(
@@ -5829,7 +5832,7 @@ fn attach_worktree_internal(
         } else {
             let had_prev = slot.is_some();
             active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed);
-            *slot = None;
+            drop(slot.take().map(|s| super::worker::DroppingWorker::enter(s.worker)));
             if let Ok(forked) = fork_worktree_child_from_base(&base_entry, deadline, had_prev) {
                 active_fork_pid.store(forked.pid, std::sync::atomic::Ordering::Relaxed);
                 *slot = Some(forked);
@@ -5877,9 +5880,9 @@ fn attach_worktree_internal(
                 let moved = g.base_label.clone(); drop((s, g, map)); drop(pending_recovery_fork);
                 anyhow::bail!("CoW worktree attachment evicted or moved ({moved}) during retirement recovery; retry");
             }
-            let old_s = if let Some(live) = s.as_ref().filter(|f| f.base_label == exp_l && f.toolchain_policy == exp_p && super::worker::proc_rpc_ready(f.pid, f.worker.start_ticks)) { attached.active_fork_pid.store(live.pid, std::sync::atomic::Ordering::Relaxed); attached.warm = true; None }
+            let old_s = (if let Some(live) = s.as_ref().filter(|f| f.base_label == exp_l && f.toolchain_policy == exp_p && super::worker::proc_rpc_ready(f.pid, f.worker.start_ticks)) { attached.active_fork_pid.store(live.pid, std::sync::atomic::Ordering::Relaxed); attached.warm = true; None }
             else if let Some(f) = pending_recovery_fork.take() { attached.active_fork_pid.store(f.pid, std::sync::atomic::Ordering::Relaxed); attached.warm = true; s.replace(f) }
-            else { attached.active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed); attached.warm = false; s.take() };
+            else { attached.active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed); attached.warm = false; s.take() }).map(|x| super::worker::DroppingWorker::enter(x.worker));
             attached.attach_gen = exp_gen.wrapping_add(1); *g = attached; drop((s, g, map)); drop((old_s, pending_recovery_fork));
         } else { let mut g = arc.lock().unwrap_or_else(|e| e.into_inner()); attached.attach_gen = g.attach_gen.wrapping_add(1); *g = attached; drop(pending_recovery_fork); }
         Ok(arc)
@@ -5887,7 +5890,8 @@ fn attach_worktree_internal(
         anyhow::ensure!(recovery_expect.is_none(), "CoW worktree attachment missing during retirement recovery; retry");
         drop(pending_recovery_fork);
         let arc = std::sync::Arc::new(std::sync::Mutex::new(attached));
-        worktrees.lock().unwrap_or_else(|e| e.into_inner()).insert(wt_key, arc.clone());
+        let prev = worktrees.lock().unwrap_or_else(|e| e.into_inner()).insert(wt_key, arc.clone()).map(|old| (old, super::worker::GlobalDrainGuard::enter()));
+        if let Some((old, gd)) = prev { if let Ok(att) = old.lock() { att.active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed); let dw = att.fork_worker.lock().ok().and_then(|mut s| s.take().map(|x| super::worker::DroppingWorker::enter(x.worker))); drop(att); drop(dw); } drop((old, gd)); }
         Ok(arc)
     }
 }
@@ -6788,7 +6792,7 @@ fn cow_pool_check_impl(
             let forked = loop { match s.take() {
                 Some(f) if slot_compatible(&f) => break f,
                 Some(f) if super::worker::proc_rpc_ready(f.pid, f.worker.start_ticks) => { let moved = f.base_label.clone(); *s = Some(f); anyhow::bail!("CoW worktree slot moved to incompatible fork ({moved}) during retirement recovery"); }
-                other => { if let Some(ref d) = other { let _ = active_fork_pid.compare_exchange(d.pid, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed); } drop(s); drop(other); #[cfg(test)] { let (tx, rx) = { let mut g = super::worker::TEST_COW_FALLBACK_SLOT_HOOK.lock().unwrap_or_else(|p| p.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } } s = lock_verified_slot()?; if s.is_some() { continue; } break fork_worktree_child_from_base(&be, deadline, false)?; }
+                other => { let dw = other.map(|d| { let _ = active_fork_pid.compare_exchange(d.pid, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed); super::worker::DroppingWorker::enter(d.worker) }); drop(s); drop(dw); #[cfg(test)] { let (tx, rx) = { let mut g = super::worker::TEST_COW_FALLBACK_SLOT_HOOK.lock().unwrap_or_else(|p| p.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } } s = lock_verified_slot()?; if s.is_some() { continue; } break fork_worktree_child_from_base(&be, deadline, false)?; }
             } };
             active_fork_pid.store(forked.pid, std::sync::atomic::Ordering::Relaxed); *s = Some(forked); Ok((be, s))
         };
@@ -6796,7 +6800,7 @@ fn cow_pool_check_impl(
             Some(be) => {
                 let mut s = fork_worker.lock().unwrap_or_else(|e| e.into_inner());
                 if s.as_ref().is_some_and(&slot_compatible) { (be, s) } else {
-                    let had_prev = s.is_some(); active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed); *s = None;
+                    let had_prev = s.is_some(); active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed); drop(s.take().map(|x| super::worker::DroppingWorker::enter(x.worker)));
                     match fork_worktree_child_from_base(&be, deadline, had_prev) { Ok(f) => { active_fork_pid.store(f.pid, std::sync::atomic::Ordering::Relaxed); *s = Some(f); (be, s) } Err(e) if e.to_string() == "CoW base master retired" => { drop((s, be)); recover_cow_slot(att_gen)? } Err(e) => return Err(e) }
                 }
             }
@@ -6810,7 +6814,7 @@ fn cow_pool_check_impl(
             Ok(r) if !r.crashed => r,
             _ => {
                 active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed);
-                *slot = None;
+                drop(slot.take().map(|x| super::worker::DroppingWorker::enter(x.worker)));
                 let forked = fork_worktree_child_from_base(&base_entry, deadline, true)?;
                 active_fork_pid.store(forked.pid, std::sync::atomic::Ordering::Relaxed);
                 *slot = Some(forked);
@@ -6821,7 +6825,7 @@ fn cow_pool_check_impl(
         let discard_retained = (rep.crashed || rep.timed_out || reply_disqualifies_worker(&rep)) || slot.as_mut().is_some_and(|fork| !fork.worker.admission.reconcile_pss_mb(measure_process_pss_or_rss_mb(fork.pid).max(1), true, false));
         if discard_retained {
             active_fork_pid.store(0, std::sync::atomic::Ordering::Relaxed);
-            let old = slot.take(); drop(slot); drop(old);
+            let old = slot.take().map(|s| super::worker::DroppingWorker::enter(s.worker)); drop(slot); drop(old);
             #[cfg(target_os = "linux")]
             reap_cow_base_master_clones(&base_entry);
         }
@@ -7134,12 +7138,8 @@ pub fn cow_pool_stats() -> serde_json::Value {
     let mut base_pids = Vec::new();
     let mut base_labels = Vec::new();
     if let Some(bases) = COW_POOL_BASES.get() {
-        let mut g = bases.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|_, b| owned_process_alive(b.master.pid));
-        for b in g.values() {
-            base_pids.push(b.master.pid);
-            base_labels.push(b.base_label.clone());
-        }
+        let dead: Vec<_> = { let mut g = bases.lock().unwrap_or_else(|e| e.into_inner()); let dk: Vec<_> = g.iter().filter(|(_, b)| !owned_process_alive(b.master.pid)).map(|(k, _)| k.clone()).collect(); let r: Vec<_> = dk.into_iter().filter_map(|k| g.remove(&k).map(|b| (b, super::worker::GlobalDrainGuard::enter()))).collect(); for b in g.values() { base_pids.push(b.master.pid); base_labels.push(b.base_label.clone()); } r };
+        for (b, gd) in dead { b.master.retire_and_drain(); drop(b.take_standby()); drop(b); drop(gd); }
     }
     base_pids.sort_unstable();
     base_pids.dedup();
@@ -7278,41 +7278,16 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
                 }
             }
         }
-        let mut removed_arcs = Vec::new();
-        {
-            let mut g = wts.lock().unwrap_or_else(|e| e.into_inner());
-            for key in to_remove {
-                if let Some(arc) = g.remove(&key) {
-                    removed_arcs.push(arc);
-                }
-            }
-        }
+        let (mut removed_arcs, mut _wt_gd) = (Vec::new(), None);
+        { let mut g = wts.lock().unwrap_or_else(|e| e.into_inner()); for key in to_remove { if let Some(arc) = g.remove(&key) { removed_arcs.push(arc); } } if !removed_arcs.is_empty() { _wt_gd = Some(super::worker::GlobalDrainGuard::enter()); } }
         evicted_worktrees = removed_arcs.len();
-        for arc in removed_arcs {
-            let parts = arc
-                .lock()
-                .ok()
-                .map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone()));
-            if let Some((pid_atom, fw)) = parts {
-                pid_atom.store(0, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut slot) = fw.lock() {
-                    *slot = None;
-                }
-            }
-        }
+        for arc in removed_arcs { if let Some((pid_atom, fw)) = arc.lock().ok().map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone())) { pid_atom.store(0, std::sync::atomic::Ordering::Relaxed); if let Ok(mut slot) = fw.lock() { drop(slot.take().map(|s| super::worker::DroppingWorker::enter(s.worker))); } } }
     }
 
     if let Some(bases) = COW_POOL_BASES.get() {
-        let mut g = bases.lock().unwrap_or_else(|e| e.into_inner());
-        let before = g.len();
-        g.retain(|(_, bl), _| {
-            let drop_it = evict_all || bl == target;
-            if drop_it {
-                evicted_base_labels.insert(bl.clone());
-            }
-            !drop_it
-        });
-        evicted_bases = before.saturating_sub(g.len());
+        let removed_bases: Vec<_> = { let mut g = bases.lock().unwrap_or_else(|e| e.into_inner()); let keys: Vec<_> = g.keys().filter(|(_, bl)| evict_all || bl == target).cloned().collect(); keys.into_iter().filter_map(|k| { evicted_base_labels.insert(k.1.clone()); g.remove(&k).map(|b| (b, super::worker::GlobalDrainGuard::enter())) }).collect() };
+        evicted_bases = removed_bases.len();
+        for (b, gd) in removed_bases { b.master.retire_and_drain(); drop(b.take_standby()); drop(b); drop(gd); }
     }
 
     // For any base master that remains alive after a worktree eviction, immediately wake its

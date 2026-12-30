@@ -2415,12 +2415,20 @@ pub fn query_lean_native_core_worker(
 /// Drop pooled children before returning from a CLI invocation or shutting down a server.
 pub(crate) fn clear_zygote_pool() {
     clear_cow_zygote_pool();
-    if let Some(pool) = ZYGOTE_POOL.get() { let d: Vec<_> = pool.lock().unwrap_or_else(|e| e.into_inner()).drain().collect(); drop(d); }
+    if let Some(pool) = ZYGOTE_POOL.get() { let d: Vec<_> = pool.lock().unwrap_or_else(|e| e.into_inner()).drain().flat_map(|(_, v)| v.into_iter().map(DroppingWorker::enter)).collect(); drop(d); }
     if let Some(masters) = ZYGOTE_MASTERS.get() {
-        let d: Vec<_> = masters.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, m)| m).collect();
-        for m in &d { m.mark_retired(); }
+        let d: Vec<_> = masters.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, m)| MasterDrainGuard::enter(m, true)).collect();
+        #[cfg(test)] { let (tx, rx) = { let mut g = TEST_AFTER_MASTERS_DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
         drop(d);
     }
+    let my_tok = cur_prefork_tok();
+    loop {
+        let active: Vec<_> = { let mut l = ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()); l.retain(|(_, r)| !r.is_done()); l.clone() };
+        if active.is_empty() { break; } let mut prog = false;
+        for (w, r) in active { if let Some(m) = w.upgrade() { m.retire_and_drain(); drop(m); } if !r.is_thread(my_tok) { r.wait_done(my_tok); prog = true; } }
+        if !prog { break; }
+    }
+    GLOBAL_SPARE_DRAIN.wait();
     if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() { let p = worker.lock().unwrap_or_else(|e| e.into_inner()).take(); drop(p); }
 }
 
@@ -2658,6 +2666,7 @@ impl ZygoteWorkerProcess {
         Ok((worker_input(stdin), worker_output(stdout), start_ticks, proc_pidfd))
     }
     pub(super) fn pid(&self) -> u32 { self.clone_pid.unwrap_or_else(|| self.child.as_ref().unwrap().id()) }
+    pub(super) fn bind_master(&mut self, master: &std::sync::Arc<ZygoteMasterEntry>) { if let Some(old) = self._master.replace(master.clone()) { old.fg_refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); } master.fg_refs.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
     #[cfg(target_os = "linux")] #[allow(dead_code)] pub(super) fn fork_clone(&mut self, deadline: std::time::Instant) -> Result<Self> {
         self.fork_clone_reserved(deadline, ZygoteAdmissionGuard::reserve(1, super::measure_process_pss_or_rss_mb(self.pid()).max(1), true, true).ok_or_else(|| anyhow::anyhow!("Zygote process/PSS budget saturated"))?)
     }
@@ -2665,8 +2674,9 @@ impl ZygoteWorkerProcess {
         writeln!(self.stdin, "fork_clone:")?; self.stdin.flush()?; #[cfg(test)] if TEST_REAP_TIMEOUT_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("injected post-write reap_clones_only timeout"); }
         let mut r = String::new(); anyhow::ensure!(matches!(read_line_with_timeout(&mut self.stdout, &mut r, deadline), Ok(Some(n)) if n > 0) && r.trim() == "reaped", "reap_clones_only failed"); Ok(())
     }
-    #[cfg(target_os = "linux")]
-    pub(super) fn fork_clone_reserved(&mut self, deadline: std::time::Instant, mut admission: ZygoteAdmissionGuard) -> Result<Self> {
+    #[cfg(target_os = "linux")] pub(super) fn fork_clone_reserved(&mut self, deadline: std::time::Instant, admission: ZygoteAdmissionGuard) -> Result<Self> { self.fork_clone_reserved_mode(deadline, admission, true) }
+    #[cfg(target_os = "linux")] pub(super) fn fork_clone_reserved_mode(&mut self, deadline: std::time::Instant, mut admission: ZygoteAdmissionGuard, allow_evict: bool) -> Result<Self> {
+        #[cfg(test)] if TEST_FAIL_NEXT_FORK_CLONE.swap(false, std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("injected fork_clone_reserved failure"); }
         use std::os::unix::{io::OwnedFd, net::UnixListener};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use std::os::unix::ffi::OsStrExt;
@@ -2726,8 +2736,13 @@ impl ZygoteWorkerProcess {
             Err(e) => { terminate_clone_and_settle_guard(pid, start_ticks, proc_pidfd.take(), true, &mut admission); return Err(e); }
         };
         let live_pss = super::measure_process_pss_or_rss_mb(pid).max(1);
-        if !admission.reconcile_pss_mb(live_pss, true, false) {
-            terminate_clone_and_settle_guard(pid, start_ticks, proc_pidfd.take(), true, &mut admission); anyhow::bail!("Cloned Zygote PSS ({live_pss} MiB) exceeds total Zygote RSS budget");
+        #[cfg(test)] if !allow_evict { let rv = { TEST_PREFORK_RECONCILE_RV.lock().unwrap_or_else(|e| e.into_inner()).clone() }; if let Some(rv) = rv { let _ = rv.arrive(2, 0); } }
+        let rec_ok = admission.reconcile_pss_mb_excluding(live_pss, allow_evict, false, Some(self.pid()));
+        #[cfg(test)] if !allow_evict { let rv = { TEST_PREFORK_RECONCILE_RV.lock().unwrap_or_else(|e| e.into_inner()).clone() }; if let Some(rv) = rv { let _ = rv.arrive(2, 1); } }
+        if !rec_ok { terminate_clone_and_settle_guard(pid, start_ticks, proc_pidfd.take(), true, &mut admission); return Err(SpeculativePssOverBudget(live_pss).into()); }
+        #[cfg(test)] {
+            let (tx_in, rx_rel) = { let mut g = TEST_IN_FORK_CLONE_HOOK.lock().unwrap_or_else(|e| e.into_inner()); if g.0.is_none_or(|t| t == self.pid()) && (g.1.is_some() || g.2.is_some()) { TEST_HOOK_CLONE_PID.store(pid, std::sync::atomic::Ordering::SeqCst); (g.1.take(), g.2.take()) } else { (None, None) } };
+            if let Some(tx) = tx_in { let _ = tx.send(()); } if let Some(rx) = rx_rel { let _ = rx.recv_timeout(std::time::Duration::from_secs(10)); }
         }
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_scan = std::sync::Arc::new(StderrScan::default());
@@ -2772,6 +2787,7 @@ impl Drop for ZygoteWorkerProcess {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
             let cpid = child.id();
+            #[cfg(test)] { let (tx, rx) = { let mut g = TEST_IN_WORKER_DROP_HOOK.lock().unwrap_or_else(|e| e.into_inner()); if g.0 == Some(cpid) { (g.1.take(), g.2.take()) } else { (None, None) } }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
             if !self.leader_reaped && self.is_master && self.ambiguous_clone_guards.is_empty() {
                 let _ = self.stdin.write_all(b"shutdown\n").and_then(|_| self.stdin.flush());
                 #[cfg(target_os = "linux")] if let Some(ref pfd) = self.proc_pidfd { let _ = pfd.wait_exited(1000); }
@@ -2785,9 +2801,11 @@ impl Drop for ZygoteWorkerProcess {
             if !tree_dead { for amb in &mut self.ambiguous_clone_guards { amb.retain_unconfirmed_witness(fallback_witness()); } }
         }
         #[cfg(unix)] if let Some(pid) = self.clone_pid {
+            #[cfg(test)] { let (tx, rx) = { let mut g = TEST_IN_WORKER_DROP_HOOK.lock().unwrap_or_else(|e| e.into_inner()); if g.0 == Some(pid) { (g.1.take(), g.2.take()) } else { (None, None) } }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
             let _ = self.stdin.write_all(b"shutdown\n").and_then(|_| self.stdin.flush());
             terminate_clone_and_settle_guard(pid, self.start_ticks, self.proc_pidfd.take(), false, &mut self.admission);
         }
+        if let Some(m) = self._master.take() { if m.fg_refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 && (m.retired.load(std::sync::atomic::Ordering::Acquire) || !m.is_cached_live()) { m.retire_and_drain(); } }
     }
 }
 
@@ -2829,23 +2847,82 @@ pub(super) static ZYGOTE_ADMISSION_LEDGER: std::sync::Mutex<ZygoteAdmissionLedge
 #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_RECOVERY_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_BEFORE_PUBLISH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
 #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_INSIDE_REATTACH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_FALLBACK_SLOT_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
 #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_AFTER_REATTACH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_AFTER_REJECT_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] pub(super) static TEST_FAIL_NEXT_FORK_CLONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)] pub(super) static TEST_LAST_MASTER_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub(super) static TEST_HOOK_CLONE_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); #[cfg(test)] pub(super) static TEST_PREFORK_WORKER_WAIT_SPIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_IN_FORK_CLONE_HOOK: std::sync::Mutex<(Option<u32>, Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_AFTER_SPARE_PARK_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_SCHEDULE_PREFORK_HELD_ST: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_BEFORE_PREFORK_COMPLETE_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_AFTER_MASTERS_DRAIN_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_BEFORE_FINISH_GUARD_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_AFTER_STANDBY_TAKE_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_IN_WORKER_DROP_HOOK: std::sync::Mutex<(Option<u32>, Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None, None));
+#[cfg(test)] pub(super) static TEST_EVICT_BEFORE_CAND_ST_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::Mutex::new(None); #[cfg(test)] pub(super) static TEST_JOIN_CLAIMED_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_WAIT_DONE_SECONDARY_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::Mutex::new(None); #[cfg(test)] pub(super) static TEST_SPARE_DRAIN_WAIT_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_PREFORK_EST_PSS_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub(super) struct TestRendezvous { st: std::sync::Mutex<([usize; 2], bool)>, cv: std::sync::Condvar }
+#[cfg(test)] impl TestRendezvous {
+    pub(super) fn new() -> std::sync::Arc<Self> { std::sync::Arc::new(Self { st: std::sync::Mutex::new(([0, 0], false)), cv: std::sync::Condvar::new() }) }
+    pub(super) fn arrive(&self, n: usize, ph: usize) -> bool { let dl = std::time::Instant::now() + std::time::Duration::from_secs(5); let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); g.0[ph] += 1; if g.0[ph] >= n { self.cv.notify_all(); return !g.1; } while g.0[ph] < n && !g.1 { let rem = dl.saturating_duration_since(std::time::Instant::now()); if rem.is_zero() { g.1 = true; self.cv.notify_all(); return false; } g = self.cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner()).0; } !g.1 && g.0[ph] >= n }
+    pub(super) fn abort(&self) { let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); g.1 = true; self.cv.notify_all(); } pub(super) fn completed_both(&self, n: usize) -> bool { let g = self.st.lock().unwrap_or_else(|e| e.into_inner()); !g.1 && g.0[0] >= n && g.0[1] >= n }
+}
+#[cfg(test)] pub(super) static TEST_PREFORK_RECONCILE_RV: std::sync::Mutex<Option<std::sync::Arc<TestRendezvous>>> = std::sync::Mutex::new(None);
+#[derive(Debug)] struct SpeculativePssOverBudget(u64); impl std::fmt::Display for SpeculativePssOverBudget { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Cloned Zygote PSS ({} MiB) exceeds total Zygote RSS budget", self.0) } } impl std::error::Error for SpeculativePssOverBudget {}
+pub(super) struct SpareDrain { n: std::sync::Mutex<usize>, cv: std::sync::Condvar }
+impl SpareDrain { const fn new() -> Self { Self { n: std::sync::Mutex::new(0), cv: std::sync::Condvar::new() } } fn enter(&self) { *self.n.lock().unwrap_or_else(|e| e.into_inner()) += 1; } fn exit(&self) { let mut g = self.n.lock().unwrap_or_else(|e| e.into_inner()); *g -= 1; if *g == 0 { self.cv.notify_all(); } } fn wait(&self) { let mut g = self.n.lock().unwrap_or_else(|e| e.into_inner()); while *g > 0 { #[cfg(test)] { let tx = { TEST_SPARE_DRAIN_WAIT_TX.lock().unwrap_or_else(|e| e.into_inner()).take() }; if let Some(tx) = tx { let _ = tx.send(()); } } g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); } } }
+static GLOBAL_SPARE_DRAIN: SpareDrain = SpareDrain::new();
+pub(super) struct GlobalDrainGuard(bool); impl GlobalDrainGuard { pub(super) fn enter() -> Self { GLOBAL_SPARE_DRAIN.enter(); Self(true) } } impl Drop for GlobalDrainGuard { fn drop(&mut self) { if self.0 { self.0 = false; GLOBAL_SPARE_DRAIN.exit(); } } }
+pub(super) struct DroppingWorker(Option<ZygoteWorkerProcess>);
+impl DroppingWorker { pub(super) fn enter(w: ZygoteWorkerProcess) -> Self { GLOBAL_SPARE_DRAIN.enter(); Self(Some(w)) } pub(super) fn as_ref(&self) -> &ZygoteWorkerProcess { self.0.as_ref().unwrap() } pub(super) fn into_foreground(mut self) -> ZygoteWorkerProcess { let w = self.0.take().unwrap(); GLOBAL_SPARE_DRAIN.exit(); w } }
+impl Drop for DroppingWorker { fn drop(&mut self) { if let Some(w) = self.0.take() { drop(w); GLOBAL_SPARE_DRAIN.exit(); } } }
+pub(super) struct MasterDrainGuard { m: Option<std::sync::Arc<ZygoteMasterEntry>>, drain: bool } impl MasterDrainGuard { pub(super) fn enter(m: std::sync::Arc<ZygoteMasterEntry>, drain: bool) -> Self { GLOBAL_SPARE_DRAIN.enter(); Self { m: Some(m), drain } } } impl Drop for MasterDrainGuard { fn drop(&mut self) { if let Some(m) = self.m.take() { if self.drain { m.retire_and_drain(); } else { m.mark_retired(); } drop(m); GLOBAL_SPARE_DRAIN.exit(); } } }
+pub(super) struct DroppingSpare { w: Option<ZygoteWorkerProcess>, local: std::sync::Arc<SpareDrain> }
+impl DroppingSpare { pub(super) fn as_ref(&self) -> &ZygoteWorkerProcess { self.w.as_ref().unwrap() } pub(super) fn as_mut(&mut self) -> &mut ZygoteWorkerProcess { self.w.as_mut().unwrap() } pub(super) fn into_checked_out(mut self, m: &std::sync::Arc<ZygoteMasterEntry>) -> ZygoteWorkerProcess { let mut w = self.w.take().unwrap(); w.bind_master(m); self.local.exit(); GLOBAL_SPARE_DRAIN.exit(); w } }
+impl Drop for DroppingSpare { fn drop(&mut self) { if let Some(w) = self.w.take() { drop(w); self.local.exit(); GLOBAL_SPARE_DRAIN.exit(); } } }
+fn cur_prefork_tok() -> u64 { std::thread_local! { static T: u64 = { static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }; } T.with(|t| *t) }
+enum RunState { Spawning, Live(Option<std::thread::JoinHandle<()>>), Done }
+pub(super) struct PreforkRun { tok: std::sync::atomic::AtomicU64, st: std::sync::Mutex<RunState>, cv: std::sync::Condvar }
+impl PreforkRun {
+    fn new() -> std::sync::Arc<Self> { std::sync::Arc::new(Self { tok: std::sync::atomic::AtomicU64::new(0), st: std::sync::Mutex::new(RunState::Spawning), cv: std::sync::Condvar::new() }) }
+    pub(super) fn is_thread(&self, c: u64) -> bool { c != 0 && self.tok.load(std::sync::atomic::Ordering::Acquire) == c }
+    pub(super) fn is_done(&self) -> bool { matches!(*self.st.lock().unwrap_or_else(|e| e.into_inner()), RunState::Done) }
+    fn publish(&self, res: std::io::Result<std::thread::JoinHandle<()>>) { let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); *g = match res { Ok(h) => RunState::Live(Some(h)), Err(_) => RunState::Done }; self.cv.notify_all(); }
+    pub(super) fn try_reap(&self, caller: u64) -> bool {
+        if self.is_thread(caller) { return false; }
+        let Some(h) = ({ let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); match &mut *g { RunState::Done => return true, RunState::Live(s) if s.as_ref().is_some_and(|h| h.is_finished() && h.thread().id() != std::thread::current().id()) => s.take(), _ => None } }) else { return false };
+        let _ = h.join(); let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner()); *g = RunState::Done; self.cv.notify_all(); true
+    }
+    pub(super) fn wait_done(&self, caller: u64) {
+        if self.is_thread(caller) { return; }
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        loop { match &mut *g {
+            RunState::Done => return, RunState::Spawning => g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()),
+            RunState::Live(s) => match s.take() {
+                Some(h) if h.thread().id() == std::thread::current().id() => { *s = Some(h); return; }
+                Some(h) => { drop(g); #[cfg(test)] { let tx = { TEST_JOIN_CLAIMED_TX.lock().unwrap_or_else(|e| e.into_inner()).take() }; if let Some(tx) = tx { let _ = tx.send(()); } } let _ = h.join(); let mut g2 = self.st.lock().unwrap_or_else(|e| e.into_inner()); *g2 = RunState::Done; self.cv.notify_all(); return; }
+                None => { #[cfg(test)] { let tx = { TEST_WAIT_DONE_SECONDARY_TX.lock().unwrap_or_else(|e| e.into_inner()).take() }; if let Some(tx) = tx { let _ = tx.send(()); } } g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+            },
+        } }
+    }
+}
+static ACTIVE_PREFORK_MASTERS: std::sync::Mutex<Vec<(std::sync::Weak<ZygoteMasterEntry>, std::sync::Arc<PreforkRun>)>> = std::sync::Mutex::new(Vec::new());
+pub(super) struct PreforkState { pub(super) active: bool, pub(super) wanted_again: bool, pub(super) cancel_speculative: bool, pub(super) retired: bool, pub(super) gen: u64, pub(super) thread_tok: u64 }
 
 pub(super) struct ZygoteAdmissionGuard { pub(super) procs: usize, pub(super) pss_mb: u64, pub(super) unconfirmed: Option<UnconfirmedDeadCharge> }
 impl ZygoteAdmissionGuard {
     #[cfg(test)] pub(super) fn untracked_for_test() -> Self { Self { procs: 0, pss_mb: 0, unconfirmed: None } }
-    pub(super) fn reserve(req_procs: usize, req_pss_mb: u64, allow_pool: bool, allow_masters: bool) -> Option<Self> {
+    pub(super) fn reserve(req_procs: usize, req_pss_mb: u64, allow_pool: bool, allow_masters: bool) -> Option<Self> { Self::reserve_excluding(req_procs, req_pss_mb, allow_pool, allow_masters, None) }
+    pub(super) fn reserve_excluding(req_procs: usize, req_pss_mb: u64, allow_pool: bool, allow_masters: bool, exclude_pid: Option<u32>) -> Option<Self> {
         let (max_p, max_mb) = (super::max_zygote_processes(), super::max_total_zygote_rss_mb());
         loop {
             { let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner()); led.prune_confirmed_dead(); if led.procs.saturating_add(req_procs) <= max_p && led.pss_mb.saturating_add(req_pss_mb) <= max_mb { led.procs += req_procs; led.pss_mb += req_pss_mb; led.record_peak(); return Some(Self { procs: req_procs, pss_mb: req_pss_mb, unconfirmed: None }); } }
-            if !ZygoteMasterEntry::evict_one_victim(allow_pool, allow_masters) { return None; }
+            if !ZygoteMasterEntry::evict_one_victim_excluding(allow_pool, allow_masters, exclude_pid) { return None; }
         }
     }
     pub(super) fn split_one(&mut self, child_mb: u64) -> Self { assert!(self.procs >= 2 && self.pss_mb >= child_mb); self.procs -= 1; self.pss_mb -= child_mb; Self { procs: 1, pss_mb: child_mb, unconfirmed: None } }
-    pub(super) fn reconcile_pss_mb(&mut self, actual_mb: u64, allow_pool: bool, allow_masters: bool) -> bool {
+    pub(super) fn reconcile_pss_mb(&mut self, actual_mb: u64, allow_pool: bool, allow_masters: bool) -> bool { self.reconcile_pss_mb_excluding(actual_mb, allow_pool, allow_masters, None) }
+    pub(super) fn reconcile_pss_mb_excluding(&mut self, actual_mb: u64, allow_pool: bool, allow_masters: bool, exclude_pid: Option<u32>) -> bool {
         let actual_mb = actual_mb.max(1);
         loop {
             { let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner()); led.prune_confirmed_dead(); if actual_mb <= self.pss_mb { let d = self.pss_mb - actual_mb; assert!(led.pss_mb >= d); led.pss_mb -= d; self.pss_mb = actual_mb; return true; } let extra = actual_mb - self.pss_mb; if led.pss_mb.saturating_add(extra) <= super::max_total_zygote_rss_mb() { led.pss_mb += extra; self.pss_mb = actual_mb; led.record_peak(); return true; } }
-            if !ZygoteMasterEntry::evict_one_victim(allow_pool, allow_masters) { return false; }
+            if !ZygoteMasterEntry::evict_one_victim_excluding(allow_pool, allow_masters, exclude_pid) { return false; }
         }
     }
     pub(super) fn retain_unconfirmed_witness(&mut self, witness: DeathWitness) { if self.procs == 1 { self.unconfirmed = Some(UnconfirmedDeadCharge { charged_mb: self.pss_mb, witness }); } }
@@ -2858,34 +2935,135 @@ impl Drop for ZygoteAdmissionGuard {
         self.procs = 0; self.pss_mb = 0;
     }
 }
-pub(super) struct ZygoteMasterEntry { pub(super) retired: std::sync::atomic::AtomicBool, #[cfg(target_os = "linux")] pub(super) pinned_snapshot_dir: Option<(u64, u64)>, pub(super) spawn_lean_path: String, pub(super) rlimit_mb: Option<u64>, pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>, pub(super) pid: u32, pub(super) last_used_seq: std::sync::atomic::AtomicU64 }
+pub(super) struct ZygoteMasterEntry { pub(super) spare_clone: std::sync::Mutex<Option<ZygoteWorkerProcess>>, pub(super) spare_drain: std::sync::Arc<SpareDrain>, pub(super) prefork_state: std::sync::Mutex<PreforkState>, pub(super) prefork_done_cv: std::sync::Condvar, pub(super) runs: std::sync::Mutex<Vec<std::sync::Arc<PreforkRun>>>, pub(super) fg_refs: std::sync::atomic::AtomicUsize, pub(super) retired: std::sync::atomic::AtomicBool, #[cfg(target_os = "linux")] pub(super) pinned_snapshot_dir: Option<(u64, u64)>, pub(super) spawn_lean_path: String, pub(super) rlimit_mb: Option<u64>, pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>, pub(super) pid: u32, pub(super) last_used_seq: std::sync::atomic::AtomicU64 }
 impl ZygoteMasterEntry {
     pub(super) fn new(pid: u32, worker: ZygoteWorkerProcess) -> Self {
         #[cfg(target_os = "linux")] let pinned_snapshot_dir = worker.pinned_snapshot_dir;
         let (spawn_lean_path, rlimit_mb) = (worker.spawn_lean_path.clone(), worker.rlimit_mb);
-        Self { retired: std::sync::atomic::AtomicBool::new(false), #[cfg(target_os = "linux")] pinned_snapshot_dir, spawn_lean_path, rlimit_mb, worker: std::sync::Mutex::new(worker), pid, last_used_seq: std::sync::atomic::AtomicU64::new(0) }
+        Self { spare_clone: std::sync::Mutex::new(None), spare_drain: std::sync::Arc::new(SpareDrain::new()), prefork_state: std::sync::Mutex::new(PreforkState { active: false, wanted_again: false, cancel_speculative: false, retired: false, gen: 0, thread_tok: 0 }), prefork_done_cv: std::sync::Condvar::new(), runs: std::sync::Mutex::new(Vec::new()), fg_refs: std::sync::atomic::AtomicUsize::new(0), retired: std::sync::atomic::AtomicBool::new(false), #[cfg(target_os = "linux")] pinned_snapshot_dir, spawn_lean_path, rlimit_mb, worker: std::sync::Mutex::new(worker), pid, last_used_seq: std::sync::atomic::AtomicU64::new(0) }
     }
+    pub(super) fn take_spare_for_drop(&self) -> Option<DroppingSpare> { let mut g = self.spare_clone.lock().unwrap_or_else(|e| e.into_inner()); if g.is_none() { return None; } self.spare_drain.enter(); GLOBAL_SPARE_DRAIN.enter(); Some(DroppingSpare { w: g.take(), local: self.spare_drain.clone() }) }
+    pub(super) fn try_take_spare(&self) -> Option<DroppingSpare> { let mut g = self.spare_clone.try_lock().ok()?; if g.is_none() { return None; } self.spare_drain.enter(); GLOBAL_SPARE_DRAIN.enter(); Some(DroppingSpare { w: g.take(), local: self.spare_drain.clone() }) }
+    pub(super) fn is_cached_live(&self) -> bool { ZYGOTE_MASTERS.get().is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).values().any(|v| std::ptr::eq(v.as_ref(), self))) || COW_POOL_BASES.get().is_some_and(|b| b.lock().unwrap_or_else(|e| e.into_inner()).values().any(|v| std::ptr::eq(v.master.as_ref(), self))) }
     pub(super) fn matches_config(&self, #[cfg(target_os = "linux")] pinned: Option<(u64, u64)>, lean_path: &str, rlimit_mb: Option<u64>) -> bool {
-        #[cfg(target_os = "linux")] let pin_ok = self.pinned_snapshot_dir == pinned;
-        #[cfg(not(target_os = "linux"))] let pin_ok = true;
+        #[cfg(target_os = "linux")] let pin_ok = self.pinned_snapshot_dir == pinned; #[cfg(not(target_os = "linux"))] let pin_ok = true;
         !self.retired.load(std::sync::atomic::Ordering::Acquire) && !self.worker.is_poisoned() && owned_process_alive(self.pid) && pin_ok && self.spawn_lean_path == lean_path && self.rlimit_mb == rlimit_mb
     }
-    pub(super) fn mark_retired(&self) { self.retired.store(true, std::sync::atomic::Ordering::Release); }
+    pub(super) fn detach_retire(&self) -> Option<DroppingSpare> { self.retired.store(true, std::sync::atomic::Ordering::Release); { let mut st = self.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); st.retired = true; st.wanted_again = false; st.cancel_speculative = true; } self.take_spare_for_drop() }
+    pub(super) fn mark_retired(&self) { drop(self.detach_retire()); }
+    pub(super) fn retire_and_drain(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::Release); let my_tok = cur_prefork_tok();
+        { let mut st = self.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); st.retired = true; st.wanted_again = false; st.cancel_speculative = true; while st.active && st.thread_tok != my_tok { st = self.prefork_done_cv.wait(st).unwrap_or_else(|e| e.into_inner()); } }
+        let all = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).clone() }; for r in &all { r.wait_done(my_tok); }
+        if all.iter().any(|r| r.is_done()) { self.runs.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !r.is_done()); }
+        drop(self.take_spare_for_drop()); self.spare_drain.wait();
+    }
     pub(super) fn spawn_estimate_pss_mb() -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().or_else(|| std::env::var("TURBO_LEAN_TEST_SYNTHETIC_PSS_MB").ok()).and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } 64 }
     pub(super) fn spawn_measured_pss_mb(cpid: u32) -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } super::measure_process_pss_or_rss_mb(cpid).max(1) }
-    pub(super) fn evict_one_victim(allow_pool: bool, allow_masters: bool) -> bool {
+    pub(super) fn evict_one_victim_excluding(allow_pool: bool, allow_masters: bool, exclude_pid: Option<u32>) -> bool {
         if allow_pool {
-            if let Some(w) = ZYGOTE_POOL.get().and_then(|p| {
+            if let Some(sp) = ZYGOTE_MASTERS.get().and_then(|m| { let map = m.lock().unwrap_or_else(|e| e.into_inner()); map.values().find(|e| e.spare_clone.try_lock().ok().is_some_and(|g| g.as_ref().is_some_and(|w| !proc_rpc_ready(w.pid(), w.start_ticks)))).and_then(|v| v.try_take_spare()) }) { drop(sp); return true; }
+            if let Some(sp) = ZYGOTE_MASTERS.get().and_then(|m| { let map = m.lock().unwrap_or_else(|e| e.into_inner()); map.values().filter(|e| Some(e.pid) != exclude_pid && e.spare_clone.try_lock().ok().is_some_and(|g| g.is_some())).min_by_key(|e| e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed)).and_then(|v| v.try_take_spare()) }) { drop(sp); return true; }
+            if let Some(dw) = ZYGOTE_POOL.get().and_then(|p| {
                 let mut pool = p.lock().unwrap_or_else(|e| e.into_inner());
                 let k = pool.iter().find(|(_, v)| v.iter().any(|c| !proc_rpc_ready(c.pid(), c.start_ticks))).or_else(|| pool.iter().find(|(_, v)| !v.is_empty())).map(|(k, _)| k.clone())?;
                 let v = pool.get_mut(&k)?; let idx = v.iter().position(|c| !proc_rpc_ready(c.pid(), c.start_ticks)).or_else(|| v.iter().position(|c| c.warm_prefixes.is_empty())).unwrap_or(0);
-                let w = v.remove(idx); if v.is_empty() { pool.remove(&k); } Some(w)
-            }) { drop(w); return true; }
+                let w = v.remove(idx); if v.is_empty() { pool.remove(&k); } Some(DroppingWorker::enter(w))
+            }) { drop(dw); return true; }
+            let my_tok = cur_prefork_tok();
+            let dying = { let mut l = ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()); l.retain(|(_, r)| !r.is_done()); l.iter().find(|(w, r)| w.strong_count() == 0 && !r.is_thread(my_tok) && !r.is_done()).map(|(_, r)| r.clone()) };
+            if let Some(r) = dying { r.wait_done(my_tok); ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, x)| !x.is_done()); return true; }
+            let mut cands: Vec<_> = { let mut l = ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()); l.retain(|(_, r)| !r.is_done()); l.iter().filter_map(|(w, _)| w.upgrade()).filter(|m| Some(m.pid) != exclude_pid).collect() };
+            if let Some(ms) = ZYGOTE_MASTERS.get() { for m in ms.lock().unwrap_or_else(|e| e.into_inner()).values() { if Some(m.pid) != exclude_pid && !cands.iter().any(|c| std::sync::Arc::ptr_eq(c, m)) { cands.push(m.clone()); } } }
+            for m in cands {
+                #[cfg(test)] { let tx = { TEST_EVICT_BEFORE_CAND_ST_TX.lock().unwrap_or_else(|e| e.into_inner()).take() }; if let Some(tx) = tx { let _ = tx.send(()); } }
+                let mut waited = false;
+                { let mut st = m.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); if st.active && st.thread_tok != my_tok { st.cancel_speculative = true; st.wanted_again = false; waited = true; while st.active { st = m.prefork_done_cv.wait(st).unwrap_or_else(|e| e.into_inner()); } } }
+                if waited { let sp = m.take_spare_for_drop(); drop((sp, m)); return true; }
+            }
         }
         if allow_masters {
-            if let Some(ev) = ZYGOTE_MASTERS.get().and_then(|m| { let mut map = m.lock().unwrap_or_else(|e| e.into_inner()); let k = map.iter().filter(|(_, e)| std::sync::Arc::strong_count(e) == 1).min_by_key(|(_, e)| e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed)).map(|(k, _)| k.clone())?; map.remove(&k) }) { ev.mark_retired(); drop(ev); return true; }
+            if let Some(ev) = ZYGOTE_MASTERS.get().and_then(|m| { let mut map = m.lock().unwrap_or_else(|e| e.into_inner()); let k = map.iter().filter(|(_, e)| Some(e.pid) != exclude_pid && e.fg_refs.load(std::sync::atomic::Ordering::Acquire) == 0).min_by_key(|(_, e)| e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed)).map(|(k, _)| k.clone())?; map.remove(&k).map(|x| MasterDrainGuard::enter(x, true)) }) { drop(ev); return true; }
         }
         false
+    }
+    pub(super) fn prefork_enabled() -> bool { #[cfg(target_os = "linux")] { std::env::var("TURBO_LEAN_ZYGOTE_PREFORK").ok().is_none_or(|v| !matches!(v.trim(), "0" | "false" | "no")) } #[cfg(not(target_os = "linux"))] { false } }
+    pub(super) fn schedule_prefork(this: &std::sync::Arc<Self>) {
+        #[cfg(target_os = "linux")] {
+            if !Self::prefork_enabled() || this.retired.load(std::sync::atomic::Ordering::Acquire) || this.spare_clone.try_lock().ok().is_some_and(|g| g.is_some()) || !ZYGOTE_MASTERS.get().is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).values().any(|v| std::sync::Arc::ptr_eq(v, this))) { return; }
+            let gen = {
+                let mut st = this.prefork_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.retired || this.retired.load(std::sync::atomic::Ordering::Acquire) { return; }
+                if st.active { st.wanted_again = true; st.cancel_speculative = false; return; }
+                st.gen = st.gen.wrapping_add(1); st.active = true; st.wanted_again = false; st.cancel_speculative = false; st.gen
+            };
+            #[cfg(test)] { let (tx, rx) = { let mut g = TEST_SCHEDULE_PREFORK_HELD_ST.lock().unwrap_or_else(|e| e.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
+            let (my_tok, run, init, weak) = (cur_prefork_tok(), PreforkRun::new(), this.clone(), std::sync::Arc::downgrade(this));
+            let prev_runs = { this.runs.lock().unwrap_or_else(|e| e.into_inner()).clone() }; for r in prev_runs { let _ = r.try_reap(my_tok); }
+            { let mut rs = this.runs.lock().unwrap_or_else(|e| e.into_inner()); rs.retain(|r| !r.is_done()); rs.push(run.clone()); }
+            let prev_act: Vec<_> = { ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, r)| r.clone()).collect() }; for r in prev_act { let _ = r.try_reap(my_tok); }
+            { let mut active = ACTIVE_PREFORK_MASTERS.lock().unwrap_or_else(|e| e.into_inner()); active.retain(|(_, r)| !r.is_done()); active.push((weak.clone(), run.clone())); }
+            struct SpawnGuard<'a>(&'a PreforkRun); impl Drop for SpawnGuard<'_> { fn drop(&mut self) { let mut g = self.0.st.lock().unwrap_or_else(|e| e.into_inner()); if matches!(*g, RunState::Spawning) { *g = RunState::Done; self.0.cv.notify_all(); } } }
+            let (sg, run_c) = (SpawnGuard(&run), run.clone());
+            let res = std::thread::Builder::new().name("tl-zygote-prefork".into()).spawn(move || Self::run_prefork_loop(Some(init), weak, gen, run_c));
+            let ok = res.is_ok(); run.publish(res); drop(sg);
+            if !ok { let mut st = this.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); if st.gen == gen { st.active = false; st.wanted_again = false; st.thread_tok = 0; this.prefork_done_cv.notify_all(); } }
+        }
+        #[cfg(not(target_os = "linux"))] { let _ = this; }
+    }
+    #[cfg(target_os = "linux")] fn evict_self_from_masters(entry: &std::sync::Arc<Self>) { let (sp, removed) = (entry.detach_retire(), ZYGOTE_MASTERS.get().map(|m| { let mut map = m.lock().unwrap_or_else(|e| e.into_inner()); let keys: Vec<_> = map.iter().filter(|(_, v)| std::sync::Arc::ptr_eq(v, entry)).map(|(k, _)| k.clone()).collect(); keys.into_iter().filter_map(|k| map.remove(&k).map(|x| MasterDrainGuard::enter(x, false))).collect::<Vec<_>>() })); drop((sp, removed)); }
+    #[cfg(target_os = "linux")]
+    fn run_prefork_loop(mut init: Option<std::sync::Arc<Self>>, weak: std::sync::Weak<Self>, gen: u64, run: std::sync::Arc<PreforkRun>) {
+        let my_tok = cur_prefork_tok(); run.tok.store(my_tok, std::sync::atomic::Ordering::Release);
+        if let Some(ref f) = init { let mut st = f.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); if st.gen == gen { st.thread_tok = my_tok; } }
+        struct FinishGuard(std::sync::Weak<ZygoteMasterEntry>, u64); impl Drop for FinishGuard { fn drop(&mut self) { if let Some(e) = self.0.upgrade() { let mut st = e.prefork_state.lock().unwrap_or_else(|p| p.into_inner()); if st.gen == self.1 { st.active = false; st.wanted_again = false; st.cancel_speculative = false; st.thread_tok = 0; e.prefork_done_cv.notify_all(); } } } }
+        let _fin = FinishGuard(weak.clone(), gen);
+        loop {
+            let Some(entry) = init.take().or_else(|| weak.upgrade()) else { return };
+            let cancelled_early = { let mut st = entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); let c = st.gen != gen || st.cancel_speculative || st.retired; if st.gen == gen && c { st.cancel_speculative = false; } c };
+            if !cancelled_early && !entry.retired.load(std::sync::atomic::Ordering::Acquire) && owned_process_alive(entry.pid) && entry.spare_clone.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                let est = { #[cfg(test)] { let v = TEST_PREFORK_EST_PSS_MB.load(std::sync::atomic::Ordering::SeqCst); if v > 0 { v } else { super::measure_process_pss_or_rss_mb(entry.pid).max(1) } } #[cfg(not(test))] { super::measure_process_pss_or_rss_mb(entry.pid).max(1) } };
+                if let Some(guard) = ZygoteAdmissionGuard::reserve(1, est, false, false) {
+                    let (mut failed_fork, mut retired_sp, mut cloned) = (false, None, None);
+                    loop {
+                        if entry.retired.load(std::sync::atomic::Ordering::Acquire) || entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner()).cancel_speculative { drop(guard); break; }
+                        match entry.worker.try_lock() {
+                            Ok(mut master) => {
+                                if !entry.retired.load(std::sync::atomic::Ordering::Acquire) && !entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner()).cancel_speculative && owned_process_alive(master.pid()) {
+                                    match master.fork_clone_reserved_mode(std::time::Instant::now() + std::time::Duration::from_secs(10), guard, false) {
+                                        Ok(sp) => cloned = Some(sp), Err(e) if e.downcast_ref::<SpeculativePssOverBudget>().is_some() => {}
+                                        Err(_) => { retired_sp = entry.detach_retire(); failed_fork = true; }
+                                    }
+                                } else { drop(guard); }
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(_)) => { drop(guard); retired_sp = entry.detach_retire(); failed_fork = true; break; }
+                            Err(std::sync::TryLockError::WouldBlock) => { #[cfg(test)] TEST_PREFORK_WORKER_WAIT_SPIN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); std::thread::sleep(std::time::Duration::from_millis(2)); }
+                        }
+                    }
+                    drop(retired_sp);
+                    if failed_fork { Self::evict_self_from_masters(&entry); } else if let Some(sp) = cloned {
+                        let (sp_pid, sp_pss, mut parked, mut drop_outside) = (sp.pid(), super::measure_process_pss_or_rss_mb(sp.pid()), false, Some(sp));
+                        let cancelled = { let mut st = entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner()); let c = st.gen != gen || st.cancel_speculative || st.retired; if st.gen == gen { st.cancel_speculative = false; } c };
+                        let led_ok = !cancelled && { let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner()); led.prune_confirmed_dead(); led.procs <= super::max_zygote_processes() && led.pss_mb <= super::max_total_zygote_rss_mb() };
+                        if led_ok && !entry.retired.load(std::sync::atomic::Ordering::Acquire) { if let Ok(mut slot) = entry.spare_clone.lock() { if slot.is_none() { *slot = drop_outside.take(); parked = true; } } }
+                        drop(drop_outside);
+                        if parked {
+                            entry.prefork_done_cv.notify_all(); govern_machine_wide_zygote_rss(sp_pid, sp_pss);
+                            if entry.retired.load(std::sync::atomic::Ordering::Acquire) { drop(entry.take_spare_for_drop()); }
+                            #[cfg(test)] { let (tx1, rx2) = { let mut g = TEST_AFTER_SPARE_PARK_HOOK.lock().unwrap_or_else(|e| e.into_inner()); (g.0.take(), g.1.take()) }; if let Some(tx) = tx1 { let _ = tx.send(()); } if let Some(rx) = rx2 { let _ = rx.recv_timeout(std::time::Duration::from_secs(10)); } }
+                        }
+                    }
+                }
+            }
+            #[cfg(test)] { let (tx, rx) = { let mut g = TEST_BEFORE_PREFORK_COMPLETE_HOOK.lock().unwrap_or_else(|e| e.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
+            let mut st = entry.prefork_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.gen == gen && !st.retired && !st.cancel_speculative && !entry.retired.load(std::sync::atomic::Ordering::Acquire) && st.wanted_again { st.wanted_again = false; drop(st); drop(entry); continue; }
+            if st.gen == gen { st.active = false; st.wanted_again = false; st.cancel_speculative = false; st.thread_tok = 0; entry.prefork_done_cv.notify_all(); }
+            drop(st); drop(entry);
+            #[cfg(test)] { let (tx, rx) = { let mut g = TEST_BEFORE_FINISH_GUARD_HOOK.lock().unwrap_or_else(|e| e.into_inner()); (g.0.take(), g.1.take()) }; if let Some(t) = tx { let _ = t.send(()); } if let Some(r) = rx { let _ = r.recv_timeout(std::time::Duration::from_secs(10)); } }
+            return;
+        }
     }
     pub(super) fn touch(&self) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2894,6 +3072,7 @@ impl ZygoteMasterEntry {
         govern_machine_wide_zygote_rss(self.pid, super::measure_process_pss_or_rss_mb(self.pid));
     }
 }
+impl Drop for ZygoteMasterEntry { fn drop(&mut self) { self.retire_and_drain(); } }
 
 #[allow(clippy::type_complexity)]
 pub(super) static ZYGOTE_POOL: std::sync::OnceLock<
@@ -3065,6 +3244,7 @@ pub(super) struct CowBaseEntry {
     pub master: std::sync::Arc<ZygoteMasterEntry>,
     pub fork_count: std::sync::atomic::AtomicU64,
 }
+impl CowBaseEntry { pub(super) fn take_standby(&self) -> Option<DroppingWorker> { let mut g = self.standby_fork.lock().unwrap_or_else(|e| e.into_inner()); let w = g.take()?; Some(DroppingWorker::enter(w)) } }
 
 /// Per-worktree CoW-forked child worker slot derived from a shared `CowBaseEntry`.
 pub(crate) struct WorktreeForkSlot {
@@ -3211,28 +3391,17 @@ pub(super) static COMPILER_DIGEST_MEMO: std::sync::OnceLock<
 
 pub(crate) fn clear_cow_zygote_pool() {
     // Drop worktree CoW forks before shutting down their base masters.
-    if let Some(wts) = COW_POOL_WORKTREES.get() {
-        let drained: Vec<_> = {
-            let mut g = wts.lock().unwrap_or_else(|e| e.into_inner());
-            g.drain().map(|(_, v)| v).collect()
-        };
+    if let Some((drained, _gd)) = COW_POOL_WORKTREES.get().and_then(|wts| { let mut g = wts.lock().unwrap_or_else(|e| e.into_inner()); (!g.is_empty()).then(|| (g.drain().map(|(_, v)| v).collect::<Vec<_>>(), GlobalDrainGuard::enter())) }) {
         for wt in drained {
-            let fork_parts = wt
-                .lock()
-                .ok()
-                .map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone()));
-            if let Some((pid_atom, fw)) = fork_parts {
+            if let Some((pid_atom, fw)) = wt.lock().ok().map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone())) {
                 pid_atom.store(0, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut slot) = fw.lock() {
-                    *slot = None;
-                }
+                if let Ok(mut slot) = fw.lock() { drop(slot.take().map(|s| DroppingWorker::enter(s.worker))); }
             }
         }
     }
     if let Some(bases) = COW_POOL_BASES.get() {
-        let d: Vec<_> = bases.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, b)| b).collect();
-        for b in &d { b.master.mark_retired(); }
-        drop(d);
+        let d: Vec<_> = bases.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, b)| (b, GlobalDrainGuard::enter())).collect();
+        for (b, gd) in d { b.master.retire_and_drain(); drop(b.take_standby()); drop(b); drop(gd); }
     }
     if let Some(vcache) = COW_POOL_VERDICT_CACHE.get() {
         vcache.lock().unwrap_or_else(|e| e.into_inner()).clear();
