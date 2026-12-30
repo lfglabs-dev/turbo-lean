@@ -7500,3 +7500,65 @@ root = "ExeB"
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn dirty_cone_fastpath_skips_unchanged_upstream_and_invalidates_on_config_or_mid_edit() -> Result<()> {
+        let (_env_guard, (dir, proj)) = (pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner()), { let d = std::env::temp_dir().join(format!("dirty-cone-fast-{}", pack::next_tmp_id())); (d.clone(), d.join("proj")) });
+        let dep_dir = proj.join(".lake/packages/dep"); fs::create_dir_all(dep_dir.join("Dep"))?; fs::create_dir_all(proj.join("Chain"))?;
+        for (p, s) in [(dep_dir.join(".gitignore"), "/.lake\n"), (dep_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n"), (dep_dir.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n"), (dep_dir.join("Dep/X.lean"), "module\npublic def extX : Nat := 5\n")] { fs::write(p, s)?; }
+        let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".into()); assert!(std::process::Command::new("lake").arg("build").current_dir(&dep_dir).status()?.success());
+        for ga in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(&dep_dir).status()?.success()); }
+        let dep_rev = String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(&dep_dir).output()?.stdout)?.trim().to_string();
+        let req_toml = format!("[[require]]\nname = \"dep\"\ngit = \"https://example.invalid/dep.git\"\nrev = \"{dep_rev}\"\n");
+        for (p, s) in [(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n".to_string()), (proj.join("lake-manifest.json"), format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep.git\",\"rev\":\"{dep_rev}\",\"inputRev\":\"{dep_rev}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"chain\",\"lakeDir\":\".lake\"}}\n")), (proj.join("lakefile.toml"), format!("name = \"chain\"\ndefaultTargets = [\"Chain\"]\n{req_toml}[[lean_lib]]\nname = \"Chain\"\nglobs = [\"Chain\", \"Chain.+\"]\n")), (proj.join("Chain/A.lean"), "module\npublic def valA : Nat := 10\n".into()), (proj.join("Chain/B.lean"), "import Dep.X\nimport Chain.A\ndef valB : Nat := extX + valA + 1\n".into()), (proj.join("Chain/C.lean"), "import Chain.B\ndef valC : Nat := valB + 1\n".into()), (proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 1\n".into())] { fs::write(p, s)?; }
+        let (mut store, tgt) = (TurboStore::open(Some(&dir.join("store")))?, vec!["Chain".to_string()]);
+        let rb = |s: &mut TurboStore, t: Vec<String>| super::build::run_build(s, true, t, proj.clone(), "local_unaudited".into(), 0, false, false);
+        let r0 = rb(&mut store, tgt.clone())?.expect("initial build"); assert!((r0.modules_total, r0.modules_compiled, r0.modules_dirty_cone_fastforwarded) == (4, 4, 0) && rb(&mut store, tgt.clone())?.is_none());
+        let tmp_leaf = proj.join(".Chain.lean.tmp"); fs::write(&tmp_leaf, "import Chain.C\ndef valRoot : Nat := valC + 42\n")?; fs::rename(&tmp_leaf, proj.join("Chain.lean"))?;
+        let r_leaf = rb(&mut store, tgt.clone())?.expect("leaf build"); assert!((r_leaf.modules_total, r_leaf.modules_up_to_date_reused, r_leaf.modules_dirty_cone_fastforwarded, r_leaf.modules_compiled, r_leaf.modules_cached) == (4, 3, 3, 1, 0) && rb(&mut store, tgt.clone())?.is_none());
+        fs::write(proj.join("Chain/B.lean"), "import Dep.X\nimport Chain.A\ndef valB : Nat := extX + valA + 99\n")?; let r_mid = rb(&mut store, tgt.clone())?.expect("mid build"); assert_eq!((r_mid.modules_total, r_mid.modules_up_to_date_reused, r_mid.modules_dirty_cone_fastforwarded, r_mid.modules_compiled), (4, 1, 1, 3));
+        fs::write(proj.join("lakefile.toml"), format!("name = \"chain\"\ndefaultTargets = [\"Chain\"]\nmoreLeanArgs = [\"-DautoImplicit=false\"]\n{req_toml}[[lean_lib]]\nname = \"Chain\"\nglobs = [\"Chain\", \"Chain.+\"]\n"))?; fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 100\n")?;
+        let r_cfg = rb(&mut store, tgt.clone())?.expect("cfg build"); assert!((r_cfg.modules_total, r_cfg.modules_dirty_cone_fastforwarded, r_cfg.modules_compiled) == (4, 0, 4) && rb(&mut store, tgt.clone())?.is_none());
+        // B4 + B5 + B6: genuine external dependency `.ilean` & `.ir` mutations (pre-probe, post-selection, and post-revalidation before replacement receipt publication).
+        let (canon_proj, lib_dir, dep_lib) = (proj.canonicalize()?, proj.join(".lake/build/lib/lean"), dep_dir.join(".lake/build/lib/lean"));
+        let snap_inputs = |cp: &Path, t: &[String]| -> Result<_> { let pc = super::build::snapshot_noop_root_configs(cp).unwrap(); let c = crate::module_builder::resolve_output_config(cp, false, t)?; let pi = super::build::snapshot_noop_inputs(cp, &c, &[], &pc, true).unwrap(); let d = crate::module_builder::build_module_dag_with_trust(&c, t, false)?; Ok((c, pi, d)) };
+        let (x_ilean, x_ir) = (dep_lib.join("Dep/X.ilean"), dep_lib.join("Dep/X.ir")); let (orig_xil, orig_xir) = (fs::read(&x_ilean)?, fs::read(&x_ir)?);
+        fs::write(&x_ilean, b"tampered-ilean")?; let super::build::NoopProbeOutcome::Partial(rec_il, sf_il) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("ilean must not full-hit"); };
+        let (c_il, pi_il, _) = snap_inputs(&canon_proj, &tgt)?; fs::write(&x_ilean, orig_xil.clone())?; let (_, _, d_ext_clean) = snap_inputs(&canon_proj, &tgt)?;
+        assert!(!d_ext_clean.nodes.contains_key("Dep.X") && super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &c_il, &d_ext_clean, &[], &rec_il, &sf_il, Some(&pi_il)).expect("only A").0.mods == std::collections::HashSet::from(["Chain.A".to_string()]));
+        let _ = rb(&mut store, tgt.clone())?; fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 100\n")?; assert!(rb(&mut store, tgt.clone())?.expect("re-ext").modules_total == 4 && rb(&mut store, tgt.clone())?.is_none());
+        fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 101\n")?; let super::build::NoopProbeOutcome::Partial(rec_e, sf_e) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial_ext"); };
+        let (cfg_e, pi_e, dag_e) = snap_inputs(&canon_proj, &tgt)?; let (vc_ext, relied_e) = super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_e, &dag_e, &[], &rec_e, &sf_e, Some(&pi_e)).expect("ext clean");
+        assert!(!dag_e.nodes.contains_key("Dep.X") && vc_ext.mods == std::collections::HashSet::from(["Chain.A".to_string(), "Chain.B".to_string(), "Chain.C".to_string()]) && (vc_ext.revalidate)());
+        let (cone_srcs, full_arts): (Vec<_>, Vec<_>) = (dag_e.nodes.values().map(|n| n.src_path.clone()).collect(), serde_json::to_value(&relied_e.0)?.as_array().unwrap().iter().map(|v| (PathBuf::from(v[0].as_str().unwrap()), false)).collect());
+        let pub_rel = || super::build::write_noop_fastpath_receipt_with_relied(&canon_proj, "leanprover/lean4:v4.36.0", &tgt, 4, &cfg_e.canonical_config_digest, &super::build::noop_fastpath_env_digest(), &pi_e, &cone_srcs, &full_arts, &[], Some(&relied_e));
+        pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Hit(_)));
+        let opt_ltar = dep_lib.join("Dep/X.ltar"); fs::write(&opt_ltar, b"opt")?; pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Miss)); fs::remove_file(&opt_ltar)?; pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Hit(_)));
+        fs::write(&x_ilean, b"late-ilean-tamper")?; pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Miss)); fs::write(&x_ilean, orig_xil)?; let _ = rb(&mut store, tgt.clone())?;
+        fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 101 + 0\n")?; let super::build::NoopProbeOutcome::Partial(rec_e2, sf_e2) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial_ext2"); };
+        let (cfg_e2, pi_e2, dag_e2) = snap_inputs(&canon_proj, &tgt)?; let (vc_ext2, _) = super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_e2, &dag_e2, &[], &rec_e2, &sf_e2, Some(&pi_e2)).expect("ext clean2");
+        fs::write(&x_ir, b"tampered-ir")?; assert!(!(vc_ext2.revalidate)());
+        let super::build::NoopProbeOutcome::Partial(rec_ir, sf_ir) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial_ir"); };
+        assert!(super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_e2, &dag_e2, &[], &rec_ir, &sf_ir, Some(&pi_e2)).expect("only A").0.mods == std::collections::HashSet::from(["Chain.A".to_string()]));
+        fs::write(&x_ir, orig_xir)?; let _ = rb(&mut store, tgt.clone())?;
+        // B3 + negative post-digest `revalidate()`: upstream edit between probe & snapshot + relied-artifact tamper rejection.
+        fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 102\n")?; let super::build::NoopProbeOutcome::Partial(rec, sf) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial"); };
+        fs::write(proj.join("Chain/B.lean"), "import Dep.X\nimport Chain.A\ndef valB : Nat := extX + valA + 777\n")?; let (cfg_b3, pi_b3, dag_b3) = snap_inputs(&canon_proj, &tgt)?;
+        let (vc_bad, _) = super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_b3, &dag_b3, &[], &rec, &sf, Some(&pi_b3)).expect("Chain.A clean");
+        let a_hash_p = lib_dir.join("Chain/A.olean.hash"); let orig_ah = fs::read(&a_hash_p)?; fs::write(&a_hash_p, &orig_ah)?;
+        assert!(super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_b3, &dag_b3, &[], &rec, &sf, None).is_none() && !(vc_bad.revalidate)() && crate::module_builder::build_project_modules_native_with_audit_dag_and_clean(&mut store, &canon_proj, &tgt, "local_unaudited", 0, false, true, None, false, Some((cfg_b3, dag_b3)), Some(vc_bad))?.modules_dirty_cone_fastforwarded == 0);
+        let _ = rb(&mut store, tgt.clone())?; fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 103\n")?;
+        let super::build::NoopProbeOutcome::Partial(rec2, sf2) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial2"); };
+        fs::write(proj.join("Chain/B.lean"), "import Dep.X\nimport Chain.A\ndef valB : Nat := extX + valA + 778\n")?; let (c2, pi2, d2) = snap_inputs(&canon_proj, &tgt)?;
+        let (vc, _) = super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &c2, &d2, &[], &rec2, &sf2, Some(&pi2)).expect("Chain.A clean");
+        assert!(vc.mods == std::collections::HashSet::from(["Chain.A".to_string()]) && (vc.revalidate)() && (crate::module_builder::build_project_modules_native_with_audit_dag_and_clean(&mut store, &canon_proj, &tgt, "local_unaudited", 0, false, true, None, false, Some((c2, d2)), Some(vc))?.modules_compiled) == 3);
+        fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 101\n#guard valRoot == 895\n")?; assert_eq!(rb(&mut store, tgt.clone())?.expect("guard 895").modules_compiled, 1);
+        // Competing external errors: index 0 (`OrphanA`) passes hygiene & fails digest, index 1 (`OrphanB`) fails hygiene -> hygiene error wins in both parallel and sequential paths.
+        fs::write(proj.join("OrphanA.lean"), "def oa : Nat := 1\n")?; fs::write(lib_dir.join("OrphanA.olean"), b"x")?; fs::create_dir_all(lib_dir.join("OrphanA.ilean"))?; fs::write(lib_dir.join("OrphanB.olean"), b"x")?;
+        let (cfg, ext_items) = (crate::module_builder::resolve_project_config(&proj)?, vec![("OrphanA".to_string(), lib_dir.join("OrphanA.olean")), ("OrphanB".to_string(), lib_dir.join("OrphanB.olean"))]);
+        for (write_b, needle) in [(false, "OrphanB"), (true, "OrphanA")] {
+            if write_b { fs::write(proj.join("OrphanB.lean"), "def ob : Nat := 2\n")?; }
+            for jobs in [1usize, 4usize] { assert!(format!("{:#}", crate::module_builder::verify_external_deps_hygiene_and_digests(&cfg, &canon_proj, &ext_items, &[], false, jobs, &mut Default::default(), &mut Default::default()).unwrap_err()).contains(needle)); }
+        }
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
