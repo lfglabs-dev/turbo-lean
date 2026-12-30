@@ -9777,6 +9777,7 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
         );
     }
     validate_materialized_artifacts(cfg)?;
+    let slean_bin_opt = super::active_slean_backend_bin()?;
     let lean_bin_digest = cached_lean_bin_digest(&cfg.lean_bin)?;
     let mut prefix = blake3::Hasher::new();
     prefix.update(b"turbo-lean-module-cas-v8\n");
@@ -9788,6 +9789,10 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     update_lp(&mut prefix, b"toolchain", cfg.toolchain.as_bytes());
     update_lp(&mut prefix, b"githash", cfg.lean_githash.as_bytes());
     update_lp(&mut prefix, b"lean_bin_digest", &lean_bin_digest);
+    if let Some(ref sb) = slean_bin_opt {
+        let sb_digest = cached_lean_bin_digest(sb)?;
+        update_lp(&mut prefix, b"slean_backend_digest", &sb_digest);
+    }
     update_lp(&mut prefix, b"os", std::env::consts::OS.as_bytes());
     update_lp(&mut prefix, b"arch", std::env::consts::ARCH.as_bytes());
     update_lp(&mut prefix, b"pkg_cfg", node.pkg_config_digest.as_bytes());
@@ -10149,7 +10154,9 @@ pub(crate) fn wrap_local_policy_key_pair(id: &LocalPolicyIdentity, v8_primary: &
 /// mode whose eligibility classifies anything `LocalOnly`). Audit, untrusted, PR and CI modes
 /// never read or promote `LocalOnly` entries and keep the WARM-B default deny.
 pub(crate) fn local_reuse_active(kernel_audit: bool, trust_domain: &str) -> bool {
-    !kernel_audit && trust_domain == "local_unaudited"
+    !kernel_audit
+        && trust_domain == "local_unaudited"
+        && super::active_slean_backend_bin().ok().flatten().is_none()
 }
 
 pub(crate) fn record_verified_dep_source(
@@ -10523,6 +10530,8 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
         || cfg.lean_githash.len() != 40
+        || (fast_local_unaudited
+            && fs::symlink_metadata(node.olean_path.with_extension("turbo_slean_untrusted")).is_ok())
     {
         return None;
     }

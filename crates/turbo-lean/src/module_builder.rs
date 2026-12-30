@@ -39,10 +39,43 @@ pub(crate) use self::build_zygote::BuildZygotePool;
 mod prefetch;
 pub(crate) use self::prefetch::*;
 
+pub const SLEAN_BACKEND_ENV: &str = "TURBO_LEAN_SLEAN_BACKEND";
+pub const SLEAN_UNTRUSTED_DOMAIN: &str = "slean_untrusted";
+
+pub(crate) fn active_slean_backend_bin() -> Result<Option<PathBuf>> {
+    let Some(raw) = std::env::var_os(SLEAN_BACKEND_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let s = raw.to_string_lossy();
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    let p = PathBuf::from(s.trim());
+    let cand = if p.join("bin/lean").is_file() {
+        p.join("bin/lean")
+    } else if p.join("lean").is_file() {
+        p.join("lean")
+    } else {
+        p
+    };
+    let canon = fs::canonicalize(&cand).with_context(|| {
+        format!(
+            "`--slean-backend` / `{SLEAN_BACKEND_ENV}` binary not found at `{}`",
+            cand.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canon.is_file(),
+        "`--slean-backend` target `{}` is not a regular file",
+        canon.display()
+    );
+    Ok(Some(canon))
+}
+
 pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
     anyhow::ensure!(
-        !audit || domain != "local_unaudited",
-        "kernel audit cannot use the `local_unaudited` trust domain"
+        !audit || (domain != "local_unaudited" && domain != SLEAN_UNTRUSTED_DOMAIN),
+        "kernel audit cannot use the `{domain}` trust domain"
     );
     Ok(())
 }
@@ -18260,7 +18293,8 @@ globs = ["Down.+"]
         let dir = make_temp_test_dir("fast_local_soundness");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(proj_dir.join("FastLoc"))?;
-        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        fs::write(proj_dir.join("lean-toolchain"), &tc)?;
         fs::write(
             proj_dir.join("lakefile.toml"),
             "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n",
@@ -26767,5 +26801,214 @@ lean_lib «Analysis» where
         ));
         drop(leader2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_v5_slean_backend_trust_isolation_and_stock_kernel_replay() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("v5_slean_backend");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("SleanIso"))?;
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        fs::write(proj_dir.join("lean-toolchain"), &tc)?;
+        fs::write(proj_dir.join("lakefile.toml"), "name = \"slean_iso\"\n[[lean_lib]]\nname = \"SleanIso\"\n")?;
+        fs::write(proj_dir.join("SleanIso/A.lean"), "theorem slean_thm_a : True := True.intro\n")?;
+        fs::write(proj_dir.join("SleanIso/B.lean"), "import SleanIso.A\ntheorem slean_thm_b : True := slean_thm_a\n")?;
+        fs::write(proj_dir.join("SleanIso.lean"), "import SleanIso.B\n")?;
+
+        let cfg = resolve_project_config(&proj_dir)?;
+        let mock_tc = dir.join("mock-slean-tc/bin");
+        fs::create_dir_all(&mock_tc)?;
+        let env_log = dir.join("slean_invocations.log");
+        let mock_lean = mock_tc.join("lean");
+        fs::write(
+            &mock_lean,
+            format!(
+                "#!/bin/sh\nprintf 'PACK=%s CDN=%s PC=%s CUSTOM=%s\\n' \"$SLEAN_PACK\" \"$SLEAN_CDN\" \"$SLEAN_PROOF_CACHE\" \"$SLEAN_TUNE\" >> '{}'\nexec '{}' \"$@\"\n",
+                env_log.display(),
+                cfg.lean_bin.display()
+            ),
+        )?;
+        fs::set_permissions(&mock_lean, fs::Permissions::from_mode(0o755))?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let stg_dir = dir.join("shm_stg");
+        fs::create_dir_all(&stg_dir)?;
+        fs::set_permissions(&stg_dir, fs::Permissions::from_mode(0o700))?;
+        let (_stg_env, _tel_env) = (ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", stg_dir.to_str().unwrap()), ScopedEnvVar::set("TURBO_LEAN_TELEMETRY", "off"));
+        let count_domain = |s: &TurboStore, d: &str| -> i64 {
+            s.conn.query_row("SELECT COUNT(*) FROM actions WHERE trust_domain = ?1", [d], |r| r.get(0)).unwrap()
+        };
+        let markers = [
+            proj_dir.join(".lake/build/lib/lean/SleanIso/A.turbo_slean_untrusted"),
+            proj_dir.join(".lake/build/lib/lean/SleanIso/B.turbo_slean_untrusted"),
+            proj_dir.join(".lake/build/lib/lean/SleanIso.turbo_slean_untrusted"),
+        ];
+
+        // 1. Unaudited `--slean-backend`: scrubs ambient SLEAN_*, enforces SLEAN_PACK=0/SLEAN_CDN=0,
+        //    bypasses SHM & remote push, marks all 3 modules under locked publication, and isolates CAS in `slean_untrusted`.
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_tc.parent().unwrap().to_str().unwrap());
+            let _st = ScopedEnvVar::set("SLEAN_TUNE", "unsafe-override");
+            assert!(validate_audit_domain(SLEAN_UNTRUSTED_DOMAIN, true).is_err());
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, false,
+            )?;
+            let shm_files: Vec<_> = fs::read_dir(&stg_dir)?.filter_map(|e| e.ok()).collect();
+            assert!(shm_files.iter().all(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                !["olean_iface", "file_blake3", "src_hygiene", "sidecar_clean", "dag_graph", "csimp_dep"].iter().any(|p| s.starts_with(p))
+            }), "unaudited slean must bypass SHM digest/sidecar caches: {shm_files:?}");
+            for m in &markers { assert!(m.is_file(), "missing marker {}", m.display()); }
+            fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+            let rep_slean_cas = build_project_modules_native_with_audit(
+                &mut store, &proj_dir, &[], SLEAN_UNTRUSTED_DOMAIN, 0, false, true, None, false,
+            )?;
+            assert_eq!(rep_slean_cas.modules_cached, 3);
+            for m in &markers { assert!(m.is_file(), "missing CAS-restored marker {}", m.display()); }
+        }
+        let logged = fs::read_to_string(&env_log)?;
+        assert!(logged.lines().count() == 3 && logged.lines().all(|l| l == "PACK=0 CDN=0 PC=0 CUSTOM="), "unexpected slean env: {logged}");
+        assert!(count_domain(&store, SLEAN_UNTRUSTED_DOMAIN) >= 3);
+        assert_eq!((count_domain(&store, "local_unaudited"), count_domain(&store, "trusted")), (0, 0));
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?, 0);
+
+        // 2a. (F1/F2) Stock fast-local build on the SAME worktree refuses warm-adoption of marked outputs,
+        //     recompiles all 3 modules with stock Lean (`modules_cached == 0, reused == 0`), and clears all 3 markers.
+        let rep_same_wt = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "local_unaudited", 0, false, true, None, false,
+        )?;
+        assert_eq!((rep_same_wt.modules_compiled, rep_same_wt.modules_cached, rep_same_wt.modules_up_to_date_reused), (3, 0, 0));
+        for m in &markers { assert!(!m.exists(), "marker must clear after stock build: {}", m.display()); }
+        assert_eq!((count_domain(&store, "local_unaudited"), count_domain(&store, "trusted")), (3, 0));
+
+        // 2a-fail. (F1.2) Failed stock CAS restoration over an existing marked slean `.olean` (e.g. missing CAS blob)
+        //          MUST preserve the existing `.turbo_slean_untrusted` marker whenever the marked `.olean` survives.
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_tc.parent().unwrap().to_str().unwrap());
+            fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+            let _ = build_project_modules_native_with_audit(&mut store, &proj_dir, &[], SLEAN_UNTRUSTED_DOMAIN, 0, false, true, None, false)?;
+        }
+        // Mutate `A.olean` bytes slightly (preserving `b"olean"` header + `.turbo_slean_untrusted` marker) so stock
+        // CAS restore cannot take `fast_verified_tiers` and must enter `wipe_existing_module_artifacts_except` + `materialize_into_worktree`.
+        let a_olean = proj_dir.join(".lake/build/lib/lean/SleanIso/A.olean");
+        let mut a_bytes = fs::read(&a_olean)?;
+        let flip_idx = a_bytes.len() - 1;
+        a_bytes[flip_idx] ^= 0x01;
+        fs::write(&a_olean, &a_bytes)?;
+        let a_blob: String = store.conn.query_row(
+            "SELECT ao.blob_hash FROM action_outputs ao JOIN actions a ON a.action_key = ao.action_key WHERE a.trust_domain = 'local_unaudited' AND ao.rel_path LIKE '%A.olean' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let dag_f12 = build_module_dag(&cfg, &[])?;
+        let a_node = dag_f12.nodes.get("SleanIso.A").expect("SleanIso.A node");
+        let (blob_p, blob_bak) = (store.blob_path(&a_blob), dir.join("a_blob_bak"));
+        fs::rename(&blob_p, &blob_bak)?;
+        super::publish::wipe_existing_module_artifacts_except(a_node, false, &std::collections::HashSet::from([a_olean.clone()]))?;
+        let mat_err = store.materialize_into_worktree(&proj_dir, "slean_iso", &[crate::db::BlobEntry {
+            rel_path: ".lake/build/lib/lean/SleanIso/A.olean".into(), kind: "olean".into(), blob_hash: a_blob.clone(), size_bytes: a_bytes.len() as u64,
+        }]);
+        fs::rename(&blob_bak, &blob_p)?;
+        assert!(mat_err.is_err(), "CAS materialization must fail when blob is missing");
+        assert!(a_olean.is_file() && markers[0].is_file(), "existing marked `.olean` must keep its `.turbo_slean_untrusted` marker across cleanup + failed CAS replacement");
+        super::publish::wipe_existing_module_artifacts_except(a_node, false, &std::collections::HashSet::new())?;
+        assert!(!a_olean.exists() && !markers[0].exists(), "removing `.olean` must also remove its `.turbo_slean_untrusted` marker");
+
+        // 2b. (F2) Cold-worktree stock fast-local AND stock-only audited builds against retained `slean_untrusted` CAS:
+        //     both observe 0 cache hits and compile all 3 modules from scratch.
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_stock = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "local_unaudited", 0, false, true, None, false,
+        )?;
+        assert_eq!((rep_stock.modules_compiled, rep_stock.modules_cached, rep_stock.modules_up_to_date_reused), (3, 0, 0));
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_stock_aud = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "trusted", 0, false, true, None, true,
+        )?;
+        let trusted_units: i64 = store.conn.query_row("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit' AND trust_domain = 'trusted'", [], |r| r.get(0))?;
+        assert_eq!((rep_stock_aud.modules_compiled, rep_stock_aud.modules_cached, trusted_units), (3, 0, 3));
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'trusted'", [])?;
+        store.conn.execute("DELETE FROM kernel_audited_oleans_auth", [])?;
+        store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", [])?;
+
+        // 3a. (F3) Semantic forgery (undeclared custom axiom injected into a valid-header `.olean` by faulty
+        //     `--slean-backend`) passes artifact publication, reaches the stock `ZygoteWorker` replay subprocess,
+        //     and is rejected specifically at the kernel replay/audit gate with ZERO `trusted` rows minted.
+        let forged_a = dir.join("ForgedA.lean");
+        fs::write(&forged_a, "axiom sneaky_slean_ax : False\ntheorem slean_thm_a : True := False.elim sneaky_slean_ax\n")?;
+        let bad_lean = dir.join("bad-slean");
+        fs::write(
+            &bad_lean,
+            format!(
+                "#!/bin/sh\nfor x in \"$@\"; do\n  if [ -z \"$init_done\" ]; then set --; init_done=1; fi\n  case \"$x\" in *SleanIso/A.lean) set -- \"$@\" '{}';; *) set -- \"$@\" \"$x\";; esac\ndone\nexec '{}' \"$@\"\n",
+                forged_a.display(),
+                cfg.lean_bin.display()
+            ),
+        )?;
+        fs::set_permissions(&bad_lean, fs::Permissions::from_mode(0o755))?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, bad_lean.to_str().unwrap());
+            let bad_trace = ScopedSchedulerTrace::start(None);
+            let err = crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, true,
+            ).expect_err("forged slean `.olean` with undeclared axiom must fail stock kernel replay");
+            let err_s = format!("{err:#}");
+            assert!(bad_trace.take_events().iter().any(|e| e.kind == "audit_subprocess_start"), "forgery must reach stock audit subprocess: {err_s}");
+            assert!(err_s.contains("sneaky_slean_ax") || err_s.contains("KernelGate") || err_s.contains("axiom"), "unexpected replay error: {err_s}");
+        }
+        assert_eq!(count_domain(&store, "trusted"), 0);
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?, 0);
+
+        // 3b. (F3) Valid `--slean-backend --audit` compiles all 3 modules via `slean`, replays EVERY module
+        //     through stock `cfg.lean_bin`'s `ZygoteWorker`, clears all 3 markers after replay, and records
+        //     individual authenticated `kernel_audited_oleans_auth` rows for `SleanIso`, `SleanIso.A`, `SleanIso.B`.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        fs::write(&env_log, "")?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_lean.to_str().unwrap());
+            let (audit_cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, "", &[], false)?;
+            let expected_zname = crate::zygote::compute_zygote_bin_name(&cfg.lean_bin, Some(&cfg.toolchain), crate::zygote::ZYGOTE_EMBEDDED_MODULES);
+            assert_eq!(Path::new(audit_cmd.get_program()).file_name().and_then(|s| s.to_str()), Some(expected_zname.as_str()));
+            let trace = ScopedSchedulerTrace::start(None);
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, true,
+            )?;
+            assert!(trace.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        }
+        for m in &markers { assert!(!m.exists(), "audited replay must clear marker {}", m.display()); }
+        assert_eq!(fs::read_to_string(&env_log)?.lines().count(), 3, "mock slean invoked strictly for 3 module compiles");
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit' AND trust_domain = 'trusted'", [], |r| r.get(0))?, 3);
+        let mut stmt = store.conn.prepare("SELECT DISTINCT module_name FROM kernel_audited_oleans_auth ORDER BY module_name")?;
+        let audited_mods: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        assert_eq!(audited_mods, vec!["SleanIso".to_string(), "SleanIso.A".to_string(), "SleanIso.B".to_string()]);
+
+        // 3c. (F1.1) Waived `audit_exempt` leaf test module (`SleanIso`) under `--slean-backend --audit` MUST retain its
+        //     `.turbo_slean_untrusted` marker across finalization so stock fast-local warm adoption never trusts it.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        fs::write(
+            proj_dir.join("SleanIso.lean"),
+            "import SleanIso.B\nimport Lean\nopen Lean Elab Command in\nrun_cmd liftCoreM (addDecl (.axiomDecl { name := `waived_slean_probe_ax, levelParams := [], type := mkConst ``False, isUnsafe := false }))\n",
+        )?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_lean.to_str().unwrap());
+            let _hyg = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_TEST_MODULES", "SleanIso");
+            let rep_ex = build_project_modules_native_with_audit(
+                &mut store, &proj_dir, &[], "trusted", 0, false, true, None, true,
+            )?;
+            assert_eq!(rep_ex.modules_outside_publication_gate, vec!["SleanIso".to_string()]);
+        }
+        assert!(markers[2].is_file(), "audit_exempt slean module must retain `.turbo_slean_untrusted` marker");
+        assert!(!markers[0].exists() && !markers[1].exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
