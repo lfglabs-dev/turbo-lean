@@ -2658,7 +2658,7 @@ impl ZygoteWorkerProcess {
         Ok((worker_input(stdin), worker_output(stdout), start_ticks, proc_pidfd))
     }
     pub(super) fn pid(&self) -> u32 { self.clone_pid.unwrap_or_else(|| self.child.as_ref().unwrap().id()) }
-    #[cfg(target_os = "linux")] pub(super) fn fork_clone(&mut self, deadline: std::time::Instant) -> Result<Self> {
+    #[cfg(target_os = "linux")] #[allow(dead_code)] pub(super) fn fork_clone(&mut self, deadline: std::time::Instant) -> Result<Self> {
         self.fork_clone_reserved(deadline, ZygoteAdmissionGuard::reserve(1, super::measure_process_pss_or_rss_mb(self.pid()).max(1), true, true).ok_or_else(|| anyhow::anyhow!("Zygote process/PSS budget saturated"))?)
     }
     #[cfg(target_os = "linux")] pub(super) fn reap_clones_only(&mut self, deadline: std::time::Instant) -> Result<()> {
@@ -2697,7 +2697,10 @@ impl ZygoteWorkerProcess {
         let listener = UnixListener::bind(&path)?;
         let errors = UnixListener::bind(path.with_extension("err"))?;
         if let Err(e) = writeln!(self.stdin, "fork_clone:{}", path.display()).and_then(|_| self.stdin.flush()) { self.ambiguous_clone_guards.push(admission); return Err(e.into()); }
-        #[cfg(test)] if TEST_PRE_PID_TIMEOUT_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) { self.ambiguous_clone_guards.push(admission); anyhow::bail!("injected pre-PID clone timeout"); }
+        #[cfg(test)] if TEST_PRE_PID_TIMEOUT_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Some((tx, rx)) = TEST_PRE_PID_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = tx.send(()); let _ = rx.recv_timeout(std::time::Duration::from_secs(5)); }
+            self.ambiguous_clone_guards.push(admission); anyhow::bail!("injected pre-PID clone timeout");
+        }
         let mut reply = String::new();
         match read_line_with_timeout(&mut self.stdout, &mut reply, deadline) { Ok(Some(n)) if n > 0 => {} Ok(_) => { self.ambiguous_clone_guards.push(admission); anyhow::bail!("clone reply timed out or EOF"); } Err(e) => { self.ambiguous_clone_guards.push(admission); return Err(e.into()); } }
         let Some(pid) = reply.trim().strip_prefix("clone ").and_then(|s| s.parse::<u32>().ok()) else { if reply.trim() != "unavailable" { self.ambiguous_clone_guards.push(admission); } anyhow::bail!("clone unavailable"); };
@@ -2821,6 +2824,11 @@ pub(super) static ZYGOTE_ADMISSION_LEDGER: std::sync::Mutex<ZygoteAdmissionLedge
 #[cfg(test)] pub(super) static TEST_FORCE_PROC_OBS_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)] pub(super) static TEST_PRE_PID_TIMEOUT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)] pub(super) static TEST_REAP_TIMEOUT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_PRE_PID_HOLD: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_COW_LOCK_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); #[cfg(test)] pub(super) static TEST_COW_PENDING_FORKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_RECOVERY_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_BEFORE_PUBLISH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_INSIDE_REATTACH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_FALLBACK_SLOT_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
+#[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_AFTER_REATTACH_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None)); #[cfg(test)] #[allow(clippy::type_complexity)] pub(super) static TEST_COW_AFTER_REJECT_HOOK: std::sync::Mutex<(Option<std::sync::mpsc::SyncSender<()>>, Option<std::sync::mpsc::Receiver<()>>)> = std::sync::Mutex::new((None, None));
 
 pub(super) struct ZygoteAdmissionGuard { pub(super) procs: usize, pub(super) pss_mb: u64, pub(super) unconfirmed: Option<UnconfirmedDeadCharge> }
 impl ZygoteAdmissionGuard {
@@ -2832,6 +2840,7 @@ impl ZygoteAdmissionGuard {
             if !ZygoteMasterEntry::evict_one_victim(allow_pool, allow_masters) { return None; }
         }
     }
+    pub(super) fn split_one(&mut self, child_mb: u64) -> Self { assert!(self.procs >= 2 && self.pss_mb >= child_mb); self.procs -= 1; self.pss_mb -= child_mb; Self { procs: 1, pss_mb: child_mb, unconfirmed: None } }
     pub(super) fn reconcile_pss_mb(&mut self, actual_mb: u64, allow_pool: bool, allow_masters: bool) -> bool {
         let actual_mb = actual_mb.max(1);
         loop {
@@ -2849,9 +2858,18 @@ impl Drop for ZygoteAdmissionGuard {
         self.procs = 0; self.pss_mb = 0;
     }
 }
-pub(super) struct ZygoteMasterEntry { pub(super) retired: std::sync::atomic::AtomicBool, pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>, pub(super) pid: u32, pub(super) last_used_seq: std::sync::atomic::AtomicU64 }
+pub(super) struct ZygoteMasterEntry { pub(super) retired: std::sync::atomic::AtomicBool, #[cfg(target_os = "linux")] pub(super) pinned_snapshot_dir: Option<(u64, u64)>, pub(super) spawn_lean_path: String, pub(super) rlimit_mb: Option<u64>, pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>, pub(super) pid: u32, pub(super) last_used_seq: std::sync::atomic::AtomicU64 }
 impl ZygoteMasterEntry {
-    pub(super) fn new(pid: u32, worker: ZygoteWorkerProcess) -> Self { Self { retired: std::sync::atomic::AtomicBool::new(false), worker: std::sync::Mutex::new(worker), pid, last_used_seq: std::sync::atomic::AtomicU64::new(0) } }
+    pub(super) fn new(pid: u32, worker: ZygoteWorkerProcess) -> Self {
+        #[cfg(target_os = "linux")] let pinned_snapshot_dir = worker.pinned_snapshot_dir;
+        let (spawn_lean_path, rlimit_mb) = (worker.spawn_lean_path.clone(), worker.rlimit_mb);
+        Self { retired: std::sync::atomic::AtomicBool::new(false), #[cfg(target_os = "linux")] pinned_snapshot_dir, spawn_lean_path, rlimit_mb, worker: std::sync::Mutex::new(worker), pid, last_used_seq: std::sync::atomic::AtomicU64::new(0) }
+    }
+    pub(super) fn matches_config(&self, #[cfg(target_os = "linux")] pinned: Option<(u64, u64)>, lean_path: &str, rlimit_mb: Option<u64>) -> bool {
+        #[cfg(target_os = "linux")] let pin_ok = self.pinned_snapshot_dir == pinned;
+        #[cfg(not(target_os = "linux"))] let pin_ok = true;
+        !self.retired.load(std::sync::atomic::Ordering::Acquire) && !self.worker.is_poisoned() && owned_process_alive(self.pid) && pin_ok && self.spawn_lean_path == lean_path && self.rlimit_mb == rlimit_mb
+    }
     pub(super) fn mark_retired(&self) { self.retired.store(true, std::sync::atomic::Ordering::Release); }
     pub(super) fn spawn_estimate_pss_mb() -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().or_else(|| std::env::var("TURBO_LEAN_TEST_SYNTHETIC_PSS_MB").ok()).and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } 64 }
     pub(super) fn spawn_measured_pss_mb(cpid: u32) -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } super::measure_process_pss_or_rss_mb(cpid).max(1) }
@@ -3074,7 +3092,7 @@ pub(crate) struct AttachedWorktree {
     pub base_module_hashes: std::collections::BTreeMap<String, String>,
     pub delta_modules: std::collections::BTreeMap<String, DeltaModuleInfo>,
     pub watched_stats: Vec<FastFileStatKey>,
-    pub warm: bool,
+    pub warm: bool, pub attach_gen: u64,
     /// Lock-free atomic mirror of the live CoW fork PID (`0` when no fork is active), so
     /// `pool.stats` and `count_active_cow_forks` never contend on `fork_worker` during checks.
     pub active_fork_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
