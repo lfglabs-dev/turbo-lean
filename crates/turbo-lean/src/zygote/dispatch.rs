@@ -1356,25 +1356,24 @@ pub(super) fn eval_with_zygote_pool_attempt(
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(unix)] let (tree_pipe_read, tree_pipe_write) = if sandbox.is_none() { let (r, w) = super::worker::open_tree_pipe()?; (Some(r), Some(w)) } else { (None, None) };
         #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::io::AsRawFd;
             use std::os::unix::process::CommandExt;
             let parent = libc::getpid();
-            let inherit_fd = spawn_dir_fd.as_ref().map(|f| f.as_raw_fd());
-            let sandboxed = sandbox.is_some();
+            let (inherit_fd, tree_wfd, sandboxed) = (spawn_dir_fd.as_ref().map(|f| f.as_raw_fd()), tree_pipe_write.as_ref().map(|f| f.as_raw_fd()), sandbox.is_some());
             cmd.pre_exec(move || {
+                if !sandboxed && libc::setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); }
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::getppid() != parent {
                     libc::_exit(1);
                 }
-                if let Some(fd) = inherit_fd {
+                for fd in [inherit_fd, tree_wfd].into_iter().flatten() {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 { return Err(std::io::Error::last_os_error()); }
                 }
                 if sandboxed {
                     sandbox::sanitize_fds()?;
@@ -1392,30 +1391,25 @@ pub(super) fn eval_with_zygote_pool_attempt(
         if let Some(mb) = applied_rlimit_mb {
             ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
         }
+        let mut admission = super::worker::ZygoteAdmissionGuard::reserve(1, ZygoteMasterEntry::spawn_estimate_pss_mb(), true, true)
+            .ok_or_else(|| anyhow::anyhow!("Zygote process/PSS budget saturated"))?;
         let (owner, lifetime) = std::sync::mpsc::channel();
         let (send_child, receive_child) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             #[cfg(target_os = "linux")]
             let hold_fd = spawn_dir_fd;
+            #[cfg(unix)] let hold_tree_w = tree_pipe_write;
             let res = cmd.spawn();
             #[cfg(target_os = "linux")]
             drop(hold_fd);
+            #[cfg(unix)] drop(hold_tree_w);
             let _ = send_child.send(res);
             let _ = lifetime.recv();
         });
         let mut child = receive_child
             .recv()?
             .with_context(|| format!("Failed to spawn Zygote worker {:?}", zygote_bin))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Missing Zygote stdin"))?;
-        let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("Missing Zygote stdout"))?,
-        );
+        let (stdin, stdout, start_ticks, proc_pidfd) = ZygoteWorkerProcess::settle_spawned_child(&mut child, &mut admission, #[cfg(unix)] tree_pipe_read.as_ref())?;
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_scan = std::sync::Arc::new(StderrScan::default());
         if let Some(mut child_stderr) = child.stderr.take() {
@@ -1443,8 +1437,8 @@ pub(super) fn eval_with_zygote_pool_attempt(
             child: Some(child),
             clone_pid: None,
             _owner: owner,
-            stdin: worker_input(stdin),
-            stdout: BufReader::new(worker_output(stdout.into_inner())),
+            stdin,
+            stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_scan,
             #[cfg(target_os = "linux")]
@@ -1456,9 +1450,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             request_count: 0,
             cold_import_us: None,
             sandboxed: sandbox.is_some(),
-            is_master: false,
-            _master: None,
-            rlimit_mb: applied_rlimit_mb,
+            is_master: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read, admission, ambiguous_clone_guards: Vec::new(), rlimit_mb: applied_rlimit_mb,
         })
     };
 
@@ -1679,10 +1671,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                             return Ok(master);
                         }
                         master.is_master = true;
-                        let candidate = std::sync::Arc::new(ZygoteMasterEntry {
-                            pid: master.pid(), worker: std::sync::Mutex::new(master),
-                            last_used_seq: std::sync::atomic::AtomicU64::new(0),
-                        });
+                        let candidate = std::sync::Arc::new(ZygoteMasterEntry::new(master.pid(), master));
                         candidate.touch();
                         let max_cached = std::env::var("TURBO_LEAN_MAX_ZYGOTE_MASTERS")
                             .ok()
@@ -1735,22 +1724,17 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 // failed fork_clone: remove the entry and fall through to a
                 // fresh spawn (the guard drops before the map lock is taken).
                 if let Ok(mut master) = entry.worker.lock() {
-                    match master.fork_clone(deadline) {
-                        Ok(mut worker) => {
-                            mark_closure_snapshot_used(host_closure_digest);
-                            worker.cold_import_us = master.cold_import_us.take();
-                            worker._master = Some(entry.clone());
-                            return Ok(worker);
+                    if !entry.retired.load(std::sync::atomic::Ordering::Acquire) {
+                        match master.fork_clone(deadline) {
+                            Ok(mut worker) => { mark_closure_snapshot_used(host_closure_digest); worker.cold_import_us = master.cold_import_us.take(); worker._master = Some(entry.clone()); return Ok(worker); }
+                            Err(e) => { entry.mark_retired(); eprintln!("Zygote clone failed: {e:#}; evicting the master and starting a plain worker"); }
                         }
-                        Err(e) => eprintln!(
-                            "Zygote clone failed: {e:#}; evicting the master and starting a plain worker"
-                        ),
                     }
                 }
+                entry.mark_retired();
                 let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());
-                if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry)) {
-                    map.remove(&pool_key);
-                }
+                let rem = if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry)) { map.remove(&pool_key) } else { None };
+                drop((map, rem));
             }
         }
         spawn_zygote_worker(fanout_rlimit_mb)
@@ -2060,9 +2044,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
             let ceiling_mb = effective_rss_limit_mb;
             let run_capped = |w: &mut ZygoteChild, rl: &str| -> (WorkerReqOutcome, bool) {
                 let (stop, watch_rx) = std::sync::mpsc::channel::<()>();
-                let pid = w.pid();
+                let target = w.watchdog_target();
                 let (res, tripped) = std::thread::scope(|s| {
-                    let watch = s.spawn(move || rss_watchdog(pid, ceiling_mb, &watch_rx));
+                    let watch = s.spawn(move || rss_watchdog(&target, ceiling_mb, &watch_rx));
                     let res = run_worker_req(w, rl, req_id_ref);
                     drop(stop);
                     (res, watch.join().unwrap_or(true))
@@ -5374,52 +5358,44 @@ fn spawn_cow_zygote_worker(
     if !toolchain.is_empty() && toolchain != "unknown" {
         cmd.env("ELAN_TOOLCHAIN", toolchain.trim());
     }
+    #[cfg(unix)] let (tree_pipe_read, tree_pipe_write) = { let (r, w) = super::worker::open_tree_pipe()?; (Some(r), Some(w)) };
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::io::AsRawFd;
         use std::os::unix::process::CommandExt;
         let parent = libc::getpid();
-        let inherit_fd = spawn_dir_fd.as_ref().map(|f| f.as_raw_fd());
+        let (inherit_fd, tree_wfd) = (spawn_dir_fd.as_ref().map(|f| f.as_raw_fd()), tree_pipe_write.as_ref().map(|f| f.as_raw_fd()));
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            if libc::setpgid(0, 0) != 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 { return Err(std::io::Error::last_os_error()); }
             if libc::getppid() != parent {
                 libc::_exit(1);
             }
-            if let Some(fd) = inherit_fd {
+            for fd in [inherit_fd, tree_wfd].into_iter().flatten() {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 { return Err(std::io::Error::last_os_error()); }
             }
             Ok(())
         });
     }
+    let mut admission = super::worker::ZygoteAdmissionGuard::reserve(1, ZygoteMasterEntry::spawn_estimate_pss_mb(), true, true)
+        .ok_or_else(|| anyhow::anyhow!("CoW base Zygote process/PSS budget saturated"))?;
     let (owner, lifetime) = std::sync::mpsc::channel();
     let (send_child, receive_child) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         #[cfg(target_os = "linux")]
         let hold_fd = spawn_dir_fd;
+        #[cfg(unix)] let hold_tree_w = tree_pipe_write;
         let res = cmd.spawn();
         #[cfg(target_os = "linux")]
         drop(hold_fd);
+        #[cfg(unix)] drop(hold_tree_w);
         let _ = send_child.send(res);
         let _ = lifetime.recv();
     });
     let mut child = receive_child
         .recv()?
         .with_context(|| format!("Failed to spawn CoW base Zygote worker {:?}", zygote_bin))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Missing Zygote stdin"))?;
-    let stdout = BufReader::new(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Missing Zygote stdout"))?,
-    );
+    let (stdin, stdout, start_ticks, proc_pidfd) = ZygoteWorkerProcess::settle_spawned_child(&mut child, &mut admission, #[cfg(unix)] tree_pipe_read.as_ref())?;
     let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr_scan = std::sync::Arc::new(StderrScan::default());
     if let Some(mut child_stderr) = child.stderr.take() {
@@ -5449,8 +5425,8 @@ fn spawn_cow_zygote_worker(
         child: Some(child),
         clone_pid: None,
         _owner: owner,
-        stdin: worker_input(stdin),
-        stdout: BufReader::new(worker_output(stdout.into_inner())),
+        stdin,
+        stdout: BufReader::new(stdout),
         stderr_tail,
         stderr_scan,
         #[cfg(target_os = "linux")]
@@ -5461,10 +5437,7 @@ fn spawn_cow_zygote_worker(
         warm_imports: std::collections::HashMap::new(),
         request_count: 0,
         cold_import_us: None,
-        sandboxed: false,
-        is_master: false,
-        _master: None,
-        rlimit_mb: None,
+        sandboxed: false, is_master: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read, admission, ambiguous_clone_guards: Vec::new(), rlimit_mb: None,
     })
 }
 
@@ -5599,11 +5572,7 @@ fn ensure_cow_base_master(
         .insert(warm_imports.to_string(), base_label.to_string());
     master.is_master = true;
     let pid = master.pid();
-    let master_entry = std::sync::Arc::new(ZygoteMasterEntry {
-        pid,
-        worker: std::sync::Mutex::new(master),
-        last_used_seq: std::sync::atomic::AtomicU64::new(0),
-    });
+    let master_entry = std::sync::Arc::new(ZygoteMasterEntry::new(pid, master));
     master_entry.touch();
     let snapshot_dir = base_closure
         .materialized
@@ -5639,23 +5608,32 @@ fn ensure_cow_base_master(
     Ok(entry)
 }
 
-fn fork_worktree_child_from_base(
+fn evict_cow_base_entry(base_entry: &std::sync::Arc<CowBaseEntry>) {
+    base_entry.master.mark_retired();
+    let st = base_entry.standby_fork.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let rem = COW_POOL_BASES.get().and_then(|b| { let mut m = b.lock().unwrap_or_else(|e| e.into_inner()); let k = (base_entry.toolchain_policy.clone(), base_entry.base_label.clone()); if m.get(&k).is_some_and(|e| std::sync::Arc::ptr_eq(e, base_entry)) { m.remove(&k) } else { None } });
+    drop((st, rem));
+}
+
+pub(super) fn fork_worktree_child_from_base(
     base_entry: &std::sync::Arc<CowBaseEntry>,
     deadline: std::time::Instant,
     reap_before_fork: bool,
 ) -> Result<WorktreeForkSlot> {
+    if base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) { evict_cow_base_entry(base_entry); anyhow::bail!("CoW base master retired"); }
     base_entry.master.touch();
     #[cfg(target_os = "linux")]
     {
         // Reuse a live untouched standby CoW clone when no exited child needs reaping first;
         // when `reap_before_fork` is set (replacing a dead/crashed fork), drop any old standby
         // and call `master.fork_clone` directly so `reapClones` reaps exited children immediately.
+        let mut need_reap = reap_before_fork;
         if let Ok(mut standby) = base_entry.standby_fork.lock() {
             if reap_before_fork {
                 *standby = None;
             } else if let Some(worker) = standby.take() {
                 let pid = worker.pid();
-                if owned_process_alive(pid) {
+                if super::worker::proc_rpc_ready(pid, worker.start_ticks) {
                     return Ok(WorktreeForkSlot {
                         worker,
                         base_label: base_entry.base_label.clone(),
@@ -5663,14 +5641,20 @@ fn fork_worktree_child_from_base(
                         pid,
                     });
                 }
+                need_reap = true;
             }
         }
-        let mut master = base_entry
-            .master
-            .worker
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CoW base master mutex poisoned"))?;
-        let mut worker = master.fork_clone(deadline)?;
+        let Some(cg) = super::worker::ZygoteAdmissionGuard::reserve(1, measure_process_pss_or_rss_mb(base_entry.master.pid).max(1), true, true) else {
+            if need_reap { reap_or_retire_cow_base(base_entry); }
+            anyhow::bail!("Zygote process/PSS budget saturated");
+        };
+        let mut worker = match base_entry.master.worker.lock() {
+            Ok(mut m) if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) => match m.fork_clone_reserved(deadline, cg) {
+                Ok(w) => w, Err(e) => { base_entry.master.mark_retired(); drop(m); evict_cow_base_entry(base_entry); return Err(e); }
+            },
+            Ok(m) => { drop((m, cg)); evict_cow_base_entry(base_entry); anyhow::bail!("CoW base master retired"); }
+            Err(_) => { drop(cg); evict_cow_base_entry(base_entry); anyhow::bail!("CoW base master mutex poisoned"); }
+        };
         worker._master = Some(base_entry.master.clone());
         let pid = worker.pid();
         base_entry
@@ -5698,22 +5682,26 @@ fn fork_worktree_child_from_base(
 /// `ZygoteWorker`'s `reapClones` immediately calls `waitpid(..., WNOHANG)` and leaves zero `'Z'`
 /// zombies while `remaining_bases > 0`, stashing the fresh untouched CoW clone in `standby_fork`.
 #[cfg(target_os = "linux")]
-fn reap_cow_base_master_clones(base_entry: &std::sync::Arc<CowBaseEntry>) {
-    if !owned_process_alive(base_entry.master.pid) {
-        return;
-    }
-    if let Ok(mut standby) = base_entry.standby_fork.lock() {
-        // Drop any previous standby first so the single `fork_clone:` below reaps BOTH the
-        // evicted worktree child and any prior standby in one pass.
-        *standby = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        if let Ok(mut master) = base_entry.master.worker.lock() {
-            if let Ok(mut worker) = master.fork_clone(deadline) {
-                worker._master = Some(base_entry.master.clone());
-                *standby = Some(worker);
-            }
-        }
-    }
+fn reap_or_retire_cow_base(base_entry: &std::sync::Arc<CowBaseEntry>) {
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let fail = match base_entry.master.worker.lock() {
+        Ok(mut m) if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) => (!owned_process_alive(base_entry.master.pid) || m.reap_clones_only(dl).is_err()) && { base_entry.master.mark_retired(); true },
+        Ok(_) => false, Err(_) => { base_entry.master.mark_retired(); true }
+    };
+    if fail { evict_cow_base_entry(base_entry); }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reap_cow_base_master_clones(base_entry: &std::sync::Arc<CowBaseEntry>) {
+    if base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) || !owned_process_alive(base_entry.master.pid) { return; }
+    let old = base_entry.standby_fork.lock().ok().and_then(|mut s| s.take()); drop(old);
+    let Some(cg) = super::worker::ZygoteAdmissionGuard::reserve(1, measure_process_pss_or_rss_mb(base_entry.master.pid).max(1), true, true) else { reap_or_retire_cow_base(base_entry); return; };
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let res = match base_entry.master.worker.lock() {
+        Ok(mut m) if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && owned_process_alive(base_entry.master.pid) => m.fork_clone_reserved(dl, cg).map(|mut w| { w._master = Some(base_entry.master.clone()); Some(w) }).map_err(|_| base_entry.master.mark_retired()),
+        Ok(m) => { drop((m, cg)); Ok(None) } Err(_) => { base_entry.master.mark_retired(); drop(cg); Err(()) }
+    };
+    match res { Err(()) => evict_cow_base_entry(base_entry), Ok(Some(w)) => { if !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) { if let Ok(mut st) = base_entry.standby_fork.lock() { if st.is_none() { *st = Some(w); return; } } } drop(w); reap_or_retire_cow_base(base_entry); } Ok(None) => {} }
 }
 
 fn attach_worktree_internal(

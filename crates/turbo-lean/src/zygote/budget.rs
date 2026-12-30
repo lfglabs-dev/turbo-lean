@@ -131,7 +131,7 @@ pub(super) fn max_zygote_processes() -> usize {
         .unwrap_or_else(|| {
             crate::shm_cache::MemoryBudgetGovernor::detect()
                 .recommended_parallel_workers(1024)
-                .clamp(8, 16)
+                .clamp(16, 32)
         })
 }
 

@@ -414,6 +414,7 @@ impl LifecycleProcess {
     /// thread-group leader enters `'Z'` while non-leader worker threads remain parked in `'S'`).
     /// Because `open` already verified identity and `pidfd` is pinned to the original thread
     /// group by the kernel (immune to PID reuse), this cannot signal an unrelated process.
+    #[allow(dead_code)]
     pub(super) fn signal_verified_pidfd(&self, signal: i32) -> bool {
         use std::os::fd::AsRawFd;
         unsafe {
@@ -429,6 +430,7 @@ impl LifecycleProcess {
 
     /// Block up to `timeout` waiting for `POLLIN` on `self.pidfd`, which Linux raises only once
     /// the ENTIRE thread group (`thread_group_empty`) has exited and is ready for `waitpid`.
+    #[allow(dead_code)]
     pub(super) fn wait_exited(&self, timeout: std::time::Duration) -> bool {
         use std::os::fd::AsRawFd;
         let deadline = std::time::Instant::now() + timeout;
