@@ -2781,7 +2781,7 @@ pub(super) fn partition_standalone_modules_into_waves<'a>(
 
 /// Bounded worker count for a standalone compilation wave: reads `TURBO_LEAN_JOBS` (>= 1),
 /// capped by host CPU count and available memory divided by 4 GiB.
-pub(super) fn standalone_recheck_worker_count(wave_len: usize) -> usize {
+pub(crate) fn standalone_recheck_worker_count(wave_len: usize) -> usize {
     if wave_len <= 1 {
         return 1;
     }

@@ -14218,6 +14218,66 @@ fn pr_verify_file_worker_jobs(
     capped.min(files_len.max(1))
 }
 
+/// Workers for the declaration-identity probes. Each one elaborates a whole file, so the count
+/// follows `TURBO_LEAN_JOBS`, the CPUs and the free memory. Untrusted runs stay sequential.
+fn identity_probe_workers(is_untrusted: bool, files_len: usize) -> usize {
+    if is_untrusted {
+        1
+    } else {
+        crate::lake_build::standalone_recheck_worker_count(files_len)
+    }
+}
+
+/// Run `f` on every item with at most `workers` threads and return the results in item order.
+/// Any failure fails the whole call: no new item starts, and the error returned is the one a
+/// sequential run would have stopped at. Items are claimed in order, so every item before a
+/// failed one has run.
+fn try_map_in_order<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if workers <= 1 || items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let total = items.len();
+    let shm = crate::shm_cache::ThreadShmScope::capture();
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let mut done: Vec<(usize, Result<R>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers.min(total))
+            .map(|_| {
+                s.spawn(|| {
+                    let _shm = shm.enter();
+                    let mut out = Vec::new();
+                    while !failed.load(std::sync::atomic::Ordering::SeqCst) {
+                        let claimed = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((idx, item)) = claimed else { break };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("PR verification worker panicked")));
+                        if res.is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        out.push((idx, res));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| anyhow::anyhow!("PR verification worker panicked")))
+            .collect::<Result<Vec<_>>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
+    done.sort_by_key(|(idx, _)| *idx);
+    let results = done.into_iter().map(|(_, res)| res).collect::<Result<Vec<R>>>()?;
+    anyhow::ensure!(results.len() == total, "PR verification skipped {} of {total} files", total - results.len());
+    Ok(results)
+}
+
 /// Execute `turbo-lean pr-verify`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pr_verify_command(
@@ -14593,9 +14653,9 @@ pub fn run_pr_verify_command(
         None
     };
     let requires_original = |path: &str| current_splits.get(path).is_some_and(|sp| sp.has_ambiguous_scope);
-    let mut original_types = std::collections::HashMap::new();
-    let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
-    for (rel_path, mut file_shards) in shards_by_file {
+    let attest_workers = identity_probe_workers(is_untrusted, shards_by_file.len());
+    let attest_file = |(rel_path, mut file_shards): (String, Vec<(String, splitter::TheoremShard, bool)>)| -> Result<_> {
+        let mut original = None;
         let src = current_files
             .get(&rel_path)
             .context("Missing source for declaration identity confirmation")?;
@@ -14610,7 +14670,7 @@ pub fn run_pr_verify_command(
                 src, &mut inventory, &canon_dir, &abs_file, is_untrusted, false,
                 &verification_trust.extra_ro_olean_dirs, None,
             )?;
-            original_types.insert(rel_path.clone(), ids.iter().map(|id|
+            original = Some(ids.iter().map(|id|
                 (id.decl_name.clone(), id.kernel_type_hash.clone())).collect::<Vec<_>>());
             for ((_, sh, fast), resolved) in file_shards.iter_mut().zip(inventory) {
                 *sh = resolved;
@@ -14655,9 +14715,19 @@ pub fn run_pr_verify_command(
             };
             attested_file_shards.push((std_k, eff_k, shard, fast_ok, att.kernel_type_hash));
         }
-        attested_shards_by_file.push((rel_path, attested_file_shards));
+        Ok((rel_path, attested_file_shards, original))
+    };
+    let mut original_types = std::collections::HashMap::new();
+    let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
+    for (rel_path, file_shards, original) in
+        try_map_in_order(shards_by_file.into_iter().collect(), attest_workers, attest_file)?
+    {
+        if let Some(types) = original {
+            original_types.insert(rel_path.clone(), types);
+        }
+        attested_shards_by_file.push((rel_path, file_shards));
     }
-    let _ = (lake_recheck_ms, attest_t0);
+    let identity_probe_ms = attest_t0.elapsed().as_millis();
 
     let file_hygiene_strictly_clean = |rel_path: &str| -> bool {
         current_splits
@@ -16000,6 +16070,8 @@ pub fn run_pr_verify_command(
             "zero_native_decide": !splitter::native_decide_allowed(),
             "allowed_axioms": splitter::allowed_axioms(),
             "lake_recheck_ms": lake_recheck_ms,
+            "identity_probe_ms": identity_probe_ms,
+            "identity_probe_workers": attest_workers,
             "statement_digest_ms": statement_digest_ms,
             "statement_digest_kind": "constant-info+if-closure:v1",
             "lake_rechecked_modules": lake_rechecked_modules,
@@ -25944,6 +26016,68 @@ end ParityNs
         let res = run();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn try_map_in_order_keeps_order_and_the_first_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::time::Duration;
+        for workers in [1, 2, 7, 64] {
+            let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let got = try_map_in_order((0..40).collect(), workers, |i: u64| {
+                peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
+                // Later items finish first.
+                std::thread::sleep(Duration::from_millis(4 - i % 4));
+                live.fetch_sub(1, SeqCst);
+                Ok(i * 2)
+            })
+            .unwrap();
+            assert_eq!(got, (0..40).map(|i| i * 2).collect::<Vec<_>>());
+            assert!(peak.load(SeqCst) <= workers, "{workers} workers");
+
+            // Item 9 fails at once and item 5 later: a sequential run stops at 5.
+            let ran = AtomicUsize::new(0);
+            let err = try_map_in_order((0..1000).collect(), workers, |i: u64| {
+                ran.fetch_add(1, SeqCst);
+                match i {
+                    5 => {
+                        std::thread::sleep(Duration::from_millis(30));
+                        anyhow::bail!("item 5")
+                    }
+                    9 => anyhow::bail!("item 9"),
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        Ok(i)
+                    }
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "item 5", "{workers} workers");
+            assert!(ran.load(SeqCst) < 1000, "a failure must stop new work");
+        }
+        let err = try_map_in_order(vec![1, 2, 3], 2, |i: u32| {
+            assert!(i != 2, "boom");
+            Ok(i)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("panicked"), "{err}");
+    }
+
+    #[test]
+    fn try_map_in_order_workers_inherit_the_shm_bypass() {
+        let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
+        let seen = try_map_in_order(vec![(); 8], 4, |()| {
+            Ok(crate::shm_cache::is_untrusted_shm_bypass_active())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![true; 8]);
+    }
+
+    #[test]
+    fn untrusted_identity_probes_stay_sequential() {
+        assert_eq!(identity_probe_workers(true, 100), 1);
+        assert_eq!(identity_probe_workers(false, 1), 1);
+        assert!(identity_probe_workers(false, 100) >= 1);
     }
 
     #[test]
