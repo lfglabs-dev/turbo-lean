@@ -167,7 +167,34 @@ fn retained_zygotes(
     kept
 }
 
-pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
+/// Sets every entry's `rss_mb`, with `exact` (PSS) only when it can change what is evicted.
+///
+/// `exact` walks the whole address space, about 8 ms per worker, and this runs after every request
+/// with a machine-wide lock held. `total` (RSS) takes microseconds and is never below the PSS, so
+/// when the totals fit, `retained_zygotes` keeps every entry with either number.
+/// Entries whose process has gone (measured as 0) are dropped, except `current_pid`.
+fn measure_registered_zygotes(
+    entries: &mut Vec<ZygoteLruEntry>,
+    current_pid: u32,
+    max_entries: usize,
+    max_total_mb: u64,
+    total: impl Fn(u32) -> u64,
+    mut exact: impl FnMut(u32) -> u64,
+) {
+    for e in entries.iter_mut() {
+        // `total` rounds down and `exact` rounds up. A 0 may also mean "not measured".
+        e.rss_mb = total(e.pid).checked_add(1).filter(|&mb| mb > 1).unwrap_or_else(|| exact(e.pid));
+    }
+    let sum = entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.rss_mb));
+    if entries.len() > max_entries || sum > max_total_mb {
+        for e in entries.iter_mut() {
+            e.rss_mb = exact(e.pid);
+        }
+    }
+    entries.retain(|e| e.rss_mb > 0 || e.pid == current_pid);
+}
+
+pub fn govern_machine_wide_zygote_rss(current_pid: u32) {
     let max_total_mb = max_total_zygote_rss_mb();
     let max_entries = max_zygote_processes();
     let Some(shm_dir) = crate::shm_cache::ensure_verified_private_staging_dir(None) else {
@@ -185,7 +212,7 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
         &lock_path,
         false,
         |entries: &mut Vec<ZygoteLruEntry>| {
-            entries.retain_mut(|e| {
+            entries.retain(|e| {
                 if e.pid == current_pid {
                     return false;
                 }
@@ -193,18 +220,21 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
                 if e.pid == 0 || unsafe { libc::kill(e.pid as i32, 0) != 0 } {
                     return false;
                 }
-                let rss = measure_process_pss_or_rss_mb(e.pid);
-                if rss == 0 {
-                    return false;
-                }
-                e.rss_mb = rss;
                 true
             });
             entries.push(ZygoteLruEntry {
                 pid: current_pid,
                 last_used_ms: now_ms,
-                rss_mb: current_rss_mb,
+                rss_mb: 0,
             });
+            measure_registered_zygotes(
+                entries,
+                current_pid,
+                max_entries,
+                max_total_mb,
+                measure_process_rss_mb,
+                measure_process_pss_or_rss_mb,
+            );
             let kept = retained_zygotes(entries, now_ms, current_pid, max_entries, max_total_mb, |pid| {
                 #[cfg(target_os = "linux")]
                 {
@@ -1052,6 +1082,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_zygote_memory_is_read_only_when_it_can_change_the_eviction() {
+        // (pid, total RSS, exact PSS)
+        let workers = [(1, 300, 120), (2, 310, 40), (3, 320, 50), (4, 330, 60)];
+        let total = |pid: u32| workers.iter().find(|w| w.0 == pid).map_or(0, |w| w.1);
+        let exact = |pid: u32| workers.iter().find(|w| w.0 == pid).map_or(0, |w| w.2);
+        // Last used in pid order, all past the 15 s grace; pid 4 is the current one.
+        let entries = || -> Vec<_> {
+            workers.iter().map(|w| ZygoteLruEntry { pid: w.0, last_used_ms: w.0.into(), rss_mb: 0 }).collect()
+        };
+        let keep = |entries: &mut Vec<ZygoteLruEntry>, slots, mb| {
+            retained_zygotes(entries, 100_000, 4, slots, mb, |_| None)
+        };
+        for slots in 1..6 {
+            for mb in (50..1500).step_by(10) {
+                let mut always_exact = entries();
+                always_exact.iter_mut().for_each(|e| e.rss_mb = exact(e.pid));
+                let mut measured = entries();
+                let mut reads = 0;
+                measure_registered_zygotes(&mut measured, 4, slots, mb, total, |pid| {
+                    reads += 1;
+                    exact(pid)
+                });
+                // Totals add up to 1,260 MB, plus 1 MB of rounding for each worker.
+                assert_eq!(reads, if slots >= 4 && mb >= 1264 { 0 } else { 4 }, "{slots} slots, {mb} MB");
+                assert_eq!(keep(&mut measured, slots, mb), keep(&mut always_exact, slots, mb), "{slots} slots, {mb} MB");
+            }
+        }
+        // A worker that has gone is dropped; the current one stays even when it cannot be measured.
+        let mut gone = vec![
+            ZygoteLruEntry { pid: 8, last_used_ms: 1, rss_mb: 70 },
+            ZygoteLruEntry { pid: 9, last_used_ms: 2, rss_mb: 70 },
+        ];
+        measure_registered_zygotes(&mut gone, 9, 8, 9000, total, exact);
+        assert_eq!(gone.iter().map(|e| e.pid).collect::<Vec<_>>(), [9]);
     }
 
     #[test]

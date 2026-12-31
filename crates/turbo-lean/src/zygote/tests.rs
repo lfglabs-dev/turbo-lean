@@ -11784,7 +11784,7 @@ exec '{real}' "$@"
         }
         fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
         let _limit = EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2");
-        govern_machine_wide_zygote_rss(clone, measure_process_rss_mb(clone));
+        govern_machine_wide_zygote_rss(clone);
         let kept = read();
         assert!(kept.iter().any(|e| e.pid == master), "warm clone lost its master");
         assert!(kept.iter().any(|e| e.pid == clone));
@@ -12358,7 +12358,7 @@ exec '{real}' "$@"
 
         let _ = crate::zygote::query_lean_native_core_worker as fn(&str, Option<&str>) -> Result<serde_json::Value>;
         let _ = crate::zygote::measure_process_rss_mb as fn(u32) -> u64;
-        let _ = crate::zygote::govern_machine_wide_zygote_rss as fn(u32, u64);
+        let _ = crate::zygote::govern_machine_wide_zygote_rss as fn(u32);
         let _ = crate::zygote::reap_zygote_workers_and_daemons as fn(Option<&Path>) -> usize;
         let _ = crate::zygote::compute_imported_oleans_digest as fn(&str, &str) -> String;
         let _ = crate::zygote::compute_search_path_oleans_digest as fn(&str) -> String;

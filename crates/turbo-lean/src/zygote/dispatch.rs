@@ -1766,7 +1766,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             drop(w);
             return;
         }
-        govern_machine_wide_zygote_rss(pid, measure_process_pss_or_rss_mb(pid));
+        govern_machine_wide_zygote_rss(pid);
         if let Ok(mut pool) = pool_mutex.lock() {
             let mut total_idle: usize = pool.values().map(|v| v.len()).sum();
             if total_idle >= max_global_idle {
