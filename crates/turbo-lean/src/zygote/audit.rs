@@ -395,10 +395,12 @@ pub(crate) fn ensure_bound_audit_closure(
             phase
         );
     };
+    let binding = snap.binding();
     anyhow::ensure!(
-        snap.binding() == ClosureBinding::Bound,
-        "Immutable `.olean` closure snapshot lost binding before `{}`: fail-closed",
-        phase
+        binding == ClosureBinding::Bound,
+        "Immutable `.olean` closure snapshot lost binding before `{}`: {}: fail-closed",
+        phase,
+        mat.unbound_detail(binding)
     );
     Ok((mat.search_path.clone(), mat.dir.clone()))
 }
