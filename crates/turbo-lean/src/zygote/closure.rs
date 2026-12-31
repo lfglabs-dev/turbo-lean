@@ -865,6 +865,73 @@ impl MaterializedClosure {
         }
     }
 
+    /// Why `binding` was not `Bound`: the first ancestor, directory or file that differs now, or
+    /// the first one whose `ctime` the fence cannot order. It reads the stats again after the
+    /// verdict, so it only explains a failure and never decides one.
+    pub(super) fn unbound_detail(&self, binding: ClosureBinding) -> String {
+        #[cfg(unix)]
+        for (anc, dev, ino, ctime_ns, _, check_ctime) in &self.ancestors {
+            use std::os::unix::fs::MetadataExt;
+            let at = anc.display();
+            let meta = match fs::symlink_metadata(anc) {
+                Ok(m) => m,
+                Err(e) => return format!("parent directory `{at}` is unreadable: {e}"),
+            };
+            if !meta.is_dir() {
+                return format!("parent `{at}` is no longer a directory");
+            }
+            if (meta.dev(), meta.ino()) != (*dev, *ino) {
+                return format!(
+                    "parent directory `{at}` was replaced: expected device {dev} inode {ino}, found device {} inode {}",
+                    meta.dev(),
+                    meta.ino()
+                );
+            }
+            let now = OleanFileStatSig::from_meta(&meta).ctime_ns();
+            if *check_ctime && now != *ctime_ns {
+                return format!(
+                    "parent directory `{at}` changed: expected ctime {ctime_ns}, found {now}"
+                );
+            }
+        }
+        for (path, sig) in self.dirs.iter().chain(&self.files) {
+            let at = path.display();
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) => return format!("`{at}` is unreadable: {e}"),
+            };
+            let now = OleanFileStatSig::from_meta(&meta);
+            if now != *sig {
+                #[cfg(unix)]
+                let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+                #[cfg(not(unix))]
+                let links = 1;
+                return format!("`{at}` changed: expected {sig:?}, found {now:?} with {links} link(s)");
+            }
+        }
+        if binding == ClosureBinding::Changed {
+            return "a change was seen, but every path now has its expected stat (a wrong mode, a different file behind the pinned directory, or a change that was undone)".into();
+        }
+        let Some(fence) = self.fence else {
+            return "no change was seen, but none can be excluded: there is no ctime fence".into();
+        };
+        match self
+            .dirs
+            .iter()
+            .chain(&self.files)
+            .find(|(_, s)| s.ctime_ns() >= fence)
+        {
+            Some((path, s)) => format!(
+                "no change was seen, but none can be excluded: `{}` has ctime {}, not before the fence {fence}",
+                path.display(),
+                s.ctime_ns()
+            ),
+            None => format!(
+                "no change was seen, but none can be excluded: a parent directory's ctime is not before the fence {fence}"
+            ),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn worker_spawn_lean_path(&self, inherited_fd: std::os::unix::io::RawFd) -> String {
         match &self.toolchain_lib {
