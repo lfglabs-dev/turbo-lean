@@ -3917,7 +3917,7 @@ pub fn try_local_zygote_eval_with_args(
     Ok(outcome.map(|env| env.reply))
 }
 
-/// Fast `(path, dev, ino, size, mtime_ns, ctime_ns)` memo for the Lean compiler binary digest.
+/// `FastFileStatKey` memo for the Lean compiler binary digest.
 pub(super) fn memoized_compiler_digest(compiler_path: &Path) -> String {
     if let Some(stat_key) = fast_file_stat_key(compiler_path) {
         let memo = COMPILER_DIGEST_MEMO.get_or_init(Default::default);
@@ -4451,8 +4451,9 @@ pub(super) fn scan_worktree_modules_and_sources(
             // watched stat all come from the same `digest_olean_path_entry` read (which goes
             // through the stat-trusted process digest memo). An unstable or unparseable artifact
             // (e.g. a concurrent rebuild) is retried, then fails the attach closed (#D7-02).
-            let mut observed = None;
+            let (mut observed, mut observed_ns) = (None, 0);
             for _ in 0..3 {
+                observed_ns = wall_clock_ns();
                 let e = digest_olean_path_entry(path);
                 if let (Some(h), Some(sig), true) = (e.hashes[0].clone(), e.stats[0], e.deps.is_some()) {
                     observed = Some((e, h, sig));
@@ -4465,15 +4466,13 @@ pub(super) fn scan_worktree_modules_and_sources(
                     path.display()
                 );
             };
-            let olean_mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
-            let sk = FastFileStatKey {
-                path: path.to_path_buf(),
-                dev: sig.dev,
-                ino: sig.ino,
-                size: sig.size,
-                mtime_ns: olean_mtime_ns,
-                ctime_ns: sig.ctime_ns(),
+            let olean_mtime_ns = sig.mtime_ns();
+            let digest = if crate::module_builder::olean_stat_sig_trusted_at(&sig, observed_ns) {
+                None
+            } else {
+                Some(*blake3::Hash::from_hex(&olean_hash)?.as_bytes())
             };
+            let sk = FastFileStatKey { path: path.to_path_buf(), stamp: ContentStamp { sig, digest } };
             if seen_watched.insert(sk.path.clone()) {
                 watched_stats.push(sk);
             }
@@ -5757,7 +5756,7 @@ fn attach_worktree_internal(
     // `.olean` (or lacks an `.olean`) is classified as delta even outside git!
     for (mod_name, (_, lean_stat)) in &lean_sources {
         match all_modules.get(mod_name) {
-            Some(scanned) if lean_stat.mtime_ns > scanned.olean_mtime_ns => {
+            Some(scanned) if lean_stat.stamp.sig.mtime_ns() > scanned.olean_mtime_ns => {
                 dirty_module_names.insert(mod_name.clone());
             }
             None => {
@@ -6480,7 +6479,8 @@ fn cow_pool_check_impl(
     let mut file_mod_candidates: Vec<String> = Vec::new();
     let needs_reattach = match &existing_arc {
         Some(arc) => {
-            let att = arc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+            let att = &mut *guard;
             existing_lp_override = att.lean_path_override.clone();
             if let Some(m) = lean_path_to_module_name(&resolved_file, &att.src_roots) {
                 file_mod_candidates.push(m);
@@ -6494,11 +6494,11 @@ fn cow_pool_check_impl(
             // Also record any changed `.lean` module into `file_mod_candidates` so even on coarse-
             // mtime filesystems outside git, an edited `.lean` file is immediately moved to delta.
             let mut closure_inputs_unchanged = true;
-            for expected in &att.watched_stats {
+            for expected in &mut att.watched_stats {
                 if expected.path == resolved_file {
                     continue;
                 }
-                if fast_file_stat_key(&expected.path).as_ref() != Some(expected) {
+                if !expected.still_current() {
                     closure_inputs_unchanged = false;
                     if let Some(m) = lean_path_to_module_name(&expected.path, &att.src_roots) {
                         if !file_mod_candidates.contains(&m) {

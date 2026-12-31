@@ -267,17 +267,10 @@ pub(crate) struct CachedHeadFileEntry {
     dep_hashes: Vec<String>,
 }
 
-pub(crate) fn file_stat_tuple(path: &Path) -> Option<(i64, i64, i64)> {
-    let m = fs::metadata(path).ok()?;
-    Some(TurboStore::extract_file_stat_tuple(&m))
-}
-
-pub(crate) fn stable_file_stat_for_head(path: &Path) -> Option<(i64, i64, i64)> {
-    let (m_sec, m_nsec, f_sz) = file_stat_tuple(path)?;
-    if m_sec <= 0 || f_sz <= 0 {
-        return None;
-    }
-    Some((m_sec, m_nsec, f_sz))
+/// Stat to record for `path` as holding the HEAD content `src`.
+fn head_file_stat(path: &Path, src: &str) -> Option<(i64, i64, i64)> {
+    TurboStore::file_stat_key_of(path, blake3::hash(src.as_bytes()).to_hex().as_str())
+        .filter(|&(m_sec, _, f_sz)| m_sec > 0 && f_sz > 0)
 }
 
 pub(crate) fn compute_suffix_fast_fingerprint(suffix: &[u8]) -> String {
@@ -809,8 +802,9 @@ pub(crate) fn join_proj_prefix(proj_prefix: &str, rel_path: &str) -> String {
     }
 }
 
-pub(crate) fn update_entry_stat_if_changed(entry: &mut CachedHeadFileEntry, path: &Path) -> bool {
-    if let Some((m_sec, m_nsec, s_sz)) = stable_file_stat_for_head(path) {
+/// `stat` is the `file_stat_key` from before the content was compared with `entry`.
+fn update_entry_stat_if_changed(entry: &mut CachedHeadFileEntry, stat: Option<(i64, i64, i64)>) -> bool {
+    if let Some((m_sec, m_nsec, s_sz)) = stat.filter(|&(m_sec, _, s_sz)| m_sec > 0 && s_sz > 0) {
         if entry.head_mtime_sec != m_sec
             || entry.head_mtime_nsec != m_nsec
             || entry.head_size_bytes != s_sz
@@ -990,7 +984,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 if stat_map.len() == lean_paths.len()
                     && lean_paths.iter().all(|p| {
                         let rel = rel_path_from_dir(p, canon_dir);
-                        match (stat_map.get(&rel), file_stat_tuple(p)) {
+                        match (stat_map.get(&rel), TurboStore::file_stat_key(p)) {
                             (Some(&(hs_sec, hs_nsec, hs_sz)), Some((m_sec, m_nsec, f_sz))) => {
                                 hs_sz > 0 && hs_sec == m_sec && hs_nsec == m_nsec && hs_sz == f_sz
                             }
@@ -1011,7 +1005,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 for p in lean_paths {
                     let rel = rel_path_from_dir(p, canon_dir);
                     if let Some(entry) = head_tree_map.get_mut(&rel) {
-                        if let Some((m_sec, m_nsec, f_sz)) = file_stat_tuple(p) {
+                        if let Some((m_sec, m_nsec, f_sz)) = TurboStore::file_stat_key(p) {
                             let stat_ok = entry.head_size_bytes > 0
                                 && entry.head_mtime_sec == m_sec
                                 && entry.head_mtime_nsec == m_nsec
@@ -1026,7 +1020,7 @@ pub(crate) fn warm_git_head_tree_cache(
                                 } else {
                                     false
                                 };
-                                if is_unchanged && update_entry_stat_if_changed(entry, p) {
+                                if is_unchanged && update_entry_stat_if_changed(entry, Some((m_sec, m_nsec, f_sz))) {
                                     updated = true;
                                 }
                             }
@@ -1109,7 +1103,7 @@ pub(crate) fn warm_git_head_tree_cache(
                                 )
                             };
                             let head_stat = if matches_worktree {
-                                stable_file_stat_for_head(p)
+                                head_file_stat(p, bs)
                             } else {
                                 None
                             };
@@ -3530,7 +3524,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
 
                     let mut unchanged_map: std::collections::HashMap<String, CachedHeadFileEntry> =
                         std::collections::HashMap::with_capacity(lean_paths.len());
-                    let mut stat_missed: Vec<(PathBuf, String, CachedHeadFileEntry, i64)> =
+                    let mut stat_missed: Vec<(PathBuf, String, CachedHeadFileEntry, Option<(i64, i64, i64)>)> =
                         Vec::new();
                     let mut all_paths: Vec<String> = Vec::with_capacity(lean_paths.len());
                     let mut updated_stats = false;
@@ -3548,7 +3542,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                                 }
                             }
                             all_paths.push(rel_path.clone());
-                            let stat_tuple = file_stat_tuple(path);
+                            let stat_tuple = TurboStore::file_stat_key(path);
                             let stat_unchanged = if base_entry.head_size_bytes > 0 {
                                 if let Some((m_sec, m_nsec, f_sz)) = stat_tuple {
                                     m_sec == base_entry.head_mtime_sec
@@ -3563,8 +3557,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                             if stat_unchanged {
                                 unchanged_map.insert(rel_path, base_entry);
                             } else {
-                                let f_sz = stat_tuple.map(|(_, _, sz)| sz).unwrap_or(0);
-                                stat_missed.push((path.clone(), rel_path, base_entry, f_sz));
+                                stat_missed.push((path.clone(), rel_path, base_entry, stat_tuple));
                             }
                         }
                     }
@@ -3583,19 +3576,19 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         },
                     }
 
-                    let evaluate_stat_missed = |(path, rel_path, mut base_entry, f_sz): (
+                    let evaluate_stat_missed = |(path, rel_path, mut base_entry, stat): (
                         PathBuf,
                         String,
                         CachedHeadFileEntry,
-                        i64,
+                        Option<(i64, i64, i64)>,
                     )|
                      -> StatMissedOutcome {
                         if let Some(prefix_only) =
-                            try_read_prefix_if_suffix_matches(&path, f_sz, &base_entry)
+                            try_read_prefix_if_suffix_matches(&path, stat.map_or(0, |s| s.2), &base_entry)
                         {
                             if prefix_only == base_entry.prefix_src {
                                 let stat_updated =
-                                    update_entry_stat_if_changed(&mut base_entry, &path);
+                                    update_entry_stat_if_changed(&mut base_entry, stat);
                                 return StatMissedOutcome::Unchanged {
                                     rel_path,
                                     base_entry,
@@ -3615,7 +3608,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         }
                         let mut cur_src = fs::read_to_string(&path).unwrap_or_default();
                         if is_unchanged_against_head_entry(&cur_src, &base_entry) {
-                            let stat_updated = update_entry_stat_if_changed(&mut base_entry, &path);
+                            let stat_updated = update_entry_stat_if_changed(&mut base_entry, stat);
                             StatMissedOutcome::Unchanged {
                                 rel_path,
                                 base_entry,
@@ -4029,7 +4022,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                     );
                     let sp = split_lean_source(bs, &dep_hashes);
                     let head_stat = if !changed_repo_paths.contains(&repo_rel) {
-                        stable_file_stat_for_head(p)
+                        head_file_stat(p, bs)
                     } else {
                         None
                     };
@@ -18570,7 +18563,7 @@ allow = [
 
         let canon_f1 = canon_dir.join("Demo/A.lean");
         fs::write(&canon_f1, format!("namespace Demo\n@[simp] def idNat (n : Nat) : Nat := n\ntheorem t_a (n : Nat) : idNat n = n := by\n  simp\n{}", large_suffix))?;
-        let f1_sz = file_stat_tuple(&canon_f1).unwrap().2;
+        let f1_sz = TurboStore::file_stat_key(&canon_f1).unwrap().2;
         let (pref_only, fast_sp, unchanged_hit, _) =
             try_fast_split_single_file_from_path(&store, &canon_dir, &canon_f1, f1_sz, tc)
                 .expect("fast prefix pread split should succeed");

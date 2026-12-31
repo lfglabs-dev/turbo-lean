@@ -8,6 +8,7 @@ use crate::db::{BlobEntry, SingleflightOutcome, TurboStore};
 use crate::module_builder::{DiscoveredModuleSpec, ModuleDag, OutputPass, ProjectConfig};
 use crate::pack;
 use crate::splitter;
+use crate::zygote::{ContentStamp, OleanFileStatSig};
 
 use super::*;
 
@@ -871,7 +872,7 @@ pub(crate) fn stage_lake_build_outputs(
         let Some(kind) = classify_lake_build_artifact(path, executable, trusted_audit) else { return Ok(()) };
         let meta = fs::symlink_metadata(path)?;
         anyhow::ensure!(meta.is_file(), "ambiguous Lake output path {}", path.display());
-        let (ms, mn, size) = TurboStore::extract_file_stat_tuple(&meta);
+        let (ms, mn, size) = TurboStore::file_stat_key(path).with_context(|| format!("Failed to read {}", path.display()))?;
         let rel = path.strip_prefix(&project)?.components().collect::<PathBuf>().to_string_lossy().replace('\\', "/");
         #[cfg(unix)]
         let (mode, ino) = (meta.mode(), meta.ino() as i64);
@@ -2338,48 +2339,32 @@ impl BuildCoverage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoopEntryKind { Missing, File, Dir, IgnoredFileSymlink }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "NoopStatWire", into = "NoopStatWire")]
-pub(super) struct NoopStatEntry {
-    path: PathBuf, kind: NoopEntryKind, dev: u64, ino: u64, size: u64,
-    mtime_sec: i64, mtime_nsec: i64, ctime_sec: i64, ctime_nsec: i64,
-}
+#[derive(Debug, Clone)]
+pub(super) struct NoopStatEntry { pub(super) path: PathBuf, kind: NoopEntryKind, stamp: ContentStamp }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct NoopStatWire(PathBuf, u8, u64, u64, u64, i64, i64, i64, i64);
-
-impl From<NoopStatEntry> for NoopStatWire {
-    fn from(e: NoopStatEntry) -> Self {
-        let k = match e.kind { NoopEntryKind::Missing => 0, NoopEntryKind::File => 1, NoopEntryKind::Dir => 2, NoopEntryKind::IgnoredFileSymlink => 3 };
-        NoopStatWire(e.path, k, e.dev, e.ino, e.size, e.mtime_sec, e.mtime_nsec, e.ctime_sec, e.ctime_nsec)
+impl NoopStatEntry {
+    /// Two observations of one path that do not contradict each other.
+    fn agrees(&self, o: &Self) -> bool {
+        self.path == o.path && self.kind == o.kind && self.stamp.sig == o.stamp.sig
+            && (self.stamp.digest == o.stamp.digest || self.stamp.digest.is_none() || o.stamp.digest.is_none())
+    }
+    /// Whether the path still is what this entry recorded.
+    fn unchanged(&self) -> bool {
+        lstat_noop(&self.path).is_some_and(|(kind, md)| kind == self.kind && md.is_none_or(|m| self.stamp.matches(&self.path, &m)))
     }
 }
 
-impl TryFrom<NoopStatWire> for NoopStatEntry {
-    type Error = String;
-    fn try_from(w: NoopStatWire) -> std::result::Result<Self, Self::Error> {
-        let kind = match w.1 {
-            0 => NoopEntryKind::Missing,
-            1 => NoopEntryKind::File,
-            2 => NoopEntryKind::Dir,
-            3 => NoopEntryKind::IgnoredFileSymlink,
-            other => return Err(format!("unknown NoopEntryKind wire tag {other}")),
-        };
-        Ok(NoopStatEntry { path: w.0, kind, dev: w.2, ino: w.3, size: w.4, mtime_sec: w.5, mtime_nsec: w.6, ctime_sec: w.7, ctime_nsec: w.8 })
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct NoopBuildReceipt {
     version: u32, epoch: String, workspace_root: PathBuf, workspace_dev: u64, workspace_ino: u64,
     toolchain: String, targets: Vec<String>, native_link: bool, env_digest: String,
-    pub(super) modules_total: usize, config_digest: String, recorded_at_sec: i64, entries: Vec<NoopStatEntry>,
+    pub(super) modules_total: usize, config_digest: String, entries: Vec<NoopStatEntry>,
 }
 
-const NOOP_RECEIPT_MAGIC: &[u8; 8] = b"TLNP\x04\x00\x00\x00";
+const NOOP_RECEIPT_MAGIC: &[u8; 8] = b"TLNP\x05\x00\x00\x00";
 const MAX_NOOP_RECEIPT_ENTRIES: usize = 1_000_000;
 const MAX_NOOP_RECEIPT_TARGETS: usize = 4_096;
 const MAX_NOOP_RECEIPT_BYTES: usize = 16_384;
@@ -2437,10 +2422,11 @@ fn encode_noop_receipt(rec: &NoopBuildReceipt) -> Option<Vec<u8>> {
     push_bytes(&mut out, rec.env_digest.as_bytes())?;
     out.extend_from_slice(&(rec.modules_total as u64).to_le_bytes());
     push_bytes(&mut out, rec.config_digest.as_bytes())?;
-    out.extend_from_slice(&rec.recorded_at_sec.to_le_bytes());
     out.extend_from_slice(&(rec.entries.len() as u32).to_le_bytes());
     for e in &rec.entries {
         push_bytes(&mut out, path_to_wire_bytes(&e.path))?;
+        out.push(u8::from(e.stamp.digest.is_some()));
+        out.extend_from_slice(e.stamp.digest.as_ref().map_or(&[][..], |d| d));
         let k: u8 = match e.kind {
             NoopEntryKind::Missing => 0,
             NoopEntryKind::File => 1,
@@ -2448,13 +2434,13 @@ fn encode_noop_receipt(rec: &NoopBuildReceipt) -> Option<Vec<u8>> {
             NoopEntryKind::IgnoredFileSymlink => 3,
         };
         out.push(k);
-        out.extend_from_slice(&e.dev.to_le_bytes());
-        out.extend_from_slice(&e.ino.to_le_bytes());
-        out.extend_from_slice(&e.size.to_le_bytes());
-        out.extend_from_slice(&e.mtime_sec.to_le_bytes());
-        out.extend_from_slice(&e.mtime_nsec.to_le_bytes());
-        out.extend_from_slice(&e.ctime_sec.to_le_bytes());
-        out.extend_from_slice(&e.ctime_nsec.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.dev.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.ino.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.size.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.ctime_sec.to_le_bytes());
+        out.extend_from_slice(&e.stamp.sig.ctime_nsec.to_le_bytes());
     }
     Some(out)
 }
@@ -2493,12 +2479,12 @@ fn decode_noop_receipt(bytes: &[u8]) -> Option<NoopBuildReceipt> {
     let env_digest = take_str(&mut pos)?;
     let modules_total = usize::try_from(take_u64(&mut pos)?).ok()?;
     let config_digest = take_str(&mut pos)?;
-    let recorded_at_sec = take_i64(&mut pos)?;
     let entries_len = take_u32(&mut pos)? as usize;
-    if entries_len > MAX_NOOP_RECEIPT_ENTRIES || entries_len > (bytes.len() - pos) / 61 { return None; }
+    if entries_len > MAX_NOOP_RECEIPT_ENTRIES || entries_len > (bytes.len() - pos) / 62 { return None; }
     let mut entries = Vec::with_capacity(entries_len);
     for _ in 0..entries_len {
         let path = wire_bytes_to_path(take_bytes(&mut pos)?)?;
+        let digest = match take(&mut pos, 1)?[0] { 0 => None, 1 => Some(take(&mut pos, 32)?.try_into().ok()?), _ => return None };
         let kind = match take(&mut pos, 1)?[0] {
             0 => NoopEntryKind::Missing,
             1 => NoopEntryKind::File,
@@ -2513,12 +2499,12 @@ fn decode_noop_receipt(bytes: &[u8]) -> Option<NoopBuildReceipt> {
         let mtime_nsec = take_i64(&mut pos)?;
         let ctime_sec = take_i64(&mut pos)?;
         let ctime_nsec = take_i64(&mut pos)?;
-        entries.push(NoopStatEntry { path, kind, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec });
+        entries.push(NoopStatEntry { path, kind, stamp: ContentStamp { sig: OleanFileStatSig { dev, ino, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, size }, digest } });
     }
     if pos != bytes.len() { return None; }
     Some(NoopBuildReceipt {
         version, epoch, workspace_root, workspace_dev, workspace_ino, toolchain,
-        targets, native_link, env_digest, modules_total, config_digest, recorded_at_sec, entries,
+        targets, native_link, env_digest, modules_total, config_digest, entries,
     })
 }
 
@@ -2559,12 +2545,9 @@ pub(super) fn noop_fastpath_env_digest() -> String {
     h.finalize().to_hex().to_string()
 }
 
-fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
+fn lstat_noop(path: &Path) -> Option<(NoopEntryKind, Option<fs::Metadata>)> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(NoopStatEntry {
-            path: path.to_path_buf(), kind: NoopEntryKind::Missing,
-            dev: 0, ino: 0, size: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0,
-        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((NoopEntryKind::Missing, None)),
         Err(_) => None,
         Ok(md) => {
             let kind = if md.file_type().is_symlink() {
@@ -2578,16 +2561,20 @@ fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
             } else {
                 return None;
             };
-            #[cfg(unix)]
-            let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = {
-                use std::os::unix::fs::MetadataExt;
-                (md.dev(), md.ino(), md.len(), md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec())
-            };
-            #[cfg(not(unix))]
-            let (dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) = (0, 0, md.len(), 0, 0, 0, 0);
-            Some(NoopStatEntry { path: path.to_path_buf(), kind, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec })
+            Some((kind, Some(md)))
         }
     }
+}
+
+/// Records `path` so that `NoopStatEntry::unchanged` detects every later change to it.
+fn stat_noop_entry(path: &Path) -> Option<NoopStatEntry> {
+    let observed_ns = crate::zygote::wall_clock_ns();
+    let (kind, md) = lstat_noop(path)?;
+    let stamp = match md {
+        Some(m) => ContentStamp::of(path, &m, observed_ns)?,
+        None => ContentStamp { sig: OleanFileStatSig { dev: 0, ino: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0, size: 0 }, digest: None },
+    };
+    Some(NoopStatEntry { path: path.to_path_buf(), kind, stamp })
 }
 
 const NOOP_ROOT_CONFIG_FILES: [&str; 6] = ["lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json", "turbo-lean.toml", "turbo-lean.local.toml"];
@@ -2618,7 +2605,7 @@ pub(super) fn snapshot_noop_root_configs(canon_dir: &Path) -> Option<Vec<NoopSta
     let mut pkgs_dirs: Vec<PathBuf> = vec![canon_dir.join(".lake/packages")];
     if out[3].kind == NoopEntryKind::File {
         let manifest_bytes = fs::read(&out[3].path).ok()?;
-        if stat_noop_entry(&out[3].path).as_ref() != Some(&out[3]) { return None; }
+        if !out[3].unchanged() { return None; }
         let val: serde_json::Value = serde_json::from_slice(&manifest_bytes).ok()?;
         let pdir_str = val.get("packagesDir").and_then(|v| v.as_str()).unwrap_or(".lake/packages");
         let pdir_abs = clean_path(&canon_dir.join(pdir_str));
@@ -2721,7 +2708,7 @@ pub(super) fn snapshot_noop_inputs(
         .map(|e| (e.path.as_path(), e))
         .collect();
     for pre in pre_cfg_stats {
-        if stat_noop_entry(&pre.path).as_ref() != Some(pre) { return None; }
+        if !pre.unchanged() { return None; }
         seen_walk.insert(pre.path.clone());
         entries.push(pre.clone());
     }
@@ -2757,7 +2744,7 @@ pub(super) fn snapshot_noop_inputs(
                 Some(gst) if gst.kind == NoopEntryKind::Dir => { if seen_walk.insert(git_entry.clone()) { entries.push(gst); } Some(git_entry) }
                 Some(gst) if gst.kind == NoopEntryKind::File => {
                     let git_txt = fs::read_to_string(&git_entry).ok()?;
-                    if stat_noop_entry(&git_entry).as_ref() != Some(&gst) { return None; }
+                    if !gst.unchanged() { return None; }
                     let line = git_txt.strip_suffix('\n').unwrap_or(&git_txt).strip_suffix('\r').unwrap_or(git_txt.strip_suffix('\n').unwrap_or(&git_txt));
                     let Some(rel_gd) = line.strip_prefix("gitdir: ").filter(|s| !s.is_empty() && *s == s.trim() && !s.contains(['\r', '\n', '\0'])) else { prof_miss("dep_gitfile_malformed"); return None; };
                     let (mut cur, rel_iter_path) = if Path::new(rel_gd).is_absolute() {
@@ -2795,7 +2782,7 @@ pub(super) fn snapshot_noop_inputs(
                     let is_hex_oid = |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
                     fn strip_eol(s: &str) -> &str { let t = s.strip_suffix('\n').unwrap_or(s); t.strip_suffix('\r').unwrap_or(t) }
                     let head_txt = fs::read_to_string(&head_p).ok()?;
-                    if stat_noop_entry(&head_p).as_ref() != Some(&head_st) { return None; }
+                    if !head_st.unchanged() { return None; }
                     let head_line = strip_eol(&head_txt);
                     if let Some(sym_ref) = head_line.strip_prefix("ref: ") {
                         if sym_ref.is_empty() || sym_ref != sym_ref.trim() || sym_ref.contains(['\r', '\n', '\0']) || sym_ref.starts_with('/') || sym_ref.ends_with('/') || sym_ref.contains("//") || !Path::new(sym_ref).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
@@ -2806,7 +2793,7 @@ pub(super) fn snapshot_noop_inputs(
                         let ref_st = stat_noop_entry(&ref_p)?;
                         if !matches!(ref_st.kind, NoopEntryKind::File | NoopEntryKind::Missing) { return None; }
                         // Require loose ref to hold a strict hex OID (rejecting chained symrefs or whitespace).
-                        if ref_st.kind == NoopEntryKind::File && fs::read_to_string(&ref_p).ok().filter(|_| stat_noop_entry(&ref_p).as_ref() == Some(&ref_st)).is_none_or(|t| !is_hex_oid(strip_eol(&t))) { return None; }
+                        if ref_st.kind == NoopEntryKind::File && fs::read_to_string(&ref_p).ok().filter(|_| ref_st.unchanged()).is_none_or(|t| !is_hex_oid(strip_eol(&t))) { return None; }
                         if seen_walk.insert(ref_p) { entries.push(ref_st); }
                         let packed_p = git_dir.join("packed-refs");
                         if seen_walk.insert(packed_p.clone()) {
@@ -2863,7 +2850,7 @@ pub(super) fn snapshot_noop_inputs(
                 // Bind resolved `inp.blake3` to the snapshotted directory tree (bracketed by stat).
                 let (cur_b3, _) = crate::module_builder::hash_input_target(&pkg_canon, inp).ok()?;
                 if cur_b3 != inp.blake3
-                    || dir_entries.iter().any(|e| stat_noop_entry(&e.path).as_ref() != Some(e))
+                    || dir_entries.iter().any(|e| !e.unchanged())
                 {
                     return None;
                 }
@@ -2876,7 +2863,7 @@ pub(super) fn snapshot_noop_inputs(
                 if st.kind != NoopEntryKind::File { return None; }
                 // Bind resolved `inp.blake3` to the snapshotted file bytes (bracketed by stat).
                 let (cur_b3, _) = crate::module_builder::hash_input_target(&pkg_canon, inp).ok()?;
-                if cur_b3 != inp.blake3 || stat_noop_entry(&full).as_ref() != Some(&st) { return None; }
+                if cur_b3 != inp.blake3 || !st.unchanged() { return None; }
                 if seen_walk.insert(full) { entries.push(st); }
             }
         }
@@ -2894,7 +2881,7 @@ pub(super) fn snapshot_noop_inputs(
                 let bytes = fs::read(&ap).ok()?;
                 if !bytes.starts_with(b"!<arch>\n") { return None; }
                 let cur_b3 = blake3::hash(&bytes).to_hex().to_string();
-                if cur_b3 != expected_b3 || stat_noop_entry(&ap).as_ref() != Some(&st) { return None; }
+                if cur_b3 != expected_b3 || !st.unchanged() { return None; }
                 if seen_walk.insert(ap) { entries.push(st); }
             }
         }
@@ -2941,8 +2928,8 @@ pub(super) fn snapshot_noop_inputs(
 
 pub(super) enum NoopProbeOutcome { Hit(NoopBuildReceipt), Partial(NoopBuildReceipt, Vec<bool>), Miss }
 
-fn eval_noop_entries_parallel(entries: &[NoopStatEntry], recorded_at_sec: Option<i64>) -> Vec<bool> {
-    let eval_one = |e: &NoopStatEntry| !(recorded_at_sec.is_some_and(|s| e.kind != NoopEntryKind::Missing && e.mtime_nsec == 0 && e.ctime_nsec == 0 && e.mtime_sec >= s.saturating_sub(1))) && stat_noop_entry(&e.path).as_ref() == Some(e);
+fn eval_noop_entries_parallel(entries: &[NoopStatEntry]) -> Vec<bool> {
+    let eval_one = NoopStatEntry::unchanged;
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
     if workers <= 1 || entries.len() < 128 { return entries.iter().map(eval_one).collect(); }
     let chunk_size = entries.len().div_ceil(workers).max(1);
@@ -2952,17 +2939,28 @@ fn eval_noop_entries_parallel(entries: &[NoopStatEntry], recorded_at_sec: Option
     })
 }
 
-fn par_verify_noop_entries(entries: &[NoopStatEntry], recorded_at_sec: Option<i64>) -> bool { eval_noop_entries_parallel(entries, recorded_at_sec).into_iter().all(|ok| ok) }
+/// Whether each entry is unchanged; those that are stop needing a content read once their stat has aged.
+fn settle_noop_entries(entries: &mut [NoopStatEntry]) -> Vec<bool> {
+    let observed_ns = crate::zygote::wall_clock_ns();
+    let flags = eval_noop_entries_parallel(entries);
+    for (e, _) in entries.iter_mut().zip(&flags).filter(|(_, &ok)| ok) { e.stamp.settle(observed_ns); }
+    flags
+}
 
 pub(super) fn probe_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> NoopProbeOutcome {
     if noop_fastpath_disabled() { return NoopProbeOutcome::Miss; }
     let Some(ws_st) = stat_noop_entry(canon_dir).filter(|s| s.kind == NoopEntryKind::Dir) else { return NoopProbeOutcome::Miss; };
-    let Some(rec) = fs::read(noop_receipt_path(canon_dir)).ok().and_then(|b| decode_noop_receipt(&b)) else { return NoopProbeOutcome::Miss; };
-    if rec.version != 5 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.dev || rec.workspace_ino != ws_st.ino
+    let Some(mut rec) = fs::read(noop_receipt_path(canon_dir)).ok().and_then(|b| decode_noop_receipt(&b)) else { return NoopProbeOutcome::Miss; };
+    if rec.version != 6 || rec.epoch != crate::TURBO_LEAN_BUILD_EPOCH || rec.workspace_root != canon_dir || rec.workspace_dev != ws_st.stamp.sig.dev || rec.workspace_ino != ws_st.stamp.sig.ino
         || rec.toolchain != toolchain || rec.targets != targets || rec.native_link != super::native_link::native_link_enabled() || rec.env_digest != noop_fastpath_env_digest() || rec.entries.is_empty()
     { return NoopProbeOutcome::Miss; }
-    let flags = eval_noop_entries_parallel(&rec.entries, Some(rec.recorded_at_sec));
-    if flags.iter().all(|&ok| ok) { NoopProbeOutcome::Hit(rec) } else { NoopProbeOutcome::Partial(rec, flags) }
+    let racy = |rec: &NoopBuildReceipt| rec.entries.iter().filter(|e| e.stamp.digest.is_some()).count();
+    let racy_before = racy(&rec);
+    let flags = settle_noop_entries(&mut rec.entries);
+    if flags.contains(&false) { return NoopProbeOutcome::Partial(rec, flags); }
+    // Entries that were confirmed by content and have aged need no content read next time.
+    if racy(&rec) < racy_before { store_noop_receipt(canon_dir, &rec); }
+    NoopProbeOutcome::Hit(rec)
 }
 
 pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: &[String]) -> Option<NoopBuildReceipt> {
@@ -2972,7 +2970,7 @@ pub(super) fn try_hit_noop_fastpath(canon_dir: &Path, toolchain: &str, targets: 
 pub(super) fn compute_verified_dirty_cone_clean_mods(
     canon_dir: &Path, cfg: &crate::module_builder::ProjectConfig, dag: &crate::module_builder::ModuleDag,
     exe_targets: &[crate::module_builder::ResolvedExeLinkTarget], rec: &NoopBuildReceipt, flags: &[bool], cur_pre_inputs: Option<&[NoopStatEntry]>,
-) -> Option<(crate::module_builder::VerifiedCleanMods, (Vec<NoopStatEntry>, i64))> {
+) -> Option<(crate::module_builder::VerifiedCleanMods, Vec<NoopStatEntry>)> {
     let pre_in = cur_pre_inputs?;
     if rec.config_digest != cfg.canonical_config_digest || rec.entries.len() != flags.len() || !dag.shared_libs.is_empty()
         || dag.nodes.values().any(|n| n.needs_dynlib || n.precompile_modules || n.needs_co_export || !n.extern_lib_digests.is_empty() || n.uses_include_str)
@@ -2985,25 +2983,25 @@ pub(super) fn compute_verified_dirty_cone_clean_mods(
         cone_cands.insert(spec.module_name.as_str(), cands);
     }
     for exe in exe_targets { for p in [exe.binary_path.clone(), PathBuf::from(format!("{}.hash", exe.binary_path.display())), PathBuf::from(format!("{}.trace", exe.binary_path.display()))] { owned_arts.insert(p); } }
-    let (pre_map, fresh_flags): (std::collections::HashMap<&Path, &NoopStatEntry>, Vec<bool>) = (pre_in.iter().map(|e| (e.path.as_path(), e)).collect(), eval_noop_entries_parallel(&rec.entries, Some(rec.recorded_at_sec)));
+    let (pre_map, fresh_flags): (std::collections::HashMap<&Path, &NoopStatEntry>, Vec<bool>) = (pre_in.iter().map(|e| (e.path.as_path(), e)).collect(), eval_noop_entries_parallel(&rec.entries));
     let status_map: std::collections::HashMap<&Path, (&NoopStatEntry, bool)> = rec.entries.iter().enumerate().map(|(i, e)| {
-        let ok = flags[i] && fresh_flags[i] && (owned_arts.contains(&e.path) || pre_map.get(e.path.as_path()) == Some(&e));
+        let ok = flags[i] && fresh_flags[i] && (owned_arts.contains(&e.path) || pre_map.get(e.path.as_path()).is_some_and(|p| p.agrees(e)));
         (e.path.as_path(), (e, ok))
     }).collect();
     let is_clean_file = |p: &Path| status_map.get(p).is_some_and(|&(e, ok)| ok && e.kind == NoopEntryKind::File);
     let (owned_srcs, dirty_parent_dirs): (std::collections::HashSet<&Path>, std::collections::HashSet<&Path>) = (dag.nodes.values().map(|n| n.src_path.as_path()).collect(), dag.nodes.values().filter(|n| !is_clean_file(&n.src_path)).filter_map(|n| n.src_path.parent()).collect());
     let input_dirs: Vec<PathBuf> = std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).flat_map(|pkg| { let pc = pkg.pkg_root.canonicalize().unwrap_or_else(|_| pkg.pkg_root.clone()); pkg.inputs.iter().filter(|i| i.is_dir).map(move |i| clean_path(&pc.join(&i.path))) }).collect();
     let ok_dirty_dir = |p: &Path, dev: u64, ino: u64| dirty_parent_dirs.contains(p) && !input_dirs.iter().any(|id| p.starts_with(id))
-        && stat_noop_entry(p).is_some_and(|s| s.kind == NoopEntryKind::Dir && s.dev == dev && s.ino == ino)
+        && stat_noop_entry(p).is_some_and(|s| s.kind == NoopEntryKind::Dir && s.stamp.sig.dev == dev && s.stamp.sig.ino == ino)
         && fs::read_dir(p).ok().is_some_and(|mut rd| rd.all(|ent| ent.ok().is_some_and(|de| { let dp = de.path(); dp.extension().and_then(|x| x.to_str()) != Some("lean") || (de.file_type().ok().is_some_and(|ft| ft.is_file()) && (status_map.contains_key(dp.as_path()) || owned_srcs.contains(dp.as_path()))) })));
     for e in &rec.entries {
         let &(_, ok) = status_map.get(e.path.as_path())?;
         if ok || owned_srcs.contains(e.path.as_path()) || owned_arts.contains(&e.path) { continue; }
-        if !(e.kind == NoopEntryKind::Dir && ok_dirty_dir(&e.path, e.dev, e.ino)) { return None; }
+        if !(e.kind == NoopEntryKind::Dir && ok_dirty_dir(&e.path, e.stamp.sig.dev, e.stamp.sig.ino)) { return None; }
     }
     for pe in pre_in {
-        if status_map.get(pe.path.as_path()).is_some_and(|&(re, ok)| ok && re == pe) || owned_srcs.contains(pe.path.as_path()) { continue; }
-        if !(pe.kind == NoopEntryKind::Dir && status_map.get(pe.path.as_path()).is_some_and(|&(re, _)| re.kind == NoopEntryKind::Dir && re.dev == pe.dev && re.ino == pe.ino) && ok_dirty_dir(&pe.path, pe.dev, pe.ino)) { return None; }
+        if status_map.get(pe.path.as_path()).is_some_and(|&(re, ok)| ok && re.agrees(pe)) || owned_srcs.contains(pe.path.as_path()) { continue; }
+        if !(pe.kind == NoopEntryKind::Dir && status_map.get(pe.path.as_path()).is_some_and(|&(re, _)| re.kind == NoopEntryKind::Dir && re.stamp.sig.dev == pe.stamp.sig.dev && re.stamp.sig.ino == pe.stamp.sig.ino) && ok_dirty_dir(&pe.path, pe.stamp.sig.dev, pe.stamp.sig.ino)) { return None; }
     }
     let is_clean_cand = |cp: &Path| cp.file_name().and_then(|s| s.to_str()) == Some(".turbo_verified_sources.json") || status_map.get(cp).is_some_and(|&(_, ok)| ok);
     let ext_clean = |(em, ep): &(String, PathBuf)| is_clean_file(ep) && cone_cands.get(em.as_str()).is_some_and(|ec| !ec.is_empty() && ec.iter().all(|cp| is_clean_cand(cp)));
@@ -3025,8 +3023,8 @@ pub(super) fn compute_verified_dirty_cone_clean_mods(
     if clean.is_empty() { return None; }
     let relied_entries: Vec<NoopStatEntry> = relied_paths.iter().filter_map(|p| status_map.get(p.as_path()).map(|&(e, _)| e.clone())).collect();
     if relied_entries.len() != relied_paths.len() { return None; }
-    let (rec_sec, relied_pub) = (rec.recorded_at_sec, (relied_entries.clone(), rec.recorded_at_sec));
-    Some((crate::module_builder::VerifiedCleanMods { mods: clean, revalidate: Box::new(move || par_verify_noop_entries(&relied_entries, Some(rec_sec))) }, relied_pub))
+    let relied_pub = relied_entries.clone();
+    Some((crate::module_builder::VerifiedCleanMods { mods: clean, revalidate: Box::new(move || !eval_noop_entries_parallel(&relied_entries).contains(&false)) }, relied_pub))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3044,7 +3042,7 @@ pub(super) fn write_noop_fastpath_receipt(
 ) { write_noop_fastpath_receipt_with_relied(canon_dir, toolchain, targets, modules_total, config_digest, env_digest, pre_inputs, cone_src_paths, artifact_paths, exe_targets, None); }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_noop_fastpath_receipt_with_relied(canon_dir: &Path, toolchain: &str, targets: &[String], modules_total: usize, config_digest: &str, env_digest: &str, pre_inputs: &[NoopStatEntry], cone_src_paths: &[PathBuf], artifact_paths: &[(PathBuf, bool)], exe_targets: &[crate::module_builder::ResolvedExeLinkTarget], relied_fastforward: Option<&(Vec<NoopStatEntry>, i64)>) {
+pub(super) fn write_noop_fastpath_receipt_with_relied(canon_dir: &Path, toolchain: &str, targets: &[String], modules_total: usize, config_digest: &str, env_digest: &str, pre_inputs: &[NoopStatEntry], cone_src_paths: &[PathBuf], artifact_paths: &[(PathBuf, bool)], exe_targets: &[crate::module_builder::ResolvedExeLinkTarget], relied_fastforward: Option<&Vec<NoopStatEntry>>) {
     if noop_fastpath_disabled() || modules_total == 0 {
         remove_noop_receipts(canon_dir);
         return;
@@ -3060,14 +3058,14 @@ pub(super) fn write_noop_fastpath_receipt_with_relied(canon_dir: &Path, toolchai
         remove_noop_receipts(canon_dir);
         return;
     }
-    // F1 coherence gate: re-verify EVERY pre-build input stat BEFORE publishing the receipt.
+    // F1 coherence gate: re-verify EVERY pre-build input (by content too, if its stat was racy) BEFORE publishing the receipt.
     // If any source, config, directory, or compiler binary changed while the build was running,
     // refuse publication so we can never bless stale artifacts.
-    if !par_verify_noop_entries(pre_inputs, None) {
+    let mut entries = pre_inputs.to_vec();
+    if settle_noop_entries(&mut entries).contains(&false) {
         remove_noop_receipts(canon_dir);
         return;
     }
-    let mut entries = pre_inputs.to_vec();
     let mut seen: std::collections::HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
     for (p, required) in artifact_paths {
         if !seen.insert(p.clone()) { continue; }
@@ -3087,22 +3085,22 @@ pub(super) fn write_noop_fastpath_receipt_with_relied(canon_dir: &Path, toolchai
             entries.push(st);
         }
     }
-    if let Some((relied, rsec)) = relied_fastforward { let emap: std::collections::HashMap<&Path, &NoopStatEntry> = entries.iter().map(|e| (e.path.as_path(), e)).collect(); if !par_verify_noop_entries(relied, Some(*rsec)) || relied.iter().any(|re| emap.get(re.path.as_path()) != Some(&re)) { remove_noop_receipts(canon_dir); return; } }
-    let recorded_at_sec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    if let Some(relied) = relied_fastforward { let emap: std::collections::HashMap<&Path, &NoopStatEntry> = entries.iter().map(|e| (e.path.as_path(), e)).collect(); if relied.iter().any(|re| !emap.get(re.path.as_path()).is_some_and(|e| e.agrees(re))) || eval_noop_entries_parallel(relied).contains(&false) { remove_noop_receipts(canon_dir); return; } }
     let rec = NoopBuildReceipt {
-        version: 5, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
-        workspace_dev: ws_st.dev, workspace_ino: ws_st.ino, toolchain: toolchain.to_string(),
+        version: 6, epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), workspace_root: canon_dir.to_path_buf(),
+        workspace_dev: ws_st.stamp.sig.dev, workspace_ino: ws_st.stamp.sig.ino, toolchain: toolchain.to_string(),
         targets: targets.to_vec(), native_link: super::native_link::native_link_enabled(),
         env_digest: env_digest.to_string(), modules_total, config_digest: config_digest.to_string(),
-        recorded_at_sec, entries,
+        entries,
     };
+    let _ = fs::remove_file(canon_dir.join(".lake/build/.turbo_noop_v1.json"));
+    store_noop_receipt(canon_dir, &rec);
+}
+
+fn store_noop_receipt(canon_dir: &Path, rec: &NoopBuildReceipt) {
     let dst = noop_receipt_path(canon_dir);
     let tmp = dst.with_file_name(format!(".turbo_noop_v2.tmp-{}", std::process::id()));
-    let _ = fs::remove_file(canon_dir.join(".lake/build/.turbo_noop_v1.json"));
-    if let Some(bytes) = encode_noop_receipt(&rec) {
+    if let Some(bytes) = encode_noop_receipt(rec) {
         if fs::write(&tmp, &bytes).is_ok() { let _ = fs::rename(&tmp, &dst); } else { let _ = fs::remove_file(&tmp); }
     }
 }
@@ -4414,6 +4412,96 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+#[cfg(test)]
+#[test]
+fn noop_receipt_sees_same_size_edits_within_one_clock_tick() -> Result<()> {
+    use crate::zygote::digest_test_hooks as clock;
+    const SEC: i128 = 1_000_000_000;
+    let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("LEAN_PATH");
+    std::env::remove_var("LEAN_PATH");
+    let dir = clock::ClockTestDir::new();
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join(".lake/build/lib/lean"))?;
+    // Every write from here on carries the timestamp `tick`; the clock itself reads `now`.
+    let tick = clock::stall_clock();
+    let at = |now: i128| clock::set_stalled_clock(Some((tick, now)));
+    let res = (|| -> Result<()> {
+        let (app, olean) = (root.join("App.lean"), root.join(".lake/build/lib/lean/App.olean"));
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"ws\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n"),
+            ("App.lean", "def v : Nat := 0\n"), (".lake/build/lib/lean/App.olean", "olean-0"), (".lake/build/fake-lean", "bin")] { fs::write(root.join(p), s)?; }
+        let (tc, targets, env_dig) = ("leanprover/lean4:v4.36.0", vec!["App".to_string()], noop_fastpath_env_digest());
+        let mut cfg = crate::module_builder::resolve_project_config(&root)?;
+        cfg.lean_bin = root.join(".lake/build/fake-lean");
+        let inputs = || snapshot_noop_root_configs(&root).and_then(|pre| snapshot_noop_inputs(&root, &cfg, &[], &pre, true)).context("inputs");
+        let publish = |pre: &[NoopStatEntry]| write_noop_fastpath_receipt(&root, tc, &targets, 1, &cfg.canonical_config_digest, &env_dig, pre, &[app.clone()], &[(olean.clone(), true)], &[]);
+        let hit = || try_hit_noop_fastpath(&root, tc, &targets).is_some();
+        let by_content = || fs::read(noop_receipt_path(&root)).ok().and_then(|b| decode_noop_receipt(&b)).map(|r| r.entries.iter().filter(|e| e.stamp.digest.is_some()).count());
+
+        for (granularity, now) in [(None, tick + 1_000_000), (Some(SEC), tick + 1_000_000), (Some(SEC), tick + 3600 * SEC)] {
+            clock::set_forced_ts_granularity_ns(granularity);
+            at(now);
+            // Rapid consecutive edits, each of the same size.
+            for round in 1..6 {
+                publish(&inputs()?);
+                assert!(hit(), "unchanged tree, round {round}");
+                fs::write(&app, format!("def v : Nat := {round}\n"))?;
+                assert!(!hit(), "source edit {round} missed (granularity {granularity:?})");
+            }
+            // An edited output, and a file added to a watched directory.
+            publish(&inputs()?);
+            fs::write(&olean, "olean-1")?;
+            assert!(!hit(), "output edit missed");
+            fs::write(&olean, "olean-0")?;
+            assert!(hit(), "restored output");
+            fs::write(root.join("New.lean"), "")?;
+            assert!(!hit(), "added file missed");
+            fs::remove_file(root.join("New.lean"))?;
+            // An edit made while the build runs: after its inputs were recorded, before it publishes.
+            let pre = inputs()?;
+            fs::write(&app, "def v : Nat := 9\n")?;
+            publish(&pre);
+            assert_eq!(by_content(), None, "receipt published for a source the build did not read");
+            fs::write(&app, "def v : Nat := 0\n")?;
+        }
+        // Entries recorded while racy are confirmed by content once, then by stat alone.
+        clock::set_forced_ts_granularity_ns(None);
+        at(tick + 1_000_000);
+        publish(&inputs()?);
+        assert!(by_content().is_some_and(|n| n >= 4) && hit() && by_content().is_some_and(|n| n >= 4));
+        at(tick + 2 * SEC + 1);
+        assert!(hit());
+        assert_eq!(by_content(), Some(0));
+        assert!(hit());
+        // Racy entries whose content changed never settle.
+        at(tick + 1_000_000);
+        publish(&inputs()?);
+        fs::write(&app, "def v : Nat := 8\n")?;
+        at(tick + 3600 * SEC);
+        assert!(!hit(), "an old stat does not outweigh a different content");
+        Ok(())
+    })();
+    match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+    res
+}
+
+#[cfg(test)]
+#[test]
+fn ingested_artifact_hashes_follow_same_size_edits_within_one_clock_tick() -> Result<()> {
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let root = dir.0.clone();
+    let lib = root.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib)?;
+    let store = TurboStore::open(Some(&root.join("store")))?;
+    let olean = lib.join("App.olean");
+    fs::write(&olean, "")?;
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&olean, || {
+        let (outs, _) = stage_lake_build_outputs(&store, &root, None, None, Some(&[olean.clone()]), false, None).unwrap();
+        outs.into_iter().map(|e| e.blob_hash).collect::<Vec<_>>()
+    }, |c| vec![blake3::hash(c).to_hex().to_string()]);
+    Ok(())
 }
 
 #[cfg(test)]

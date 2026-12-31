@@ -1661,6 +1661,22 @@ impl TurboStore {
         (meta.mtime(), mtime_nsec, meta.len() as i64)
     }
 
+    /// `extract_file_stat_tuple` of `path` as a cache key for its content: while the stat is too
+    /// young to tell two versions apart (`ContentStamp`), a digest of the content is mixed in.
+    /// Take it before reading the content it is to stand for.
+    pub(crate) fn file_stat_key(path: &Path) -> Option<(i64, i64, i64)> {
+        let observed_ns = crate::zygote::wall_clock_ns();
+        let stamp = crate::zygote::ContentStamp::of(path, &fs::metadata(path).ok()?, observed_ns)?;
+        let (s, content) = (stamp.sig, stamp.digest.map_or(0, |d| i64::from_le_bytes(d[..8].try_into().unwrap())));
+        Some((s.mtime_sec, s.mtime_nsec ^ s.ctime_nsec.wrapping_mul(31) ^ (s.ino as i64).wrapping_mul(131) ^ content, s.size as i64))
+    }
+
+    /// `file_stat_key`, for content that was read before: `None` unless `path` still holds it.
+    pub(crate) fn file_stat_key_of(path: &Path, src_blake3: &str) -> Option<(i64, i64, i64)> {
+        let key = Self::file_stat_key(path)?;
+        (blake3::hash(&fs::read(path).ok()?).to_hex().as_str() == src_blake3).then_some(key)
+    }
+
     /// Batch-lookup `(split_key, SplitResult)` by `(path_key, mtime_sec, mtime_nsec, size_bytes)`
     /// via a single SQLite join across `file_stat_cache` and `file_split_cache` without reading file contents.
     pub fn batch_get_file_splits_by_stat(

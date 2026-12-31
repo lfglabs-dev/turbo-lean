@@ -920,10 +920,8 @@ pub(crate) fn stat_lean_files_parallel(paths: &[PathBuf]) -> Vec<Option<(String,
         .map(|n| n.get())
         .unwrap_or(4);
     par_map_indexed(paths.len(), 16, workers, |i| {
-        fs::metadata(&paths[i]).ok().map(|m| {
-            let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&m);
-            (paths[i].to_string_lossy().to_string(), ms, mn, sz)
-        })
+        TurboStore::file_stat_key(&paths[i])
+            .map(|(ms, mn, sz)| (paths[i].to_string_lossy().to_string(), ms, mn, sz))
     })
 }
 

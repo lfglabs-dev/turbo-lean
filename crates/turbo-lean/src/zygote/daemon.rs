@@ -1,3 +1,4 @@
+use super::closure::{wall_clock_ns, OleanFileStatSig};
 use crate::db::TurboStore;
 use crate::pack::{next_tmp_id, CheckShardHttpRequest};
 use anyhow::{Context, Result};
@@ -1227,23 +1228,17 @@ fn unlink_daemon_entry_nofollow(store_anchor: Option<&Path>, path: &Path, fmt: l
 pub(crate) fn unlink_daemon_state_file_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<bool> { unlink_daemon_entry_nofollow(store_anchor, path, libc::S_IFREG) }
 pub(crate) fn unlink_daemon_socket_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<bool> { unlink_daemon_entry_nofollow(store_anchor, path, libc::S_IFSOCK) }
 
-/// `(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec)` of an opened executable.
-type ExeFileIdentity = (u64, u64, u64, i64, i64, i64, i64);
-
 pub(super) static EXE_BLAKE3_MEMO: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<(PathBuf, ExeFileIdentity), [u8; 32]>>,
+    std::sync::Mutex<std::collections::HashMap<(PathBuf, OleanFileStatSig), [u8; 32]>>,
 > = std::sync::OnceLock::new();
 
 /// BLAKE3 of the executable at `exe`, memoized on the identity of the file actually opened
 /// (device, inode, size, mtime and ctime), so a replacement that keeps size and mtime is still
 /// a new generation; a file that changes while being hashed has no identity (H-C3c-04).
 pub(crate) fn binary_blake3_digest(exe: &Path) -> Option<[u8; 32]> {
-    use std::os::unix::fs::MetadataExt;
-    let identity = |m: fs::Metadata| -> ExeFileIdentity {
-        (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
-    };
     let mut file = fs::File::open(exe).ok()?;
-    let before = identity(file.metadata().ok()?);
+    let observed_ns = wall_clock_ns();
+    let before = OleanFileStatSig::from_meta(&file.metadata().ok()?);
     let key = (exe.to_path_buf(), before);
     let memo = EXE_BLAKE3_MEMO.get_or_init(Default::default);
     if let Some(&cached) = memo.lock().ok().as_ref().and_then(|guard| guard.get(&key)) {
@@ -1252,7 +1247,10 @@ pub(crate) fn binary_blake3_digest(exe: &Path) -> Option<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     std::io::copy(&mut file, &mut hasher).ok()?;
     let digest = *hasher.finalize().as_bytes();
-    (identity(file.metadata().ok()?) == before).then_some(())?;
+    (OleanFileStatSig::from_meta(&file.metadata().ok()?) == before).then_some(())?;
+    if !crate::module_builder::olean_stat_sig_trusted_at(&before, observed_ns) {
+        return Some(digest);
+    }
     if let Ok(mut guard) = memo.lock() {
         if guard.len() >= 64 {
             guard.clear();

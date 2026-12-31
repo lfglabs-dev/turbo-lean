@@ -4524,7 +4524,7 @@ use super::*;
         assert_eq!(m.olean_hash, blake3::hash(&a).to_hex().to_string());
         let w = watched.iter().find(|w| w.path == lib.join("ScanA.olean")).expect("watched");
         use std::os::unix::fs::MetadataExt;
-        assert_eq!(w.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
+        assert_eq!(w.stamp.sig.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
         // An unparseable artifact is not a module with an empty import list: the scan fails closed.
         fs::write(lib.join("Broken.olean"), b"not an olean").unwrap();
         let Err(err) = scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]) else {
@@ -13175,3 +13175,24 @@ exec '{real}' "$@"
         fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o500))?;
         Ok(())
     }
+
+#[test]
+fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let file = dir.0.join("bin");
+    let digest = |c: &[u8]| *blake3::hash(c).as_bytes();
+    digest_test_hooks::assert_same_tick_edits_seen(&file, || binary_blake3_digest(&file).unwrap(), digest);
+    digest_test_hooks::assert_same_tick_edits_seen(&file, || memoized_compiler_digest(&file), |c| blake3::hash(c).to_hex().to_string());
+
+    // A watched file: an edit is seen, and an aged record settles to its stat.
+    let tick = digest_test_hooks::stall_clock();
+    fs::write(&file, "one").unwrap();
+    let mut key = fast_file_stat_key(&file).unwrap();
+    assert!(key.still_current() && key.stamp.digest.is_some());
+    fs::write(&file, "two").unwrap();
+    assert!(!key.still_current());
+    fs::write(&file, "one").unwrap();
+    digest_test_hooks::set_stalled_clock(Some((tick, tick + STAT_TRUST_WINDOW_NS + 1)));
+    assert!(key.still_current() && key.stamp.digest.is_none());
+    digest_test_hooks::clear();
+}
