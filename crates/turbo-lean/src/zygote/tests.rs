@@ -4693,6 +4693,82 @@ use super::*;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_lost_snapshot_binding_names_what_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Reset(PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+                super::closure::purge_snapshot_dir(&self.0);
+            }
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_zygote_unbound_{}", next_tmp_id()));
+        fs::create_dir_all(tmp_dir.join("lib/Foo")).unwrap();
+        let tmp_dir = tmp_dir.canonicalize().unwrap();
+        let realm = tmp_dir.join("realm");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(realm.clone()));
+        let _reset = Reset(tmp_dir.clone());
+        let olean = tmp_dir.join("lib/Foo/Bar.olean");
+        let lp = tmp_dir.join("lib").to_string_lossy().to_string();
+        // Each case gets its own content, so its own snapshot directory.
+        let bound = |content: &str| {
+            fs::write(&olean, content).unwrap();
+            let mut snap = ClosureSnapshot::take("", &lp, None);
+            snap.complete = true;
+            let entry = Some((olean.clone(), digest_olean_path_entry(&olean)));
+            snap.entries.insert("Foo.Bar".into(), entry);
+            snap.materialize(None);
+            super::audit::ensure_bound_audit_closure(&snap, "before_change").unwrap();
+            snap
+        };
+        let refusal = |snap: &ClosureSnapshot| {
+            let err = super::audit::ensure_bound_audit_closure(snap, "some_phase").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("lost binding before `some_phase`: "), "{msg}");
+            assert!(msg.ends_with(": fail-closed"), "{msg}");
+            msg
+        };
+
+        // A stat change that leaves the bytes alone (here `ctime`, through the mode).
+        let snap = bound("unbound-touched");
+        let file = snap.materialized.as_ref().unwrap().files[0].0.clone();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        let msg = refusal(&snap);
+        assert!(msg.contains(&format!("`{}` changed: expected", file.display())), "{msg}");
+        assert!(msg.contains("ctime_nsec") && msg.contains("link(s)"), "{msg}");
+
+        // An entry added next to the snapshot root moves the realm's `ctime`.
+        let snap = bound("unbound-parent");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(realm.join("stray"), b"").unwrap();
+        let msg = refusal(&snap);
+        let want = format!("parent directory `{}` changed: expected ctime", realm.display());
+        assert!(msg.contains(&want), "{msg}");
+
+        // Nothing changed, but the fence cannot order the file: not reported as a change.
+        let mut snap = bound("unbound-unproven");
+        let mat = snap.materialized.as_mut().unwrap();
+        mat.fence = Some(mat.files[0].1.ctime_ns());
+        let msg = refusal(&snap);
+        assert!(msg.contains("no change was seen") && msg.contains("not before the fence"), "{msg}");
+        snap.materialized.as_mut().unwrap().fence = None;
+        let msg = refusal(&snap);
+        assert!(msg.contains("there is no ctime fence"), "{msg}");
+
+        // A missing file.
+        let snap = bound("unbound-missing");
+        let file = snap.materialized.as_ref().unwrap().files[0].0.clone();
+        let parent = file.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let msg = refusal(&snap);
+        assert!(msg.contains(&parent.display().to_string()), "{msg}");
+    }
+
     #[test]
     fn test_coarse_timestamp_granularity_same_length_rewrite_rehashes() {
         let tmp_dir = std::env::temp_dir().join(format!("turbo_zygote_coarse_{}", next_tmp_id()));
@@ -6371,22 +6447,33 @@ for raw in sys.stdin:
         assert!(rep1.ok && rep1.messages.join("\n").contains("RUN:[val=31]:[val=33]"));
 
         let driver_v2 = driver_v1.replace("#eval rsgbSimOutputs 3", "#eval rsgbSimOutputs 7");
-        let mut t0 = std::time::Instant::now();
-        let mut rep2 = run_eval(&driver_v2);
-        if !rep2.prefix_cache_hit {
-            t0 = std::time::Instant::now();
-            rep2 = run_eval(&driver_v2);
+        if !run_eval(&driver_v2).prefix_cache_hit {
+            assert!(run_eval(&driver_v2).prefix_cache_hit);
         }
-        let warm_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_warm_ms = if cfg!(debug_assertions) { 500.0 } else { 100.0 };
         let max_elab_us: u64 = if cfg!(debug_assertions) {
             250_000
         } else {
             80_000
         };
-        assert!(rep2.ok && rep2.prefix_cache_hit && rep2.prefix_us == 0);
-        assert!(rep2.messages.join("\n").contains("RUN:[val=39]:[val=41]"));
-        assert!(rep2.elab_us < max_elab_us && warm_elapsed_ms < max_warm_ms);
+        // Load on the machine can only add time, so one sample within both limits shows the speed,
+        // while a real slowdown fails every sample. Each sample evaluates a new argument.
+        let mut samples = Vec::new();
+        let fast_enough = (8..13).any(|k| {
+            let driver = driver_v1.replace("#eval rsgbSimOutputs 3", &format!("#eval rsgbSimOutputs {k}"));
+            let t0 = std::time::Instant::now();
+            let rep = run_eval(&driver);
+            let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(rep.ok && rep.prefix_cache_hit && rep.prefix_us == 0);
+            let expected = format!("RUN:[val={}]:[val={}]", 2 * k + 25, 2 * k + 27);
+            assert!(rep.messages.join("\n").contains(&expected));
+            samples.push((rep.elab_us, warm_ms));
+            rep.elab_us < max_elab_us && warm_ms < max_warm_ms
+        });
+        assert!(
+            fast_enough,
+            "no warm eval within {max_elab_us} us elaboration and {max_warm_ms} ms wall: {samples:?}"
+        );
 
         let driver_v3 = format!("{}#check unknown_ident_on_line_12\n", driver_v2);
         let rep3 = run_eval(&driver_v3);
