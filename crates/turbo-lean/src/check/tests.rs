@@ -4265,8 +4265,9 @@ fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
         false,
     )?;
 
-    let check_t0 = Instant::now();
     let mut cold_store = TurboStore::open(Some(&tmp_dir.join("cold_cache")))?;
+    // The check can only time what runs inside it. The CLI section below covers opening the store.
+    let check_t0 = Instant::now();
     let decl_json = evaluate_check_command_value(
         &mut cold_store,
         mod_file.clone(),
@@ -4355,8 +4356,8 @@ fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
         "warm check --decl cache hit must record cas_lookup: {warm_pt}"
     );
 
-    let file_t0 = Instant::now();
     let mut cold_file_store = TurboStore::open(Some(&tmp_dir.join("cold_file_cache")))?;
+    let file_t0 = Instant::now();
     let file_json =
         evaluate_check_command_value(&mut cold_file_store, mod_file.clone(), None, proj.clone())?;
     let file_caller_wall_ms = file_t0.elapsed().as_secs_f64() * 1000.0;
