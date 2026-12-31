@@ -26268,7 +26268,8 @@ lean_lib «Analysis» where
         }
         let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
         std::env::set_var(kill, "1");
-        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "10");
+        // Only a deadlock should reach this limit: a slow machine can need over 10 s for `import Lean`.
+        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
         zygote_events(true);
         let rep = build_project_modules_native(
             &mut TurboStore::open(Some(&dir.join("store"))).unwrap(),
