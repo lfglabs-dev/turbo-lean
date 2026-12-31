@@ -4849,6 +4849,9 @@ def main (args : List String) : IO Unit := do
     if trimmed.isEmpty then
       continue
     if trimmed.startsWith "fork_clone:" then
+      if trimmed == "fork_clone:" then
+        clones ← TurboLean.ZygoteFork.reapClones clones
+        stdout.putStrLn "reaped"; stdout.flush; continue
       if poisoned || envCache.isEmpty || !(← TurboLean.ZygoteFork.isForkEnabled) then
         stdout.putStrLn "unavailable"
       else
