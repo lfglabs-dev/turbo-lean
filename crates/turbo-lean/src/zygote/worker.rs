@@ -5323,6 +5323,19 @@ mod worker_embed_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Writes a script that is run right away, from a child process. If this process had it open
+    /// for writing, a child that another test's thread starts at that moment would inherit the
+    /// open file, and running the script would fail with "Text file busy".
+    #[cfg(unix)]
+    fn write_script(path: &Path, script: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\"", "sh", script])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {}", path.display());
+    }
+
     /// A toolchain whose `lean`/`leanc` are shell scripts: `lean` writes the files it is asked
     /// for, `leanc` writes objects, and on link appends a line (and its environment) to
     /// `links.log`, fails while `fail` exists, and writes a script worker.
@@ -5345,7 +5358,7 @@ mod worker_embed_tests {
             ("leanc", leanc.as_str()),
             ("lake", "#!/bin/sh\n"),
         ] {
-            fs::write(bin.join(name), script).unwrap();
+            write_script(&bin.join(name), script);
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
         bin.join("lean").canonicalize().unwrap()
