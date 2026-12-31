@@ -7683,10 +7683,7 @@ for raw in sys.stdin:
                 warm_imports: std::collections::HashMap::new(),
                 request_count: 1,
                 cold_import_us: None,
-                sandboxed: false,
-                is_master: false,
-                _master: None,
-                rlimit_mb: None,
+                sandboxed: false, is_master: false, leader_reaped: true, _master: None, start_ticks: None, proc_pidfd: None, #[cfg(unix)] tree_pipe_read: None, admission: super::worker::ZygoteAdmissionGuard::untracked_for_test(), ambiguous_clone_guards: Vec::new(), rlimit_mb: None,
             }
         };
 
@@ -13196,3 +13193,66 @@ fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
     assert!(key.still_current() && key.stamp.digest.is_none());
     digest_test_hooks::clear();
 }
+
+    #[test] #[cfg(target_os = "linux")] fn test_v5_zygote_lifecycle_witness_and_raii_ledger() -> Result<()> {
+        if run_in_isolated_child("test_v5_zygote_lifecycle_witness_and_raii_ledger", "TURBO_LEAN_TEST_V5_WITNESS_CHILD") { return Ok(()); }
+        let led_snap = || { let g = super::worker::ZYGOTE_ADMISSION_LEDGER.lock().unwrap(); (g.procs, g.pss_mb, g.peak_procs, g.peak_pss_mb) };
+        clear_zygote_pool(); let (_cp, _cm) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "300"));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 301, true, true).is_none(), "B2a first-worker cap bypass");
+        let (mut g_a, mut g_b) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("res A"), super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("res B"));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 5, false, false).is_none() && (led_snap().0, led_snap().1) == (2, 290) && !g_b.reconcile_pss_mb(170, false, false) && g_a.reconcile_pss_mb(150, false, false) && (led_snap().0, led_snap().1) == (2, 300)); drop((g_b, g_a));
+        let ((rd, wr), (mut amb1, mut amb2)) = (super::worker::open_tree_pipe()?, (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap(), super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap()));
+        amb1.retain_unconfirmed_witness(super::worker::DeathWitness::PipeEof(rd.clone())); amb2.retain_unconfirmed_witness(super::worker::DeathWitness::PipeEof(rd.clone())); drop((amb1, amb2));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && (led_snap().0, led_snap().1) == (2, 280)); drop(wr);
+        let (mut g_keep, mut slp) = (super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("V2-B1 pipe EOF releases ambiguous guards"), Command::new("sleep").arg("30").spawn()?);
+        let (spid, sticks) = (slp.id(), process_start_time(slp.id()).expect("start_ticks"));
+        assert!((led_snap().0, led_snap().1) == (1, 150) && super::worker::proc_rpc_ready_portable(true, None) && !super::worker::proc_rpc_ready_portable(false, None) && super::worker::VerifiedPidfd::open_owned(spid, Some(sticks), Some(std::process::id().wrapping_add(999_999))).is_err());
+        let reset_led_to_1 = || { let mut l = super::worker::ZYGOTE_ADMISSION_LEDGER.lock().unwrap(); l.unconfirmed_dead.clear(); l.procs = 1; l.pss_mb = 150; };
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); super::worker::terminate_clone_and_settle_guard(spid, Some(sticks), None, true, &mut g); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid), "V5-B1/V5-B2 unowned PID must remain unsignaled across repeated prunes");
+        reset_led_to_1(); { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: None }); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid)); reset_led_to_1(); super::worker::TEST_FORCE_PROC_OBS_UNKNOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks) }); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid)); super::worker::TEST_FORCE_PROC_OBS_UNKNOWN.store(false, std::sync::atomic::Ordering::SeqCst); reset_led_to_1();
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks.wrapping_add(1)) }); }
+        let mut g_live = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("B5 stale ticks pruned"); assert!(owned_process_alive(spid)); g_live.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks) }); drop(g_live);
+        for _ in 0..3 { assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).is_none() && owned_process_alive(spid)); }
+        let _ = (slp.kill(), slp.wait()); let g_rec = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("B4 confirmed exit frees slot"); let _ = &mut g_keep; drop((g_rec, g_keep)); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let spawn_pgrp_worker = |script: &str, is_master: bool| -> Result<(ZygoteWorkerProcess, std::sync::Arc<std::os::fd::OwnedFd>)> {
+            use std::os::unix::{io::AsRawFd, process::CommandExt}; let ((rd, wr), mut cmd) = (super::worker::open_tree_pipe()?, Command::new("/bin/sh")); let wfd = wr.as_raw_fd();
+            cmd.args(["-c", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            unsafe { cmd.pre_exec(move || { if libc::setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); } let fl = libc::fcntl(wfd, libc::F_GETFD); if fl < 0 || libc::fcntl(wfd, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 { return Err(std::io::Error::last_os_error()); } Ok(()) }); }
+            let (mut adm, mut child) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("pgrp adm"), cmd.spawn()?); drop(wr);
+            let (stdin, stdout, start_ticks, proc_pidfd) = ZygoteWorkerProcess::settle_spawned_child(&mut child, &mut adm, Some(&rd))?;
+            Ok((ZygoteWorkerProcess { child: Some(child), clone_pid: None, _owner: std::sync::mpsc::channel().0, stdin, stdout: BufReader::new(stdout), stderr_tail: Default::default(), stderr_scan: Default::default(), pinned_snapshot_dir: None, spawn_lean_path: String::new(), warm_prefixes: Default::default(), warm_prefix_tree: Vec::new(), warm_imports: Default::default(), request_count: 0, cold_import_us: None, is_master, sandboxed: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, tree_pipe_read: Some(rd.clone()), admission: adm, ambiguous_clone_guards: Vec::new(), rlimit_mb: None }, rd))
+        };
+        let ((mw, mrd), t_drop) = (spawn_pgrp_worker("sleep 30 & read _line; exit 0", true)?, std::time::Instant::now()); drop(mw); assert!(t_drop.elapsed() < std::time::Duration::from_millis(1500) && super::worker::pipe_eof_reached(&mrd, 500) && (led_snap().0, led_snap().1) == (0, 0));
+        let (mut cw, crd) = spawn_pgrp_worker("sleep 30 & exit 134", false)?; assert!(cw.proc_pidfd.as_ref().unwrap().wait_exited(3000) && !super::worker::pipe_eof_reached(&crd, 0));
+        let cdiag = build_worker_crash_diagnostics(&mut cw, "crash", 0, "req"); assert!(cdiag.exit_code == Some(134) && cw.leader_reaped && super::worker::pipe_eof_reached(&crd, 500)); drop(cw); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let mut zproc = Command::new("python3").args(["-c", &format!("import ctypes,sys,threading; e=threading.Event(); threading.Thread(target=lambda:(e.set(),sys.stdin.read(1))).start(); e.wait(); ctypes.CDLL(None).syscall({},0)", libc::SYS_exit)]).stdin(std::process::Stdio::piped()).spawn()?;
+        let (zpid, zticks, zdl) = (zproc.id(), process_start_time(zproc.id()).expect("zticks"), std::time::Instant::now() + std::time::Duration::from_secs(3));
+        let is_z = || fs::read_to_string(format!("/proc/{zpid}/stat")).ok().and_then(|s| s.rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().next()).map(|st| st == "Z")).unwrap_or(false); while !is_z() && std::time::Instant::now() < zdl { std::thread::sleep(std::time::Duration::from_millis(5)); } assert!(is_z(), "V3-B3 zombie leader state 'Z' must be observed");
+        let zpfd = super::worker::VerifiedPidfd::open_owned(zpid, Some(zticks), Some(std::process::id())).expect("V3-B3 open_owned on zombie leader"); assert!(super::worker::observe_incarnation(zpid, Some(zticks)) == super::worker::ProcObs::Alive && !zpfd.wait_exited(0));
+        let (mut zg1, zg2) = (super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(), super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap());
+        zg1.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: zpid, start_ticks: Some(zticks) }); drop(zg1); for _ in 0..3 { assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && !zpfd.wait_exited(0)); }
+        drop(zproc.stdin.take()); assert!(zpfd.wait_exited(2000)); let _ = zproc.wait(); let zg_after = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("V3-B3 whole-group exit releases charge"); drop((zg_after, zg2)); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let (_p4, _m4, td) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "4"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "16384"), std::env::temp_dir().join(format!("turbo_v7a_b1_{}_{}", std::process::id(), crate::pack::next_tmp_id())));
+        let _ = fs::remove_dir_all(&td); let (store, wt_a, wt_b) = (TurboStore::open(Some(&td.join("store")))?, td.join("wt-a"), td.join("wt-b"));
+        for wt in [&wt_a, &wt_b] { fs::create_dir_all(wt)?; fs::write(wt.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?; fs::write(wt.join("Ok.lean"), "theorem ok : True := trivial\n")?; assert_eq!(super::dispatch::cow_pool_attach(&store, wt, None, &Default::default())?["ok"], true); }
+        let chk_a = super::dispatch::cow_pool_check(&store, &wt_a, &wt_a.join("Ok.lean"), Some("ok"), &Default::default(), None)?; assert!(chk_a["verified"] == true && chk_a["used_cow_fork"] == true);
+        let base_entry = super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().values().next().unwrap().clone(); super::dispatch::reap_cow_base_master_clones(&base_entry);
+        let (base_pid, standby_pid, forks_before) = (base_entry.master.pid, base_entry.standby_fork.lock().unwrap().as_ref().expect("standby").pid(), super::dispatch::cow_pool_stats()["fork_pids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect::<Vec<_>>());
+        assert_eq!(led_snap().0, 4); let (_sat, ev) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2"), super::dispatch::cow_pool_evict(&wt_a.to_string_lossy()));
+        let evicted_pid = forks_before.iter().copied().find(|p| !super::dispatch::cow_pool_stats()["fork_pids"].as_array().unwrap().iter().any(|v| v.as_u64() == Some(*p as u64))).expect("evicted fork");
+        let child_of_base = |p: u32| fs::read_to_string(format!("/proc/{p}/stat")).ok().and_then(|s| s.rsplit_once(") ").and_then(|(_, r)| { let mut it = r.split_whitespace(); Some((it.next()?.to_string(), it.next()?.parse::<u32>().ok()?)) })).filter(|(_, pp)| *pp == base_pid);
+        assert!(ev["ok"] == true && ev["remaining_bases"].as_u64() == Some(1) && ev["remaining_forks"].as_u64() == Some(1) && owned_process_alive(base_pid) && !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && base_entry.standby_fork.lock().unwrap().is_none() && led_snap().0 == 2 && child_of_base(evicted_pid).is_none() && child_of_base(standby_pid).is_none());
+        let (z_kids, chk_b) = (fs::read_dir("/proc")?.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).filter(|&p| child_of_base(p).is_some_and(|(st, _)| st == "Z")).count(), super::dispatch::cow_pool_check(&store, &wt_b, &wt_b.join("Ok.lean"), Some("ok"), &Default::default(), None)?);
+        assert!(z_kids == 0 && chk_b["verified"] == true && chk_b["used_cow_fork"] == true && base_entry.master.pid == base_pid && !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire));
+        let _p6 = EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "6"); let mut win = base_entry.master.worker.lock().unwrap().fork_clone(std::time::Instant::now() + std::time::Duration::from_secs(5))?; win._master = Some(base_entry.master.clone()); let win_pid = win.pid();
+        let (m_hold, be2, rdl) = (base_entry.master.worker.lock().unwrap(), base_entry.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3)); let loser_t = std::thread::spawn(move || super::dispatch::reap_cow_base_master_clones(&be2));
+        while led_snap().0 < 4 && std::time::Instant::now() < rdl { std::thread::sleep(std::time::Duration::from_millis(2)); } assert_eq!(led_snap().0, 4);
+        *base_entry.standby_fork.lock().unwrap() = Some(win); super::worker::TEST_REAP_TIMEOUT_ONCE.store(true, std::sync::atomic::Ordering::SeqCst); drop(m_hold); loser_t.join().unwrap();
+        assert!(!super::worker::TEST_REAP_TIMEOUT_ONCE.load(std::sync::atomic::Ordering::SeqCst) && base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && base_entry.standby_fork.lock().unwrap().is_none() && !owned_process_alive(win_pid) && super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().is_empty() && led_snap().0 == 2 && super::dispatch::fork_worktree_child_from_base(&base_entry, std::time::Instant::now() + std::time::Duration::from_secs(5), false).is_err() && super::dispatch::cow_pool_attach(&store, &wt_a, None, &Default::default())?["ok"] == true);
+        let new_base_pid = super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().values().next().unwrap().master.pid; let chk_a2 = super::dispatch::cow_pool_check(&store, &wt_a, &wt_a.join("Ok.lean"), Some("ok"), &Default::default(), None)?;
+        assert!(new_base_pid != base_pid && chk_a2["verified"] == true && chk_a2["used_cow_fork"] == true); drop(base_entry); clear_zygote_pool(); let _ = fs::remove_dir_all(&td); assert_eq!((led_snap().0, led_snap().1), (0, 0)); Ok(())
+    }
