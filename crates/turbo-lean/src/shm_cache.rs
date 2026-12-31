@@ -5706,7 +5706,9 @@ mod tests {
             assert!(receipt.elapsed_s >= 0.0);
             let on_disk: BuildReceipt =
                 serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
-            assert_eq!(on_disk, receipt);
+            // serde_json may read a float back one bit off (1.8669502740000001 comes back as 1.866950274).
+            assert!((on_disk.elapsed_s - receipt.elapsed_s).abs() < 1e-9);
+            assert_eq!(BuildReceipt { elapsed_s: receipt.elapsed_s, ..on_disk }, receipt);
             let raw: serde_json::Value =
                 serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
             for key in [
