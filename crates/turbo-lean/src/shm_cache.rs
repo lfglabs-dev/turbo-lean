@@ -1525,7 +1525,7 @@ static VERIFIED_SHM_FILE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<
         std::collections::HashMap<
             (u64, u64, String),
-            (u64, u64, u64, u32, i64, i64, i64, i64, Vec<u8>),
+            (crate::zygote::OleanFileStatSig, u32, Vec<u8>),
         >,
     >,
 > = std::sync::OnceLock::new();
@@ -1666,6 +1666,20 @@ fn private_parent_chain_io(sub_path: &Path) -> std::io::Result<()> {
     })
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn private_file_cache_follows_same_size_edits_within_one_clock_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let sub = dir.0.join("private");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = sub.join("entry.json");
+    fs::write(&file, "").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || read_verified_private_file_at(&file), |c| Some(c.to_vec()));
+}
+
 /// Read a private cache file at `file_path` fail-closed WITHOUT mutating permissions:
 /// verifies `file_path.parent()` (and its parent when under `staging_shm_dir()` or `<root>/staging`)
 /// is a non-symlink directory owned by `geteuid()` with `0o700` permissions, and opens `file_path`
@@ -1685,17 +1699,18 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         let leaf_c = crate::db::c_store_leaf(&file_name).ok()?;
         let cache_key = (parent_meta.dev(), parent_meta.ino(), file_name);
 
+        let observed_ns = crate::zygote::wall_clock_ns();
         let sym_meta = fs::symlink_metadata(file_path).ok()?;
         let euid = unsafe { libc::geteuid() };
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() || sym_meta.nlink() != 1 || sym_meta.uid() != euid || (sym_meta.mode() & 0o077) != 0 {
             return None;
         }
-        let (mtime, mtime_nsec, ctime, ctime_nsec) = (sym_meta.mtime(), sym_meta.mtime_nsec(), sym_meta.ctime(), sym_meta.ctime_nsec());
+        let sig = crate::zygote::OleanFileStatSig::from_meta(&sym_meta);
         {
             let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(g) = cache.lock() {
-                if let Some((dev, ino, size, mode, mt, mtn, ct, ctn, bytes)) = g.get(&cache_key) {
-                    if (*dev, *ino, *size, *mode, *mt, *mtn, *ct, *ctn) == (sym_meta.dev(), sym_meta.ino(), sym_meta.len(), sym_meta.mode() & 0o777, mtime, mtime_nsec, ctime, ctime_nsec) {
+                if let Some((s, mode, bytes)) = g.get(&cache_key) {
+                    if (*s, *mode) == (sig, sym_meta.mode() & 0o777) {
                         return Some(bytes.clone());
                     }
                 }
@@ -1703,17 +1718,18 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         }
         let (mut f, meta) = crate::db::open_regular_at_nofollow(sub_fd.as_raw_fd(), &leaf_c).ok()?;
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != euid || (meta.mode() & 0o077) != 0
-            || (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()) != (sym_meta.dev(), sym_meta.ino(), mtime, mtime_nsec, ctime, ctime_nsec)
+            || crate::zygote::OleanFileStatSig::from_meta(&meta) != sig
             || !inode_matches_nofollow(&f, file_path)
         {
             return None;
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut buf).ok()?;
+        if !crate::module_builder::olean_stat_sig_trusted_at(&sig, observed_ns) { return Some(buf); }
         let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut g) = cache.lock() {
             if g.len() >= 8192 { g.clear(); }
-            g.insert(cache_key, (meta.dev(), meta.ino(), meta.len(), meta.mode() & 0o777, meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), buf.clone()));
+            g.insert(cache_key, (sig, meta.mode() & 0o777, buf.clone()));
         }
         Some(buf)
     }

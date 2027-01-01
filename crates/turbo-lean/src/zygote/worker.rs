@@ -401,32 +401,44 @@ pub(crate) fn publish_sealed_anchored(store_root: Option<&Path>, tmp: &Path, des
 }
 
 /// True iff `bin` is an owned, not group/other-writable file whose content still has the
-/// digest sealed next to it when it was published. Hashed once per process per file version
-/// (path, inode, size, mtime, ctime).
+/// digest sealed next to it when it was published. Hashed once per process per file version, once
+/// the file is old enough for its stat to identify one.
 fn sealed_worker_ok_anchored(store_root: Option<&Path>, bin: &Path) -> bool {
     use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-    type Version = (PathBuf, u64, u64, std::time::SystemTime, i64, i64);
-    static VERIFIED: std::sync::Mutex<Vec<Version>> = std::sync::Mutex::new(Vec::new());
+    static VERIFIED: std::sync::Mutex<Vec<(PathBuf, OleanFileStatSig)>> = std::sync::Mutex::new(Vec::new());
     let (Some(dir), Some(bin_leaf)) = (bin.parent(), bin.file_name().and_then(|s| s.to_str())) else { return false };
     let Ok(dir_fd) = open_worker_dir_fd(store_root, dir, false) else { return false };
     let (Ok(bin_c), Ok(seal_c)) = (crate::db::c_store_leaf(bin_leaf), crate::db::c_store_leaf(&format!("{bin_leaf}.blake3"))) else { return false };
+    let observed_ns = wall_clock_ns();
     let (Ok((mut bf, meta)), Ok((mut sf, smeta))) = (
         crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &bin_c),
         crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &seal_c),
     ) else { return false };
     let uid = unsafe { libc::geteuid() };
     if meta.uid() != uid || smeta.uid() != uid || (meta.mode() | smeta.mode()) & 0o022 != 0 { return false; }
-    let id = (bin.to_path_buf(), meta.ino(), meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec());
+    let id = (bin.to_path_buf(), OleanFileStatSig::from_meta(&meta));
     if VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) { return true; }
     let (mut want, mut hasher) = (String::new(), blake3::Hasher::new());
     let ok = std::io::Read::read_to_string(&mut sf, &mut want).is_ok()
         && std::io::copy(&mut bf, &mut hasher).is_ok() && hasher.finalize().to_hex().as_str() == want.trim();
-    if ok { VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id); }
+    if ok && crate::module_builder::olean_stat_sig_trusted_at(&id.1, observed_ns) { VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id); }
     ok
 }
 
 #[cfg(test)]
 fn sealed_worker_ok(bin: &Path) -> bool { sealed_worker_ok_anchored(None, bin) }
+
+#[cfg(test)]
+#[test]
+fn sealed_worker_check_follows_same_size_edits_within_one_clock_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let bin = dir.0.join("worker");
+    fs::write(bin.with_file_name("worker.blake3"), blake3::hash(b"version 2").to_hex().as_str()).unwrap();
+    fs::write(&bin, "").unwrap();
+    for p in [&bin, &bin.with_file_name("worker.blake3")] { fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap(); }
+    digest_test_hooks::assert_same_tick_edits_seen(&bin, || sealed_worker_ok(&bin), |c| c == b"version 2");
+}
 
 /// Remove a worker binary and its seal (under the build lock).
 fn remove_sealed_anchored(store_root: Option<&Path>, bin: &Path) -> std::io::Result<()> {
@@ -2990,30 +3002,28 @@ pub fn read_proc_smaps_rollup(pid: u32) -> Option<ProcSmapsRollup> {
     }
 }
 
-/// Fast stat memo key `(path, dev, ino, size, mtime_ns, ctime_ns)` used to skip redundant
-/// closure re-scans and compiler re-hashing on warm worktree requests.
+/// Memo key of a file's or directory's content, used to skip redundant closure re-scans and
+/// compiler re-hashing on warm worktree requests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FastFileStatKey {
     pub path: PathBuf,
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_ns: i128,
-    pub ctime_ns: i128,
+    pub stamp: ContentStamp,
 }
 
 pub(crate) fn fast_file_stat_key(path: &Path) -> Option<FastFileStatKey> {
-    let meta = fs::metadata(path).ok()?;
-    let sig = OleanFileStatSig::from_meta(&meta);
-    let mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
-    Some(FastFileStatKey {
-        path: path.to_path_buf(),
-        dev: sig.dev,
-        ino: sig.ino,
-        size: sig.size,
-        mtime_ns,
-        ctime_ns: sig.ctime_ns(),
-    })
+    let observed_ns = wall_clock_ns();
+    let stamp = ContentStamp::of(path, &fs::metadata(path).ok()?, observed_ns)?;
+    Some(FastFileStatKey { path: path.to_path_buf(), stamp })
+}
+
+impl FastFileStatKey {
+    /// Whether the path still holds what the key was taken from.
+    pub(super) fn still_current(&mut self) -> bool {
+        let observed_ns = wall_clock_ns();
+        let ok = fs::metadata(&self.path).is_ok_and(|m| self.stamp.matches(&self.path, &m));
+        if ok { self.stamp.settle(observed_ns); }
+        ok
+    }
 }
 
 /// Worktree-local delta module outside the shared immutable `base_closure_prefix`.

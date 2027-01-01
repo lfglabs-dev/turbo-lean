@@ -7530,7 +7530,7 @@ root = "ExeB"
         fs::write(proj.join("Chain.lean"), "import Chain.C\ndef valRoot : Nat := valC + 101\n")?; let super::build::NoopProbeOutcome::Partial(rec_e, sf_e) = super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt) else { anyhow::bail!("partial_ext"); };
         let (cfg_e, pi_e, dag_e) = snap_inputs(&canon_proj, &tgt)?; let (vc_ext, relied_e) = super::build::compute_verified_dirty_cone_clean_mods(&canon_proj, &cfg_e, &dag_e, &[], &rec_e, &sf_e, Some(&pi_e)).expect("ext clean");
         assert!(!dag_e.nodes.contains_key("Dep.X") && vc_ext.mods == std::collections::HashSet::from(["Chain.A".to_string(), "Chain.B".to_string(), "Chain.C".to_string()]) && (vc_ext.revalidate)());
-        let (cone_srcs, full_arts): (Vec<_>, Vec<_>) = (dag_e.nodes.values().map(|n| n.src_path.clone()).collect(), serde_json::to_value(&relied_e.0)?.as_array().unwrap().iter().map(|v| (PathBuf::from(v[0].as_str().unwrap()), false)).collect());
+        let (cone_srcs, full_arts): (Vec<_>, Vec<_>) = (dag_e.nodes.values().map(|n| n.src_path.clone()).collect(), relied_e.iter().map(|e| (e.path.clone(), false)).collect());
         let pub_rel = || super::build::write_noop_fastpath_receipt_with_relied(&canon_proj, "leanprover/lean4:v4.36.0", &tgt, 4, &cfg_e.canonical_config_digest, &super::build::noop_fastpath_env_digest(), &pi_e, &cone_srcs, &full_arts, &[], Some(&relied_e));
         pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Hit(_)));
         let opt_ltar = dep_lib.join("Dep/X.ltar"); fs::write(&opt_ltar, b"opt")?; pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Miss)); fs::remove_file(&opt_ltar)?; pub_rel(); assert!(matches!(super::build::probe_noop_fastpath(&canon_proj, "leanprover/lean4:v4.36.0", &tgt), super::build::NoopProbeOutcome::Hit(_)));
@@ -7562,3 +7562,20 @@ root = "ExeB"
         }
         let _ = fs::remove_dir_all(&dir); Ok(())
     }
+
+#[test]
+fn stat_keyed_source_splits_follow_the_content() {
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let root = dir.0.clone();
+    let store = TurboStore::open(Some(&root.join("store"))).unwrap();
+    let file = root.join("A.lean");
+    let split_hash = |p: &Path| load_and_split_files_with_hashes_cached(&store, &[p.to_path_buf()]).unwrap().0.remove(0).1;
+    let hash = |c: &[u8]| blake3::hash(c).to_hex().to_string();
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || split_hash(&file), hash);
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || TurboStore::file_stat_key_of(&file, &hash(b"version 3")).is_some(), |c| c == b"version 3");
+    // The file is edited between the read of its content and the caching of its split.
+    let edited = root.join("B.lean");
+    fs::write(&edited, "def new : Nat := 2\n").unwrap();
+    split_and_audit_with_hashes_cached(&store, &[(edited.clone(), "def old : Nat := 1\n".to_string())]).unwrap();
+    assert_eq!(split_hash(&edited), hash(b"def new : Nat := 2\n"));
+}

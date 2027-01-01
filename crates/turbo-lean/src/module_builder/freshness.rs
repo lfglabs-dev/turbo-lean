@@ -7445,11 +7445,7 @@ pub(crate) type FileStatFingerprint = Option<(i64, i64, i64)>;
 
 #[inline]
 pub(crate) fn path_stat_fingerprint(path: &Path) -> FileStatFingerprint {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some(TurboStore::extract_file_stat_tuple(&meta))
+    path.is_file().then(|| TurboStore::file_stat_key(path))?
 }
 
 #[inline]

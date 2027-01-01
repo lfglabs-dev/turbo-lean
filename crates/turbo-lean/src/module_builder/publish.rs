@@ -5495,7 +5495,7 @@ pub(super) fn try_collect_local_policy_identity(
 /// from `dep_node.is_module`) additionally requires its `.olean.server`/`.olean.private`
 /// companions. An external dep of unknown provenance with a torn module set (exactly one of the
 /// two module companions present) refuses rather than binding a half-written set.
-type LocalPolicyStatKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+type LocalPolicyStatKey = (PathBuf, crate::zygote::OleanFileStatSig);
 
 thread_local! {
     static LOCAL_POLICY_HASH_MEMO: std::cell::RefCell<Option<HashMap<LocalPolicyStatKey, (u64, [u8; 32])>>> = const { std::cell::RefCell::new(None) };
@@ -5529,6 +5529,15 @@ impl Drop for LocalPolicyHashMemoBypassGuard {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn local_policy_hash_follows_same_size_edits_within_one_clock_tick() {
+    let _memo = LocalPolicyHashMemoGuard::enter();
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let file = dir.0.join("X.olean");
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || local_policy_hash_regular_file(&file).unwrap().1, |c| *blake3::hash(c).as_bytes());
+}
+
 /// Open without following the final symlink (`O_NOFOLLOW`), derive metadata from the opened fd,
 /// read/hash through that same fd, and verify the fd's metadata remained stable before inserting
 /// into the per-build memo. Authoritative post-lock revalidation enters
@@ -5544,19 +5553,13 @@ fn local_policy_hash_regular_file(p: &Path) -> Result<(u64, [u8; 32]), std::io::
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(p)?;
+    let observed_ns = crate::zygote::wall_clock_ns();
     let md = f.metadata()?;
     if !md.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    #[cfg(unix)]
-    let key_opt = {
-        use std::os::unix::fs::MetadataExt;
-        let (mn, cn) = (md.mtime_nsec(), md.ctime_nsec());
-        (!bypass && (mn != 0 || cn != 0))
-            .then(|| (p.to_path_buf(), md.dev(), md.ino(), md.len(), md.mtime(), mn, md.ctime(), cn))
-    };
-    #[cfg(not(unix))]
-    let key_opt: Option<LocalPolicyStatKey> = None;
+    let sig = crate::zygote::OleanFileStatSig::from_meta(&md);
+    let key_opt = (!bypass && super::olean_stat_sig_trusted_at(&sig, observed_ns)).then(|| (p.to_path_buf(), sig));
     if let Some(ref k) = key_opt {
         if let Some(hit) = LOCAL_POLICY_HASH_MEMO.with(|c| c.borrow().as_ref().and_then(|m| m.get(k).copied())) {
             return Ok(hit);
@@ -5565,15 +5568,11 @@ fn local_policy_hash_regular_file(p: &Path) -> Result<(u64, [u8; 32]), std::io::
     let mut bytes = Vec::with_capacity(md.len() as usize);
     f.read_to_end(&mut bytes)?;
     let val = (bytes.len() as u64, *blake3::hash(&bytes).as_bytes());
-    #[cfg(unix)]
     if let Some(k) = key_opt {
-        use std::os::unix::fs::MetadataExt;
-        // Only memoize if the opened fd's metadata remained stable across the read and matches the
-        // current pathname's inode/dev (rejecting concurrent in-place edits or path replacements).
-        let post_fd = f.metadata().ok();
-        let post_path = fs::symlink_metadata(p).ok();
-        let stable = post_fd.is_some_and(|m| m.dev() == k.1 && m.ino() == k.2 && m.len() == val.0 && m.mtime() == k.4 && m.mtime_nsec() == k.5 && m.ctime() == k.6 && m.ctime_nsec() == k.7)
-            && post_path.is_some_and(|m| m.is_file() && m.dev() == k.1 && m.ino() == k.2);
+        // Only memoize if the opened fd's metadata remained stable across the read and the
+        // pathname still names that file (rejecting concurrent in-place edits or replacements).
+        let stable = [f.metadata(), fs::symlink_metadata(p)].iter()
+            .all(|m| m.as_ref().is_ok_and(|m| crate::zygote::OleanFileStatSig::from_meta(m) == sig));
         if stable {
             LOCAL_POLICY_HASH_MEMO.with(|c| {
                 if let Some(m) = c.borrow_mut().as_mut() { m.insert(k, val); }

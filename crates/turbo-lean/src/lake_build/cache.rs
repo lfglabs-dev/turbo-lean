@@ -2418,8 +2418,11 @@ pub(crate) fn split_and_audit_with_hashes_cached(
 
     // Record `(path_key, mtime_sec, mtime_nsec, size_bytes, split_key)` in `file_stat_cache`
     // and `/dev/shm` `st_{stat_hash}.json` even if `new_splits` was empty (e.g., restored file mtime).
-    let paths_only: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-    let stats = stat_lean_files_parallel(&paths_only);
+    // The files were read before this: a stat stands for `files` only if they still hold it.
+    let stats = par_map_indexed(files.len(), 8, default_workers, |i| {
+        TurboStore::file_stat_key_of(&files[i].0, &file_keys[i].0)
+            .map(|(ms, mn, sz)| (files[i].0.to_string_lossy().to_string(), ms, mn, sz))
+    });
     let mut stat_rows = Vec::with_capacity(files.len());
     let mut valid_stats = Vec::with_capacity(files.len());
     for (idx, st_opt) in stats.into_iter().enumerate() {

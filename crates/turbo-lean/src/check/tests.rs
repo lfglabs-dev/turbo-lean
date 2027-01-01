@@ -1264,9 +1264,10 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
         shard.as_object_mut().unwrap().remove("qualified_name");
     }
     let canon_file = file.canonicalize().unwrap();
-    let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&fs::metadata(&file).unwrap());
+    // The key of the file while it is new, and the one it gets once its stat has aged.
+    let keys = [TurboStore::file_stat_key(&file).unwrap(), TurboStore::extract_file_stat_tuple(&fs::metadata(&file).unwrap())];
     let pk = canon_file.to_string_lossy();
-    let hash_for_version = |version: &[u8]| {
+    let hash_for_version = |version: &[u8], (ms, mn, sz): (i64, i64, i64)| {
         let mut hash = blake3::Hasher::new();
         hash.update(version);
         hash.update(pk.as_bytes());
@@ -1276,21 +1277,22 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
         hash.update(&sz.to_le_bytes());
         hash.finalize().to_hex().to_string()
     };
-    let old_hash = hash_for_version(b"single-stat-split:v3\n");
     let splits_dir = shm_file_splits_dir(&store);
-    let old_path = splits_dir.join(format!("st_{}.json", &old_hash[..24]));
-    fs::write(&old_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    // The previous PR head stored nonempty, but lexically wrong, identities.
-    let stale_hash = hash_for_version(b"single-stat-split:v6\n");
-    let stale_path = splits_dir.join(format!("st_{}.json", &stale_hash[..24]));
-    for shard in legacy["split"]["shards"].as_array_mut().unwrap() {
+    let path_of = |hash: &str| splits_dir.join(format!("st_{}.json", &hash[..24]));
+    let mut stale = legacy.clone();
+    for shard in stale["split"]["shards"].as_array_mut().unwrap() {
         shard["qualified_name"] = serde_json::json!("Wrong.same");
     }
-    fs::write(&stale_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-
-    let new_hash = compute_single_stat_hash(&pk, ms, mn, sz);
-    assert_ne!(new_hash, old_hash);
-    assert_ne!(new_hash, stale_hash);
+    for key in keys {
+        let old_hash = hash_for_version(b"single-stat-split:v3\n", key);
+        fs::write(path_of(&old_hash), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        // The previous PR head stored nonempty, but lexically wrong, identities.
+        let stale_hash = hash_for_version(b"single-stat-split:v6\n", key);
+        fs::write(path_of(&stale_hash), serde_json::to_vec(&stale).unwrap()).unwrap();
+        let new_hash = compute_single_stat_hash(&pk, key.0, key.1, key.2);
+        assert_ne!(new_hash, old_hash);
+        assert_ne!(new_hash, stale_hash);
+    }
 
     let result = evaluate_check_command_value(
         &mut store,
@@ -1302,7 +1304,7 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
     assert_eq!(result["status"], "theorem_verified");
     assert_eq!(result["decl"], "A.same");
     let rebuilt: ShmCachedFileSplit = serde_json::from_slice(
-        &fs::read(splits_dir.join(format!("st_{}.json", &new_hash[..24]))).unwrap(),
+        &keys.iter().find_map(|k| fs::read(path_of(&compute_single_stat_hash(&pk, k.0, k.1, k.2))).ok()).unwrap(),
     )
     .unwrap();
     assert_eq!(rebuilt.split.shards[0].decl_name(), "A.same");
@@ -1337,9 +1339,11 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
     .unwrap_err();
     assert!(ambiguous.to_string().contains("Ambiguous declaration"));
     assert!(evaluate_check_command_value(&mut store, file, Some("B.same".into()), proj).is_err());
-    let _ = fs::remove_file(old_path);
-    let _ = fs::remove_file(stale_path);
-    let _ = fs::remove_file(splits_dir.join(format!("st_{}.json", &new_hash[..24])));
+    for key in keys {
+        for hash in [hash_for_version(b"single-stat-split:v3\n", key), hash_for_version(b"single-stat-split:v6\n", key), compute_single_stat_hash(&pk, key.0, key.1, key.2)] {
+            let _ = fs::remove_file(path_of(&hash));
+        }
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

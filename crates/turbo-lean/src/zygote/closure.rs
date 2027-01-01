@@ -19,6 +19,54 @@ pub(crate) mod digest_test_hooks {
     thread_local! {
         static HOOKS: RefCell<HashMap<&'static str, Hook>> = RefCell::new(HashMap::new());
         static FORCED_TS_GRANULARITY_TLS_NS: Cell<Option<i128>> = const { Cell::new(None) };
+        static STALLED_CLOCK: Cell<Option<(i128, i128)>> = const { Cell::new(None) };
+    }
+    /// `(tick, now)`: file timestamps past `tick` read as `tick`, as if every later write landed
+    /// in that one kernel clock tick, and `wall_clock_ns` returns `now`.
+    pub(crate) fn set_stalled_clock(val: Option<(i128, i128)>) {
+        STALLED_CLOCK.with(|c| c.set(val));
+    }
+    /// Stalls the clock from here on, 1 ms into a tick, and returns that tick. The tick lies a
+    /// second back because the kernel stamps files from a clock that lags behind the wall clock.
+    pub(crate) fn stall_clock() -> i128 {
+        set_stalled_clock(None);
+        let tick = super::wall_clock_ns() - 1_000_000_000;
+        set_stalled_clock(Some((tick, tick + 1_000_000)));
+        tick
+    }
+    /// Private directory for a test on this clock; dropping it removes it and clears every hook.
+    pub(crate) struct ClockTestDir(pub(crate) std::path::PathBuf);
+    impl ClockTestDir {
+        pub(crate) fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("tl-clock-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for ClockTestDir {
+        fn drop(&mut self) {
+            clear();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    /// Rewrites `path` over and over with content of one size, all in one clock tick, and checks
+    /// that `observe` answers for the current content every time.
+    pub(crate) fn assert_same_tick_edits_seen<T: PartialEq + std::fmt::Debug>(
+        path: &std::path::Path, mut observe: impl FnMut() -> T, expect: impl Fn(&[u8]) -> T,
+    ) {
+        stall_clock();
+        for round in 0..6 {
+            let content = format!("version {round}");
+            std::fs::write(path, &content).unwrap();
+            for _ in 0..2 {
+                assert_eq!(observe(), expect(content.as_bytes()), "round {round}");
+            }
+        }
+        set_stalled_clock(None);
+    }
+    pub(crate) fn stalled_clock() -> Option<(i128, i128)> {
+        STALLED_CLOCK.with(|c| c.get())
     }
     pub(crate) fn set_forced_ts_granularity_ns(val: Option<i128>) {
         FORCED_TS_GRANULARITY_TLS_NS.with(|c| c.set(val));
@@ -39,9 +87,10 @@ pub(crate) mod digest_test_hooks {
         HOOKS.with(|h| h.borrow_mut().clear());
         set_forced_ts_granularity_ns(None);
         set_forced_ts_granularity_shared_ns(None);
+        set_stalled_clock(None);
     }
     pub(crate) fn has_active_hooks() -> bool {
-        HOOKS.with(|h| !h.borrow().is_empty()) || forced_ts_granularity_ns().is_some()
+        HOOKS.with(|h| !h.borrow().is_empty()) || forced_ts_granularity_ns().is_some() || stalled_clock().is_some()
     }
     pub(super) fn run(name: &'static str) {
         let Some(mut hook) = HOOKS.with(|h| h.borrow_mut().remove(name)) else {
@@ -99,6 +148,12 @@ impl OleanFileStatSig {
                 ctime_nsec: meta.ctime_nsec(),
                 size: meta.len(),
             };
+            #[cfg(test)]
+            if let Some((tick, _)) = digest_test_hooks::stalled_clock() {
+                let split = |ns: i128| (ns.div_euclid(1_000_000_000) as i64, ns.rem_euclid(1_000_000_000) as i64);
+                (sig.mtime_sec, sig.mtime_nsec) = split(sig.mtime_ns().min(tick));
+                (sig.ctime_sec, sig.ctime_nsec) = split(sig.ctime_ns().min(tick));
+            }
             // Emulate a filesystem that only stores timestamps at the forced granularity.
             #[cfg(test)]
             if let Some(g) = digest_test_hooks::forced_ts_granularity_ns() {
@@ -129,6 +184,10 @@ impl OleanFileStatSig {
         }
     }
 
+    pub(crate) fn mtime_ns(&self) -> i128 {
+        (self.mtime_sec as i128) * 1_000_000_000 + (self.mtime_nsec as i128)
+    }
+
     pub(crate) fn ctime_ns(&self) -> i128 {
         (self.ctime_sec as i128) * 1_000_000_000 + (self.ctime_nsec as i128)
     }
@@ -148,6 +207,57 @@ impl OleanFileStatSig {
 /// Everything else re-hashes the bytes and memoizes nothing: coarse or unproven granularity
 /// (FAT, ext3, HFS+, some network/FUSE filesystems), recent `ctime`s, and non-Unix hosts.
 pub(crate) const STAT_TRUST_WINDOW_NS: i128 = 2_000_000_000;
+
+/// Record of a path that detects every later change to it: its stat, plus a digest of its content
+/// while the stat alone cannot (`olean_stat_sig_trusted_at`), because a rewrite in the same clock
+/// tick would leave the stat equal ("racily clean", as in Git's index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContentStamp {
+    pub(crate) sig: OleanFileStatSig,
+    pub(crate) digest: Option<[u8; 32]>,
+}
+
+impl ContentStamp {
+    /// `observed_ns` is `wall_clock_ns()` from before `meta` was taken. `None`: unreadable.
+    pub(crate) fn of(path: &Path, meta: &fs::Metadata, observed_ns: i128) -> Option<Self> {
+        let mut stamp = Self { sig: OleanFileStatSig::from_meta(meta), digest: None };
+        if !crate::module_builder::olean_stat_sig_trusted_at(&stamp.sig, observed_ns) {
+            stamp.digest = Some(path_content_digest(path, meta)?);
+        }
+        Some(stamp)
+    }
+
+    /// Whether `path`, whose metadata is now `meta`, still is what was recorded.
+    pub(crate) fn matches(&self, path: &Path, meta: &fs::Metadata) -> bool {
+        self.sig == OleanFileStatSig::from_meta(meta)
+            && self.digest.is_none_or(|d| path_content_digest(path, meta) == Some(d))
+    }
+
+    /// After a match that began at `observed_ns`: a stat that has aged past the trust window by
+    /// then needs no content read from here on.
+    pub(crate) fn settle(&mut self, observed_ns: i128) {
+        if self.digest.is_some() && crate::module_builder::olean_stat_sig_trusted_at(&self.sig, observed_ns) {
+            self.digest = None;
+        }
+    }
+}
+
+/// Digest of a file's bytes, a directory's entry names and types, or a symlink's target.
+fn path_content_digest(path: &Path, meta: &fs::Metadata) -> Option<[u8; 32]> {
+    let bytes = if meta.is_dir() {
+        let mut names = fs::read_dir(path).ok()?.map(|ent| {
+            let ent = ent.ok()?;
+            Some((ent.file_name().into_encoded_bytes(), format!("{:?}", ent.file_type().ok()?)))
+        }).collect::<Option<Vec<_>>>()?;
+        names.sort_unstable();
+        format!("{names:?}").into_bytes()
+    } else if meta.is_symlink() {
+        fs::read_link(path).ok()?.into_os_string().into_encoded_bytes()
+    } else {
+        fs::read(path).ok()?
+    };
+    Some(*blake3::hash(&bytes).as_bytes())
+}
 
 static TS_SUBSECOND_BY_DEV: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<u64, bool>>,
@@ -953,6 +1063,10 @@ pub(crate) enum ClosureBinding {
 }
 
 pub(crate) fn wall_clock_ns() -> i128 {
+    #[cfg(test)]
+    if let Some((_, now)) = digest_test_hooks::stalled_clock() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)

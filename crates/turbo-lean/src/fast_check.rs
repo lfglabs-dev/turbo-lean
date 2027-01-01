@@ -4449,16 +4449,14 @@ pub fn evaluate_agent_step_value(
             &canon_dir,
             std::slice::from_ref(&canon_resolved),
         )?;
-        let st_path_opt = fs::metadata(&canon_resolved)
-            .ok()
-            .map(|m| crate::db::TurboStore::extract_file_stat_tuple(&m))
+        let src_b3 = blake3::hash(src_text.as_bytes()).to_hex().to_string();
+        let st_path_opt = crate::db::TurboStore::file_stat_key_of(&canon_resolved, &src_b3)
             .map(|(ms, mn, sz)| {
                 let pk = canon_resolved.to_string_lossy();
                 let st_hash = crate::lake_build::compute_single_stat_hash(&pk, ms, mn, sz);
                 crate::lake_build::shm_file_splits_dir(store)
                     .join(format!("st_{}.json", &st_hash[..24]))
             });
-        let src_b3 = blake3::hash(src_text.as_bytes()).to_hex().to_string();
         let disk_spill_dir = store.root.join("disk_spill");
         let st_split_opt = st_path_opt
             .as_ref()
