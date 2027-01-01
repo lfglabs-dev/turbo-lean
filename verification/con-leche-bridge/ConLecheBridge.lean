@@ -46,6 +46,11 @@ def bridgedTheorems : List Name :=
   , ``ConLecheBridge.driver_turbo_olean_constant_exit_zero_checks_named_theorem
   , ``ConLecheBridge.driver_turbo_olean_constant_false_never_exits_zero
   , ``ConLecheBridge.checkDecls_extension_accepts_prefix_with_model
+  , ``ConLecheBridge.driver_turbo_olean_constant_empty_never_exits_zero
+  , ``ConLecheBridge.driver_turbo_olean_failed_read_never_exits_zero
+  , ``ConLecheBridge.checkDecls_extension_rejects_false_thm
+  , ``ConLecheBridge.checkDecls_extension_rejects_empty_thm
+  , ``ConLecheBridge.checkDecls_extension_preserves_prefix_find
   ]
 
 def minAuditedTheorems : Nat := 39
