@@ -57,7 +57,7 @@ pub fn admitted_order(
     Ok(order)
 }
 
-fn topo(nodes: &[ScheduleNode], priority: impl Fn(usize) -> u64) -> Vec<usize> {
+fn topo<P: Ord>(nodes: &[ScheduleNode], priority: impl Fn(usize) -> P) -> Vec<usize> {
     let mut pending: HashMap<_, usize> = nodes.iter().map(|node| (node.id, 0)).collect();
     let mut children = HashMap::<_, Vec<usize>>::new();
     for node in nodes {
@@ -91,12 +91,13 @@ pub struct LexTopoBaseline;
 
 impl ModuleScheduleStrategy for LexTopoBaseline {
     fn propose_order(&self, nodes: &[ScheduleNode]) -> Vec<usize> {
-        topo(nodes, |_| 0)
+        topo(nodes, |_| 0u8)
     }
 }
 
 pub struct CriticalPathWeightScheduler {
     pub(crate) levels: HashMap<usize, u64>,
+    out_degrees: HashMap<usize, usize>,
 }
 
 impl CriticalPathWeightScheduler {
@@ -105,6 +106,18 @@ impl CriticalPathWeightScheduler {
         for node in nodes {
             by_id.entry(node.id).or_default().push(node);
         }
+        let mut out_edges = HashMap::<usize, std::collections::HashSet<usize>>::new();
+        for node in nodes {
+            for &dep in &node.deps {
+                if by_id.contains_key(&dep) {
+                    out_edges.entry(dep).or_default().insert(node.id);
+                }
+            }
+        }
+        let out_degrees: HashMap<usize, usize> = out_edges
+            .into_iter()
+            .map(|(dep, dependents)| (dep, dependents.len()))
+            .collect();
         let mut levels = HashMap::<usize, u64>::new();
         for id in LexTopoBaseline.propose_order(nodes).into_iter().rev() {
             let weight = by_id[&id].iter().map(|node| node.weight).max().unwrap();
@@ -115,14 +128,75 @@ impl CriticalPathWeightScheduler {
                 *parent = (*parent).max(level);
             }
         }
-        Self { levels }
+        Self { levels, out_degrees }
     }
 }
 
 impl ModuleScheduleStrategy for CriticalPathWeightScheduler {
     fn propose_order(&self, nodes: &[ScheduleNode]) -> Vec<usize> {
-        topo(nodes, |id| self.levels.get(&id).copied().unwrap_or(0))
+        topo(nodes, |id| {
+            (
+                self.levels.get(&id).copied().unwrap_or(0),
+                self.out_degrees.get(&id).copied().unwrap_or(0),
+            )
+        })
     }
+}
+
+pub fn simulate_bounded_makespan(
+    nodes: &[ScheduleNode],
+    order: &[usize],
+    worker_count: usize,
+) -> Result<u64, ScheduleValidationError> {
+    validate_schedule_plan(nodes, order)?;
+    if order.is_empty() {
+        return Ok(0);
+    }
+    let known: std::collections::HashSet<usize> = nodes.iter().map(|n| n.id).collect();
+    let mut weight_by_id: HashMap<usize, u64> = HashMap::with_capacity(known.len());
+    let mut deps_by_id: HashMap<usize, Vec<usize>> = HashMap::with_capacity(known.len());
+    for node in nodes {
+        weight_by_id
+            .entry(node.id)
+            .and_modify(|w| *w = (*w).max(node.weight))
+            .or_insert(node.weight);
+        let entry = deps_by_id.entry(node.id).or_default();
+        for &dep in &node.deps {
+            if known.contains(&dep) {
+                entry.push(dep);
+            }
+        }
+    }
+    let mut waiting = order.to_vec();
+    let mut finish: HashMap<usize, u64> = known.iter().map(|&id| (id, u64::MAX)).collect();
+    let mut workers = vec![0u64; worker_count.max(1)];
+    let mut now = 0u64;
+    let mut peak = 0u64;
+    while !waiting.is_empty() {
+        let mut dispatched_zero = false;
+        for worker in workers.iter_mut().filter(|time| **time <= now) {
+            let Some(index) = waiting.iter().position(|&id| {
+                deps_by_id[&id].iter().all(|dep| finish[dep] <= now)
+            }) else {
+                break;
+            };
+            let id = waiting.remove(index);
+            let done_at = now.saturating_add(weight_by_id[&id]);
+            *worker = done_at;
+            finish.insert(id, done_at);
+            peak = peak.max(done_at);
+            if done_at == now {
+                dispatched_zero = true;
+            }
+        }
+        if !waiting.is_empty() && !dispatched_zero {
+            let Some(next_t) = workers.iter().filter(|&&time| time > now).copied().min() else {
+                break;
+            };
+            now = next_t;
+        }
+    }
+    Ok(peak)
 }
 
 #[cfg(test)]
@@ -178,6 +252,7 @@ mod tests {
         assert_eq!(weighted.propose_order(&nodes), [80, 90, 30]);
         assert_eq!(validate_schedule_plan(&nodes, &[80, 90, 30]), Ok(()));
         assert_eq!(validate_schedule_plan(&[], &[]), Ok(()));
+        assert_eq!(simulate_bounded_makespan(&nodes, &[80, 90, 30], 2), Ok(u64::MAX));
     }
 
     #[test]
@@ -202,23 +277,8 @@ mod tests {
         }
     }
 
-    fn makespan(nodes: &[ScheduleNode], mut waiting: Vec<usize>) -> u64 {
-        validate_schedule_plan(nodes, &waiting).unwrap();
-        let mut finish = vec![u64::MAX; nodes.len()];
-        let mut workers = [0; 4];
-        let mut now = 0;
-        while !waiting.is_empty() {
-            for worker in workers.iter_mut().filter(|time| **time <= now) {
-                let Some(index) = waiting.iter().position(|&id| {
-                    nodes[id].deps.iter().all(|&dep| finish[dep] <= now)
-                }) else { break };
-                let id = waiting.remove(index);
-                *worker = now + nodes[id].weight;
-                finish[id] = *worker;
-            }
-            now = *workers.iter().filter(|&&time| time > now).min().unwrap();
-        }
-        *workers.iter().max().unwrap()
+    fn makespan(nodes: &[ScheduleNode], waiting: Vec<usize>) -> u64 {
+        simulate_bounded_makespan(nodes, &waiting, 4).unwrap()
     }
 
     #[test]
@@ -233,5 +293,33 @@ mod tests {
         assert_eq!(makespan(&nodes, weighted.propose_order(&nodes)), 24);
         let inverted = DefectiveInversionCandidate.propose_order(&nodes);
         assert!(validate_schedule_plan(&nodes, &inverted).is_err());
+    }
+
+    #[test]
+    fn out_degree_tiebreak_and_makespan_validation() {
+        // Equal critical-path level (4 + 2 = 6), but node 3 fans out into both children (4, 5)
+        // whereas nodes 1 and 2 have no dependents. Scheduling 3 first avoids delaying 4 and 5 on 2 workers.
+        let nodes = [
+            node(1, &[], 6),
+            node(2, &[], 6),
+            node(3, &[], 4),
+            node(4, &[3], 2),
+            node(5, &[3], 2),
+        ];
+        let weighted = CriticalPathWeightScheduler::new(&nodes);
+        let w_order = weighted.propose_order(&nodes);
+        let l_order = LexTopoBaseline.propose_order(&nodes);
+        assert_eq!(w_order[0], 3);
+        let w_span = simulate_bounded_makespan(&nodes, &w_order, 2).unwrap();
+        let l_span = simulate_bounded_makespan(&nodes, &l_order, 2).unwrap();
+        assert!(
+            w_span < l_span,
+            "expected fan-out tiebreak makespan ({w_span}) < lex baseline ({l_span})"
+        );
+        assert_eq!(simulate_bounded_makespan(&nodes, &[4, 1, 2, 3, 5], 2), Err(Inversion { node: 4, dep: 3 }));
+        assert_eq!(simulate_bounded_makespan(&nodes, &[1, 2, 3, 4], 2), Err(Missing(5)));
+        assert_eq!(simulate_bounded_makespan(&nodes, &[1, 2, 3, 4, 4], 2), Err(Duplicate(4)));
+        assert_eq!(simulate_bounded_makespan(&nodes, &[1, 2, 3, 4, 99], 2), Err(Phantom(99)));
+        assert_eq!(simulate_bounded_makespan(&[], &[], 4), Ok(0));
     }
 }
