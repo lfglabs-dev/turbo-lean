@@ -45,6 +45,8 @@ pub struct TypedSynthFastCheckOutcome {
     pub eval_trace: Vec<EvalTraceStep>,
     pub synthesized_generators: Vec<SynthesizedGeneratorInfo>,
     pub local_defs_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_hypothesis: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +533,43 @@ pub fn synthesize_value(
     synthesize_value_rng(ty, ctx, sample_idx, depth, &mut rng)
 }
 
+fn synth_uint_corners(
+    bits: u32,
+    is_bitvec: bool,
+    is_usize: bool,
+    sample_idx: u64,
+    depth: usize,
+    r: u64,
+) -> SynthVal {
+    let w = bits.clamp(1, 64);
+    let max_v = mask_bits(u64::MAX, w);
+    let hi = 1u64 << (w - 1);
+    let half_lo = (1u64 << (w / 2)) & max_v;
+    let half_hi = if w.div_ceil(2) < 64 { (1u64 << w.div_ceil(2)) & max_v } else { 0 };
+    let corners = [
+        0,
+        1,
+        2.min(max_v),
+        hi.saturating_sub(1) & max_v,
+        hi & max_v,
+        (hi | 1) & max_v,
+        half_lo,
+        half_hi,
+        max_v.saturating_sub(1),
+        max_v,
+    ];
+    let val = if sample_idx < corners.len() as u64 && depth == 0 {
+        corners[sample_idx as usize]
+    } else {
+        match r % 4 {
+            0 => corners[(r as usize / 4) % corners.len()],
+            1 => ((r >> 8) % 64) & max_v,
+            _ => (r >> 8) & max_v,
+        }
+    };
+    SynthVal::UInt { bits: w, val, is_bitvec, is_usize }
+}
+
 fn synthesize_value_rng(
     ty: &SynthType,
     ctx: &ModuleSynthContext,
@@ -570,47 +609,12 @@ fn synthesize_value_rng(
             }
         }
         SynthType::Bool => SynthVal::Bool((r & 1) != 0),
-        SynthType::UInt8 => SynthVal::UInt {
-            bits: 8,
-            val: match r % 4 {
-                0 => [0, 1, 2, 127, 128, 254, 255][(r as usize / 4) % 7],
-                _ => (r >> 8) & 0xFF,
-            },
-            is_bitvec: false,
-            is_usize: false,
-        },
-        SynthType::UInt16 => SynthVal::UInt {
-            bits: 16,
-            val: match r % 4 {
-                0 => [0, 1, 2, 255, 256, 32767, 32768, 65535][(r as usize / 4) % 8],
-                1 => (r >> 8) & 0x3F,
-                _ => (r >> 8) & 0xFFFF,
-            },
-            is_bitvec: false,
-            is_usize: false,
-        },
-        SynthType::UInt32 => SynthVal::UInt {
-            bits: 32,
-            val: match r % 4 {
-                0 => [0, 1, 2, 255, 65535, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF]
-                    [(r as usize / 4) % 8],
-                1 => (r >> 8) & 0x3F,
-                _ => (r >> 8) & 0xFFFF_FFFF,
-            },
-            is_bitvec: false,
-            is_usize: false,
-        },
-        SynthType::UInt64 | SynthType::USize => SynthVal::UInt {
-            bits: 64,
-            val: match r % 4 {
-                0 => [0, 1, 2, 255, 65535, 0xFFFF_FFFF, 0x8000_0000_0000_0000, u64::MAX]
-                    [(r as usize / 4) % 8],
-                1 => (r >> 8) & 0x3F,
-                _ => r,
-            },
-            is_bitvec: false,
-            is_usize: matches!(ty, SynthType::USize),
-        },
+        SynthType::UInt8 => synth_uint_corners(8, false, false, sample_idx, depth, r),
+        SynthType::UInt16 => synth_uint_corners(16, false, false, sample_idx, depth, r),
+        SynthType::UInt32 => synth_uint_corners(32, false, false, sample_idx, depth, r),
+        SynthType::UInt64 | SynthType::USize => {
+            synth_uint_corners(64, false, matches!(ty, SynthType::USize), sample_idx, depth, r)
+        }
         SynthType::Fin(n) => {
             let m = (*n).max(1);
             let val = if m <= 8 {
@@ -623,28 +627,7 @@ fn synthesize_value_rng(
             };
             SynthVal::Fin { modulus: m, val }
         }
-        SynthType::BitVec(w) => {
-            let bits = (*w).clamp(1, 64);
-            let max_v = if bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << bits) - 1
-            };
-            let hi_bit = 1u64 << (bits - 1);
-            let val = match r % 4 {
-                0 => [0, 1, 2.min(max_v), hi_bit, max_v.saturating_sub(1), max_v]
-                    [(r as usize / 4) % 6]
-                    & max_v,
-                1 => ((r >> 8) % 32) & max_v,
-                _ => (r >> 8) & max_v,
-            };
-            SynthVal::UInt {
-                bits,
-                val,
-                is_bitvec: true,
-                is_usize: false,
-            }
-        }
+        SynthType::BitVec(w) => synth_uint_corners((*w).clamp(1, 64), true, false, sample_idx, depth, r),
         SynthType::Word256 => {
             let val = match r % 4 {
                 0 => [
@@ -1538,6 +1521,7 @@ pub enum SynthPattern {
 pub enum SynthExpr {
     Var(String),
     NatLit(u64),
+    BitVecLit { val: u64, bits: u32 },
     StrLit(String),
     BoolLit(bool),
     ListLit(Vec<SynthExpr>),
@@ -1558,6 +1542,7 @@ pub enum SynthExpr {
 enum STok {
     Ident(String),
     Num(u64),
+    BitVecNum(u64, u32),
     Str(String),
     LParen,
     RParen,
@@ -1644,19 +1629,34 @@ fn lex_synth(src: &str) -> Option<Vec<STok>> {
         }
         if c.is_ascii_digit() {
             let start = i;
-            if c == '0' && i + 1 < n && matches!(chars[i + 1], 'x' | 'X') {
+            let num_val = if c == '0' && i + 1 < n && matches!(chars[i + 1], 'x' | 'X') {
                 i += 2;
                 while i < n && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
                     i += 1;
                 }
                 let hex: String = chars[start + 2..i].iter().filter(|&&x| x != '_').collect();
-                out.push(STok::Num(u64::from_str_radix(&hex, 16).ok()?));
+                u64::from_str_radix(&hex, 16).ok()?
             } else {
                 while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
                     i += 1;
                 }
                 let dec: String = chars[start..i].iter().filter(|&&x| x != '_').collect();
-                out.push(STok::Num(dec.parse::<u64>().ok()?));
+                dec.parse::<u64>().ok()?
+            };
+            if i + 1 < n && chars[i] == '#' && chars[i + 1].is_ascii_digit() {
+                i += 1;
+                let w_start = i;
+                while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                }
+                let w_str: String = chars[w_start..i].iter().filter(|&&x| x != '_').collect();
+                let bits = w_str.parse::<u32>().ok()?;
+                if !(1..=64).contains(&bits) {
+                    return None;
+                }
+                out.push(STok::BitVecNum(num_val, bits));
+            } else {
+                out.push(STok::Num(num_val));
             }
             continue;
         }
@@ -2002,6 +2002,7 @@ impl SParser {
             ),
             Some(
                 STok::Num(_)
+                | STok::BitVecNum(_, _)
                 | STok::Str(_)
                 | STok::LParen
                 | STok::LBrack
@@ -2042,6 +2043,7 @@ impl SParser {
                 _ => Some(SynthExpr::Var(id)),
             },
             STok::Num(n) => Some(SynthExpr::NatLit(n)),
+            STok::BitVecNum(val, bits) => Some(SynthExpr::BitVecLit { val, bits }),
             STok::Str(s) => Some(SynthExpr::StrLit(s)),
             STok::LBrack => {
                 let mut items = Vec::new();
@@ -2398,6 +2400,12 @@ impl<'a> EvalSession<'a> {
         match expr {
             SynthExpr::BoolLit(b) => Some(SynthVal::Bool(*b)),
             SynthExpr::StrLit(s) => Some(SynthVal::Str(s.clone())),
+            SynthExpr::BitVecLit { val, bits } => Some(SynthVal::UInt {
+                bits: (*bits).clamp(1, 64),
+                val: mask_bits(*val, (*bits).clamp(1, 64)),
+                is_bitvec: true,
+                is_usize: false,
+            }),
             SynthExpr::NatLit(n) => Some(match default_ty {
                 Some(SynthType::Int) => SynthVal::Int(i64::try_from(*n).ok()?),
                 Some(SynthType::UInt8) => SynthVal::UInt {
@@ -2916,8 +2924,57 @@ impl<'a> EvalSession<'a> {
                     is_usize: false,
                 })
             }
+            (op, _, [SynthVal::UInt { bits, val, is_bitvec: true, .. }, rest @ ..])
+                if matches!(
+                    op,
+                    "BitVec.msb"
+                        | "BitVec.toInt"
+                        | "BitVec.abs"
+                        | "BitVec.slt"
+                        | "BitVec.sle"
+                        | "BitVec.sshiftRight"
+                ) =>
+            {
+                eval_bitvec_method(*bits, *val, op.trim_start_matches("BitVec."), rest)
+            }
             _ => None,
         }
+    }
+}
+
+fn bitvec_to_i64(val: u64, bits: u32) -> i64 {
+    let w = bits.clamp(1, 64);
+    let m = mask_bits(val, w);
+    if w < 64 && (m & (1u64 << (w - 1))) != 0 {
+        ((m as i128) - (1i128 << w)) as i64
+    } else {
+        m as i64
+    }
+}
+
+fn eval_bitvec_method(bits: u32, val: u64, op: &str, args: &[SynthVal]) -> Option<SynthVal> {
+    let w = bits.clamp(1, 64);
+    let signed = bitvec_to_i64(val, w);
+    match (op, args) {
+        ("msb", []) => Some(SynthVal::Bool(((val >> (w - 1)) & 1) != 0)),
+        ("toInt", []) => Some(SynthVal::Int(signed)),
+        ("abs", []) => Some(SynthVal::UInt {
+            bits: w,
+            val: mask_bits(if signed < 0 { 0u64.wrapping_sub(val) } else { val }, w),
+            is_bitvec: true,
+            is_usize: false,
+        }),
+        ("slt", [SynthVal::UInt { bits: b2, val: v2, is_bitvec: true, .. }]) if w == *b2 => {
+            Some(SynthVal::Bool(signed < bitvec_to_i64(*v2, *b2)))
+        }
+        ("sle", [SynthVal::UInt { bits: b2, val: v2, is_bitvec: true, .. }]) if w == *b2 => {
+            Some(SynthVal::Bool(signed <= bitvec_to_i64(*v2, *b2)))
+        }
+        ("sshiftRight", [SynthVal::Nat(sh)]) => {
+            let shifted = if *sh >= w as u64 { if signed < 0 { -1 } else { 0 } } else { signed >> (*sh as u32) };
+            Some(SynthVal::UInt { bits: w, val: mask_bits(shifted as u64, w), is_bitvec: true, is_usize: false })
+        }
+        _ => None,
     }
 }
 
@@ -2988,6 +3045,9 @@ fn eval_projection(base: &SynthVal, field: &str) -> Option<SynthVal> {
         (SynthVal::UInt { val, .. } | SynthVal::Fin { val, .. }, "val" | "toNat") => {
             Some(SynthVal::Nat(*val))
         }
+        (SynthVal::UInt { bits, val, is_bitvec: true, .. }, f @ ("msb" | "toInt")) => {
+            eval_bitvec_method(*bits, *val, f, &[])
+        }
         (SynthVal::Int(i), "natAbs") => Some(SynthVal::Nat(i.unsigned_abs())),
         _ => None,
     }
@@ -3014,6 +3074,9 @@ fn eval_method_call(recv: SynthVal, method: &str, args: &[SynthVal]) -> Option<S
         (SynthVal::Array(xs), "getD", [idx_v, def_v]) => {
             let idx = usize::try_from(idx_v.as_i128().filter(|&i| i >= 0)?).ok()?;
             Some(xs.get(idx).cloned().unwrap_or_else(|| def_v.clone()))
+        }
+        (SynthVal::UInt { bits, val, is_bitvec: true, .. }, m, a) => {
+            eval_bitvec_method(bits, val, m, a)
         }
         _ => None,
     }
@@ -3467,11 +3530,43 @@ fn run_typed_synth_fastcheck_inner(
         for (pi, (_, _, sty)) in prepared.params.iter().enumerate() {
             vals.push(synthesize_value(sty, &ctx, idx, pi, 0)?);
         }
+        if prepared.params.len() >= 2 && idx < 24 && (idx % 3) == 2 {
+            let bv_width = prepared.params.iter().find_map(|(_, _, t)| match t {
+                SynthType::BitVec(w) => Some((*w).clamp(1, 64) as u64),
+                SynthType::UInt8 => Some(8),
+                SynthType::UInt16 => Some(16),
+                SynthType::UInt32 => Some(32),
+                SynthType::UInt64 | SynthType::USize => Some(64),
+                _ => None,
+            });
+            let k_step = (idx / 3) as usize;
+            vals[0] = synthesize_value(&prepared.params[0].2, &ctx, (k_step as u64 % 9) + 1, 0, 0)?;
+            for (pi, (_, _, sty)) in prepared.params.iter().enumerate().skip(1) {
+                vals[pi] = match (sty, bv_width) {
+                    (SynthType::Nat, Some(w)) => {
+                        let shifts = [w, w + 1, w.saturating_sub(1), 64, 0, 1, 2, w / 2];
+                        SynthVal::Nat(shifts[(k_step + pi - 1) % shifts.len()])
+                    }
+                    _ => synthesize_value(sty, &ctx, idx.wrapping_add((pi as u64) * 5 + 3), pi, 0)?,
+                };
+            }
+        }
         // Inject pairwise diagonal probes every 16th sample so `x == y` corner bugs are caught immediately!
         if prepared.params.len() >= 2 && (idx % 16) == 15 {
             for j in 1..prepared.params.len() {
                 if prepared.params[j].2 == prepared.params[0].2 {
                     vals[j] = vals[0].clone();
+                }
+            }
+        }
+        // Inject nonlinear negation/complement pairs on every 16k+14 sample.
+        if prepared.params.len() >= 2 && (idx % 16) == 14 {
+            if let SynthVal::UInt { bits, val, is_bitvec, is_usize } = vals[0] {
+                let comp = mask_bits(0u64.wrapping_sub(val), bits);
+                for j in 1..prepared.params.len() {
+                    if prepared.params[j].2 == prepared.params[0].2 {
+                        vals[j] = SynthVal::UInt { bits, val: comp, is_bitvec, is_usize };
+                    }
                 }
             }
         }
@@ -3577,6 +3672,7 @@ fn run_typed_synth_fastcheck_inner(
             eval_trace: Vec::new(),
             synthesized_generators,
             local_defs_used: Vec::new(),
+            suggested_hypothesis: None,
         });
     };
 
@@ -3632,6 +3728,14 @@ fn run_typed_synth_fastcheck_inner(
         Some(&mut funcs_used),
     );
 
+    let suggested_hypothesis = synthesize_non_vacuous_hypothesis(
+        &prepared,
+        &ctx,
+        &cur_vals,
+        &sample_at,
+        eff_states,
+    );
+
     let mut bindings = Vec::with_capacity(prepared.params.len());
     let mut lean_bindings = Vec::with_capacity(prepared.params.len());
     let mut summary_parts = Vec::with_capacity(prepared.params.len());
@@ -3669,5 +3773,182 @@ fn run_typed_synth_fastcheck_inner(
         eval_trace,
         synthesized_generators,
         local_defs_used: funcs_used.into_keys().collect(),
+        suggested_hypothesis,
     })
+}
+
+fn synthesize_non_vacuous_hypothesis(
+    prepared: &PreparedSynthProp,
+    ctx: &ModuleSynthContext,
+    cur_vals: &[SynthVal],
+    sample_at: &dyn Fn(u64) -> Option<Vec<SynthVal>>,
+    eff_states: u64,
+) -> Option<String> {
+    let bv_widths: Vec<u32> = prepared
+        .params
+        .iter()
+        .filter_map(|(_, _, t)| match t {
+            SynthType::BitVec(w) => Some((*w).clamp(1, 64)),
+            SynthType::UInt8 => Some(8),
+            SynthType::UInt16 => Some(16),
+            SynthType::UInt32 => Some(32),
+            SynthType::UInt64 | SynthType::USize => Some(64),
+            _ => None,
+        })
+        .collect();
+
+    let mut cands: Vec<String> = Vec::new();
+    for ((nm, _, sty), val) in prepared.params.iter().zip(cur_vals.iter()) {
+        match (sty, val) {
+            (SynthType::Nat, SynthVal::Nat(n)) => {
+                for &w in &bv_widths {
+                    if *n >= w as u64 {
+                        cands.push(format!("{nm} < {w}"));
+                    }
+                }
+                if *n == 0 {
+                    cands.push(format!("{nm} > 0"));
+                }
+                cands.push(format!("{nm} != {n}"));
+            }
+            (SynthType::BitVec(w), SynthVal::UInt { val: v, .. }) => {
+                let bits = (*w).clamp(1, 64);
+                cands.push(format!("{nm} != {v}#{bits}"));
+                let (hi, half) = (1u64 << (bits - 1), 1u64 << (bits / 2));
+                if *v >= hi {
+                    cands.push(format!("{nm} < {hi}#{bits}"));
+                }
+                if bits >= 2 && *v >= half && half < hi {
+                    cands.push(format!("{nm} < {half}#{bits}"));
+                }
+            }
+            (
+                SynthType::UInt8 | SynthType::UInt16 | SynthType::UInt32 | SynthType::UInt64 | SynthType::USize,
+                SynthVal::UInt { bits, val: v, .. },
+            ) => {
+                let hi = 1u64 << ((*bits).clamp(1, 64) - 1);
+                cands.push(format!("{nm} != {v}"));
+                if *v >= hi {
+                    cands.push(format!("{nm} < {hi}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..prepared.params.len() {
+        for j in (i + 1)..prepared.params.len() {
+            if prepared.params[i].2 == prepared.params[j].2 && cur_vals[i] == cur_vals[j] {
+                cands.push(format!("{} != {}", prepared.params[i].0, prepared.params[j].0));
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let small_bv = match prepared.params.as_slice() {
+        [(_, _, SynthType::BitVec(w))] if (1..=8).contains(w) => Some((*w, true)),
+        [(_, _, SynthType::UInt8)] => Some((8, false)),
+        _ => None,
+    };
+    let sweep = eff_states.clamp(256, 1024);
+
+    for cand in cands {
+        if !seen.insert(cand.clone()) {
+            continue;
+        }
+        let Some(cand_ast) = parse_synth_expr_str(&cand) else {
+            continue;
+        };
+        let mut aug = PreparedSynthProp {
+            params: prepared.params.clone(),
+            hyps: prepared.hyps.clone(),
+            lhs_src: prepared.lhs_src.clone(),
+            rhs_src: prepared.rhs_src.clone(),
+            lhs_ast: prepared.lhs_ast.clone(),
+            rhs_ast: prepared.rhs_ast.clone(),
+            is_ne: prepared.is_ne,
+        };
+        aug.hyps.push((cand.clone(), cand_ast));
+        if !matches!(eval_prepared(&aug, ctx, cur_vals, None, None), Some(EvalOutcome::PreconditionSkipped)) {
+            continue;
+        }
+
+        let (mut satisfied, mut ok) = (0u64, true);
+        let total = small_bv.map(|(w, _)| 1u64 << w).unwrap_or(sweep);
+        for idx in 0..total {
+            let row = if let Some((w, is_bitvec)) = small_bv {
+                vec![SynthVal::UInt { bits: w, val: idx, is_bitvec, is_usize: false }]
+            } else if let Some(r) = sample_at(idx) {
+                r
+            } else {
+                ok = false;
+                break;
+            };
+            match eval_prepared(&aug, ctx, &row, None, None) {
+                Some(EvalOutcome::PreconditionSkipped) => {}
+                Some(EvalOutcome::Satisfied) => satisfied += 1,
+                Some(EvalOutcome::Violated { .. }) | None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && satisfied >= 2 {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_binders(pairs: &[(&str, &str)]) -> Vec<(Vec<String>, String)> {
+        pairs.iter().map(|(n, t)| (vec![(*n).to_string()], (*t).to_string())).collect()
+    }
+
+    #[test]
+    fn a2_bitvec8_intmin_sole_refuter_and_true_control() {
+        let prop = "(((if (x &&& 128#8) != 0#8 then 0#8 - x else x) &&& 128#8) == 0#8) = true";
+        let out = run_typed_synth_fastcheck("", "a2_abs_bug", &mk_binders(&[("x", "BitVec 8")]), prop, 64, 20).unwrap();
+        assert!(!out.verified && out.violations >= 1 && out.witness_summary.contains("128"), "{}", out.witness_summary);
+        assert_eq!(out.suggested_hypothesis.as_deref(), Some("x != 128#8"));
+
+        let ok_b = mk_binders(&[("x", "BitVec 8"), ("hx", "x != 128#8")]);
+        let out_ok = run_typed_synth_fastcheck("", "a2_abs_fixed", &ok_b, prop, 256, 20).unwrap();
+        assert!(out_ok.verified && out_ok.violations == 0 && out_ok.satisfied_preconditions >= 2);
+        assert_eq!(out_ok.suggested_hypothesis, None);
+    }
+
+    #[test]
+    fn shift_width_overflow_cex_and_suggested_bound_control() {
+        let prop = "(((x &&& 1#32) <<< k) >>> k) = (x &&& 1#32)";
+        let out = run_typed_synth_fastcheck("", "shift_bug", &mk_binders(&[("x", "BitVec 32"), ("k", "Nat")]), prop, 64, 20).unwrap();
+        assert!(!out.verified && out.suggested_hypothesis.as_deref() == Some("k < 32"));
+
+        let ok_b = mk_binders(&[("x", "BitVec 32"), ("k", "Nat"), ("hk", "k < 32")]);
+        let out_ok = run_typed_synth_fastcheck("", "shift_fixed", &ok_b, prop, 128, 20).unwrap();
+        assert!(out_ok.verified && out_ok.violations == 0);
+    }
+
+    #[test]
+    fn nonlinear_bitvec32_nilpotent_square_detected_and_repaired() {
+        let base = [("x", "BitVec 32"), ("h1", "x != 0#32"), ("h2", "x < 100000#32")];
+        let prop = "(x * x != 0#32) = true";
+        let out = run_typed_synth_fastcheck("", "nilpotent_sq", &mk_binders(&base), prop, 64, 20).unwrap();
+        assert!(!out.verified && out.witness_summary.contains("65536"), "{}", out.witness_summary);
+        let hyp = out.suggested_hypothesis.clone().expect("expected hypothesis repair");
+        assert!(hyp == "x != 65536#32" || hyp == "x < 65536#32", "{hyp}");
+
+        let mut ok_b = mk_binders(&base);
+        ok_b.push((vec!["h3".to_string()], hyp));
+        let out_ok = run_typed_synth_fastcheck("", "nilpotent_sq_fixed", &ok_b, prop, 256, 20).unwrap();
+        assert!(out_ok.verified && out_ok.violations == 0 && out_ok.satisfied_preconditions >= 2);
+    }
+
+    #[test]
+    fn unrepairable_contradiction_returns_no_suggested_hypothesis() {
+        let out = run_typed_synth_fastcheck("", "impossible", &mk_binders(&[("x", "BitVec 8")]), "x = x + 1#8", 64, 20).unwrap();
+        assert!(!out.verified && out.suggested_hypothesis.is_none());
+    }
 }
