@@ -9239,7 +9239,9 @@ fn install_blob_in_dir_checked(
             if linked? { return Ok("hardlink"); }
         }
 
-        anyhow::ensure!(requested != Some(MaterializeMode::Hardlink), "verified hardlink unavailable");
+        // A planned hardlink can become impossible after planning: the bounded inode registry may
+        // have dropped its pin, or `linkat` may fail (EXDEV, EMLINK). Bytes that failed the digest
+        // check returned above. A verified copy is always admissible, so install one.
 
         // Read and verify the regular source descriptor once; never re-open `src` by pathname afterward.
         let (src_bytes, src_file, effective_hash) = {
