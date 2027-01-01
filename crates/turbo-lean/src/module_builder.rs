@@ -13389,6 +13389,44 @@ root = "Main"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_toolchain_dir_resolves_when_version_matches() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("turbo_symlinked_tc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real = dir.join("lean-4.36.0-linux");
+        let project = dir.join("project");
+        let root = dir.join("elan");
+        fs::create_dir_all(real.join("bin")).unwrap();
+        fs::create_dir_all(real.join("lib/lean")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("toolchains")).unwrap();
+        let lean = real.join("bin/lean");
+        fs::write(
+            &lean,
+            "#!/bin/sh\ncase \"$1\" in\n--githash) echo 0123456789abcdef ;;\n*) echo 'Lean (version 4.36.0, x86_64-unknown-linux-gnu)' ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&real, root.join("toolchains/leanprover--lean4---v4.36.0")).unwrap();
+        symlink(&real, root.join("toolchains/leanprover--lean4---v4.35.0")).unwrap();
+        let roots = [root];
+        let resolve = |toolchain| {
+            resolve_toolchain_compiler_with_roots(&project, toolchain, true, Some(&roots))
+        };
+
+        let (bin, githash, _, _) = resolve("leanprover/lean4:v4.36.0").unwrap();
+        assert_eq!(bin, lean.canonicalize().unwrap());
+        assert_eq!(githash, "0123456789abcdef");
+
+        let err = resolve("leanprover/lean4:v4.35.0").unwrap_err().to_string();
+        assert!(err.contains("does not match requested toolchain"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_minimum_lean_toolchain_guidance() {
         for toolchain in [

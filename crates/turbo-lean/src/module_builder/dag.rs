@@ -2143,7 +2143,10 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
             .and_then(|p| Path::new(p).canonicalize().ok())
             .as_deref()
             == Some(canon_bin.as_path());
-        if (is_untrusted && !is_nix_default)
+        // `toolchains/<name>` may itself be a link to a folder named otherwise. Such a candidate
+        // still has to report the requested version below.
+        let is_linked_toolchain = path_has_toolchain_component(&lean_bin, &tc_dir_name);
+        if (is_untrusted && !is_nix_default && !is_linked_toolchain)
             || path_is_inside_any_toolchains_dir(&canon_bin)
             || path_is_elan_proxy_bin(&canon_bin)
         {
