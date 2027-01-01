@@ -346,7 +346,8 @@ fn http_lean_args_fail_closed_on_every_endpoint() {
         let request = serde_json::json!({
             "source": "theorem good : True := True.intro", "shard_source": "theorem good : True := True.intro",
             "coalesced_shard_source": "theorem good : True := True.intro", "decl": "good", "shard_key": "option-test",
-            "items": [{"decl_name": "good", "shard_key": "option-test"}], "lean_args": ["-DmaxHeartbeats=400000"]
+            "items": [{"decl_name": "good", "shard_key": "option-test"}], "lean_args": ["-DmaxHeartbeats=400000"],
+            "toolchain": REPO_TOOLCHAIN.trim()
         });
         let response = agent
             .post(&format!("http://{addr}/{endpoint}"))
