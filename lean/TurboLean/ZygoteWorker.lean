@@ -1204,7 +1204,9 @@ def deserializeForkCandResultWithAudit (ba : ByteArray)
   match String.fromUTF8? ba with
   | none => none
   | some raw =>
-    let cols := raw.trimAscii.toString.splitOn "\t"
+    -- Fork IPC is a length-delimited byte payload. Tabs are field separators,
+    -- including those for empty columns on an import-only request.
+    let cols := raw.splitOn "\t"
     if cols.length < 9 then none
     else
       let ok := (cols[0]?.getD "0") == "1"
@@ -1220,6 +1222,12 @@ def deserializeForkCandResultWithAudit (ba : ByteArray)
       let nearMiss := decodeHexPairs (cols[10]?.getD "")
       let targetAxioms? := decodeTargetAxiomsField (cols[11]?.getD "")
       some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, nearMiss, targetAxioms?)
+
+#guard (deserializeForkCandResultWithAudit
+  (serializeForkCandResult true 1 0 0 [] [] "" [] [])).map Prod.fst == some true
+#guard (deserializeForkCandResultWithAudit
+  (serializeForkCandResult false 1 0 0 ["failed"] [] "" [] [])).map Prod.fst == some false
+#guard (deserializeForkCandResultWithAudit "1\t1\t0\t0".toUTF8).isNone
 
 /-- Parse a serialized forked child payload back into the evaluation tuple (with optional `nearMiss`). -/
 def deserializeForkCandResultExt (ba : ByteArray)

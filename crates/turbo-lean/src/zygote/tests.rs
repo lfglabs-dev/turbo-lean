@@ -12150,7 +12150,7 @@ exec '{real}' "$@"
             &[],
         )
         .expect("forked shard check must succeed");
-        assert!(fork_rep.ok && fork_rep.import_ok && !fork_rep.used_sorry);
+        assert!(fork_rep.ok && fork_rep.import_ok && !fork_rep.used_sorry, "{fork_rep:?}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
