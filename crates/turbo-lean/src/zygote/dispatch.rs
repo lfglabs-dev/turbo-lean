@@ -7732,6 +7732,7 @@ mod cow_attach_scope_tests {
             native_unsupported: None,
             link_unsupported: None,
             unread_field: None,
+            refused_src_dir: None,
         };
         cfg.root_pkg.libs = vec![lib("Shared", &["Shared.Main"])];
         cfg.root_pkg.exes = vec![exe("Shared.Main"), exe("scripts.Cache")];

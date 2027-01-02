@@ -2041,20 +2041,24 @@ pub(super) enum TrustCandidate<'a> {
     Exe(&'a LeanExeConfig),
 }
 
-/// What a target passes Lake when Lake compiles one of its modules, apart from its `needs`: its
-/// arguments, options and platform setting. An executable's root is compiled as the one module
-/// of a library made from the executable's config, which copies these fields.
-type TargetBuild<'a> = (&'a [String], &'a [String], &'a LeanOptionsMap, Option<bool>);
+/// A shared module artifact must come from the same source directory with the
+/// same declared file inputs, arguments, options and platform setting.
+/// Other target dependencies are validated separately by target_needs_refusal.
+type TargetBuild<'a> = (&'a Path, &'a [String], &'a [String], &'a [String], &'a LeanOptionsMap, Option<bool>);
 
 fn target_build(target: TrustCandidate<'_>) -> TargetBuild<'_> {
     match target {
         TrustCandidate::Lib(l) => (
+            l.src_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+            &l.needs,
             &l.more_lean_args,
             &l.weak_lean_args,
             &l.lean_options,
             l.platform_independent,
         ),
         TrustCandidate::Exe(e) => (
+            e.src_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+            &e.needs,
             &e.more_lean_args,
             &e.weak_lean_args,
             &e.lean_options,
@@ -3137,7 +3141,7 @@ pub(super) fn pinned_trust_grant(
 /// executable whose root is `module_name` when `is_exe_target`, else a library) when it is not
 /// one of those. Each passes
 /// [`target_needs_refusal`] for its own `target_needs` (one with none is read by its own config
-/// alone), then compiles the module with the spec's own target's arguments, options and
+/// alone), then compiles the module with the same source directory, inputs, arguments, options and
 /// platform setting ([`PinnedTrustRefusal::DivergentBuildConfig`]). An undeclared spec target
 /// refuses.
 pub(super) fn pinned_trust_targets_refusal(
@@ -4811,7 +4815,9 @@ pub(crate) fn verify_project_native_and_c_sidecars_up_to_date(
         }
     }
     if !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root) {
-        let (exe_targets, _) = resolve_requested_exe_link_targets(cfg, targets);
+        // An explicit request the resolver refuses (an `unsupported` executable) is not fresh;
+        // the build path surfaces the reason.
+        let Ok((exe_targets, _)) = resolve_requested_exe_link_targets(cfg, targets) else { return false };
         for exe_t in &exe_targets {
             if !is_regular_nonempty_file(&exe_t.binary_path) {
                 return false;
@@ -11841,6 +11847,20 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
         Ok(())
+    }
+
+    #[test]
+    fn target_build_compares_source_directory_and_file_inputs() {
+        let lib = make_test_lean_lib("La", vec![], vec![]);
+        let mut other = lib.clone();
+        let original = target_build(TrustCandidate::Lib(&lib));
+        other.src_dir = Some(PathBuf::from("."));
+        assert_eq!(original, target_build(TrustCandidate::Lib(&other)));
+        other.src_dir = Some(PathBuf::from("src"));
+        assert_ne!(original, target_build(TrustCandidate::Lib(&other)));
+        other.src_dir = None;
+        other.needs.push("input".into());
+        assert_ne!(original, target_build(TrustCandidate::Lib(&other)));
     }
 
     #[test]
