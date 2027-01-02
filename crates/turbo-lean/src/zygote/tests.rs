@@ -13368,6 +13368,14 @@ fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
         let lp = dir.display().to_string(); env.insert("LEAN_PATH".into(), lp.clone());
         let (ctx_a, ctx_b, ctx_c) = (try_resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env, &lean, "AdmA")?, try_resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env, &lean, "AdmB")?, try_resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env, &lean, "AdmC")?);
         let run_eval = |src: &str, c: &ResolvedZygoteContext| { let st = TurboStore::open(Some(&dir))?; let mut r = eval_with_zygote_pool_audit_all_with_context(&st, "leanprover/lean4:v4.36.0", &lp, &env, &lean, src, None, Some(15_000), &[], false, Some(c)); if r.as_ref().is_ok_and(|rep| rep.crashed) { r = eval_with_zygote_pool_audit_all_with_context(&st, "leanprover/lean4:v4.36.0", &lp, &env, &lean, src, None, Some(15_000), &[], false, Some(c)); } r };
+        for cap in ["1", "2"] {
+            clear_zygote_pool();
+            let (_cp, _cm) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", cap), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "256"));
+            let (_se, _wp) = (EnvVarGuard::set("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB", "64"), EnvVarGuard::set("TURBO_LEAN_TEST_SYNTHETIC_PSS_MB", "464"));
+            let err = run_eval("import AdmA\ntheorem cold_limit : AdmAVal = 11 := rfl\n", &ctx_a).expect_err("post-import admission must refuse both worker routes");
+            assert!(err.to_string().contains("464 MiB"), "{err:#}");
+            assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        }
         {
             clear_zygote_pool(); reset_peak(); let (_cp, _cm, _mm, bar, bar2) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "6"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "4096"), EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_MASTERS", "1"), std::sync::Barrier::new(2), std::sync::Barrier::new(2));
             std::thread::scope(|sc| { let (h1, h2) = (sc.spawn(|| { bar.wait(); run_eval("import AdmA\ntheorem a1 : AdmAVal = 11 := rfl\n", &ctx_a).unwrap().ok }), sc.spawn(|| { bar.wait(); run_eval("import AdmB\ntheorem b1 : AdmBVal = 23 := rfl\n", &ctx_b).unwrap().ok })); assert!(h1.join().unwrap() && h2.join().unwrap()); });

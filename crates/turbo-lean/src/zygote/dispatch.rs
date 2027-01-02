@@ -1462,7 +1462,6 @@ pub(super) fn eval_with_zygote_pool_attempt(
             is_master: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read, admission, ambiguous_clone_guards: Vec::new(), rlimit_mb: applied_rlimit_mb,
         })
     };
-    let spawn_zygote_worker = |fanout_rlimit_mb: Option<u64>| spawn_zygote_worker_with_guard(fanout_rlimit_mb, None);
 
     // H2.3: an explicit memory budget widens idle-pool residency to the replay width the
     // budget object resolves (`TURBO_LEAN_REPLAY_JOBS` / `TURBO_LEAN_JOBS` clamped by each
@@ -1621,6 +1620,18 @@ pub(super) fn eval_with_zygote_pool_attempt(
             }
         };
 
+    // Charge bound plain workers before replay, including fan-out and crash retries.
+    let spawn_zygote_worker = |limit| -> Result<ZygoteChild> {
+        let mut w = spawn_zygote_worker_with_guard(limit, None)?;
+        if closure.binding() == ClosureBinding::Bound {
+            let warm = attach_host_closure_digest(&format!("{}\t\tstrict\n", imports_csv), host_closure_digest);
+            let WorkerReqOutcome::Reply(rep) = run_worker_req(&mut w, &warm, "warm plain worker") else { anyhow::bail!("Zygote worker failed during import admission"); };
+            let pss = measure_process_pss_or_rss_mb(w.pid()).max(1);
+            anyhow::ensure!(w.admission.reconcile_pss_mb(pss, true, true), "Warmed Zygote worker PSS ({pss} MiB) exceeds total Zygote RSS budget");
+            if rep.ok && rep.import_ok { w.cold_import_us = Some(rep.import_us); }
+        }
+        Ok(w)
+    };
     let acquire_worker = |fanout_rlimit_mb: Option<u64>| -> Result<ZygoteChild> {
         // A fork master hands its clone host socket paths, which a sandbox does not mount: a
         // sandboxed request takes the plain spawn below and is dropped after one request.
