@@ -341,8 +341,11 @@ use super::*;
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 256 MiB total against 1024 MiB estimated workers: the plan fits zero workers.
-        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "256");
+        // A warmed Lean master alone can exceed 256 MiB. Keep the parallel
+        // estimate above the hard cap while allowing a real serial replay.
+        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
+        let _worker_guard = EnvVarGuard::set("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "4096");
+        assert!(parallel_replay_plan(2, 0).is_err());
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("plan_fallthrough").unwrap();
         let policy_tag = format!("H23Serial{}", next_tmp_id());
         env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
@@ -362,6 +365,8 @@ use super::*;
             rep.decl_types.contains_key("pf_a") && rep.decl_types.contains_key("pf_b"),
             "{rep:?}"
         );
+        assert!(rep.messages.iter().any(|m| m.contains("fell back to the serial arm")
+            && m.contains("parallel replay budget exhausted")), "{rep:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13286,6 +13291,14 @@ fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
         let led_snap = || { let g = super::worker::ZYGOTE_ADMISSION_LEDGER.lock().unwrap(); (g.procs, g.pss_mb, g.peak_procs, g.peak_pss_mb) };
         clear_zygote_pool(); let (_cp, _cm) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "300"));
         assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 301, true, true).is_none(), "B2a first-worker cap bypass");
+        {
+            // The serial fallback must not override a measured master that exceeds the cap.
+            let _total = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "256");
+            let mut master = super::worker::ZygoteAdmissionGuard::reserve(1, 128, true, true).unwrap();
+            assert!(!master.reconcile_pss_mb(464, true, true));
+            assert_eq!(led_snap().1, 128);
+        }
+        assert_eq!((led_snap().0, led_snap().1), (0, 0));
         let (mut g_a, mut g_b) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("res A"), super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("res B"));
         assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 5, false, false).is_none() && (led_snap().0, led_snap().1) == (2, 290) && !g_b.reconcile_pss_mb(170, false, false) && g_a.reconcile_pss_mb(150, false, false) && (led_snap().0, led_snap().1) == (2, 300)); drop((g_b, g_a));
         let ((rd, wr), (mut amb1, mut amb2)) = (super::worker::open_tree_pipe()?, (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap(), super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap()));
