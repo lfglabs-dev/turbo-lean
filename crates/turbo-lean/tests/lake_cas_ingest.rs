@@ -49,10 +49,14 @@ fn ingest_lake_cache_and_archive_to_tlpack_zero_compile() {
     mk_proj(&proj, "Probe", PROBE); lake(&proj, &lcache, &["build"]);
     lake(&proj, &lcache, &["build", "--no-build", "-o", map.to_str().unwrap()]);
     lake(&proj, &lcache, &["cache", "stage", map.to_str().unwrap(), staged.to_str().unwrap()]);
+    let bin = proj.join(".lake/build/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("probe-tool"), b"unrelated executable output").unwrap();
     lake(&proj, &lcache, &["pack", tgz.to_str().unwrap()]);
     for (tag, flag, src, pack) in [("m1", "--lake-cache", &staged, &b1), ("m2", "--lake-cache", &lcache, &b2), ("m3", "--lake-archive", &tgz, &b3)] {
         let _ = fs::remove_dir_all(proj.join(".lake/build"));
         let v = tl_json(&t.0.join(format!("c-{tag}")), &t.0.join(format!("h-{tag}")), &["ingest", "-p", p, flag, src.to_str().unwrap(), "-o", pack.to_str().unwrap()]);
+        assert!(!bin.join("probe-tool").exists(), "unexpected executable restored for {tag}");
         assert_eq!((v["modules_compiled"].as_u64(), v["modules_replayed"].as_u64()), (Some(0), Some(2)), "{tag}: {v}");
         assert!(v["exported_actions"].as_u64().unwrap_or(0) >= 2 && fs::metadata(pack).unwrap().len() > 0, "{tag}: {v}");
     }

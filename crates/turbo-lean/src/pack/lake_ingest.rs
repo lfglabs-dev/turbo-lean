@@ -39,7 +39,8 @@ fn clean_tar_rel(raw: &str) -> Result<Option<PathBuf>> {
     if s.is_empty() || s == "." || s == ".lake/build" { return Ok(None); }
     let mut out = PathBuf::new();
     for c in Path::new(s).components() { match c { Component::Normal(p) => out.push(p), Component::CurDir => continue, _ => anyhow::bail!("unsafe tar path: {raw:?}") } }
-    match out.components().next().and_then(|c| c.as_os_str().to_str()) { None => Ok(None), Some("lib" | "ir") => Ok(Some(out)), _ => anyhow::bail!("tar entry outside lib/ or ir/: {raw:?}") }
+    // Lake packs the entire build tree. Ignore bin only after validating every component.
+    match out.components().next().and_then(|c| c.as_os_str().to_str()) { None | Some("bin") => Ok(None), Some("lib" | "ir") => Ok(Some(out)), _ => anyhow::bail!("tar entry outside lib/ or ir/: {raw:?}") }
 }
 
 fn unpack_lake_archive(canon_dir: &Path, archive: &Path) -> Result<(usize, usize)> {
