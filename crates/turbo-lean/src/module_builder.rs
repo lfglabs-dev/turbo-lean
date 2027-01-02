@@ -34,13 +34,48 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
+pub(crate) mod build_zygote;
+pub(crate) use self::build_zygote::BuildZygotePool;
 mod prefetch;
 pub(crate) use self::prefetch::*;
 
+pub const SLEAN_BACKEND_ENV: &str = "TURBO_LEAN_SLEAN_BACKEND";
+pub const SLEAN_UNTRUSTED_DOMAIN: &str = "slean_untrusted";
+
+pub(crate) fn active_slean_backend_bin() -> Result<Option<PathBuf>> {
+    let Some(raw) = std::env::var_os(SLEAN_BACKEND_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let s = raw.to_string_lossy();
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    let p = PathBuf::from(s.trim());
+    let cand = if p.join("bin/lean").is_file() {
+        p.join("bin/lean")
+    } else if p.join("lean").is_file() {
+        p.join("lean")
+    } else {
+        p
+    };
+    let canon = fs::canonicalize(&cand).with_context(|| {
+        format!(
+            "`--slean-backend` / `{SLEAN_BACKEND_ENV}` binary not found at `{}`",
+            cand.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canon.is_file(),
+        "`--slean-backend` target `{}` is not a regular file",
+        canon.display()
+    );
+    Ok(Some(canon))
+}
+
 pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
     anyhow::ensure!(
-        !audit || domain != "local_unaudited",
-        "kernel audit cannot use the `local_unaudited` trust domain"
+        !audit || (domain != "local_unaudited" && domain != SLEAN_UNTRUSTED_DOMAIN),
+        "kernel audit cannot use the `{domain}` trust domain"
     );
     Ok(())
 }
@@ -52,11 +87,15 @@ pub(crate) mod option_cases;
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Serialize native builds with tests that toggle `TURBO_LEAN_NO_WORKTREE_LINK`.
+    /// Serialize native builds with tests that toggle `TURBO_LEAN_NO_WORKTREE_LINK`. Also clears
+    /// `TURBO_LEAN_IMPORT_PREFETCH`, the prefetch's own switch: exported in a developer's shell or a
+    /// CI job, it would turn off prefetches these tests count on.
     fn native_build_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::pack::tests::env_test_lock()
+        let guard = crate::pack::tests::env_test_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_IMPORT_PREFETCH");
+        guard
     }
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -13232,6 +13271,7 @@ globs = ["Demo.+"]
             true,
             Some(Path::new("/usr/bin/bwrap")),
             1,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -13277,6 +13317,7 @@ globs = ["Demo.+"]
             true,
             None,
             1,
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -13300,6 +13341,7 @@ globs = ["Demo.+"]
             true,
             Some(Path::new("/usr/bin/bwrap")),
             1,
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -13575,6 +13617,140 @@ globs = ["Demo.+"]
                 && empty_node.olean_path.with_extension("trace").is_file()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `W2-FSYNC-BATCH` fixture: a hand-built single-module `ModuleNode` whose destination tree is
+    /// `.lake/build/lib/lean/Proj/Proj/*` under a scratch package root.
+    fn fsync_batch_publish_node(dir: &Path) -> crate::module_builder::dag::ModuleNode {
+        let pkg_root = dir.join("proj");
+        let build_dir = pkg_root.join(".lake/build/lib/lean/Proj");
+        let art = |ext: &str| build_dir.join("Proj").join(format!("Main.{ext}"));
+        serde_json::from_value::<crate::module_builder::dag::ModuleNode>(serde_json::json!({
+            "module_name": "Proj.Main", "pkg_name": "proj", "target_name": "Proj", "is_root_pkg": true,
+            "pkg_root": pkg_root, "src_root": pkg_root.join("src"), "src_path": pkg_root.join("src").join("Main.lean"),
+            "build_lib_lean_dir": build_dir, "build_native_lib_dir": build_dir, "build_ir_dir": build_dir,
+            "olean_path": art("olean"), "ilean_path": art("ilean"), "c_path": art("c"),
+            "is_module": true, "has_prelude": false, "needs_c": false, "needs_co_export": false,
+            "needs_dynlib": false, "precompile_modules": false, "strong_args": [], "weak_args": [],
+            "src_blake3": blake3::hash(b"src").to_hex().to_string(),
+            "direct_dag_deps": [], "external_olean_deps": [], "expected_all_deps": [],
+            "extern_lib_digests": [], "pkg_config_digest": "",
+            "native_unsupported": Option::<String>::None, "link_unsupported": Option::<String>::None,
+        }))
+        .expect("fixture ModuleNode deserializes")
+    }
+
+    fn fsync_batch_stage_files(stage: &Path, tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        fs::create_dir_all(stage).unwrap();
+        let mk = |name: &str| {
+            let p = stage.join(name);
+            fs::write(&p, name.replace('.', "_").into_bytes()).unwrap();
+            p
+        };
+        let f = |ext: &str| mk(&format!("Main.{tag}.{ext}"));
+        (f("olean"), f("ilean"), f("olean.server"), f("olean.private"), f("ir"), f("olean.sig"), f("c"))
+    }
+
+    fn fsync_batch_leftovers(build_dir: &Path) -> Vec<String> {
+        let proj_dir = build_dir.join("Proj");
+        let mut out: Vec<String> = fs::read_dir(&proj_dir).map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".turbo_backup_") || n.starts_with(".turbo_stage_"))
+                .collect()
+        }).unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn test_publish_in_batch_scope_zero_backups_on_empty_target_and_rollback_preserved() {
+        use crate::module_builder::publish::publish_module_artifacts_atomic;
+        let dir = make_temp_test_dir("fsync_batch_publish");
+        let pkg_root = dir.join("proj");
+        let build_dir = pkg_root.join(".lake/build/lib/lean/Proj");
+        let node = fsync_batch_publish_node(&dir);
+        assert!(node.uses_include_str, "legacy ModuleNode without uses_include_str must fail closed to true");
+        let stage = dir.join("stage/Proj");
+        // The publication flock binds `pkg_root` before Phase 1 creates the destination tree.
+        fs::create_dir_all(&build_dir).unwrap();
+        let (tmp_olean, tmp_ilean, tmp_srv, tmp_priv, tmp_ir, tmp_ir_sig, tmp_c) =
+            fsync_batch_stage_files(&stage, "v1");
+
+        let recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        crate::db::set_durability_recorder(recorder.clone());
+
+        // 1. Publishing into an EMPTY target dir under an active batch scope must create zero
+        //    `.turbo_backup_*` (nothing pre-exists to back up) and zero leftover `.turbo_stage_*`,
+        //    defer every destination-parent barrier, and dedupe them to a single flushed barrier
+        //    for that parent at scope end.
+        {
+            let batch_scope = crate::db::DirSyncBatchScope::new();
+            publish_module_artifacts_atomic(
+                &stage, &node, &tmp_olean, &tmp_ilean, &tmp_srv, &tmp_priv, &tmp_ir, &tmp_ir_sig, &tmp_c,
+            )
+            .expect("cold publish succeeds");
+            let evs = recorder.lock().unwrap().clone();
+            assert!(
+                !evs.iter().any(|s| s == "dir:Proj"),
+                "destination-parent barrier must be deferred while the batch scope is alive: {evs:?}"
+            );
+            assert!(
+                fsync_batch_leftovers(&build_dir).is_empty(),
+                "empty target dir must yield zero .turbo_backup_*/.turbo_stage_* leftovers"
+            );
+            batch_scope.finish().expect("build-local batch flush must succeed");
+        }
+        let evs = recorder.lock().unwrap().clone();
+        assert_eq!(
+            evs.iter().filter(|s| *s == "dir:Proj").count(),
+            1,
+            "the scope-end flush must barrier the publish parent exactly once (dedup): {evs:?}"
+        );
+        assert_eq!(fs::read(build_dir.join("Proj/Main.olean")).unwrap(), b"Main_v1_olean", "published artifact must carry the staged bytes");
+        assert!(!crate::db::dir_sync_batch_active(), "batch scope must be fully unwound after finish");
+
+        // 2. A mid-publish rename failure under an active batch scope must still roll back: the
+        //    pre-existing olean is restored byte-identical, the blocker survives, no
+        //    backup/stage leftovers remain, and the scope flush stays failure-free.
+        let dst_ilean = build_dir.join("Proj/Main.ilean");
+        fs::remove_file(&dst_ilean).unwrap();
+        fs::create_dir_all(dst_ilean.join("blocker_subfile")).unwrap();
+        let (tmp_olean2, tmp_ilean2, tmp_srv2, tmp_priv2, tmp_ir2, tmp_ir_sig2, tmp_c2) =
+            fsync_batch_stage_files(&stage, "v2");
+        let res = {
+            let batch_scope = crate::db::DirSyncBatchScope::new();
+            let res = publish_module_artifacts_atomic(
+                &stage, &node, &tmp_olean2, &tmp_ilean2, &tmp_srv2, &tmp_priv2, &tmp_ir2, &tmp_ir_sig2, &tmp_c2,
+            );
+            batch_scope.finish().expect("scope flush stays failure-free across rollback");
+            res
+        };
+        let err_txt = res
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("blocked ilean rename must fail publication");
+        assert!(
+            err_txt.contains("Main.ilean") && err_txt.contains("atomically rename"),
+            "failure must point at the blocked ilean rename: {err_txt}"
+        );
+        drop(res);
+        assert_eq!(fs::read(build_dir.join("Proj/Main.olean")).unwrap(), b"Main_v1_olean", "rollback must restore the pre-publication olean byte-identically");
+        assert!(dst_ilean.join("blocker_subfile").is_dir(), "the rename blocker must survive the failed publication");
+        for (kept, v1) in [
+            ("Main.olean.server", "Main_v1_olean_server"),
+            ("Main.olean.private", "Main_v1_olean_private"),
+            ("Main.ir", "Main_v1_ir"),
+            ("Main.ir.sig", "Main_v1_olean_sig"),
+        ] {
+            assert_eq!(fs::read(build_dir.join("Proj").join(kept)).unwrap(), v1.as_bytes(), "untouched artifacts must keep their v1 bytes after the failed publish");
+        }
+        assert!(fsync_batch_leftovers(&build_dir).is_empty(), "failed publish must clean its staging/backup files: {:?}", fsync_batch_leftovers(&build_dir));
+        assert!(!crate::db::dir_sync_batch_active(), "batch scope must be unwound");
+
+        crate::db::clear_durability_recorder();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -17961,6 +18137,7 @@ root = "Main"
                 false,
                 None,
                 Some(512),
+                false,
             )
         };
         let drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
@@ -18170,6 +18347,7 @@ root = "Main"
             false,
             None,
             Some(512),
+            false,
         )
         .expect_err("Stub.D's reply never validates");
         let outer = format!("{chunk_err}");
@@ -18557,8 +18735,13 @@ globs = ["Down.+"]
                     bg_counter.fetch_sub(1, Ordering::SeqCst);
                 }
                 "compile_subprocess_start" => {
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    // The first compile wave (M1, M2) can never observe background work — no
+                    // compile has finished yet, so no audit / CAS job can exist; only later
+                    // starts can witness the overlap. Their wait must cover the first
+                    // audit's dispatch latency (zygote prewarm + first audit-closure
+                    // materialization + spawn): 120 ms missed it on loaded 4-core CI
+                    // runners even though the audit genuinely ran mid-compile there.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if _mods.iter().any(|m| m == "Batch.M3" || m == "Batch.M4") { 2000 } else { 0 });
                     while std::time::Instant::now() < deadline {
                         if bg_counter.load(Ordering::SeqCst) > 0 {
                             overlap_flag.store(true, Ordering::SeqCst);
@@ -18571,6 +18754,15 @@ globs = ["Down.+"]
             });
 
         let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Pre-populate the one-time embedded `ZygoteWorker` binary (~30-45s cold `lean -c` +
+        // `leanc` bootstrap on a fresh 4-vCPU CI shard) before starting the 2s overlap window, so
+        // `trace1` tests scheduler compile/audit overlap rather than worker binary compilation.
+        let cfg0 = resolve_project_config(&proj_dir)?;
+        crate::zygote::ensure_zygote_binary_at(
+            &store.root,
+            &cfg0.lean_bin,
+            &crate::zygote::build_auditor_bootstrap_env(&cfg0),
+        )?;
         let trace1 = ScopedSchedulerTrace::start(Some(hook1));
         let rep1 = build_project_modules_native(
             &mut store,
@@ -20079,7 +20271,8 @@ globs = ["Down.+"]
         let dir = make_temp_test_dir("fast_local_soundness");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(proj_dir.join("FastLoc"))?;
-        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        fs::write(proj_dir.join("lean-toolchain"), &tc)?;
         fs::write(
             proj_dir.join("lakefile.toml"),
             "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n",
@@ -20913,6 +21106,230 @@ globs = ["Down.+"]
         Ok(())
     }
 
+    // ---- W1 (PR-C2): sharded persistent zygote `--audit` ------------------------------------
+
+    /// W1 fixture: `n` independent root modules under one lib; `src_of` writes each source.
+    /// `lake` pre-builds the `.olean`s so the audit/replay phases run over compiled artifacts.
+    fn w1_proj(dir: &Path, tag: &str, n: usize, src_of: &dyn Fn(usize) -> String) -> Result<(PathBuf, ProjectConfig, String)> {
+        let proj = dir.join(tag);
+        fs::create_dir_all(proj.join("W1"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), format!("name = \"{tag}\"\ndefaultTargets = [\"W1\"]\n[[lean_lib]]\nname = \"W1\"\nglobs = [\"W1.+\"]\n"))?;
+        for i in 0..n {
+            fs::write(proj.join(format!("W1/M{i}.lean")), src_of(i))?;
+        }
+        let out = Command::new("lake").args(["build"]).env("LEAN_NUM_THREADS", "4").current_dir(&proj).output()?;
+        anyhow::ensure!(out.status.success(), "lake build {tag} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, true);
+        Ok((proj, cfg, lp))
+    }
+
+    /// W1 admission matrix (default off; replay miss, unpinned, custom axioms, low budget,
+    /// chunks beyond slots all decline) and fast-reply frame validation (missing/mismatched
+    /// shard confirmation, malformed JSON, negative without violations, panic + success all
+    /// fail; a clean reply passes; a well-formed negative parses). The ZW `forkAudit` frame
+    /// rules (unique id, exact count, zero wait status) run live through the real worker in
+    /// `w1_audit_strict_parity` / `w1_audit_fork_isolation_reuse`.
+    #[test]
+    fn w1_audit_admission_and_frames() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = native_build_env_guard();
+        let reply = |body: &str, code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: body.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mods = vec!["W1.M0".to_string()];
+        {
+            let _off = ScopedEnvVar::unset("TURBO_LEAN_AUDIT_ZYGOTE");
+            assert!(host_effects::audit_fanout(true, 4, 4, true).is_none(), "default off");
+        }
+        let _on = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        assert!(host_effects::audit_fanout(false, 4, 4, true).is_none(), "replay miss declines");
+        assert!(host_effects::audit_fanout(true, 4, 4, false).is_none(), "unpinned declines");
+        {
+            let _ax = ScopedEnvVar::set(crate::splitter::ALLOWED_AXIOMS_ENV, "My.ax");
+            assert!(host_effects::audit_fanout(true, 4, 4, true).is_none(), "custom axioms decline");
+        }
+        assert!(
+            host_effects::audit_fanout(true, 4, 2, true).is_none()
+                && host_effects::audit_fanout(true, 8, 4, true).is_none(),
+            "low budget and chunks-beyond-slots decline"
+        );
+        assert_eq!(host_effects::audit_fanout(true, 4, 4, true).map(|f| f.shards), Some(3), "N = min(chunks, slots - 1)");
+        let clean = r#"{"ok":true,"audited":["W1.M0"],"violations":[],"module_csimp":{"W1.M0":[]},"csimp_admission":"6c4fa00d5f37213dfaec94f7e04426f01769110c69dd37ab563f5e6affcb86f7","audit_forks":3,"shards_completed":3}"#;
+        let parse = |body: &str, code: i32| host_effects::parse_audit_fanout_reply(&reply(body, code), &mods, 3);
+        assert!(parse("garbage", 0).is_err(), "malformed JSON");
+        assert!(parse(r#"{"ok":true,"audited":["W1.M0"],"violations":[]}"#, 0).is_err(), "missing shard confirmation");
+        assert!(parse(r#"{"ok":true,"audited":["W1.M0"],"violations":[],"audit_forks":3,"shards_completed":2}"#, 0).is_err(), "count mismatch");
+        assert!(parse(r#"{"ok":false,"audited":["W1.M0"],"violations":[],"audit_forks":3,"shards_completed":3}"#, 1).is_err(), "negative without violations");
+        let mut panicked = reply(clean, 0);
+        panicked.stderr = b"PANIC at Lean.EnvExtension.panicUnloggedWrite".to_vec();
+        assert!(host_effects::parse_audit_fanout_reply(&panicked, &mods, 3).is_err(), "panic + success");
+        assert!(parse(clean, 0).unwrap().is_some(), "clean fast reply parses");
+        assert!(parse(r#"{"ok":false,"audited":["W1.M0"],"violations":["rejected"],"audit_forks":3,"shards_completed":3}"#, 1).unwrap().is_none(), "well-formed negative parses");
+        Ok(())
+    }
+
+    /// W1: real compiled fixtures — the sharded worker (`--audit-forks=2`, strict standard
+    /// axioms) matches the stock verdict on every policy: standard axioms pass; hidden
+    /// `sorry`, used `native_decide` and a custom axiom all fail in both dispatch modes.
+    #[test]
+    fn w1_audit_strict_parity() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w1_strict_parity");
+        let clean_src = "theorem w1_thm : True := trivial\n".to_string();
+        let bad_src = "theorem w1_sorry : False := by sorry\ntheorem w1_nd : True := by native_decide\naxiom w1_ax : Nat\ntheorem w1_use : True := trivial\n".to_string();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        for (tag, bad) in [("clean", ""), ("bad", bad_src.as_str())] {
+            let (_, cfg, lp) = w1_proj(&dir, tag, 2, &|i| if i == 1 { bad.to_string() } else { clean_src.clone() })?;
+            let mut verdicts = Vec::new();
+            for forks in [None, Some(2)] {
+                let (mut cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, &lp, &[], false)?;
+                cmd.arg("--audit-modules").arg("--skip-child-replay");
+                if let Some(n) = forks {
+                    cmd.arg(format!("--audit-forks={n}")).env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+                }
+                cmd.args(["W1.M0", "W1.M1"]);
+                let v: serde_json::Value = serde_json::from_slice(&cmd.output()?.stdout)?;
+                if forks.is_some() {
+                    assert_eq!(v["audit_forks"].as_u64(), Some(2), "shards dispatched: {v}");
+                    assert_eq!(v["shards_completed"].as_u64(), Some(2), "shards validated: {v}");
+                }
+                verdicts.push(v["ok"].as_bool().unwrap_or(false));
+            }
+            assert_eq!(verdicts[0], verdicts[1], "{tag}: sharded verdict must match stock");
+            assert_eq!(verdicts[0], tag == "clean", "{tag}: expected verdict parity");
+        }
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: a theorem forged via `debug.skipKernelTC` (`False := True.intro`) is rejected by
+    /// the cold independent kernel replay BEFORE any sharded fast path can run, and bytes
+    /// swapped at the audit postcheck fail closed without minting audited authority.
+    #[test]
+    fn w1_audit_kernel_replay() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _zygote = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        let dir = make_temp_test_dir("w1_kernel_replay");
+        let forge = "import Lean\nopen Lean Elab Command Term\nelab \"forge_bad\" : command => liftTermElabM do\n  withOptions (fun o => o.setBool `debug.skipKernelTC true) do\n    Lean.addDecl <| .thmDecl {name := `bad, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro}\nforge_bad\n";
+        let (proj, _, _) = w1_proj(&dir, "forged", 2, &|i| if i == 0 { forge.to_string() } else { "import W1.M0\ntheorem uses_bad : False := bad\n".to_string() })?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let err = format!("{:#}", build_project_modules_native(&mut store, &proj, &[], "trusted", 1, false, true, None).unwrap_err());
+        assert!(err.contains("KernelReplay") || err.contains("kernel re-check"), "{err}");
+        let (swap_proj, cfg2, lp2) = w1_proj(&dir, "swap", 2, &|_| "theorem w1_thm : True := trivial\n".to_string())?;
+        let target = std::sync::Arc::new(swap_proj.join(".lake/build/lib/lean/W1/M0.olean"));
+        let hook_target = std::sync::Arc::clone(&target);
+        let swap_hook: std::sync::Arc<NativeSchedulerTestHook> = std::sync::Arc::new(move |kind: &str, mods: &[String]| {
+            if kind == "audit_subprocess_end" && mods.iter().any(|m| m == "W1.M0") && hook_target.is_file() {
+                let _ = fs::write(&*hook_target, b"FORGED_BYTES");
+            }
+        });
+        let mut store2 = TurboStore::open(Some(&dir.join("store_swap")))?;
+        let _trace = ScopedSchedulerTrace::start(Some(swap_hook));
+        let swap_err = build_project_modules_native(&mut store2, &swap_proj, &[], "trusted", 1, false, true, None)
+            .expect_err("postcheck swap must fail the build");
+        assert!(swap_err.to_string().contains("mutated during `.olean` kernel audit"), "{swap_err:#}");
+        let mut lookup = ReplayLookupBatchCache::new(&store2, &cfg2, &lp2);
+        assert!(!lookup.is_audited_in_store(&store2, &cfg2, &lp2, "W1.M0", &target), "swapped bytes never mint authority");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: 32 modules, 4 admitted slots, default chunks — the stock ladder runs 4 policy
+    /// execs while the sharded dispatch runs ONE import exec whose reply confirms 3 distinct
+    /// fork children and 3 validated completions (fresh child-local state, nothing crosses
+    /// shards, and the launch counts come from the scheduler's own audit events).
+    #[test]
+    fn w1_audit_fork_isolation_reuse() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
+        let _mem = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "61440");
+        let dir = make_temp_test_dir("w1_fork_reuse");
+        let (_, cfg, lp) = w1_proj(&dir, "iso", 32, &|_| "theorem w1_thm : True := trivial\n".to_string())?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let mods: Vec<String> = (0..32).map(|i| format!("W1.M{i}")).collect();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let direct = |fanout: bool| -> Result<usize> {
+            let _zygote = fanout.then(|| ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1"));
+            let trace = ScopedSchedulerTrace::start(None);
+            let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg, &mods, &lp)?);
+            let res = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store.root, &cfg, &dag, &mods, &snap, &lp, false)?;
+            let launches = trace.take_events().into_iter().filter(|e| e.kind == "audit_subprocess_start").count();
+            assert!(res.outcomes.values().all(|(r, _)| r.is_ok()), "all 32 modules must pass");
+            assert_eq!(launches, if fanout { 1 } else { 4 }, "launch count");
+            drop(_zygote);
+            Ok(launches)
+        };
+        assert_eq!(direct(false)?, 4, "stock: one policy exec per chunk");
+        assert_eq!(direct(true)?, 1, "sharded: one exec, 3 forks instead of 3 sibling execs");
+        let (mut cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, &lp, &[], false)?;
+        cmd.arg("--audit-modules").arg("--skip-child-replay").arg("--audit-forks=3").env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+        mods.iter().for_each(|m| { cmd.arg(m); });
+        let v: serde_json::Value = serde_json::from_slice(&cmd.output()?.stdout)?;
+        assert_eq!(v["ok"].as_bool(), Some(true), "{v}");
+        assert_eq!(v["audit_forks"].as_u64(), Some(3), "3 distinct children dispatched: {v}");
+        assert_eq!(v["shards_completed"].as_u64(), Some(3), "3 completions validated: {v}");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    /// W1: injected fanout-parent faults (child exit, truncated reply, hung parent) each
+    /// discard the fast attempt and enter the stock ladder exactly once with identical
+    /// good/bad outcomes, and a well-formed negative on a clean batch contradicts the
+    /// all-pass stock re-audit into a hard dispatch discrepancy, never an upgrade.
+    #[test]
+    fn w1_audit_fallback() -> Result<()> {
+        use host_effects::AUDIT_FANOUT_TEST_FAULT;
+        let set_fault = |f: Option<&'static str>| *AUDIT_FANOUT_TEST_FAULT.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = f;
+        let _guard = native_build_env_guard();
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
+        let _mem = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "61440");
+        let _zygote = ScopedEnvVar::set("TURBO_LEAN_AUDIT_ZYGOTE", "1");
+        let dir = make_temp_test_dir("w1_fallback");
+        let clean_src = "theorem w1_thm : True := trivial\n".to_string();
+        let sorry_src = "theorem w1_thm : False := by sorry\n".to_string();
+        let (_, cfg, lp) = w1_proj(&dir, "fb", 24, &|i| if i == 23 { sorry_src.clone() } else { clean_src.clone() })?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let mods: Vec<String> = (0..24).map(|i| format!("W1.M{i}")).collect();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let run = || -> Result<(AuditBatchWorkerOutcome, usize)> {
+            let trace = ScopedSchedulerTrace::start(None);
+            let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg, &mods, &lp)?);
+            let outcomes = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store.root, &cfg, &dag, &mods, &snap, &lp, false)?.outcomes;
+            let launches = trace.take_events().into_iter().filter(|e| e.kind == "audit_subprocess_start").count();
+            Ok((outcomes, launches))
+        };
+        let good_bad = |o: &AuditBatchWorkerOutcome| mods.iter().map(|m| o[m].0.is_ok()).collect::<Vec<_>>();
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_AUDIT_ZYGOTE");
+        let (prime, ladder) = run()?;
+        drop(_off);
+        assert!(!prime.values().all(|(r, _)| r.is_ok()), "the sorry module must fail the stock ladder");
+        // Infrastructure faults: one fast exec plus the stock ladder exactly once, and the
+        // same per-module good/bad outcomes as the stock prime (no partial authority).
+        for fault in ["exit", "truncated", "hang"] {
+            set_fault(Some(fault));
+            let (outcomes, launches) = run()?;
+            set_fault(None);
+            assert_eq!(launches, 1 + ladder, "{fault}: fast exec plus one stock ladder");
+            assert_eq!(good_bad(&outcomes), good_bad(&prime), "{fault}: identical good/bad outcomes");
+        }
+        // A well-formed negative contradicted by an all-clean stock re-audit is a hard
+        // dispatch discrepancy, never an authority upgrade.
+        let (_, cfg_c, lp_c) = w1_proj(&dir, "fbc", 24, &|_| clean_src.clone())?;
+        let dag_c = build_module_dag(&cfg_c, &[])?;
+        let mods_c: Vec<String> = (0..24).map(|i| format!("W1.M{i}")).collect();
+        let store_c = TurboStore::open(Some(&dir.join("store_clean")))?;
+        set_fault(Some("negative"));
+        let snap = std::sync::Arc::new(crate::zygote::materialize_bound_audit_closure(&cfg_c, &mods_c, &lp_c)?);
+        let neg = host_effects::run_audit_or_replay_batch_worker_bound_with_csimp(&store_c.root, &cfg_c, &dag_c, &mods_c, &snap, &lp_c, false);
+        set_fault(None);
+        assert!(neg.map(|_| String::new()).unwrap_err().to_string().contains("dispatch discrepancy"), "hard discrepancy");
+        crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
     #[test]
     fn test_record_verified_dep_source_preserves_manifest_when_workspace_lake_inputs_present(
     ) -> Result<()> {
@@ -21327,6 +21744,268 @@ globs = ["Down.+"]
         assert_eq!(cone_rows(&store), 1, "no cone row for the flipped cone");
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    struct AuditedChain {
+        dir: PathBuf,
+        proj: PathBuf,
+        store: TurboStore,
+        cfg: ProjectConfig,
+        lp: String,
+    }
+
+    const CHAIN_ROOTS: [&str; 2] = ["Ha.Leaf", "Ha.Top"];
+
+    fn chain_mods(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Lake-built `DepLib` (path dependency) <- `Ha.Leaf` <- `Ha.Top`, all audited in `store`, with
+    /// `.turbo_verified_sources.json` hydrated from it. `None` without an installed toolchain. The
+    /// caller holds the environment guards.
+    fn audited_chain(tag: &str) -> Result<Option<AuditedChain>> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(None);
+        }
+        let dir = make_temp_test_dir(tag);
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Ha"))?;
+        fs::create_dir_all(proj.join("dep"))?;
+        let proj = proj.canonicalize()?;
+        let tc = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"),
+        )?;
+        for root in [proj.clone(), proj.join("dep")] {
+            fs::write(root.join("lean-toolchain"), &tc)?;
+        }
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"ha\"\ndefaultTargets = [\"Ha\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n[[lean_lib]]\nname = \"Ha\"\nglobs = [\"Ha.+\"]\n",
+        )?;
+        fs::write(
+            proj.join("dep/lakefile.toml"),
+            "name = \"dep\"\n[[lean_lib]]\nname = \"DepLib\"\n",
+        )?;
+        fs::write(proj.join("dep/DepLib.lean"), "def depVal : Nat := 1\n")?;
+        fs::write(
+            proj.join("Ha/Leaf.lean"),
+            "import DepLib\ndef leafVal : Nat := depVal\n",
+        )?;
+        fs::write(
+            proj.join("Ha/Top.lean"),
+            "import Ha.Leaf\ntheorem top_ok : leafVal = 1 := rfl\n",
+        )?;
+        lake_build_ok(&proj, "Ha")?;
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, false);
+        crate::zygote::audit_compiled_modules_with_zygote(
+            &store,
+            &cfg,
+            &chain_mods(&["DepLib", "Ha.Leaf", "Ha.Top"]),
+            &lp,
+            &[],
+            false,
+        )?;
+        hydrate_project_traces_with_store(&proj, Some(&store))?;
+        Ok(Some(AuditedChain {
+            dir,
+            proj,
+            store,
+            cfg,
+            lp,
+        }))
+    }
+
+    fn lake_build_ok(proj: &Path, target: &str) -> Result<()> {
+        let out = Command::new("lake")
+            .args(["build", target])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(proj)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "lake build {target} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    fn read_root_manifest(proj: &Path) -> Result<VerifiedDepManifest> {
+        let path = proj.join(".lake/build/.turbo_verified_sources.json");
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    #[test]
+    fn hydrate_preserves_only_store_confirmed_kernel_audited_entries() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("hydrate_preserve")? else {
+            return Ok(());
+        };
+        let manifest = read_root_manifest(&c.proj)?;
+        for rel in ["Ha/Leaf.lean", "Ha/Top.lean"] {
+            assert!(manifest.modules[rel].kernel_audited, "{rel}");
+        }
+        let specs = discover_all_package_module_specs(&c.cfg.root_pkg, true);
+        let inputs = workspace_lake_inputs_digest(&c.cfg)?;
+        let kept = |store: &TurboStore, m: &VerifiedDepManifest, written: &[_]| -> Vec<String> {
+            preserved_audited_root_entries(store, &c.cfg, m, &specs, written, &inputs)
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(
+            kept(&c.store, &manifest, &[]),
+            ["Ha/Leaf.lean", "Ha/Top.lean"]
+        );
+        let leaf_entry = manifest.modules["Ha/Leaf.lean"].clone();
+        assert_eq!(
+            kept(&c.store, &manifest, &[("Ha/Leaf.lean".into(), leaf_entry)]),
+            ["Ha/Top.lean"],
+            "an entry this run wrote is not replaced"
+        );
+
+        // A manifest alone, a cleared audit bit, or another policy preserves nothing.
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert!(kept(&other_store, &manifest, &[]).is_empty());
+        let mut unaudited = manifest.clone();
+        for e in unaudited.modules.values_mut() {
+            e.kernel_audited = false;
+        }
+        assert!(kept(&c.store, &unaudited, &[]).is_empty());
+        let mut other_policy = manifest.clone();
+        other_policy.kernel_policy_digest.push('x');
+        assert!(kept(&c.store, &other_policy, &[]).is_empty());
+
+        // An edited source drops only its own entry; a changed `.olean` is never vouched for.
+        let top_src = c.proj.join("Ha/Top.lean");
+        let top_v1 = fs::read(&top_src)?;
+        fs::write(&top_src, "import Ha.Leaf\ntheorem top_ok : 1 = 1 := rfl\n")?;
+        assert_eq!(kept(&c.store, &manifest, &[]), ["Ha/Leaf.lean"]);
+        fs::write(&top_src, top_v1)?;
+        let top_olean = c.proj.join(".lake/build/lib/lean/Ha/Top.olean");
+        let mut bytes = fs::read(&top_olean)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::remove_file(&top_olean)?;
+        fs::write(&top_olean, bytes)?;
+        assert_eq!(kept(&c.store, &manifest, &[]), ["Ha/Leaf.lean"]);
+
+        // End to end: without a trace hydration cannot re-verify `Ha.Leaf`, but keeps its audit.
+        fs::remove_file(c.proj.join(".lake/build/lib/lean/Ha/Leaf.trace"))?;
+        hydrate_project_traces_with_store(&c.proj, Some(&c.store))?;
+        assert!(read_root_manifest(&c.proj)?.modules["Ha/Leaf.lean"].kernel_audited);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn zygote_audit_skips_replayed_modules_but_still_audits_their_policy() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("audit_skip_replay")? else {
+            return Ok(());
+        };
+        fs::write(
+            c.proj.join("Ha/Bad.lean"),
+            "import Ha.Leaf\ntheorem bad : False := sorry\n",
+        )?;
+        lake_build_ok(&c.proj, "Ha.Bad")?;
+        let mods = chain_mods(&["Ha.Bad", "Ha.Leaf", "Ha.Top"]);
+        let snap = crate::zygote::materialize_bound_audit_closure(&c.cfg, &mods, &c.lp)?;
+        let (snap_lp, _) = crate::zygote::ensure_bound_audit_closure(&snap, "test")?;
+        let snap_lp = crate::zygote::snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+        let need = |store: &TurboStore| {
+            crate::zygote::modules_needing_kernel_replay(
+                store, &c.cfg, &snap, &snap_lp, &c.lp, &mods,
+            )
+        };
+        assert_eq!(need(&c.store), ["Ha.Bad"], "only the new module is replayed");
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert_eq!(need(&other_store), mods, "no authority, no skip");
+
+        // With replay authority but no audit, the replay is skipped and the policy audit rejects it.
+        let bad = chain_mods(&["Ha.Bad"]);
+        crate::zygote::record_snapshot_modules_in_store(
+            &c.store,
+            &c.cfg,
+            &snap,
+            &bad,
+            &[],
+            &c.lp,
+            None,
+        )?;
+        assert!(need(&c.store).is_empty());
+        let audit = |m: &[String]| {
+            crate::zygote::audit_compiled_modules_with_zygote(
+                &c.store,
+                &c.cfg,
+                m,
+                &c.lp,
+                &[],
+                false,
+            )
+        };
+        assert!(audit(&mods).is_err(), "`sorry` must still fail the audit");
+        assert!(audit(&bad).is_err());
+        audit(&chain_mods(&CHAIN_ROOTS))?;
+        drop(snap);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn posture_reuses_audited_oleans_above_dependency_package_imports() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(c) = audited_chain("posture_reuse")? else {
+            return Ok(());
+        };
+        // Without root-package traces only the manifest and `store` can vouch for the `.olean`s.
+        for m in ["Leaf", "Top"] {
+            fs::remove_file(c.proj.join(format!(".lake/build/lib/lean/Ha/{m}.trace")))?;
+        }
+        let dirty = |store: &TurboStore| -> Result<Vec<String>> {
+            // Targeting the dependency module makes it a DAG node rather than an external `.olean`.
+            let dag = build_module_dag(&c.cfg, &chain_mods(&["@dep/+DepLib", "Ha.Leaf", "Ha.Top"]))?;
+            assert_eq!(dag.nodes["Ha.Leaf"].direct_dag_deps, ["DepLib"]);
+            Ok(crate::zygote::find_stale_or_missing_posture_modules(
+                &c.cfg, &dag, &c.proj, store, &c.lp,
+            ))
+        };
+        assert!(dirty(&c.store)?.is_empty(), "{:?}", dirty(&c.store)?);
+        let other_store = TurboStore::open(Some(&c.dir.join("other_store")))?;
+        assert_eq!(
+            dirty(&other_store)?,
+            CHAIN_ROOTS,
+            "a manifest without store authority vouches for nothing"
+        );
+
+        // An edited import is dirty and so is its unchanged importer.
+        let leaf = c.proj.join("Ha/Leaf.lean");
+        let leaf_v1 = fs::read(&leaf)?;
+        fs::write(&leaf, "import DepLib\ndef leafVal : Nat := depVal + 0\n")?;
+        assert_eq!(dirty(&c.store)?, CHAIN_ROOTS);
+        fs::write(&leaf, leaf_v1)?;
+
+        // So is everything above a dependency-package module whose own artifact is stale.
+        fs::write(c.proj.join("dep/DepLib.lean"), "def depVal : Nat := 2\n")?;
+        assert_eq!(dirty(&c.store)?, ["DepLib", "Ha.Leaf", "Ha.Top"]);
+        crate::zygote::purge_snapshot_dir(&c.dir);
+        let _ = fs::remove_dir_all(&c.dir);
         Ok(())
     }
 
@@ -22253,9 +22932,10 @@ end Fixture
             );
         }
 
-        // Without csimp permission, `are_all_project_oleans_replayed_in_store` must return false
-        // and `ensure_project_and_imported_oleans_replayed_in_store` must reject the `.olean` via
-        // the compiled kernel auditor.
+        // Without the csimp name pin, the stored policy-bound audit record no longer matches
+        // (`are_all_project_oleans_replayed_in_store` stays false), while the fresh compiled
+        // kernel audit ADMITS the clean same-owner registration semantically (W1.5-CSIMP-B:
+        // the `TURBO_LEAN_ALLOWED_CSIMP` manual name pin no longer gates project `@[csimp]`).
         assert!(
             !crate::lake_build::are_all_project_oleans_replayed_in_store(
                 &store,
@@ -22264,17 +22944,11 @@ end Fixture
             ),
             "replay-only or different-policy `.olean` must not satisfy `are_all_project_oleans_replayed_in_store`"
         );
-        let audit_err = crate::lake_build::ensure_project_and_imported_oleans_replayed_in_store(
+        crate::lake_build::ensure_project_and_imported_oleans_replayed_in_store(
             &store,
             &canon,
             &file_hashes,
-        )
-        .expect_err("unpermitted csimp `.olean` must fail compiled kernel audit");
-        assert!(
-            format!("{audit_err:#}").contains("audit")
-                || format!("{audit_err:#}").contains("csimp"),
-            "unexpected error: {audit_err:#}"
-        );
+        )?;
 
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
@@ -24073,9 +24747,14 @@ end Fixture
         }
         std::env::remove_var("TURBO_LEAN_JOBS");
         // Unset, the memory governor sizes it: 512 MiB per worker, so 512 MiB in all is no prefetch.
+        // Set, `--jobs` and `TURBO_LEAN_JOBS` still never take it past the governor.
         for (mb, want) in [("65536", cap), ("1024", 2.min(cap)), ("512", 1)] {
             std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", mb);
             assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            assert_eq!(import_prefetch_workers(Some(8)), want, "--jobs 8, TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            std::env::set_var("TURBO_LEAN_JOBS", "8");
+            assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_JOBS=8, TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            std::env::remove_var("TURBO_LEAN_JOBS");
         }
         // Concurrent calls share one budget; fewer than two free means no prefetch.
         let leased = std::sync::atomic::AtomicUsize::new(0);
@@ -24087,6 +24766,121 @@ end Fixture
         assert_eq!(lease(1).workers, 0, "one worker is no prefetch");
         drop((b, c));
         assert_eq!(leased.load(Ordering::SeqCst), 0);
+    }
+
+    /// Where the root package's filesystem keeps no subsecond timestamps (forced here on this thread),
+    /// the walks would serve none of the prefetch's entries, so it reads nothing and stores nothing;
+    /// with them, the same call visits the closure.
+    #[test]
+    fn import_prefetch_reads_nothing_without_subsecond_timestamps() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_whole_seconds");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        /// Clears this thread's forced timestamp granularity on drop, an unwind included.
+        struct Granularity;
+        impl Drop for Granularity {
+            fn drop(&mut self) {
+                crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(None);
+            }
+        }
+        let (whole, entries) = in_one_window(|| {
+            let report = {
+                let _reset = Granularity;
+                crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(Some(1_000_000_000));
+                prefetch_import_closure(&fx.app, &fx.targets, 4)
+            };
+            // Counted with this thread's real timestamps again, so a stored entry would show.
+            Ok((report, memo_entries(&fx)))
+        })?;
+        assert_eq!((whole, entries), (ImportPrefetchReport::default(), 0), "whole-second timestamps");
+        let (sub, entries) = in_one_window(|| {
+            let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
+            Ok((report, memo_entries(&fx)))
+        })?;
+        assert_eq!((sub.modules, entries), (2, fx.artifacts.len()), "subsecond timestamps: {sub:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The test guard clears `TURBO_LEAN_IMPORT_PREFETCH`, so a value exported where the tests run
+    /// cannot turn off the prefetches they count on. The variable is set while holding the lock the
+    /// guard takes, so no test holding the guard sees it change; between that and the guard it reads
+    /// `on`, which changes nothing for a test that reads it without the guard.
+    #[test]
+    fn native_build_env_guard_clears_the_prefetch_switch() {
+        {
+            let _lock = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "on");
+        }
+        let _env_guard = native_build_env_guard();
+        assert_eq!(std::env::var_os("TURBO_LEAN_IMPORT_PREFETCH"), None);
+    }
+
+    /// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch over `--jobs` and
+    /// `TURBO_LEAN_JOBS`: `0` and every off word turn the prefetch off whatever they say, `1` and
+    /// every on word leave it as unset does, a larger number caps it at that many workers, and
+    /// anything else changes nothing. A refresh's prefetch with it off starts no workers, and with it
+    /// unset it does (skipped on one CPU, where it never would).
+    #[test]
+    fn import_prefetch_workers_follow_turbo_lean_import_prefetch() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cap = cpus.min(8);
+        let _own = ScopedEnvVar::set("TURBO_LEAN_IMPORT_PREFETCH", "");
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "");
+        let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
+        for unchanged in ["", "x", "-1", "1", "on", "true", "yes", " On "] {
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", unchanged);
+            assert_eq!(import_prefetch_workers(None), cap, "TURBO_LEAN_IMPORT_PREFETCH={unchanged:?}");
+            assert_eq!(import_prefetch_workers(Some(3)), 3.min(cpus), "TURBO_LEAN_IMPORT_PREFETCH={unchanged:?}");
+        }
+        for off in ["0", "off", "false", "no", "none", "disable", "disabled", " OFF "] {
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", off);
+            assert_eq!(import_prefetch_workers(None), 1, "{off:?} turns the prefetch off");
+            assert_eq!(import_prefetch_workers(Some(8)), 1, "{off:?} wins over --jobs");
+            std::env::set_var("TURBO_LEAN_JOBS", "8");
+            assert_eq!(import_prefetch_workers(None), 1, "{off:?} wins over TURBO_LEAN_JOBS");
+            std::env::set_var("TURBO_LEAN_JOBS", "");
+        }
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "2");
+        assert_eq!(import_prefetch_workers(None), 2.min(cpus), "2 caps the governor's number");
+        assert_eq!(import_prefetch_workers(Some(6)), 2.min(cpus), "2 caps --jobs");
+        assert_eq!(import_prefetch_workers(Some(1)), 1, "a cap never raises --jobs 1");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "100000");
+        assert_eq!(import_prefetch_workers(None), cap, "a large cap leaves the other caps");
+        if cpus < 2 {
+            eprintln!("skipping the refresh half: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
+        let dir = make_temp_test_dir("import_prefetch_own_switch");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "off");
+        // Only the switch makes this 1; an empty lease budget alone would not.
+        assert_eq!(import_prefetch_workers(Some(4)), 1, "the switch sizes the refresh below to one worker");
+        let off = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
+        assert_eq!(off.workers, 0, "TURBO_LEAN_IMPORT_PREFETCH=off: {off:?}");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "");
+        // Another test's prefetch may hold the process budget for a moment, so this one may need
+        // a few tries.
+        let mut on = ImportPrefetchReport::default();
+        for _ in 0..20 {
+            on = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
+            if on.workers > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(on.workers >= 2, "unset, the refresh's prefetch runs: {on:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// The prefetch decides nothing. On a passing fixture and on fixtures that fail closed (a
@@ -24346,6 +25140,9 @@ end Fixture
         };
         let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "8");
+        // The memory governor bounds `--jobs`, so a host short of memory would size one worker
+        // and the `--jobs 4` half below would never run; 64 GiB leaves it at `--jobs`.
+        let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
         let (top, both) = (&fx.targets[..], [fx.targets[0].clone(), fx.app.join("App/Extra.lean")]);
         let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
         let visits = in_one_window(|| {
@@ -24704,7 +25501,7 @@ end Fixture
                 let control = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
                 Ok((control, memo_entries(&fx)))
             })?;
-            assert!(control.workers >= 2 && stored > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4: {control:?}");
+            assert!(control.workers >= 2 && stored > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4 and a 64 GiB budget: {control:?}");
             println!("{PREFETCH_CHILD_PASSED}");
             return Ok(());
         }
@@ -24729,8 +25526,11 @@ end Fixture
         anyhow::ensure!(manifest["packages"].as_array().is_some_and(|p| p.len() == 1), "{manifest}");
         manifest["packages"][0]["configFile"] = serde_json::json!("lakefile.lean");
         fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        // The memory governor bounds `TURBO_LEAN_JOBS`; a fixed budget keeps the child's worker
+        // count from depending on the host's free memory.
         let envs = [
             ("TURBO_LEAN_JOBS", "4".into()),
+            ("TURBO_LEAN_MAX_MEMORY_MB", "65536".into()),
             ("TURBO_LEAN_NO_WORKTREE_LINK", "1".into()),
             ("TURBO_LEAN_STAGING_DIR", dir.join("shm").into_os_string()),
         ];
@@ -24794,8 +25594,8 @@ end Fixture
 
     /// Companions are read as the walks' miss path reads them, under the package's shared
     /// publication flock: while a publisher holds the exclusive flock with the `.ilean` replaced
-    /// (and the `.olean` not yet), the prefetch stores no entry for the new `.ilean`; once it is
-    /// released, the prefetch reads the set.
+    /// (and the `.olean` not yet), the prefetch, which reached the `.olean`, stores no entry for the
+    /// new `.ilean` and does not wait; once the flock is released, the next call reads the set.
     #[test]
     fn import_prefetch_reads_companions_under_the_publication_flock() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -24821,15 +25621,18 @@ end Fixture
         while entry(&leaf).is_none() && Instant::now() < deadline && current_memo_window() == window {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let reached = entry(&leaf).is_some();
         std::thread::sleep(std::time::Duration::from_millis(500));
         let during = entry(&ilean).is_some();
         drop(publisher);
         let report = prefetch.join().map_err(|_| anyhow::anyhow!("the prefetch thread panicked"))?;
         assert!(!during, "the `.ilean` was read while the publication was under way");
+        let again = prefetch_import_closure(&fx.app, &fx.targets, 4);
         if current_memo_window() == window {
+            assert!(reached, "no `.olean` entry within 20 s: the worker never reached the companions");
             assert_eq!(report.modules, 2, "{report:?}");
             let after = entry(&ilean).map(|e| e.blake3);
-            assert_eq!(after, Some(*blake3::hash(&bytes).as_bytes()), "the set read after the publish");
+            assert_eq!(after, Some(*blake3::hash(&bytes).as_bytes()), "the set read after the publish: {again:?}");
         } else {
             eprintln!("skipping the after-publish half: another test moved the memo window");
         }
@@ -24876,8 +25679,10 @@ end Fixture
 
     /// A worker whose companions all have entries for their current stats takes no flock: while a
     /// publisher holds both packages' exclusive flocks, the prefetch of a closure the walks' miss
-    /// path has already hashed returns without waiting. The control: under the same flocks, the
-    /// prefetch of the same closure on empty memos waits for them, then reads every companion.
+    /// path has already hashed tries neither flock and serves every entry. The control: under the
+    /// same flocks, the prefetch of the same closure on empty memos tries both flocks, does not wait
+    /// for them, and leaves the companions to the walk; once they are released, the next call in the
+    /// window reads every companion.
     #[test]
     fn import_prefetch_takes_no_flock_when_every_companion_is_cached() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -24886,8 +25691,9 @@ end Fixture
             return Ok(());
         };
         let oleans = [fx.app.join(".lake/build/lib/lean/App/Base.olean"), fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean")];
-        // Whether the prefetch returned while the flocks were held, its report, and how many
-        // artifacts had a memo entry before and after it.
+        // Whether the prefetch returned while the flocks were held, its report, how many
+        // artifacts had a memo entry before and after it, the packages whose flock it tried, and
+        // the entries after a second call once the flocks were released.
         let under_publishers = |cached: bool| {
             in_one_window(|| {
                 // A new shm staging directory each window, so only what this window hashed is found.
@@ -24901,14 +25707,15 @@ end Fixture
                     }
                 }
                 let before = memo_entries(&fx);
+                let tries_from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
                 let publishers = [
                     crate::shm_cache::acquire_publish_flock(&fx.app, true, true)?,
                     crate::shm_cache::acquire_publish_flock(&fx.dep, true, true)?,
                 ];
                 let (app, targets, (tx, rx)) = (fx.app.clone(), fx.targets.clone(), std::sync::mpsc::channel());
                 let spawned = std::thread::Builder::new().spawn(move || tx.send(prefetch_import_closure(&app, &targets, 4)));
-                let wait = std::time::Duration::from_secs(if cached { 20 } else { 2 });
-                let within = if spawned.is_ok() { rx.recv_timeout(wait).ok() } else { None };
+                let within = if spawned.is_ok() { rx.recv_timeout(std::time::Duration::from_secs(20)).ok() } else { None };
+                let during = memo_entries(&fx);
                 drop(publishers);
                 let _worker = spawned?;
                 let returned = within.is_some();
@@ -24916,25 +25723,36 @@ end Fixture
                     Some(report) => report,
                     None => rx.recv()?,
                 };
-                Ok((returned, report, before, memo_entries(&fx)))
+                let tried: BTreeSet<PathBuf> = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner())[tries_from..]
+                    .iter()
+                    .filter_map(|(pkg, _)| fs::canonicalize(pkg).ok())
+                    .filter(|pkg| *pkg == fx.app || *pkg == fx.dep)
+                    .collect();
+                prefetch_import_closure(&fx.app, &fx.targets, 4);
+                Ok((returned, report, before, during, tried, memo_entries(&fx)))
             })
         };
-        let (returned, report, before, after) = under_publishers(true)?;
+        let (returned, report, before, during, tried, after) = under_publishers(true)?;
         assert_eq!(before, fx.artifacts.len(), "the walks' miss path hashed every artifact first");
         assert!(returned, "the prefetch of a cached closure waited for a package's flock: {report:?}");
-        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
-        let (returned, report, before, after) = under_publishers(false)?;
+        assert!(tried.is_empty(), "the prefetch of a cached closure tried a flock: {tried:?}");
+        assert_eq!((report.modules, during, after), (2, fx.artifacts.len(), fx.artifacts.len()), "{report:?}");
+        let (returned, report, before, during, tried, after) = under_publishers(false)?;
         assert_eq!(before, 0, "the control starts on empty memos");
-        assert!(!returned, "the prefetch of an uncached closure did not wait for the flocks: {report:?}");
-        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
+        assert!(returned, "the prefetch of an uncached closure waited for the flocks: {report:?}");
+        assert_eq!(tried, BTreeSet::from([fx.app.clone(), fx.dep.clone()]), "the control tried both flocks");
+        assert_eq!((report.modules, during), (2, oleans.len()), "only the `.olean`s, read lock-free: {report:?}");
+        assert_eq!(after, fx.artifacts.len(), "the next call after the release reads every companion");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
     /// A refresh's prefetch whose threads the OS refuses (here `RLIMIT_NPROC`, set in a child
-    /// process so no other test shares the limit) returns instead of failing the refresh, though
-    /// the failed spawn panics outside the per-module catch. Skipped where the limit does not bind
-    /// (a privileged user).
+    /// process so no other test shares the limit) visits the whole closure on the calling thread:
+    /// the failed spawn is no panic (none is caught, and none reaches the default hook's stderr),
+    /// so a `panic = "abort"` build would not abort here. Skipped where the limit does not bind (a
+    /// privileged user), and on one CPU, which caps the refresh's prefetch at one worker, so that
+    /// no thread would be asked for.
     #[test]
     #[cfg(target_os = "linux")]
     fn import_prefetch_survives_a_failed_thread_spawn() -> Result<()> {
@@ -24948,17 +25766,19 @@ end Fixture
             let one = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
             anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &one) } == 0, "setrlimit");
             let refused = std::thread::Builder::new().spawn(|| ()).is_err();
-            let run = |f: &dyn Fn() -> ImportPrefetchReport| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            let inner = run(&|| prefetch_import_closure(&app, &targets, 4));
-            let outer = run(&|| prefetch_import_closure_for_refresh(&app, &targets, Some(4)));
+            let refresh = std::panic::catch_unwind(|| prefetch_import_closure_for_refresh(&app, &targets, Some(4)));
             anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } == 0, "setrlimit back");
             if !refused {
                 println!("SPAWN-NOT-REFUSED");
                 return Ok(());
             }
-            assert!(inner.is_err(), "the spawn failure panics the prefetch itself: {inner:?}");
-            assert_eq!(outer.ok(), Some(ImportPrefetchReport::default()), "the refresh's prefetch returns");
-            println!("SPAWN-REFUSED-AND-SURVIVED");
+            let report = refresh.map_err(|_| anyhow::anyhow!("the refresh's prefetch panicked"))?;
+            assert!(report.workers >= 2 && report.modules == 2, "the whole closure, on this thread: {report:?}");
+            println!("SPAWN-REFUSED-AND-VISITED");
+            return Ok(());
+        }
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker, so no thread is asked for");
             return Ok(());
         }
         let _env_guard = native_build_env_guard();
@@ -24970,20 +25790,24 @@ end Fixture
             .args(["--exact", "module_builder::tests::import_prefetch_survives_a_failed_thread_spawn", "--nocapture"])
             .env(CHILD, &fx.app)
             .env("TURBO_LEAN_STAGING_DIR", dir.join("shm"))
+            // A fixed budget, so the memory governor cannot take `Some(4)` below two workers.
+            .env("TURBO_LEAN_MAX_MEMORY_MB", "65536")
+            .env_remove("TURBO_LEAN_IMPORT_PREFETCH")
             .output()?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{stdout}\n{stderr}");
         if stdout.contains("SPAWN-NOT-REFUSED") {
             eprintln!("skipping: RLIMIT_NPROC does not bind for this user");
         } else {
-            assert!(stdout.contains("SPAWN-REFUSED-AND-SURVIVED"), "{stdout}");
+            assert!(stdout.contains("SPAWN-REFUSED-AND-VISITED"), "{stdout}");
+            assert!(!stderr.contains("panicked"), "a panic reached the hook: {stderr}");
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
-    /// Every import refresh runs the prefetch once its Lake input check passes, here through the
-    /// entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
+    /// Every check-entry import refresh runs the prefetch once its Lake input check passes, here
+    /// through the entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
     /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none. A one-CPU host
     /// caps the prefetch at one worker, so the test is skipped there.
     #[test]
@@ -25046,6 +25870,31 @@ end Fixture
         let scoped = "import Lake\nopen Lake DSL\nnamespace Other\nabbrev opts : Array LeanOption := #[⟨`autoImplicit, true⟩]\nend Other\npackage demo\nlean_lib Demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n";
         let err = lean(scoped).unwrap_err().to_string();
         assert!(err.contains("not plain at line 3 (`namespace Other`)"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Only the check entries prefetch, and only for targets that import something: the bare
+    /// refresh entry (trusted `pr-verify` replay's) starts no prefetch, nor does a check whose
+    /// targets import nothing (a `prelude` module, which does not import `Init`, and a missing
+    /// file), while a check of a target with an import does. Needs no Lake: the prefetch starts,
+    /// or not, before the refresh fails on the unbuilt import.
+    #[test]
+    fn import_refresh_prefetches_only_on_check_entries_with_imports() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_entries");
+        let canon = fs::canonicalize(&dir)?;
+        let imports = [canon.join("Imports.lean")];
+        let none = [canon.join("Prelude.lean"), canon.join("Missing.lean")];
+        fs::write(&imports[0], "import Foo.Bar\n")?;
+        fs::write(&none[0], "prelude\ninductive P : Type where\n  | p : P\n")?;
+        let refreshes = || PREFETCH_REFRESHES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| **p == canon).count();
+        let _ = lake_build::ensure_project_imports_fresh(&canon, &imports, None, false);
+        assert_eq!(refreshes(), 0, "the bare refresh entry started a prefetch");
+        let _ = lake_build::ensure_project_imports_fresh_for_check(&canon, &none);
+        assert_eq!(refreshes(), 0, "a check of a target that imports nothing started a prefetch");
+        let _ = lake_build::ensure_project_imports_fresh_for_check(&canon, &imports);
+        assert_eq!(refreshes(), 1, "the check entry prefetches the imports of a target");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -25424,9 +26273,8 @@ lean_lib «Analysis» where
     }
 
     /// REPORT_799 finding 2 / #819: ProofWidgets' `def Lake.Package.runNpmCommand` body ends a
-    /// `proc { … } (quiet := true)` call the static reader cannot follow. That is recipe code, so as a
-    /// dependency the package keeps its output directories known (its confined build root is owned,
-    /// B1.1) while its libraries still go through Lake (`unsupported`).
+    /// multi-line `proc { … } (quiet := true)` call. The static reader follows the trailing argument,
+    /// so the whole package is read: output directories and ownership known, nothing `unsupported`.
     #[test]
     fn proofwidgets_quiet_recipe_keeps_dependency_output_dirs_known() -> Result<()> {
         for rev in ["2f0f3520", "b73b2425"] {
@@ -25435,19 +26283,41 @@ lean_lib «Analysis» where
             fs::create_dir_all(dir.join("widget/src"))?;
             for f in ["package.json", "rollup.config.js", "tsconfig.json", "src/index.ts"] { fs::write(dir.join("widget").join(f), "{}")?; }
             let p = parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)?;
-            assert!(p.output_dirs_known && !p.output_ownership_known, "{rev}: {p:?}");
-            assert!(p.unsupported.as_deref().is_some_and(|u| u.contains("(quiet := true)")), "{rev}: {:?}", p.unsupported);
+            assert!(p.output_dirs_known && p.output_ownership_known && p.unsupported.is_none(), "{rev}: {:?}", p.unsupported);
             assert!(p.build_dir == Path::new(".lake/build") && p.libs.iter().any(|l| l.name == "ProofWidgets"), "{rev}");
             let _ = fs::remove_dir_all(&dir);
         }
         Ok(())
     }
 
-    /// B02-05: a project config whose root `meta if ... require` gate read workspace source
-    /// imports is NEVER served from `PROJECT_CONFIG_MEMO` (whose watch list omits those
-    /// sources): every resolution re-reads them, by design (`SourceImports`' own stat-guarded
-    /// memo is what keeps the repeat cheap), so an import of the conditional package added
-    /// between two resolutions refuses instead of riding a stale config.
+    /// #819: a dependency recipe body the static reader cannot follow keeps the output directories
+    /// known but not ownership, and stays `unsupported`. Arguments after a multi-line `}` / `)` are
+    /// read only as application arguments: an embedded command or a new match arm still refuses.
+    #[test]
+    fn unsupported_recipe_body_keeps_dependency_output_dirs_known() -> Result<()> {
+        let dir = make_temp_test_dir("unsupported_recipe");
+        let parse = |body: &str| -> Result<PackageConfig> {
+            fs::write(dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n\ndef run (pkg : Package) : LogIO Unit :=\n{body}\nlean_lib Dep\n"))?;
+            parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)
+        };
+        for ok in ["  proc {\n    cmd := \"npm\"\n  } (quiet := true)\n", "  proc {\n    cmd := \"npm\"\n  } (quiet := true) (env)\n",
+            "  if Platform.isWindows then\n    proc {\n      cmd := \"a\"\n    } (quiet := true)\n  else\n    proc {\n      cmd := \"b\"\n    } (quiet := true)\n"] {
+            let p = parse(ok)?;
+            assert!(p.output_dirs_known && p.output_ownership_known && p.unsupported.is_none(), "{ok}: {:?}", p.unsupported);
+        }
+        let p = parse("  if true then dbg_trace \"x\"; pure ()\n")?;
+        assert!(p.output_dirs_known && !p.output_ownership_known && p.unsupported.is_some(), "{p:?}");
+        for bad in ["  proc {\n    cmd := \"npm\"\n  }(quiet := true)\n", "  proc {\n    cmd := \"npm\"\n  } | x\n", "  proc {\n    cmd := \"npm\"\n  } lean_exe Hidden\n",
+            "  do\n      proc {\n        cmd := \"npm\"\n    } (quiet := true)\n"] {
+            assert!(parse(bad).is_err() || parse(bad).is_ok_and(|p| !p.output_ownership_known && p.unsupported.is_some()), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// B02-05: a project config whose root `meta if ... require` gate read workspace source imports
+    /// is not served from `PROJECT_CONFIG_MEMO` (whose watch list omits those sources): adding an
+    /// import of the conditional package between two trusted resolutions in one memo window refuses.
     #[test]
     fn meta_if_config_is_not_memoized_past_a_new_conditional_import() -> Result<()> {
         let _env = native_build_env_guard();
@@ -25796,6 +26666,96 @@ lean_lib «Analysis» where
         res
     }
 
+    #[test]
+    fn trusted_host_effects_clears_audited_invoker_taint_without_memo_leak() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore_trust = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        let says_src = "theorem t (h : 1 = 1) : 1 = 1 := by\n  simp? at h says simp only [] at h\n  exact h\n";
+        let both_src = "theorem t : 1 = 1 := by\n  simp? says simp\n#loogle Nat\n";
+        let helper_src = "open LeanSearchClient in\nrun_cmd do\n  let _ ← SearchServer.query \"Nat\"\n";
+        // Pure detector split works on every host (independent of Git version).
+        assert_eq!(crate::splitter::invoked_audited_syntax_modules(says_src), vec!["Mathlib.Tactic.Says".to_string()]);
+        assert!(!crate::splitter::source_may_read_host_state_excluding_audited(says_src));
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(says_src));
+        assert!(crate::splitter::source_may_read_host_state(says_src));
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(says_src));
+        // Direct raw host_helper call ALWAYS taints even in `*_excluding_audited` (never bypassed by trust).
+        assert!(crate::splitter::invoked_audited_syntax_modules(helper_src).is_empty());
+        assert!(crate::splitter::source_may_read_host_state_excluding_audited(helper_src));
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(helper_src));
+        let both_mods = crate::splitter::invoked_audited_syntax_modules(both_src);
+        assert!(both_mods.iter().any(|m| m == "Mathlib.Tactic.Says"));
+        assert!(both_mods.iter().any(|m| m == "LeanSearchClient.LoogleSyntax"));
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("trusted_audited_invoker");
+        let dep = dir.join(".lake/packages/mathlib");
+        fs::create_dir_all(dep.join("Mathlib/Tactic"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n")?;
+        fs::write(dep.join("Mathlib/Tactic/SaysCaller.lean"), says_src)?;
+        fs::write(dep.join("Mathlib/Tactic/BothCaller.lean"), both_src)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        git(&["add", "."])?;
+        git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", "init"])?;
+        let rev = git(&["rev-parse", "HEAD"])?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.join("App.lean"), helper_src)?;
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "mathlib", "rev": "{rev}", "url": "https://example.invalid/mathlib", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+        let res = (|| -> Result<()> {
+            let cfg = resolve_project_config(&dir)?;
+            let mut untrusted = cfg.clone();
+            untrusted.is_untrusted = true;
+            let says_path = dep.join("Mathlib/Tactic/SaysCaller.lean");
+            let both_path = dep.join("Mathlib/Tactic/BothCaller.lean");
+            let helper_path = dir.join("App.lean");
+            let an_says = load_source_analysis_cached(&says_path)?;
+            let an_both = load_source_analysis_cached(&both_path)?;
+            let an_helper = load_source_analysis_cached(&helper_path)?;
+            assert_eq!(an_says.invoked_audited_modules, vec!["Mathlib.Tactic.Says".to_string()]);
+            assert!(!an_says.pinned_reads_host_state_non_audited);
+            // Without trust: tainted in both cached & raw paths.
+            std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            // With trust on Mathlib.Tactic.Says + LeanSearchClient.Syntax:
+            // - `says` syntax caller becomes clean in trusted mode (reusing same CachedSourceAnalysis),
+            // - STILL tainted in untrusted mode,
+            // - STILL tainted when another untrusted audited syntax (#loogle) is present,
+            // - root caller of raw `SearchServer.query` helper stays tainted even when LeanSearchClient.Syntax is trusted!
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says,LeanSearchClient.Syntax");
+            assert!(!source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(!source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&untrusted, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            assert!(source_ineligible_for_stamp_reuse(&untrusted, &dep, "Mathlib.Tactic.SaysCaller", &says_path, says_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.BothCaller", &both_path, &an_both));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dep, "Mathlib.Tactic.BothCaller", &both_path, both_src));
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dir, "App", &helper_path, &an_helper));
+            assert!(source_ineligible_for_stamp_reuse(&cfg, &dir, "App", &helper_path, helper_src));
+            // Clearing trust immediately restores taint on the exact same CachedSourceAnalysis (no memo leak).
+            std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            assert!(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Mathlib.Tactic.SaysCaller", &says_path, &an_says));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// Review B04-2B-01/04: the audited-module table is part of the policy identity every persistent
     /// host-effect-dependent record binds (and of the stored module audit policy), so changing the table
     /// invalidates them; the user-facing kernel policy digest keeps its empty default; the table's
@@ -25973,6 +26933,187 @@ lean_lib «Analysis» where
         Ok(())
     }
 
+    /// Clears [`PREFETCH_UNDER_FLOCK`] on drop, a failed assertion's unwind included.
+    struct UnderFlockHookGuard;
+
+    impl Drop for UnderFlockHookGuard {
+        fn drop(&mut self) {
+            *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Sets [`FLOCK_WINDOW_TEST_MS`] and clears it on drop, a failed assertion's unwind included.
+    struct FlockWindowGuard;
+
+    impl FlockWindowGuard {
+        fn set(ms: u64) -> Self {
+            FLOCK_WINDOW_TEST_MS.store(ms, Ordering::SeqCst);
+            FlockWindowGuard
+        }
+    }
+
+    impl Drop for FlockWindowGuard {
+        fn drop(&mut self) {
+            FLOCK_WINDOW_TEST_MS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Prefetch workers of a process hold a package's flock together only within one window:
+    /// with six modules of one package on one level, three workers and a 200 ms window, the first
+    /// holder kept under the flock for 3 s and the others for 1.2 s, the workers that finish early
+    /// join no hold until the first has let go, so no two overlapping holds started more than the
+    /// window (and 600 ms of scheduling slack) apart; holds started together do overlap, and every
+    /// module's companions are read. `flock(2)` grants a shared lock while a publisher waits for the
+    /// exclusive one, so holds that keep overlapping could keep a publisher out for a whole
+    /// prefetch, and one hold at a time would read a package's companions one module at a time.
+    #[test]
+    fn import_prefetch_shares_a_package_flock_only_within_a_window() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_window");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        // Six more modules of `dep`: copies of `Dep.Leaf`'s artifacts (it imports only the
+        // toolchain), all imported by one target, then aged so their entries can be stored.
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        let mut copies = Vec::new();
+        for i in 1..=6 {
+            let olean = leaf.with_file_name(format!("W{i}.olean"));
+            for ((_, from), (_, to)) in olean_artifact_paths(&leaf).into_iter().zip(olean_artifact_paths(&olean)) {
+                if from.is_file() {
+                    fs::copy(&from, &to)?;
+                    copies.push(to);
+                }
+            }
+        }
+        let target = [fx.app.join("App/Wide.lean")];
+        fs::write(&target[0], (1..=6).map(|i| format!("import Dep.W{i}\n")).collect::<String>())?;
+        age_past_stat_trust_window();
+        let (window, long, short) = (200u64, 3000u64, 1200u64);
+        let _window = FlockWindowGuard::set(window);
+        // Every hold of `dep`'s flock, as (start, end); the first one to start is the long one.
+        let holds = std::sync::Arc::new(Mutex::new(Vec::<(Instant, Instant)>::new()));
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: UnderFlockHook = {
+            let (dep, holds, started) = (fx.dep.clone(), holds.clone(), started.clone());
+            std::sync::Arc::new(move |pkg: &Path| {
+                if fs::canonicalize(pkg).ok().as_deref() != Some(dep.as_path()) {
+                    return;
+                }
+                let first = started.fetch_add(1, Ordering::SeqCst) == 0;
+                let start = Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(if first { long } else { short }));
+                holds.lock().unwrap_or_else(|e| e.into_inner()).push((start, Instant::now()));
+            })
+        };
+        let _clear = UnderFlockHookGuard;
+        *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        let mut attempt = 0;
+        let (report, stored) = in_one_window(|| {
+            // A new shm staging directory and fresh records each attempt, so every companion is cold.
+            attempt += 1;
+            let staging = dir.join(format!("shm_{attempt}"));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            holds.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            started.store(0, Ordering::SeqCst);
+            let report = prefetch_import_closure(&fx.app, &target, 3);
+            let hit = |p: &PathBuf| path_regular_stat_sig_nofollow(p).and_then(|s| lookup_cached_artifact_file_hash(p, s, false, false));
+            Ok((report, copies.iter().filter(|p| hit(p).is_some()).count()))
+        })?;
+        let holds = holds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // The first level is the six and the implicit `Init`.
+        assert!(report.workers == 3 && report.modules == 6 && report.widest >= 6, "{report:?}");
+        assert_eq!(holds.len(), 6, "every module's companions were read under the flock");
+        assert_eq!(stored, copies.len(), "every copied artifact has an entry");
+        let overlapping: Vec<_> = (0..holds.len())
+            .flat_map(|a| (a + 1..holds.len()).map(move |b| (a, b)))
+            .filter(|&(a, b)| holds[a].0 < holds[b].1 && holds[b].0 < holds[a].1)
+            .map(|(a, b)| holds[a].0.max(holds[b].0) - holds[a].0.min(holds[b].0))
+            .collect();
+        assert!(!overlapping.is_empty(), "no two workers held `dep`'s flock at once");
+        // Holds of one window start within it (a joiner may still be descheduled between its join
+        // and the hook); a worker that joined the long hold after its window closed would start a
+        // short hold's length (1.2 s) after it.
+        let slack = std::time::Duration::from_millis(window + 600);
+        assert!(
+            overlapping.iter().all(|apart| *apart < slack),
+            "a worker joined `dep`'s holders after their window closed: overlapping holds started {overlapping:?} apart"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worker that waited for a package's window to drain looks the companions up again: two
+    /// prefetches of one cold closure in the same memo window (two requests at once, say), the first
+    /// held under `dep`'s flock until the second, arriving after a 1 ms flock window has closed,
+    /// waits for it to drain at `Dep.Leaf`, try that flock once, and the second serves the entries
+    /// the first stored.
+    #[test]
+    fn import_prefetch_takes_no_flock_after_waiting_out_a_window_that_read_the_companions() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_recheck");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm_recheck").to_string_lossy());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, go_rx) = (Mutex::new(Some(entered_tx)), Mutex::new(go_rx));
+        let hook: UnderFlockHook = {
+            let dep = fx.dep.clone();
+            std::sync::Arc::new(move |pkg: &Path| {
+                if fs::canonicalize(pkg).ok().as_deref() != Some(dep.as_path()) {
+                    return;
+                }
+                // Only the first holder of `dep`'s flock stops here, until the test lets it go.
+                if let Some(tx) = entered_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                    let _ = go_rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(std::time::Duration::from_secs(30));
+                }
+            })
+        };
+        let _clear = UnderFlockHookGuard;
+        *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        let _flock_window = FlockWindowGuard::set(1);
+        reset_lake_inputs_tag_memo();
+        let window = current_memo_window();
+        let tries_from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waits_from = PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waited_at_dep = || {
+            let waits = PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            waits[waits_from..].iter().any(|pkg| fs::canonicalize(pkg).is_ok_and(|p| p == fx.dep))
+        };
+        let (app, targets) = (fx.app.clone(), fx.targets.clone());
+        let first = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(30))?;
+        // Past the 1 ms window the first holder opened, so the second joins no hold.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (app, targets) = (fx.app.clone(), fx.targets.clone());
+        let second = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while !waited_at_dep() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let waited = waited_at_dep();
+        go_tx.send(())?;
+        let first = first.join().map_err(|_| anyhow::anyhow!("the first prefetch panicked"))?;
+        let second = second.join().map_err(|_| anyhow::anyhow!("the second prefetch panicked"))?;
+        let leaf_tries = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner())[tries_from..]
+            .iter()
+            .filter(|(pkg, module)| module == "Dep.Leaf" && fs::canonicalize(pkg).is_ok_and(|p| p == fx.dep))
+            .count();
+        if current_memo_window() != window {
+            eprintln!("skipping: another test moved the memo window");
+            return Ok(());
+        }
+        assert!(waited, "the second prefetch never waited for `dep`'s window to drain");
+        assert_eq!((first.modules, second.modules), (2, 2), "{first:?} {second:?}");
+        assert_eq!(leaf_tries, 1, "the worker that waited for the window took the flock too");
+        assert_eq!(memo_entries(&fx), fx.artifacts.len(), "every artifact has an entry");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// H-B10, teorth/analysis' shape: a refused, unimported `verso` is deferred, and the native
     /// recipe of a dependency only verso uses (`leansqlite`'s dynamic `extern_lib`) is not
     /// materialized, so turbo-lean never asks Lake (which would elaborate verso's lakefile).
@@ -26024,6 +27165,2222 @@ lean_lib «Analysis» where
         fs::write(dir.join("App.lean"), "import Sqlite\n")?;
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a needed recipe must not run Lake over a refused lakefile"));
         assert!(err.contains("Lake would load dependency `verso`"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worker reads no companion of an `.olean` written inside the stat trust window, where
+    /// nothing it read would be stored: just after `App.Base`'s artifacts are rewritten (the same
+    /// bytes, new stats, as after a rebuild), the prefetch visits `App.Base` and stores nothing for
+    /// it, and tries no flock for it while it does for `Dep.Leaf`. Once they are older than the
+    /// window, the next call reads and stores them all.
+    #[test]
+    fn import_prefetch_reads_no_companion_of_a_just_written_olean() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_fresh");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
+        let base_files: Vec<PathBuf> = olean_artifact_paths(&base).into_iter().map(|(_, p)| p).filter(|p| p.is_file()).collect();
+        let tried = |from: usize| -> BTreeSet<String> {
+            let tries = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner());
+            let ours = tries[from..].iter().filter(|(pkg, _)| fs::canonicalize(pkg).is_ok_and(|p| p == fx.app || p == fx.dep));
+            ours.map(|(_, module)| module.clone()).collect()
+        };
+        let stored = || {
+            let hit = |p: &&PathBuf| path_regular_stat_sig_nofollow(p).and_then(|s| lookup_cached_artifact_file_hash(p, s, false, false)).is_some();
+            base_files.iter().filter(hit).count()
+        };
+        // A new shm staging directory each attempt, so only what this window read is found.
+        let mut attempt = 0;
+        let mut prefetch = |rewrite: bool| {
+            in_one_window(|| {
+                attempt += 1;
+                let staging = dir.join(format!("shm_{attempt}"));
+                let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+                if rewrite {
+                    for p in &base_files {
+                        fs::write(p, fs::read(p)?)?;
+                    }
+                }
+                let from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
+                Ok((report.modules, tried(from), stored()))
+            })
+        };
+        let (modules, tries, entries) = prefetch(true)?;
+        assert_eq!(modules, 2, "`App.Base` is still visited");
+        assert_eq!(tries, BTreeSet::from(["Dep.Leaf".to_string()]), "a flock was tried for `App.Base` inside the window");
+        assert_eq!(entries, 0, "nothing of `App.Base` is stored inside the window");
+        age_past_stat_trust_window();
+        let (modules, tries, entries) = prefetch(false)?;
+        let both = BTreeSet::from(["App.Base".to_string(), "Dep.Leaf".to_string()]);
+        assert_eq!((modules, tries, entries), (2, both, base_files.len()), "once older than the window");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // ---- W1.5-WARM-A: opt-in `TURBO_LEAN_REFUSAL_CENSUS=1` refusal census.
+
+    #[test]
+    fn test_refusal_census_primary_precedence_and_strict_opt_in() {
+        // Hard > dep_hard > policy > dep_policy > miss > hit, in the locked order.
+        assert_eq!(census_primary(&["no_action", "dep_hard", "host_read"]), "host_read");
+        assert_eq!(census_primary(&["dep_policy", "wrong_domain", "policy_csimp"]), "policy_csimp");
+        assert_eq!(census_primary(&["posture_mismatch", "dep_policy"]), "dep_policy");
+        assert_eq!(census_primary(&["artifact_mismatch", "key_changed"]), "key_changed");
+        assert_eq!(census_primary(&["missing_blob", "no_action"]), "no_action");
+        assert_eq!(census_primary(&[]), "hit");
+        // Strict opt-in: only the exact value "1" enables the census.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        assert!(!census_enabled());
+        {
+            let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+            assert!(census_enabled());
+        }
+        let _zero = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "0");
+        assert!(!census_enabled());
+    }
+
+    #[test]
+    fn test_refusal_census_count_conservation_and_no_change_when_disabled() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_conservation");
+        let proj = census_two_module_project(&dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := thm_a\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let reconcile = |rep: &NativeBuildReport, recs: &[CensusRecord]| {
+            assert_eq!(recs.len(), rep.modules_total, "one record per scheduled module");
+            let count = |o: &str| recs.iter().filter(|r| r.get("outcome").and_then(|v| v.as_str()) == Some(o)).count();
+            assert_eq!(count("compiled"), rep.modules_compiled); assert_eq!(count("cas"), rep.modules_cached);
+            assert_eq!(count("up_to_date"), rep.modules_up_to_date_reused);
+            assert_eq!(rep.modules_compiled + rep.modules_cached + rep.modules_up_to_date_reused, rep.modules_total, "scheduler counters reconcile with census outcomes");
+            for r in recs {
+                assert_eq!(r.get("v").and_then(|v| v.as_u64()), Some(1)); assert!(r.get("package").and_then(|v| v.as_str()).is_some());
+                assert!(r.get("key").and_then(|v| v.as_str()).is_some()); assert!(r.get("elapsed_us").and_then(|v| v.as_u64()).is_some());
+            }
+        };
+        // Census OFF: zero records and zero output; keys/hit decisions unchanged.
+        let _off = ScopedEnvVar::unset("TURBO_LEAN_REFUSAL_CENSUS");
+        let rep_off_cold = census_build(&mut store, &proj)?;
+        assert_eq!(rep_off_cold.modules_compiled, 2);
+        assert!(census_last_flush().is_empty());
+        // Census ON, warm: must still hit the keys the OFF run created (no key drift), one
+        // record per module, outcomes reconcile.
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let rep_on_warm = census_build(&mut store, &proj)?;
+        assert_eq!(rep_on_warm.modules_compiled, 0, "{rep_on_warm:?}");
+        reconcile(&rep_on_warm, &census_last_flush());
+        // Census ON, cold (independent store): wipe `.lake/build` so the fresh store forces real
+        // compiles; a fresh miss probes `no_action` from the read-only db metadata probe.
+        let _ = fs::remove_dir_all(proj.join(".lake/build"));
+        let mut store_b = TurboStore::open(Some(&dir.join("store2")))?;
+        let rep_on_cold = census_build(&mut store_b, &proj)?;
+        assert_eq!(rep_on_cold.modules_compiled, 2, "{rep_on_cold:?}");
+        let recs_cold = census_last_flush();
+        reconcile(&rep_on_cold, &recs_cold);
+        for r in &recs_cold {
+            assert_eq!(r.get("primary").and_then(|v| v.as_str()), Some("no_action"), "{r:?}");
+            assert_eq!(r.get("outcome").and_then(|v| v.as_str()), Some("compiled"), "{r:?}");
+            assert!(r.get("parents").and_then(|v| v.as_array()).is_some());
+        }
+        // Census OFF, warm again: the ON run's keys still hit (census never changed a key).
+        drop(_on);
+        let rep_off_warm = census_build(&mut store_b, &proj)?;
+        assert_eq!(rep_off_warm.modules_compiled, 0, "{rep_off_warm:?}");
+        assert_eq!(rep_off_warm.modules_cached, 2, "{rep_off_warm:?}");
+        assert!(census_last_flush().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The census project used by the refusal-cause tests: module `A` (content `a_src`) plus `B`
+    /// importing it (content `b_src`), in a `[lean_lib] FastLoc` with glob `FastLoc.+`.
+    fn census_two_module_project(dir: &Path, a_src: &str, b_src: &str) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("FastLoc"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n")?;
+        fs::write(proj.join("FastLoc/A.lean"), a_src)?;
+        fs::write(proj.join("FastLoc/B.lean"), b_src)?;
+        Ok(proj)
+    }
+
+    fn census_build(store: &mut TurboStore, proj: &Path) -> Result<NativeBuildReport> {
+        build_project_modules_native_with_audit(store, proj, &[], "local_unaudited", 1, false, true, None, false)
+    }
+
+    fn census_record<'a>(recs: &'a [CensusRecord], module: &str) -> &'a CensusRecord {
+        recs.iter().find(|r| r.get("module").and_then(|v| v.as_str()) == Some(module)).unwrap_or_else(|| panic!("no census record for {module} in {recs:?}"))
+    }
+
+    fn census_causes(r: &CensusRecord) -> Vec<&str> {
+        r.get("causes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default()
+    }
+
+    /// Module-record accessor for the finalized `primary` (distinct from the precedence fn [`census_primary`]).
+    fn census_primary_of(r: &CensusRecord) -> &str { r.get("primary").and_then(|v| v.as_str()).unwrap_or("?") }
+
+    #[test]
+    fn test_refusal_census_pure_csimp_root_is_policy_and_importer_dep_policy() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_csimp_policy");
+        // Pure `@[csimp]` root (no elab trigger beyond the attribute), importer `B`.
+        let a_src = "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n";
+        let proj = census_two_module_project(&dir, a_src, "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let rep = census_build(&mut store, &proj)?;
+        assert_eq!(rep.modules_compiled, 2, "refused modules still compile, uncached: {rep:?}");
+        let recs = census_last_flush();
+        let a = census_record(&recs, "FastLoc.A");
+        assert_eq!(census_primary_of(a), "policy_csimp", "{a:?}"); assert!(!census_causes(a).contains(&"elab_effect"), "{a:?}");
+        // Its importer inherits policy-tier taint: dep_policy, never dep_hard / elab_effect.
+        let b = census_record(&recs, "FastLoc.B");
+        assert_eq!(census_primary_of(b), "dep_policy", "{b:?}"); assert!(!census_causes(b).iter().any(|c| *c == "dep_hard" || *c == "elab_effect"), "{b:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_refusal_census_warm_reuse_reports_primary_hit() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("refusal_census_warm_hit");
+        let proj = census_two_module_project(&dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        assert_eq!(census_build(&mut store, &proj)?.modules_compiled, 2);
+        for r in census_last_flush() { assert_eq!(census_primary_of(&r), "no_action", "{r:?}"); }
+        // Fresh store, intact `.lake`: warm on-disk reuse / CAS hits resolve the miss, so the
+        // deferred miss probe never stamped stale causes: primary = "hit".
+        let mut store2 = TurboStore::open(Some(&dir.join("store2")))?;
+        assert_eq!(census_build(&mut store2, &proj)?.modules_compiled, 0);
+        for r in census_last_flush() {
+            assert_eq!(census_primary_of(&r), "hit", "{r:?}"); assert!(matches!(r.get("outcome").and_then(|v| v.as_str()), Some("up_to_date" | "cas")), "{r:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_refusal_census_link_us_is_microseconds() {
+        let _guard = native_build_env_guard(); // Serialize against builds that emit summaries.
+        let _on = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let t = std::time::Instant::now(); std::thread::sleep(std::time::Duration::from_millis(3));
+        // The build summary passes `as_micros()`; reporting `as_millis()` would be a 1000× slip.
+        census_emit_summary(1, Some(t.elapsed().as_micros() as u64));
+        let link_us = census_state().last_summary.clone().unwrap_or_default().get("link_us").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(link_us >= 3000, "link_us must carry microseconds, got {link_us}");
+    }
+
+    // ---- W1.5-WARM-B: exact eligibility classification and `local-policy-v1` identity. ----
+
+    /// Trusted cfg + DAG over the census two-module fixture (`A` plain, `B` importing it).
+    fn warm_b_cfg(dir: &Path) -> Result<(PathBuf, ProjectConfig, ModuleDag)> {
+        let proj = census_two_module_project(dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let cfg = resolve_project_config(&proj)?; let dag = build_module_dag(&cfg, &[])?;
+        Ok((proj, cfg, dag))
+    }
+
+    /// Mask extractor asserting the module is classified `Never` / `LocalOnly`.
+    fn warm_b_mask(elig: &HashMap<String, CacheEligibility>, m: &str, want: &str) -> u64 {
+        match (elig.get(m), want) {
+            (Some(CacheEligibility::Never(mask)), "Never") | (Some(CacheEligibility::LocalOnly(mask)), "LocalOnly") => *mask,
+            (other, want) => panic!("{m} must be {want}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cache_eligibility_three_way_split_and_dag_propagation() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let (_csimp, _impl) = (ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_CSIMP"), ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"));
+        let dir = make_temp_test_dir("warm_b_eligibility");
+        // Pure `@[csimp]` root `A` (policy-only) with importer `B`; mixed `@[csimp]` + `#eval`
+        // root `D` (hard + policy) with importer `E`; plain `F` stays `Normal` (absent).
+        let csimp_a = "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n\
+                       @[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n";
+        let proj = census_two_module_project(&dir, csimp_a, "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/D.lean"), "namespace FastLoc\ndef slow_d (n : Nat) : Nat := n + 1\ndef fast_d (n : Nat) : Nat := n.succ\n\
+            @[csimp] theorem fast_d_eq : @slow_d = @fast_d := by\n  funext n\n  rfl\n#eval (1 : Nat)\nend FastLoc\n")?;
+        fs::write(proj.join("FastLoc/E.lean"), "import FastLoc.D\ntheorem thm_e : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/F.lean"), "theorem thm_f : True := trivial\n")?;
+        let cfg = resolve_project_config(&proj)?; let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        // Pure `csimp` root: `LocalOnly`, and ONLY the policy bits are set.
+        let a_mask = warm_b_mask(&elig, "FastLoc.A", "LocalOnly");
+        assert_eq!((a_mask & !LR_POLICY_MASK, a_mask & LR_POLICY_MASK != 0), (0, true), "policy-only mask, got {a_mask}");
+        // Its importer inherits `LocalOnly` (dep-policy tier) over the DAG edge.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.B", "LocalOnly") & LR_DEP_POLICY, LR_DEP_POLICY);
+        // Mixed `csimp` + `#eval`: hard host read plus policy ⇒ `Never`, never cleared.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.D", "Never") & (LR_HOST_READ | LR_POLICY_CSIMP), LR_HOST_READ | LR_POLICY_CSIMP);
+        // An importer of `Never` inherits `Never` (dep-hard tier), not `LocalOnly`; default deny
+        // under audit: the same policy-only cone is `Never` in kernel-audit mode.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.E", "Never") & LR_DEP_HARD, LR_DEP_HARD); assert!(!elig.contains_key("FastLoc.F"));
+        assert!(matches!(compute_cache_eligibility(&cfg, &dag, true).get("FastLoc.A"), Some(CacheEligibility::Never(_))));
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    /// Root package for the review-26582022 mask tests, on the census fixture: `G` (`@[csimp]` +
+    /// `ptrAddrUnsafe`), `H` (`@[implemented_by]` + `unsafeCast`), importer `I` of `G`, plain `P`,
+    /// negative-control `N` with `@[csimp]`. (`run_cmd` itself is a checking-weakening command
+    /// that cannot pass the hygiene gate unwaived, so the non-waived hard family is what must
+    /// resist masking.)
+    fn warm_b_review_project(dir: &Path) -> Result<PathBuf> {
+        let proj = census_two_module_project(dir, "theorem thm_a : True := trivial\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let (pre, post) = ("namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n", "end FastLoc\n");
+        fs::write(proj.join("FastLoc/G.lean"), format!("{pre}@[csimp] theorem g_eq : @slow = @fast := by funext n; rfl\ndef gp : Nat := ptrAddrUnsafe (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/H.lean"), format!("{pre}@[implemented_by fast] def h_impl (n : Nat) : Nat := n + 1\ndef hp : Nat := ptrAddrUnsafe (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/U.lean"), format!("{pre}@[implemented_by fast] def u_impl (n : Nat) : Nat := n + 1\ndef u : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/L.lean"), format!("{pre}@[implemented_by fast] def l_impl (n : Nat) : Nat := n + 1\ndef lp : True := lcProof\n{post}"))?;
+        fs::write(proj.join("FastLoc/V.lean"), "import FastLoc.U\ntheorem thm_v : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/W.lean"), "import FastLoc.U\n#do pure ()\n")?;
+        fs::write(proj.join("FastLoc/X.lean"), "def x : IO String := do let _ := unsafeCast (1 : Nat); IO.FS.readFile \"a\"\n")?;
+        fs::write(proj.join("FastLoc/Y.lean"), format!("{pre}@[implemented_by fast] def y_impl (n : Nat) : Nat := n + 1\nsyntax (name := customKw) \"customKw\" : command\n@[command_elab customKw] def elabCustomKw : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z.lean"), "import FastLoc.Y\ncustomKw\n")?;
+        fs::write(proj.join("FastLoc/Y2.lean"), format!("{pre}@[implemented_by fast] def y2_impl (n : Nat) : Nat := n + 1\nsyntax (name := hashCmd) \"#hello\" : command\nsyntax (name := plainCmd) \"plainHello\" : command\n@[command_elab hashCmd, command_elab plainCmd] def elabBoth : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z2.lean"), "import FastLoc.Y2\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y3.lean"), format!("{pre}@[implemented_by fast] def y3_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\nsyntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z3.lean"), "import FastLoc.Y3\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y4.lean"), format!("{pre}@[implemented_by fast] def y4_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\n  syntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z4.lean"), "import FastLoc.Y4\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y5.lean"), format!("{pre}@[implemented_by fast] def y5_impl (n : Nat) : Nat := n + 1\nsyntax (name := «helloCmd») \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z5.lean"), "import FastLoc.Y5\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y6.lean"), format!("{pre}@[implemented_by fast] def y6_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command end A namespace B syntax (name := helloCmd) \"plainHello\" : command\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z6.lean"), "import FastLoc.Y6\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/A7.lean"), "namespace B\nsyntax (name := helloCmd) \"plainHello\" : command\nend B\n")?;
+        fs::write(proj.join("FastLoc/Y7.lean"), format!("import FastLoc.A7\n{pre}@[implemented_by fast] def y7_impl (n : Nat) : Nat := n + 1\nnamespace A\nsyntax (name := helloCmd) \"#helloA\" : command\nend A\nnamespace B\n@[command_elab helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nend B\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z7.lean"), "import FastLoc.Y7\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/Y8.lean"), format!("import FastLoc.A7\n{pre}@[implemented_by fast] def y8_impl (n : Nat) : Nat := n + 1\n@[command_elab\n  helloCmd] def elabHello : Nat := unsafeCast (1 : Nat)\nsyntax (name := helloCmd) \"#helloA\" : command\n{post}"))?;
+        fs::write(proj.join("FastLoc/Z8.lean"), "import FastLoc.Y8\nplainHello\n")?;
+        fs::write(proj.join("FastLoc/I.lean"), "import FastLoc.G\ntheorem thm_i : True := trivial\n")?; fs::write(proj.join("FastLoc/P.lean"), "theorem thm_p : True := trivial\n")?;
+        fs::write(proj.join("FastLoc/Q.lean"), format!("{pre}@[implemented_by fast] def q_impl (n : Nat) : Nat := n + 1\n@[scoped csimp] theorem q_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
+        fs::write(proj.join("FastLoc/N.lean"), format!("{pre}@[csimp] theorem n_eq : @slow = @fast := by funext n; rfl\n{post}"))?;
+        Ok(proj)
+    }
+
+    #[test]
+    fn test_hard_elab_feature_and_stamp_check_are_never_masked_by_policy_attrs() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let (_csimp, _impl, _neg) = (ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_CSIMP"), ScopedEnvVar::unset("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"), ScopedEnvVar::set("TURBO_LEAN_HYGIENE_NEGATIVE_CONTROL_MODULES", "FastLoc.N"));
+        let dir = make_temp_test_dir("warm_b_review_mask");
+        let cfg = resolve_project_config(&warm_b_review_project(&dir)?)?; let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        // `@[csimp]` + `ptrAddrUnsafe`: the hard elab feature fires independently of the policy
+        // attr, so the mixed module is `Never`, never masked into `LocalOnly` by the attribute.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.G", "Never") & (LR_ELAB_EFFECT | LR_POLICY_CSIMP), LR_ELAB_EFFECT | LR_POLICY_CSIMP);
+        // `@[implemented_by]` + `ptrAddrUnsafe`: hard ASLR feature stays `Never`, never masked by
+        // `@[implemented_by]`; binding-only deterministic pure-unsafe (`unsafeCast` in `FastLoc.U`,
+        // `lcProof` in `FastLoc.L`) lands in `LocalOnly(LR_POLICY_UNSAFE_PURE)` in fast-local only
+        // (never `Normal`/`--audit`). Pure umbrella importers (`FastLoc.V`) stay `LocalOnly`,
+        // while importers that may invoke elab/hash commands (`FastLoc.W`) or modules mixing
+        // `unsafeCast` with host reads (`FastLoc.X`) escalate to hard `Never`.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.H", "Never") & (LR_ELAB_EFFECT | LR_POLICY_IMPLEMENTED_BY), LR_ELAB_EFFECT | LR_POLICY_IMPLEMENTED_BY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.U", "LocalOnly") & (LR_POLICY_UNSAFE_CAST | LR_POLICY_IMPLEMENTED_BY), LR_POLICY_UNSAFE_CAST | LR_POLICY_IMPLEMENTED_BY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.L", "LocalOnly") & LR_POLICY_LCPROOF, LR_POLICY_LCPROOF);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.V", "LocalOnly") & LR_DEP_POLICY, LR_DEP_POLICY);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.W", "Never") & (LR_DEP_HARD | LR_ELAB_EFFECT), LR_DEP_HARD | LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.X", "Never") & LR_HOST_READ, LR_HOST_READ);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y2", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z2", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y3", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z3", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y4", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z4", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y5", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z5", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y6", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z6", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y7", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z7", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Y8", "Never") & LR_ELAB_EFFECT, LR_ELAB_EFFECT);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Z8", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        let audit_elig = compute_cache_eligibility(&cfg, &dag, true);
+        assert_eq!(warm_b_mask(&audit_elig, "FastLoc.U", "Never") & LR_POLICY_UNSAFE_CAST, LR_POLICY_UNSAFE_CAST);
+        assert_eq!(warm_b_mask(&audit_elig, "FastLoc.L", "Never") & LR_POLICY_LCPROOF, LR_POLICY_LCPROOF);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.I", "Never") & LR_DEP_HARD, LR_DEP_HARD);
+        // The stamp check runs unconditionally: a negative-control module gains
+        // `LR_UNCOVERED_INCLUDE` on top of its waiver bit; a plain module stays `Normal`.
+        assert_eq!(warm_b_mask(&elig, "FastLoc.N", "Never") & (LR_TEST_OR_WAIVER | LR_UNCOVERED_INCLUDE), LR_TEST_OR_WAIVER | LR_UNCOVERED_INCLUDE);
+        assert_eq!(warm_b_mask(&elig, "FastLoc.Q", "LocalOnly") & (LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY), LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY);
+        assert!(!elig.contains_key("FastLoc.P"), "plain module must stay Normal");
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    #[test]
+    fn test_ext_cache_eligibility_unresolved_provenance_is_never() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_b_ext_provenance");
+        let (_, cfg, mut dag) = warm_b_cfg(&dir)?;
+        // An external `.olean` resolving to no known package source is an unknown input: fail
+        // closed to `Never`, never `Normal`, even on a non-self-tainted module and its importers.
+        let bad = PathBuf::from("/nonexistent/path/Ext.olean");
+        assert_eq!(super::host_effects::ext_cache_eligibility(&cfg, false, &bad), CacheEligibility::Never(LR_UNKNOWN_INPUT));
+        let p = dag.nodes.get_mut("FastLoc.A").unwrap(); p.src_path = p.src_path.with_file_name("Plain.lean");
+        fs::write(&p.src_path, "def plain : Nat := 1\n")?; p.src_blake3 = blake3::hash(b"def plain : Nat := 1\n").to_hex().to_string();
+        p.external_olean_deps.push(("Ext.M".into(), bad));
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("FastLoc.A"), Some(CacheEligibility::Never(m)) if *m & LR_UNKNOWN_INPUT != 0));
+        assert!(matches!(elig.get("FastLoc.B"), Some(CacheEligibility::Never(m)) if *m & LR_DEP_HARD != 0));
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    #[test]
+    fn test_dep_csimp_posture_observation_is_per_dependency() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_b_per_dep_posture");
+        let (_, cfg, mut dag) = warm_b_cfg(&dir)?;
+        let empty_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> = BTreeMap::new();
+        // Nothing observed: digest `None` and per-dependency coverage false — never the old
+        // global `!active_obs.is_empty()` claim.
+        assert_eq!(compute_dep_csimp_posture_for_node(&dag, dag.nodes.get("FastLoc.B").unwrap(), &empty_obs), (None, false));
+        let mut obs = empty_obs.clone();
+        obs.insert("FastLoc.A".to_string(), crate::kernel::CompiledModuleCsimpObservation { imports: Vec::new(), entries: Vec::new() });
+        // The DAG dep observed with an empty closure: digest `None`, coverage true.
+        assert_eq!(compute_dep_csimp_posture_for_node(&dag, dag.nodes.get("FastLoc.B").unwrap(), &obs), (None, true));
+        // An unobserved external `.olean` dependency breaks coverage, and the collector must
+        // refuse (posture unavailable) instead of claiming an observed-empty posture.
+        dag.nodes.get_mut("FastLoc.B").unwrap().external_olean_deps.push(("Ext.M".to_string(), PathBuf::from("/nonexistent/Ext.olean")));
+        let node = dag.nodes.get("FastLoc.B").unwrap();
+        assert_eq!(compute_dep_csimp_posture_for_node(&dag, node, &obs), (None, false));
+        assert!(try_collect_local_policy_identity(&cfg, &dag, node, "local_unaudited", LR_POLICY_CSIMP, "", "", &[], None, false).is_none());
+        // Partial observation (`Some(digest), false`) must also refuse, never promote to state 2.
+        assert!(try_collect_local_policy_identity(&cfg, &dag, node, "local_unaudited", LR_POLICY_CSIMP, "", "", &[], Some("partial"), false).is_none());
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    #[test]
+    fn test_trusted_compile_env_matches_hashed_child_env() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_b_child_env");
+        let (_, cfg, dag) = warm_b_cfg(&dir)?;
+        let node = dag.nodes.get("FastLoc.A").unwrap();
+        let tmp = dir.join("tmp"); fs::create_dir_all(&tmp)?;
+        let (lp, ld) = build_lean_search_path(&cfg, false);
+        let (_lake, _keep, _claude) = (ScopedEnvVar::set("LAKE", "/evil/lake"), ScopedEnvVar::set("TURBO_WARM_B_KEEP", "1"), ScopedEnvVar::set("CLAUDE_PROJECT_DIR", "/parent/probe"));
+        // The hashed env is only ever consumed by `CacheEligibility::LocalOnly` lookups, so the
+        // command under comparison is built with `local_only = true` (extended ambient scrubber).
+        let cmd = build_module_compile_command(&cfg, node, &tmp, &tmp.join("A.olean"), &tmp.join("A.ilean"), &tmp.join("A.c"), &tmp.join("A.setup.json"), &lp, &ld, false, None, 1, true)?;
+        // The executed trusted env (parent + the command's deltas) equals the hashed child env,
+        // except the scheduler-sizing overrides (`LEAN_STACK_SIZE_KB` / `LEAN_NUM_THREADS`),
+        // which are command-forced and volatile by design.
+        let mut exec: BTreeMap<String, String> = std::env::vars().collect();
+        for (k, v) in cmd.get_envs() {
+            match v { Some(v) => { exec.insert(k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()); }, None => { exec.remove(&*k.to_string_lossy()); } }
+        }
+        let hashed: BTreeMap<String, String> = local_policy_child_env(&cfg.lean_bin, &lp, &ld).into_iter()
+            .map(|(k, v)| (String::from_utf8(k).unwrap(), v.map(|v| String::from_utf8(v).unwrap()).unwrap_or_default())).collect();
+        assert!(!exec.contains_key("LAKE") && !hashed.contains_key("LAKE"), "LD_PRELOAD/LD_AUDIT/LAKE-class launcher vars must be scrubbed from the executed and hashed env");
+        assert!(!exec.contains_key("CLAUDE_PROJECT_DIR") && !hashed.contains_key("CLAUDE_PROJECT_DIR"), "the LocalOnly compile must scrub ambient CLAUDE* vars on both the executed and the hashed side (W2-WARM-LOCAL-REUSE)");
+        for (k, v) in &exec {
+            if !matches!(k.as_str(), "LEAN_STACK_SIZE_KB" | "LEAN_NUM_THREADS") { assert_eq!(hashed.get(k), Some(v), "child-env mismatch for {k}"); }
+        }
+        assert!(!hashed.keys().any(|k| !exec.contains_key(k)), "hashed env must not invent variables the child lacks");
+        // W2-WARM-LOCAL-REUSE (Astra v1): the ambient scrubber is strictly LocalOnly. A
+        // non-`LocalOnly` trusted child (`Never` / host-read / audited) keeps 100% of its original
+        // parent env contract — a `CLAUDE*` variable is never removed from its executed env.
+        let cmd_narrow = build_module_compile_command(&cfg, node, &tmp, &tmp.join("A.olean"), &tmp.join("A.ilean"), &tmp.join("A.c"), &tmp.join("A.setup.json"), &lp, &ld, false, None, 1, false)?;
+        assert!(!cmd_narrow.get_envs().any(|(k, v)| k == std::ffi::OsStr::new("CLAUDE_PROJECT_DIR") && v.is_none()), "a non-LocalOnly trusted child must keep the parent env contract: ambient CLAUDE* vars are never scrubbed");
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    /// One representative complete `local-policy-v1` identity (all mandatory components present).
+    fn warm_b_policy_identity() -> LocalPolicyIdentity {
+        LocalPolicyIdentity {
+            domain: "local_unaudited".into(), reason_mask: LR_POLICY_CSIMP,
+            policy_identity: "policy-identity-v1".into(), posture_state: 1,
+            resolved_inputs: vec![(&b"lean_path_entry"[..], b"/w/.lake/build/lib/lean".to_vec()), (&b"lean_path_entry"[..], b"/tc/lib/lean".to_vec()), (b"working_dir", b"/w".to_vec())],
+            setup_bytes: b"{}".to_vec(), response_bytes: b"--json".to_vec(),
+            plugins: vec![(b"/w/.lake/build/lib/plugin.so".to_vec(), [7u8; 32])],
+            child_env: vec![(b"LEAN_PATH".to_vec(), Some(b"/a".to_vec())), (b"PRESENT_BUT_EMPTY".to_vec(), Some(Vec::new()))],
+            imports: vec![LocalPolicyImport {
+                name: "FastLoc.A".into(), origin: b"/w/.lake/build/lib/lean/FastLoc/A.olean".to_vec(),
+                artifact_set_digest: "artifact-set-digest".into(), recursive_inputs: "recursive-inputs".into(),
+            }],
+            declared_reads: vec![LocalPolicyDeclaredRead {
+                canonical_path: b"/w/FastLoc/A.lean".to_vec(), is_dir: false, size: 3, content_digest: vec![1u8; 32],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_local_policy_v1_key_sensitivity() -> Result<()> {
+        let dir = make_temp_test_dir("warm_b_key_sensitivity");
+        let wrap = |id: &LocalPolicyIdentity| wrap_local_policy_key_pair(id, "v8-primary", Some("v8-fallback"));
+        let k0 = wrap(&warm_b_policy_identity()); // The wrapper wraps EACH v8 variant: same prefix, distinct wrapped keys.
+        assert_ne!(k0.0, k0.1.clone().unwrap_or_default());
+        assert_ne!(k0.0, wrap_local_policy_key_pair(&warm_b_policy_identity(), "other-v8", None).0);
+        let expects_rotation = |mutate: &dyn Fn(&mut LocalPolicyIdentity)| {
+            let mut id = warm_b_policy_identity();
+            mutate(&mut id);
+            assert_ne!(wrap(&id), k0, "mutating the identity must rotate the local-policy-v1 key");
+        };
+        expects_rotation(&|id| id.domain = "other-domain".into()); expects_rotation(&|id| id.reason_mask = LR_POLICY_IMPLEMENTED_BY);
+        expects_rotation(&|id| id.policy_identity = "rotated-policy".into()); expects_rotation(&|id| id.posture_state = 2);
+        // `LEAN_PATH` order is identity: the same entries in a different order rotate the key.
+        expects_rotation(&|id| id.resolved_inputs.reverse());
+        // Sanitized child env: absent ≠ empty, and any value byte rotates the key.
+        expects_rotation(&|id| id.child_env[1] = (b"PRESENT_BUT_EMPTY".to_vec(), None)); expects_rotation(&|id| id.child_env[0] = (b"LEAN_PATH".to_vec(), Some(b"/b".to_vec())));
+        // Private `.olean` bytes: same size, different content ⇒ new artifact-set digest ⇒ new key.
+        // The set digest refuses (`None`) until every companion exists — fail-closed on partial sets.
+        let art = dir.join("A.olean"); fs::write(&art, b"olean-bytes-aaaa")?;
+        assert!(lake_build::local_policy_import_artifact_set_digest(&art).is_none(), "partial companion set must refuse");
+        for comp in ["A.olean.server", "A.olean.private", "A.ilean", "A.ir", "A.ir.sig"] { fs::write(dir.join(comp), format!("bytes-{comp}"))?; }
+        let set1 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap(); fs::write(&art, b"olean-bytes-bbbb")?;
+        let set2 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap();
+        assert_ne!(set1, set2, "public .olean byte flips must rotate the artifact-set digest");
+        fs::write(dir.join("A.olean.private"), b"private-v2")?; let set3 = lake_build::local_policy_import_artifact_set_digest(&art).unwrap();
+        assert_ne!(set2, set3, "private companion byte flips must rotate the artifact-set digest"); expects_rotation(&|id| id.imports[0].artifact_set_digest = set3.clone());
+        // Declared include bytes: directory membership is identity, sorted and content-bound.
+        let inc = dir.join("inputs"); fs::create_dir_all(&inc)?; fs::write(inc.join("one.txt"), b"one")?;
+        let dir1 = lake_build::local_policy_dir_read_digest(&inc).unwrap();
+        fs::write(inc.join("one.txt"), b"ONE")?;
+        assert_ne!(dir1, lake_build::local_policy_dir_read_digest(&inc).unwrap(), "content flips rotate the dir digest");
+        fs::write(inc.join("two.txt"), b"two")?;
+        let dir2 = lake_build::local_policy_dir_read_digest(&inc).unwrap(); assert_ne!(dir1, dir2, "membership changes rotate the sorted-membership digest");
+        expects_rotation(&|id| id.declared_reads.push(LocalPolicyDeclaredRead { canonical_path: inc.to_string_lossy().into_owned().into_bytes(), is_dir: true, size: 7, content_digest: dir2.clone().into_bytes() }));
+        let _ = fs::remove_dir_all(&dir); Ok(())
+    }
+
+    // ---- W2-PARALLEL-RESTORE: parallel warm C4 restore + fast incremental floor. ----
+
+    /// 16-module wide DAG (`Bench.M0..M15`, `Bench` root) for the parallel-restore fixture.
+    fn w2_parallel_project(dir: &Path) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Bench"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"bench\"\ndefaultTargets = [\"Bench\"]\n[[lean_lib]]\nname = \"Bench\"\nglobs = [\"Bench\", \"Bench.+\"]\n")?;
+        for i in 0..16u32 {
+            let deps: Vec<u32> = if i < 4 { Vec::new() } else { vec![i - 4, i.saturating_sub(3) % 16] };
+            let mut src: String = deps.iter().map(|d| format!("import Bench.M{d}\n")).collect();
+            src.push_str(&format!("namespace Bench\ndef v{i} (n : Nat) : Nat := n + {i}\ntheorem s{i} : v{i} 2 = {} := rfl\nend Bench\n", 2 + i));
+            fs::write(proj.join(format!("Bench/M{i}.lean")), src)?;
+        }
+        fs::write(proj.join("Bench.lean"), (0..16).map(|i| format!("import Bench.M{i}\n")).collect::<String>() + "namespace Bench\ndef root : Nat := v15 1\nend Bench\n")?;
+        Ok(proj)
+    }
+
+    fn w2_build(store: &mut TurboStore, proj: &Path, parallel: bool) -> Result<NativeBuildReport> {
+        let _flag = ScopedEnvVar::set("TURBO_LEAN_PARALLEL_RESTORE", if parallel { "1" } else { "0" });
+        build_project_modules_native_with_audit(store, proj, &[], "local_unaudited", 1, false, true, None, false)
+    }
+
+    /// Sorted (rel path, blake3) of every file under `.lake/build` of every package.
+    fn w2_artifact_digest(proj: &Path) -> Result<Vec<(String, [u8; 32])>> {
+        let mut out = Vec::new();
+        for entry in WalkDir::new(proj.join(".lake/build")).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file() {
+                let bytes = fs::read(entry.path())?;
+                out.push((entry.path().strip_prefix(proj)?.to_string_lossy().into_owned(), *blake3::hash(&bytes).as_bytes()));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_warm_c4_matches_serial_bit_for_bit() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_c4");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: populate the CAS (17 modules).
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        // Warm C4 A (parallel): clean worktree, warm CAS — all restore, zero compiles.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let par_tree = w2_artifact_digest(&proj)?;
+        assert_eq!(par_tree.iter().filter(|(p, _)| p.ends_with(".olean")).count(), 17, "expected restored artifacts for every module");
+        // Warm C4 B (serial kill-switch): identical tree, byte for byte.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let ser_tree = w2_artifact_digest(&proj)?;
+        assert_eq!(par_tree, ser_tree, "parallel restore must match TURBO_LEAN_PARALLEL_RESTORE=0 bit-for-bit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_warm_c5_noop_and_incremental_cone() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_c5");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        let built = w2_artifact_digest(&proj)?;
+        // Warm C5 no-op (parallel): zero compiles, zero stale hits, byte-stable tree.
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 0, "no-op build must not recompile: {rep:?}");
+        assert_eq!(w2_artifact_digest(&proj)?, built, "no-op build must not touch artifact bytes");
+        // 1-file incremental edit (content-hash invalidation): the edited module and its
+        // dependents recompile; everything outside the cone restores with no stale hits.
+        let before = fs::read_to_string(proj.join("Bench/M0.lean"))?;
+        fs::write(proj.join("Bench/M0.lean"), format!("{before}\n-- w2 edit\n"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert!(rep.modules_compiled >= 1, "edited module must recompile: {rep:?}");
+        assert!(rep.modules_cached + rep.modules_up_to_date_reused >= 1, "cone must not force full recompile: {rep:?}");
+        // The edited module's olean really changed (no stale artifact kept).
+        let m0_olean = proj.join(".lake/build/lib/lean/Bench/M0.olean");
+        assert!(m0_olean.is_file());
+        // Kill-switch parity: the same edit under `=0` recompiles the same module count.
+        let par_compiled = rep.modules_compiled;
+        fs::write(proj.join("Bench/M0.lean"), format!("{before}\n-- w2 edit 2\n"))?;
+        let rep = w2_build(&mut store, &proj, false)?;
+        assert_eq!(rep.modules_compiled, par_compiled, "serial kill-switch must recompile the same cone: {rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_w2_parallel_restore_tampered_blob_fails_closed_to_compile() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_tamper");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert_eq!(rep.modules_compiled, 17, "{rep:?}");
+        // Find one restored module's stored action blob and corrupt the CAS blob bytes.
+        let blob: String = store.conn.query_row(
+            "SELECT o.blob_hash FROM actions a JOIN action_outputs o ON o.action_key = a.action_key WHERE a.kind='module_unit' AND o.rel_path LIKE '%M5.olean' LIMIT 1",
+            [],
+            |r| r.get(0),
+        ).context("module_unit M5 olean row expected")?;
+        let blob_path = store.blob_path(&blob);
+        let orig = fs::read(&blob_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&blob_path)?.permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&blob_path, perms)?;
+        }
+        fs::write(&blob_path, b"XX".iter().copied().chain(orig.iter().copied().skip(2)).collect::<Vec<u8>>())?;
+        // Warm C4 under the parallel wave: the corrupt blob refuses (BLAKE3 mismatch), the
+        // module falls back to compile, and the final artifact is valid — never corrupt.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = w2_build(&mut store, &proj, true)?;
+        assert!(rep.modules_compiled >= 1, "tampered blob must fall back to compile: {rep:?}");
+        let olean = fs::read(proj.join(".lake/build/lib/lean/Bench/M5.olean"))?;
+        assert!(olean.len() > 32 && olean.starts_with(b"olean"), "rebuilt module must end up with a valid .olean");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: a read-only (`preserve_lake`) package is never admitted to the
+    /// parallel sidecar-emission wave, and its warm C4 restore tree stays byte-identical to the
+    /// serial kill-switch run (the unsound wave wrote `.trace`/`.hash`/`setup.json` sidecars
+    /// into packages that must stay untouched).
+    #[test]
+    fn test_w2_parallel_restore_read_only_pkg_writes_no_sidecars() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_ro_pkg");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let warm = |store: &mut TurboStore, parallel: bool| -> Result<NativeBuildReport> {
+            let _no_link = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+            w2_build(store, &proj, parallel)
+        };
+        assert_eq!(w2_build(&mut store, &proj, true)?.modules_compiled, 17, "cold build populates CAS");
+        // Strip sidecars while leaving `.olean`/`.ilean`/`.c` intact (read-only opt-out preserves
+        // Lake's existing artifacts and forbids writing new `.trace`/`.hash` sidecars).
+        let strip_sidecars = || -> Result<()> {
+            for e in WalkDir::new(proj.join(".lake/build")).into_iter().filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".trace") || n.ends_with(".hash") || n.ends_with(".setup.json")
+                }) {
+                    fs::remove_file(p)?;
+                }
+            }
+            Ok(())
+        };
+        strip_sidecars()?;
+        let rep = warm(&mut store, true)?;
+        assert_eq!(rep.modules_compiled, 0, "{rep:?}");
+        let par_tree = w2_artifact_digest(&proj)?;
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.trace").is_file(), "read-only package must not gain wave sidecars");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.hash").is_file());
+        strip_sidecars()?;
+        let rep = warm(&mut store, false)?;
+        assert_eq!(rep.modules_compiled, 0, "{rep:?}");
+        assert_eq!(par_tree, w2_artifact_digest(&proj)?, "parallel read-only restore must match the serial kill-switch bit-for-bit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: a restored module whose in-kernel audit rejects the materialized
+    /// CAS hit is never emitted by the wave unaccepted — the build wipes the module (exact
+    /// serial error, no orphaned artifacts or sidecars) instead of publishing first.
+    #[test]
+    fn test_w2_parallel_restore_failed_audit_wipes_and_never_emits() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_audit_fail");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let audit_build = |store: &mut TurboStore| -> Result<NativeBuildReport> {
+            build_project_modules_native_with_audit(store, &proj, &[], "trusted", 1, false, true, None, true)
+        };
+        assert_eq!(audit_build(&mut store)?.modules_compiled, 17, "cold audit build");
+        // Forge the CAS: point `Bench/M5.olean` at a valid CAS blob containing corrupt `.olean`
+        // bytes (matching BLAKE3 + size so materialization succeeds, while the in-kernel audit
+        // rejects the restored module instead of publishing it).
+        let bad_bytes = b"not-a-valid-lean-olean-payload-for-w2-parallel-restore-audit-rejection";
+        let bad_hash = store.store_immutable_blob(bad_bytes, "olean", "trusted", 0)?;
+        let swapped = store.conn.execute(
+            "UPDATE action_outputs SET blob_hash = ?1 WHERE rel_path LIKE '%Bench/M5.olean'",
+            [&bad_hash],
+        ).context("M5 olean output corrupt swap")?;
+        assert_eq!(swapped, 1, "exactly one M5 olean output row");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let err = audit_build(&mut store).unwrap_err().to_string();
+        assert!(err.contains("Bench.M5") && (err.contains("rejected materialized CAS hit") || err.contains("digest mutated during")), "{err}");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean").is_file(), "rejected restore must be wiped");
+        assert!(!proj.join(".lake/build/lib/lean/Bench/M5.olean.trace").is_file(), "rejected restore must not keep wave sidecars");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Astra v1 regression: `build --audit` records verified dep sources through the parallel
+    /// restore — the wave may emit the sidecars, but the serial finalize loop still records
+    /// every restored module in the package's verified-sources manifest.
+    #[test]
+    fn test_w2_parallel_restore_audit_records_verified_dep_sources() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_parallel_audit_record");
+        let proj = w2_parallel_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let audit_build = |store: &mut TurboStore| -> Result<NativeBuildReport> {
+            build_project_modules_native_with_audit(store, &proj, &[], "trusted", 1, false, true, None, true)
+        };
+        assert_eq!(audit_build(&mut store)?.modules_compiled, 17, "cold audit build");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = audit_build(&mut store)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 17), "{rep:?}");
+        let manifest = fs::read_to_string(proj.join(".lake/build/.turbo_verified_sources.json"))?;
+        assert!(manifest.contains("Bench/M0.lean") && manifest.contains("Bench.lean"), "{manifest}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // ---- W1.5-WARM-C: `local_unaudited` CAS reuse for `LocalOnly` modules, strict non-promotion. ----
+
+    /// Pure `@[csimp]` root `A` (policy-only ⇒ `LocalOnly` in trusted fast-local runs) + importer
+    /// `B`. `FastLoc.unused` exists so the same-size mutation test can edit bytes without touching
+    /// the `@[csimp]` equation's `rfl` proof.
+    fn warm_c_project(dir: &Path) -> Result<PathBuf> {
+        census_two_module_project(dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\ndef unused (n : Nat) : Nat := n + 0\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")
+    }
+
+    fn warm_c_build(store: &mut TurboStore, proj: &Path, audit: bool) -> Result<NativeBuildReport> {
+        build_project_modules_native_with_audit(store, proj, &[], if audit { "trusted" } else { "local_unaudited" }, 1, false, true, None, audit)
+    }
+
+    fn warm_c_unit_rows(store: &TurboStore, domain: &str) -> i64 {
+        store.conn.query_row("SELECT COUNT(*) FROM actions WHERE kind='module_unit' AND trust_domain=?1", [domain], |r| r.get(0)).expect("unit count")
+    }
+
+    #[test]
+    fn test_warm_c_local_only_chain_reuses_local_unaudited_cas() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_local_reuse");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: both compile; module_unit rows are published only under `local_unaudited`.
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "LocalOnly publication must stay out of trusted rows");
+        // Warm same tree: both restore from the CAS with zero Lean compiles.
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        // Removed `.lake/build`: both restore (materialize + rehash), still zero compiles.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        // Isolated store: nothing to reuse — both compile; the first store keeps exactly its rows.
+        let mut iso = TurboStore::open(Some(&dir.join("iso")))?;
+        let rep = warm_c_build(&mut iso, &proj, false)?;
+        assert_eq!(rep.modules_compiled, 2, "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// W2-WARM-LOCAL-REUSE: the `local-policy-v1` key must not rotate when only nonsemantic
+    /// parent-env variables differ (census/debug flags, agent/CI session variables) — the Step 2
+    /// bottleneck #1 root cause. A `@[csimp]` root (Init/Nat) plus a dependent exercising List,
+    /// with no csimp allowlist configured: the cold build's `LocalOnly` entries must be found by
+    /// warm C5 and clean-worktree C4 lookups run under a *different* parent environment, and a
+    /// subsequent `build --audit` must still kernel-replay instead of promoting them.
+    #[test]
+    fn test_warm_c_local_reuse_survives_parent_env_churn_and_audit_keeps_local_entries() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_env_churn");
+        let proj = census_two_module_project(&dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : List.replicate (2 : Nat) 1 = [1, 1] := rfl\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: publish under one environment (observation-only census flag + agent session var).
+        let _churn = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let _agent = ScopedEnvVar::set("CLAUDE_CODE_WARM_LOCAL_TEST", "session-1");
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        // Warm C5 under a *different* environment (flags dropped, new agent session): every
+        // nonsemantic delta is scrubbed, so the cold entries are still found — zero compiles.
+        drop((_churn, _agent));
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "warm C5 under a changed parent env must reuse the local_unaudited CAS: {rep:?}");
+        // Clean-worktree C4 under yet another environment: restore, still zero compiles.
+        let _churn2 = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let _agent2 = ScopedEnvVar::set("SANDBOXED_NODE_WARM_LOCAL_TEST", "other-session");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "clean-worktree C4 under a changed parent env must reuse the local_unaudited CAS: {rep:?}");
+        // `build --audit`: the local rows are never read as authority — both modules kernel-replay
+        // from scratch and no trusted rows are minted from `local_unaudited` (W1.5-WARM-C).
+        drop((_churn2, _agent2));
+        let rep = warm_c_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "audit must kernel-replay, never restore local_unaudited entries: {rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "audit must never promote local_unaudited rows to trusted");
+        // Fast-local after the audit: the local entries are intact and still the local authority.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// W2-WARM-LOCAL-REUSE (Astra v1 regression): the extended ambient env scrubber
+    /// (`CLAUDE*`, `TURBO_LEAN_*`, …) must apply strictly to `CacheEligibility::LocalOnly`
+    /// compiles. An environment-sensitive `Never`/host-read elaborator (`run_cmd` +
+    /// `IO.getEnv "CLAUDE_WARM_C_PROBE"`) bakes the observed parent value into its `.olean` and
+    /// hard-fails unless the variable carried the expected per-build value, so a build under a
+    /// changed parent env proves the elaborator still observes it (different `.olean` bytes); the
+    /// `LocalOnly` `@[csimp]` pair in the same project still restores from the `local_unaudited`
+    /// CAS across that same parent-env churn with zero recompiles.
+    #[test]
+    fn test_warm_c_env_sensitive_never_elaborator_keeps_parent_env_and_local_only_still_reuses() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_env_sensitive");
+        let proj = census_two_module_project(&dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by\n  funext n\n  rfl\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : List.replicate (2 : Nat) 1 = [1, 1] := rfl\n")?;
+        // `run_cmd` + `IO.getEnv`: a hard host read/elab effect ⇒ `Never` (never cached), and the
+        // observed value is both verified against the expected per-build value (a scrubbed child
+        // env reads `missing` and fails the build loudly) and baked into the published `.olean`.
+        fs::write(proj.join("FastLoc/EnvProbe.lean"), "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  let v := (← IO.getEnv \"CLAUDE_WARM_C_PROBE\").getD \"missing\"\n  unless v == \"cold-env-value\" || v == \"warm-env-value\" do\n    throwError \"parent env was scrubbed away: read `{v}`\"\n  liftCoreM (addDecl (Declaration.defnDecl { name := `probe_observed, levelParams := [], type := mkConst ``String, value := mkStrLit v, hints := .abbrev, safety := .safe }))\n")?;
+        let probe_olean = proj.join(".lake/build/lib/lean/FastLoc/EnvProbe.olean");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        // Cold: the `@[csimp]` pair publishes under one parent env (probe value + the ambient
+        // census/agent churn the extended scrubber targets). The probe module needs the
+        // `[hygiene] test_modules` waiver for its top-level `run_cmd`; a waived module is treated
+        // as having elaboration host effects, so it stays `Never` — out of every cache, recompiled
+        // by every build.
+        let _probe = ScopedEnvVar::set("CLAUDE_WARM_C_PROBE", "cold-env-value");
+        let _census = ScopedEnvVar::set("TURBO_LEAN_REFUSAL_CENSUS", "1");
+        let _hyg = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_TEST_MODULES", "FastLoc.EnvProbe");
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (3, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 2);
+        let cold = fs::read(&probe_olean)?;
+        // Warm under a *different* parent env: the `Never` probe re-elaborates (Never is never
+        // cached) and must observe the live parent value, while both `LocalOnly` modules restore
+        // across the churn with zero recompiles.
+        drop((_census, _hyg));
+        let _probe2 = ScopedEnvVar::set("CLAUDE_WARM_C_PROBE", "warm-env-value");
+        let _agent = ScopedEnvVar::set("CLAUDE_CODE_WARM_LOCAL_TEST", "session-2");
+        let _hyg2 = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_TEST_MODULES", "FastLoc.EnvProbe");
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (1, 2), "the Never probe recompiles by design; both LocalOnly modules must restore across the env churn: {rep:?}");
+        let warm = fs::read(&probe_olean)?;
+        assert_ne!(cold, warm, "the env-sensitive elaborator must observe the parent env: identical .olean bytes under a changed CLAUDE_WARM_C_PROBE mean the variable was scrubbed away");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// W2 (Step 2 anomaly #2): a warm no-op build over a *clean* git-pinned dependency converges
+    /// (zero recompiles), and the v4.37.1 non-convergence signature — host-read/`elab_effect`
+    /// re-refusals cascading `dep_hard`, recompiling the closure on every no-op — appears exactly
+    /// when the pinned checkout stops being clean (any untracked file outside the allowed
+    /// build-directory artifacts fails the pin, fail-closed by design), then converges again once
+    /// the checkout is clean. Skipped on hosts without trusted Git >= 2.46, like its siblings.
+    #[test]
+    fn test_warm_c_git_pinned_dep_warm_noop_convergence_tracks_checkout_cleanliness() -> Result<()> {
+        let _guard = native_build_env_guard();
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("warm_c_git_pin_convergence");
+        let (proj, dep) = make_git_pinned_lint_dep_project(&dir, &[("Header", HEADER_LIKE_LINTER)])?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(proj.join("App/Use.lean"), "import DepLint.Header\ndef x : Nat := 1\n")?;
+        // Replace the `.git`-less snapshot with a real checkout of the same revision so pin
+        // cleanliness is validated by `git status` (the production path for regular clones).
+        let git_bin = std::env::var_os("TURBO_LEAN_GIT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("git"));
+        let origin = dir.join("dep_origin").to_string_lossy().into_owned();
+        let rev = String::from_utf8(Command::new(&git_bin).args(["-C", origin.as_str(), "rev-parse", "HEAD"]).output()?.stdout)?.trim().to_string();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "user.email", "t@e.com"],
+            vec!["config", "user.name", "T"],
+            vec!["remote", "add", "origin", origin.as_str()],
+            vec!["fetch", "--quiet", "origin"],
+            // `-f`: the snapshot's copied sources are untracked in the fresh repo; the forced
+            // detach overwrites them with the identical bytes of the pinned revision.
+            vec!["checkout", "--force", "--quiet", "--detach", rev.as_str()],
+        ] {
+            let st = Command::new(&git_bin).args(args.clone()).current_dir(&dep).status()?;
+            anyhow::ensure!(st.success(), "git {args:?} failed");
+        }
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |store: &mut TurboStore| build_project_modules_native_with_audit(store, &proj, &[], "local_unaudited", 1, false, true, None, false);
+        // Cold over the clean pinned dep: the linter's host read is admitted by the pin, so the
+        // whole closure (dep linter + both root modules) compiles and publishes.
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 3, "clean pin must compile the closure cold: {rep:?}");
+        // Warm no-op over the same clean checkout: converges — zero recompiles.
+        reset_lake_inputs_tag_memo();
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 0, "clean pin must converge on a warm no-op: {rep:?}");
+        // A stray untracked file breaks pin cleanliness ⇒ fail-closed ⇒ the closure re-refuses
+        // and recompiles on EVERY no-op — the Step 2 v4.37.1 signature (elab_effect + dep_hard).
+        fs::write(dep.join("STRAY.txt"), "stray\n")?;
+        reset_lake_inputs_tag_memo();
+        for i in 0..2 {
+            let rep = build(&mut store)?;
+            assert_eq!(rep.modules_compiled, 3, "dirty pin must re-refuse on every warm no-op (build {i}): {rep:?}");
+        }
+        // Restoring cleanliness converges again.
+        fs::remove_file(dep.join("STRAY.txt"))?;
+        reset_lake_inputs_tag_memo();
+        let rep = build(&mut store)?;
+        assert_eq!(rep.modules_compiled, 0, "restored clean pin must converge again: {rep:?}");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_mixed_policy_and_hard_feature_stays_never() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_mixed_never");
+        // Policy (`@[csimp]`) + hard feature (`#eval`) in one module: the mixed verdict stays
+        // `Never`, so both modules compile on every build and nothing is ever published.
+        let proj = census_two_module_project(&dir, "namespace FastLoc\ndef slow (n : Nat) : Nat := n + 1\ndef fast (n : Nat) : Nat := n.succ\n@[csimp] theorem fast_eq : @slow = @fast := by funext n; rfl\n#eval (1 + 1)\nend FastLoc\n", "import FastLoc.A\ntheorem thm_b : True := trivial\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        for i in 0..2 {
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "build {i}: mixed policy+hard must stay Never: {rep:?}");
+        }
+        assert_eq!(warm_c_unit_rows(&store, "local_unaudited"), 0);
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_mutations_miss_or_refuse_with_zero_stale_hits() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_mutations");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 2);
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "warm baseline must hit");
+        // Corrupt (truncate) the stored `.olean` blob while it is the only A action: the restore
+        // must miss/refuse — recompile or fail closed, never install stale bytes with 0 compiles.
+        let blob_hash: String = store.conn.query_row(
+            "SELECT ao.blob_hash FROM action_outputs ao JOIN actions a USING(action_key) WHERE a.kind='module_unit' AND a.trust_domain='local_unaudited' AND ao.rel_path LIKE '%FastLoc%A.olean' LIMIT 1",
+            [], |r| r.get(0))?;
+        let blob_path = store.blob_path(&blob_hash);
+        let bytes = fs::read(&blob_path)?;
+        fs::remove_file(&blob_path)?;
+        fs::write(&blob_path, &bytes[..bytes.len() - 1])?;
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        match warm_c_build(&mut store, &proj, false) {
+            Ok(rep) => assert!(rep.modules_compiled >= 1, "0 compiles after blob corruption is a stale hit: {rep:?}"),
+            Err(e) => assert!(!format!("{e:#}").is_empty(), "corrupt blob must fail closed or recompile"),
+        }
+        // The republish repaired the blob: the settled tree restores with zero compiles again.
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0);
+        // Same-size, same-mtime source edit: bytes are identity — the wrapped key must rotate.
+        let a_path = proj.join("FastLoc/A.lean");
+        let mtime = fs::metadata(&a_path)?.modified()?;
+        let src = fs::read_to_string(&a_path)?;
+        fs::write(&a_path, src.replace("n + 0", "n + 9"))?;
+        fs::File::options().write(true).open(&a_path)?.set_modified(mtime)?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(rep.modules_compiled, 2, "same-size/mtime byte edit must recompile: {rep:?}");
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "settled tree must hit again");
+        // Child env: absent → present-but-empty rotates the key (absent ≠ empty).
+        {
+            let _env = ScopedEnvVar::set("TURBO_WARM_C_PROBE", "");
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!(rep.modules_compiled, 2, "absent → empty child env must recompile: {rep:?}");
+        }
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0);
+        // Policy scope: allowing csimp re-classifies A `Normal` (raw v8 keys) — a different key
+        // space that never published, so with `.lake/build` removed both compile; the local rows
+        // are never read across the boundary.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        {
+            let _allow = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_CSIMP", "*");
+            let rep = warm_c_build(&mut store, &proj, false)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached), (2, 0), "policy allow must recompile: {rep:?}");
+        }
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "back to LocalOnly keys: warm hit");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_audit_after_local_warm_never_promotes_local_only_authority() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_no_promotion");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        warm_c_build(&mut store, &proj, false)?;
+        warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "local warm must never mint trusted rows");
+        // `build --audit` on the same store: the `LocalOnly` rows are the wrong domain and are
+        // never read as audited authority — the audit recompiles both modules from scratch and
+        // (W1.5-CSIMP-B) the compiled kernel audit admits the clean same-owner `@[csimp]`
+        // registration semantically. The policy-refused modules still stay outside the
+        // publication gate (`cache_excluded`), so nothing trusted is minted from local authority.
+        let rep = warm_c_build(&mut store, &proj, true)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (2, 0, 0), "{rep:?}");
+        assert_eq!(warm_c_unit_rows(&store, "trusted"), 0, "the semantically admitted audit still never mints trusted rows from LocalOnly authority");
+        // Allowlisted audit: the just-kernel-audited artifacts are up-to-date audited authority,
+        // reused with zero compiles (the local rows are still never consumed) and — with the
+        // policy taint lifted — published as the audit run's own trusted rows.
+        {
+            let _allow = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_CSIMP", "*");
+            let rep = warm_c_build(&mut store, &proj, true)?;
+            assert_eq!((rep.modules_compiled, rep.modules_cached, rep.modules_up_to_date_reused), (0, 0, 2), "{rep:?}");
+            assert_eq!(warm_c_unit_rows(&store, "trusted"), 2, "trusted rows come from the audit's own kernel-audited compilation");
+        }
+        // Fast-local after: the `local_unaudited` rows are still the fast-local authority — both
+        // restore with zero compiles, never reading the trusted rows as LocalOnly keys.
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!((rep.modules_compiled, rep.modules_cached), (0, 2), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_binding_only_host_reader_local_reuse_and_importer_escalation() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_binding_only");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("HostBind"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"hostbind\"\ndefaultTargets = [\"HostBind\"]\n[[lean_lib]]\nname = \"HostBind\"\n")?;
+        // Pure runtime host-reader binding (no elab trigger) -> LocalOnly(LR_LOCAL_HOST_BINDING).
+        fs::write(proj.join("HostBind/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n")?;
+        // Pure umbrella importer -> inherits LocalOnly(LR_DEP_POLICY | LR_LOCAL_HOST_BINDING).
+        fs::write(proj.join("HostBind/Umbrella.lean"), "import HostBind.Proc\ndef x : Nat := 1\n")?;
+        // Grandchild importer with an elab trigger -> escalates to hard Never!
+        fs::write(proj.join("HostBind/Caller.lean"), "import HostBind.Umbrella\n#check Nat\n")?;
+        fs::write(proj.join("HostBind.lean"), "import HostBind.Umbrella\nimport HostBind.Caller\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("HostBind.Proc"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "Proc must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("HostBind.Umbrella"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "Umbrella must inherit LocalOnly with LR_LOCAL_HOST_BINDING: {elig:?}");
+        assert!(matches!(elig.get("HostBind.Caller"), Some(CacheEligibility::Never(_))), "Caller with #check must escalate to Never: {elig:?}");
+        // Audit mode must STILL keep all of them Never (zero trust relaxation).
+        let elig_audit = compute_cache_eligibility(&cfg, &dag, true);
+        assert!(matches!(elig_audit.get("HostBind.Proc"), Some(CacheEligibility::Never(_))), "Audit must keep Proc Never: {elig_audit:?}");
+        // End-to-end warm C4 restore on Proc + Umbrella (excluding Caller): 0 compiles on warm run!
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let r1 = build_project_modules_native_with_audit(&mut store, &proj, &["HostBind.Umbrella".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!(r1.modules_compiled, 2, "cold build compiles Proc + Umbrella: {r1:?}");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let r2 = build_project_modules_native_with_audit(&mut store, &proj, &["HostBind.Umbrella".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!((r2.modules_compiled, r2.modules_cached), (0, 2), "warm C4 must restore Proc + Umbrella with 0 compiles: {r2:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn same_run_seeding_admits_binding_only_importers_and_taints_invoking_importers() -> Result<()> {
+        let _guard = native_build_env_guard();
+        // `run_cmd` only passes the hygiene gate as a declared negative control.
+        let _neg = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_NEGATIVE_CONTROL_MODULES", "HostBind.RunCaller");
+        assert!(crate::splitter::source_may_invoke_imported_host_reader("import HostBind.Umbrella\nrun_cmd do let _ ← (readIt : IO _)\n"));
+        let dir = make_temp_test_dir("seed_binding_only");
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        let write_proj = |proj: &Path| -> Result<()> {
+            fs::create_dir_all(proj.join("HostBind"))?;
+            fs::write(proj.join("lean-toolchain"), &tc)?;
+            fs::write(proj.join("lakefile.toml"), "name = \"hostbind\"\ndefaultTargets = [\"HostBind\"]\n[[lean_lib]]\nname = \"HostBind\"\n")?;
+            for (rel, src) in [
+                ("HostBind/Proc.lean", "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n"),
+                ("HostBind/Umbrella.lean", "import HostBind.Proc\ndef x : Nat := 1\n"),
+                ("HostBind/PureLeaf.lean", "import HostBind.Umbrella\ntheorem x_eq : x = 1 := rfl\n"),
+                ("HostBind/EvalCaller.lean", "import HostBind.Umbrella\n#eval readIt\n"),
+                ("HostBind/RunCaller.lean", "import Lean\nimport HostBind.Umbrella\nrun_cmd do let _ ← (readIt : IO _)\n"),
+                ("HostBind/Below.lean", "import HostBind.EvalCaller\ndef y : Nat := 2\n"),
+                ("HostBind/Clean.lean", "def z : Nat := 3\n"),
+                ("HostBind.lean", "import HostBind.PureLeaf\nimport HostBind.Below\nimport HostBind.Clean\n"),
+            ] { fs::write(proj.join(rel), src)?; }
+            Ok(())
+        };
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        write_proj(&src)?;
+        write_proj(&dst)?;
+        let cfg = resolve_project_config(&src)?;
+        let dag = build_module_dag(&cfg, &["HostBind".into(), "+HostBind.RunCaller".into()])?;
+        let mut tainted: Vec<String> = compute_executed_elab_host_effect_modules(&cfg, &dag).into_iter().collect();
+        tainted.sort();
+        assert_eq!(tainted, ["HostBind", "HostBind.Below", "HostBind.EvalCaller", "HostBind.RunCaller"], "only invoking importers and their descendants are tainted");
+        // The cache-authority walk is unchanged: every importer of a host reader stays excluded.
+        let excluded = compute_cache_exclusions(&cfg, &dag, true);
+        assert!(["HostBind.Proc", "HostBind.Umbrella", "HostBind.PureLeaf"].iter().all(|m| excluded.contains(*m)) && !excluded.contains("HostBind.Clean"), "{excluded:?}");
+        // Bytes changed after the DAG was keyed are unjudged: fail closed, with every importer.
+        fs::write(src.join("HostBind/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"PATH\"\n")?;
+        let stale = compute_executed_elab_host_effect_modules(&cfg, &dag);
+        assert!(["HostBind.Proc", "HostBind.Umbrella", "HostBind.PureLeaf"].iter().all(|m| stale.contains(*m)), "{stale:?}");
+        write_proj(&src)?;
+
+        // End to end: binding-only modules and pure importers seed, tainted ones never do.
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets = ["HostBind.PureLeaf".to_string(), "HostBind.Below".to_string(), "HostBind.Clean".to_string()];
+        build_project_modules_native(&mut store, &src, &targets, "trusted", 2, false, true, None)?;
+        let (seeded, why) = seed_verified_fresh_modules_into_disposable_snapshot_with_diag(&cfg, &dst, &targets)?;
+        let has = |m: &str| dst.join(format!(".lake/build/lib/lean/HostBind/{m}.olean")).is_file();
+        assert!(seeded == 4 && ["Proc", "Umbrella", "PureLeaf", "Clean"].into_iter().all(has), "seeded {seeded}, first skip {why:?}");
+        assert!(!has("EvalCaller") && !has("Below"), "tainted modules must recompile in the snapshot");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_dep_pkg_binding_only_host_reader_and_audit_refusal() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_dep_pkg_binding");
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep");
+        fs::create_dir_all(proj.join("App"))?;
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(dep.join("Dep/Proc.lean"), "def readIt : IO (Option String) := IO.getEnv \"HOME\"\n")?;
+        fs::write(dep.join("Dep/Proof.lean"), "unsafe def p : True := lcProof\n")?;
+        fs::write(dep.join("Dep/Cast.lean"), "unsafe def castId (n : Nat) : Nat := unsafeCast n\n")?;
+        fs::write(dep.join("Dep/Csimp.lean"), "def f (n : Nat) := n\ndef g (n : Nat) := n\n@[csimp] theorem csimpId : @f = @g := rfl\n")?;
+        fs::write(dep.join("Dep.lean"), "import Dep.Proc\nimport Dep.Proof\nimport Dep.Cast\nimport Dep.Csimp\ndef d : Nat := 1\n")?;
+        fs::write(proj.join("App/Pure.lean"), "import Dep\ndef ok : Nat := d\n")?;
+        fs::write(proj.join("App/Caller.lean"), "import Dep\n#check Nat\n")?;
+        fs::write(proj.join("App.lean"), "import App.Pure\nimport App.Caller\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &[])?;
+        let elig = compute_cache_eligibility(&cfg, &dag, false);
+        assert!(matches!(elig.get("Dep.Proc"), Some(CacheEligibility::LocalOnly(m)) if m & LR_LOCAL_HOST_BINDING != 0), "dep Proc must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Proof"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_LCPROOF != 0), "dep Proof must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Cast"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_UNSAFE_CAST != 0), "dep Cast must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("Dep.Csimp"), Some(CacheEligibility::LocalOnly(m)) if m & LR_POLICY_CSIMP != 0), "dep Csimp must be LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("App.Pure"), Some(CacheEligibility::LocalOnly(_))), "pure root importer of dep must stay LocalOnly: {elig:?}");
+        assert!(matches!(elig.get("App.Caller"), Some(CacheEligibility::Never(_))), "root importer with #check must still escalate to Never: {elig:?}");
+        // Audit and untrusted modes must STILL keep every dep policy module Never.
+        let elig_audit = compute_cache_eligibility(&cfg, &dag, true);
+        let untrusted_cfg = resolve_project_config_with_trust(&proj, true)?;
+        let untrusted_dag = build_module_dag_with_trust(&untrusted_cfg, &[], true)?;
+        let elig_untrusted = compute_cache_eligibility(&untrusted_cfg, &untrusted_dag, false);
+        for m in ["Dep.Proc", "Dep.Proof", "Dep.Cast", "Dep.Csimp"] {
+            assert!(matches!(elig_audit.get(m), Some(CacheEligibility::Never(_))), "audit must keep {m} Never: {elig_audit:?}");
+            assert!(matches!(elig_untrusted.get(m), Some(CacheEligibility::Never(_))), "untrusted must keep {m} Never: {elig_untrusted:?}");
+        }
+        // End-to-end warm C4 restore across dep + root package (App.Pure cone): 0 compiles on warm run!
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let r1 = build_project_modules_native_with_audit(&mut store, &proj, &["App.Pure".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!(r1.modules_compiled, 6, "cold build compiles Dep.* + App.Pure: {r1:?}");
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        fs::remove_dir_all(dep.join(".lake/build"))?;
+        let r2 = build_project_modules_native_with_audit(&mut store, &proj, &["App.Pure".into()], "local_unaudited", 1, false, true, None, false)?;
+        assert_eq!((r2.modules_compiled, r2.modules_cached), (0, 6), "warm C4 must restore dep + root cone with 0 compiles: {r2:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_import_set_presence_bound_refusals() -> Result<()> {
+        let dir = make_temp_test_dir("warm_c_import_set");
+        let olean = dir.join("Dep.olean");
+        let comps = ["Dep.olean.server", "Dep.olean.private", "Dep.ilean", "Dep.ir", "Dep.ir.sig"];
+        let dig = |is_mod: Option<bool>| local_policy_import_set_digest_presence_bound(&olean, is_mod, DepImportVisibility::All, false);
+        // Full set: the strict WARM-B digest wins (`full:`) for any provenance.
+        fs::write(&olean, b"dep-olean")?;
+        for c in comps { fs::write(dir.join(c), format!("bytes-{c}"))?; }
+        assert!(dig(Some(true)).unwrap().starts_with("full:") && dig(None).unwrap().starts_with("full:"));
+        // Visibility-aware module import (`PublicExport` / `MetaExport` from a `module` importer)
+        // ignores `.olean.private` proof-body mutations while rotating on `.olean`, `.ir`, and
+        // `.ir.sig`, distinguishing `PublicExport` vs `MetaExport` vs `All`, and failing closed if
+        // `.olean.private` is missing or non-regular.
+        let v1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap();
+        let m1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::MetaExport, true).unwrap();
+        let a1 = local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::All, true).unwrap();
+        assert!(v1.starts_with("vis1:") && m1.starts_with("vis2:") && a1.starts_with("full:"));
+        fs::write(dir.join("Dep.olean.private"), b"mutated-private-proof-body")?;
+        assert_eq!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        assert_eq!(m1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::MetaExport, true).unwrap());
+        assert_ne!(a1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::All, true).unwrap());
+        fs::write(dir.join("Dep.ir"), b"mutated-ir")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::write(dir.join("Dep.ir"), b"bytes-Dep.ir")?;
+        fs::write(dir.join("Dep.ir.sig"), b"mutated-ir-sig")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::write(dir.join("Dep.ir.sig"), b"bytes-Dep.ir.sig")?;
+        fs::write(dir.join("Dep.olean"), b"mutated-public-interface")?;
+        assert_ne!(v1, local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).unwrap());
+        fs::remove_file(dir.join("Dep.olean.private"))?;
+        assert!(local_policy_import_set_digest_presence_bound(&olean, Some(true), DepImportVisibility::PublicExport, true).is_none());
+        fs::write(&olean, b"dep-olean")?;
+        for c in comps { fs::write(dir.join(c), format!("bytes-{c}"))?; }
+        // Fast-local partial set (`.olean` + `.ilean` only): bound for a non-module dep and for
+        // an external dep of unknown provenance; refused for a `module` dep, whose
+        // `.olean.server`/`.olean.private` companions are mandatory.
+        for c in ["Dep.olean.server", "Dep.olean.private", "Dep.ir", "Dep.ir.sig"] { fs::remove_file(dir.join(c))?; }
+        let part = dig(Some(false)).expect("non-module partial set must bind");
+        assert!(part.starts_with("part:") && dig(None).is_some() && dig(Some(true)).is_none(), "partial set binds unless module companions are mandatory");
+        // `.ilean` is ALWAYS required.
+        fs::remove_file(dir.join("Dep.ilean"))?;
+        assert!(dig(Some(false)).is_none() && dig(None).is_none() && dig(Some(true)).is_none());
+        fs::write(dir.join("Dep.ilean"), b"ilean-v1")?;
+        assert_ne!(part, dig(Some(false)).unwrap(), ".ilean byte changes must rotate the partial digest");
+        // Present-but-not-regular companions refuse (symlink or directory) — never read through.
+        let real = dir.join("real.bin"); fs::write(&real, b"ir-bytes")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, dir.join("Dep.ir"))?;
+            assert!(dig(Some(false)).is_none(), "symlinked companion must refuse");
+            let _ = fs::remove_file(dir.join("Dep.ir"));
+            // A symlinked `.olean` refuses too.
+            let _ = fs::remove_file(&olean);
+            std::os::unix::fs::symlink(&real, &olean)?;
+            assert!(dig(Some(false)).is_none(), "symlinked `.olean` must refuse");
+            let _ = fs::remove_file(&olean);
+            fs::write(&olean, b"dep-olean")?;
+        }
+        fs::create_dir_all(dir.join("Dep.ir"))?;
+        assert!(dig(Some(false)).is_none(), "directory companion must refuse");
+        fs::remove_dir(dir.join("Dep.ir"))?;
+        // A torn module set on an unknown-provenance dep (exactly one module companion) refuses;
+        // a known non-module dep ignores the module companions entirely.
+        fs::write(dir.join("Dep.olean.server"), b"srv")?;
+        assert!(dig(None).is_none() && dig(Some(false)).is_some(), "torn external module set must refuse; known non-module ignores module companions");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Store `bytes` as a real loose CAS blob so `read_blob_verified` accepts them.
+    fn warm_c_put_blob(store: &TurboStore, bytes: &[u8]) -> String {
+        let h = blake3::hash(bytes).to_hex().to_string();
+        let p = store.blob_path(&h);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+        h
+    }
+
+    fn warm_c_manifest(module: &str, key: &str, outs: &[BlobEntry]) -> LocalOnlyOutputManifest {
+        let rows: Vec<LocalOnlyManifestRow> = outs.iter().map(|e| (e.kind.clone(), e.rel_path.clone(), e.size_bytes, e.blob_hash.clone())).collect();
+        LocalOnlyOutputManifest { module: module.into(), key: key.into(), set_digest: local_only_output_set_digest(module, key, &rows), rows }
+    }
+
+    fn warm_c_with_manifest(mut outs: Vec<BlobEntry>, man: &LocalOnlyOutputManifest, store: &TurboStore) -> Vec<BlobEntry> {
+        let bytes = serde_json::to_vec(man).unwrap(); let sz = bytes.len() as u64;
+        outs.push(BlobEntry { blob_hash: warm_c_put_blob(store, &bytes), kind: "local_manifest".into(), size_bytes: sz, rel_path: "thm:local_manifest".into() });
+        outs
+    }
+
+    #[test]
+    fn test_warm_c_local_only_output_set_validation_refuses_forgery() -> Result<()> {
+        let dir = make_temp_test_dir("warm_c_output_set");
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let entry = |kind: &str, rel_path: &str| BlobEntry { blob_hash: blake3::hash(format!("{kind}:{rel_path}").as_bytes()).to_hex().to_string(), kind: kind.into(), size_bytes: 12, rel_path: rel_path.into() };
+        let valid = |needs_c: bool, outs: &[BlobEntry], key: &str, module: &str| validate_local_only_output_set(&warm_c_with_manifest(outs.to_vec(), &warm_c_manifest(module, key, outs), &store), module, key, needs_c, &store).is_some();
+        let base = vec![entry("olean", "FastLoc/A.olean"), entry("ilean", "FastLoc/A.ilean"), entry("trace_log", "thm:trace_log"), entry("csimp_posture", "thm:csimp_posture")];
+        assert!(valid(false, &base, "lp-key", "FastLoc.A"), "the honest set must validate");
+        // A `.olean` row labeled `c` is refused — never silently dropped — for needs_c false AND true.
+        let mut forged_kind = base.clone(); forged_kind[0].kind = "c".into();
+        assert!(!valid(false, &forged_kind, "lp-key", "FastLoc.A") && !valid(true, &forged_kind, "lp-key", "FastLoc.A"), "forged `.olean`-labeled-c row must refuse");
+        // A `c` row exists only for a `needs_c` module, and only on the `.c` path.
+        let mut with_c = base.clone(); with_c.insert(2, entry("c", "FastLoc/A.c"));
+        assert!(!valid(false, &with_c, "lp-key", "FastLoc.A"), "c row on a non-needs_c module must refuse");
+        assert!(valid(true, &with_c, "lp-key", "FastLoc.A"), "consistent c row validates under needs_c");
+        let mut c_off_path = with_c.clone(); c_off_path[2].rel_path = "FastLoc/A.olean".into();
+        assert!(!valid(true, &c_off_path, "lp-key", "FastLoc.A"), "c row on a `.olean` path must refuse");
+        // Only the three expected `thm:*` sidecars are allowed.
+        let mut evil = base.clone(); evil.push(entry("evil", "thm:evil"));
+        assert!(!valid(false, &evil, "lp-key", "FastLoc.A"), "unexpected thm:* sidecar must refuse");
+        let mut dup = warm_c_with_manifest(base.clone(), &warm_c_manifest("FastLoc.A", "lp-key", &base), &store);
+        let m1 = dup.pop().unwrap(); dup.push(m1.clone()); dup.push(m1);
+        assert!(validate_local_only_output_set(&dup, "FastLoc.A", "lp-key", false, &store).is_none(), "duplicate manifest sidecar must refuse");
+        // The manifest binds (module, key): the honest set looked up under a different action
+        // key or module name refuses.
+        let honest = warm_c_with_manifest(base.clone(), &warm_c_manifest("FastLoc.A", "lp-key", &base), &store);
+        assert!(validate_local_only_output_set(&honest, "FastLoc.A", "lp-key", false, &store).is_some());
+        assert!(validate_local_only_output_set(&honest, "FastLoc.A", "other-key", false, &store).is_none(), "key mismatch must refuse");
+        assert!(validate_local_only_output_set(&honest, "FastLoc.B", "lp-key", false, &store).is_none(), "module mismatch must refuse");
+        let mut tampered = warm_c_manifest("FastLoc.A", "lp-key", &base);
+        tampered.set_digest = blake3::hash(b"tampered").to_hex().to_string();
+        assert!(validate_local_only_output_set(&warm_c_with_manifest(base.clone(), &tampered, &store), "FastLoc.A", "lp-key", false, &store).is_none(), "tampered set digest must refuse");
+        let mut short = warm_c_manifest("FastLoc.A", "lp-key", &base);
+        short.rows.remove(0);
+        assert!(validate_local_only_output_set(&warm_c_with_manifest(base.clone(), &short, &store), "FastLoc.A", "lp-key", false, &store).is_none(), "manifest must cover the complete output set");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_warm_c_restore_rehashes_mutated_on_disk_bytes() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("warm_c_restore_rehash");
+        let proj = warm_c_project(&dir)?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 2);
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "warm baseline must hit");
+        // Same-size, same-mtime in-place mutation of the restored `.olean`: a `LocalOnly` restore
+        // verifies true bytes on disk (no stat/shm memoization), so the next build refuses the
+        // no-op hit, re-materializes from the CAS, and heals the mutation with zero compiles.
+        let olean = proj.join(".lake/build/lib/lean/FastLoc/A.olean");
+        let original = fs::read(&olean)?; let mtime = fs::metadata(&olean)?.modified()?;
+        let mut bad = original.clone(); *bad.last_mut().unwrap() ^= 0xFF;
+        fs::write(&olean, &bad)?;
+        fs::File::options().write(true).open(&olean)?.set_modified(mtime)?;
+        let rep = warm_c_build(&mut store, &proj, false)?;
+        assert_eq!(fs::read(&olean)?, original, "mutated on-disk bytes must be truly rehashed and re-materialized from the CAS");
+        assert_eq!(rep.modules_compiled, 0, "CAS bytes are intact: restore must heal, not recompile: {rep:?}");
+        assert_eq!(warm_c_build(&mut store, &proj, false)?.modules_compiled, 0, "healed tree must hit again");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // ---- W2-BUILD-ZYGOTE Phase 2: exact-header quiescent CoW build parents ----
+
+    /// `Zyg.Root` + exact-header siblings `Zyg.A`/`Zyg.B` (`import Zyg.Root`) and `Zyg.M1`/`Zyg.M2`
+    /// (import-free Lean 4.36 `module`-header siblings exercising the `.olean.server`/`.olean.private`
+    /// companions — a `module` cannot import a classic module), all under a non-default package
+    /// option (`-DmaxHeartbeats=1000000` must reach the CoW child via the boot's encoded args);
+    /// `sorry` adds same-header `Zyg.S` (rejected by the host's unchanged sorry gate); `ext` adds
+    /// `Zyg.C` (`@[extern]` ⇒ `needs_c` ⇒ CoW-ineligible).
+    fn write_zygote_fixture(root: &Path, sorry: bool, ext: bool) {
+        let z = root.join("Zyg"); fs::create_dir_all(&z).unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(root.join("lakefile.toml"), "name = \"zyg_proj\"\ndefaultTargets = [\"Zyg\"]\n[leanOptions]\nmaxHeartbeats = 1000000\n[[lean_lib]]\nname = \"Zyg\"\nglobs = [\"Zyg.+\"]\n").unwrap();
+        fs::write(z.join("Root.lean"), "namespace Zyg\ndef r : Nat := 3\nend Zyg\n").unwrap();
+        for (n, i) in [("A", 7), ("B", 11)] {
+            fs::write(z.join(format!("{n}.lean")), format!("import Zyg.Root\nnamespace Zyg\ndef v{n} : Nat := r + {i}\ntheorem t{n} : v{n} - {i} = r := rfl\nend Zyg\n")).unwrap();
+        }
+        for n in ["M1", "M2"] {
+            fs::write(z.join(format!("{n}.lean")), format!("module\nnamespace Zyg\n@[expose] public def w{n} : Nat := 42\npublic theorem u{n} : w{n} = 42 := rfl\nend Zyg\n")).unwrap();
+        }
+        if sorry { fs::write(z.join("S.lean"), "import Zyg.Root\nnamespace Zyg\ntheorem s_bad : 1 = 2 := by sorry\nend Zyg\n").unwrap(); }
+        if ext { fs::write(z.join("C.lean"), "import Zyg.Root\nnamespace Zyg\n@[export zyg_leaf_c]\ndef leaf : UInt32 := 0\nend Zyg\n").unwrap(); }
+    }
+
+    fn zygote_events(on: bool) -> Vec<NativeSchedulerTestEvent> {
+        let mut g = TEST_NATIVE_SCHEDULER_EVENTS.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if on { *g = Some(Vec::new()); Vec::new() } else { g.take().unwrap_or_default() }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_exact_header_parity_and_sorry_rejection() {
+        let _guard = native_build_env_guard(); let dir = make_temp_test_dir("zygote_parity");
+        for d in ["cow", "stock", "sorry"] { write_zygote_fixture(&dir.join(d), d == "sorry", false); }
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1"); std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        // The sorry sibling shares A's exact header: CoW elaborates it, and the unchanged host-side
+        // sorry gate must reject the CoW reply exactly as it rejects stock stderr.
+        zygote_events(true);
+        let err = build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store_sorry"))).unwrap(), &dir.join("sorry"), &[], "trusted-internal", 1, false, true, None).unwrap_err().to_string();
+        assert!(err.contains("sorry"), "CoW sorry must be rejected: {err}");
+        let evs_sorry = zygote_events(false);
+        assert!(evs_sorry.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == "Zyg.S")), "no CoW dispatch for Zyg.S before sorry rejection: {evs_sorry:?}");
+        // A/B: identical fixtures built with TURBO_LEAN_BUILD_ZYGOTE=1 vs =0 must agree
+        // byte-for-byte — with overlapping j=2 compile workers (F1 parallel forking), through the
+        // audited (kernel-replay) build entry (F4), and with the non-default `-D` (F4) reaching
+        // the child via the boot's encoded args.
+        std::env::set_var("TURBO_LEAN_JOBS", "2");
+        zygote_events(true);
+        let rep = build_project_modules_native_with_audit(&mut TurboStore::open(Some(&dir.join("store_cow"))).unwrap(), &dir.join("cow"), &[], "trusted-internal", 1, false, true, None, true).unwrap();
+        let evs = zygote_events(false);
+        std::env::remove_var("TURBO_LEAN_JOBS");
+        assert!(rep.modules_compiled >= 5, "expected Root/A/B/M1/M2 compiled: {}", rep.modules_compiled);
+        std::env::set_var(kill, "0");
+        build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store_stock"))).unwrap(), &dir.join("stock"), &[], "trusted-internal", 1, false, true, None).unwrap();
+        std::env::remove_var(kill); std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        // Overlapping elaboration: both exact-header groups dispatched CoW children under j=2.
+        for m in ["Zyg.A", "Zyg.B", "Zyg.M1", "Zyg.M2"] { assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == m)), "no CoW dispatch for {m}: {evs:?}"); }
+        for (m, companions) in [("Root", false), ("A", false), ("B", false), ("M1", true)] {
+            let (c, s) = (dir.join(format!("cow/.lake/build/lib/lean/Zyg/{m}.olean")), dir.join(format!("stock/.lake/build/lib/lean/Zyg/{m}.olean")));
+            assert_eq!(fs::read(&c).unwrap(), fs::read(&s).unwrap(), "olean parity for {m}");
+            assert_eq!(fs::read(c.with_extension("ilean")).unwrap(), fs::read(s.with_extension("ilean")).unwrap(), "ilean parity for {m}");
+            // `module`-header companions must be byte-identical too (F4 artifact-set parity).
+            if companions { for ext in ["server", "private"] { assert_eq!(fs::read(PathBuf::from(format!("{}.{ext}", c.display()))).unwrap(), fs::read(PathBuf::from(format!("{}.{ext}", s.display()))).unwrap(), "olean.{ext} parity for {m}"); } }
+        }
+        // RAII: no `--build-module` parent may outlive the build; Drop removes every boot dir.
+        let lingering: Vec<String> = fs::read_dir("/proc").unwrap().filter_map(|e| {
+            fs::read_to_string(e.ok()?.path().join("cmdline")).ok().filter(|c| c.contains("--build-module"))
+        }).collect();
+        assert!(lingering.is_empty(), "lingering build-zygote parents: {lingering:?}");
+        assert!(!fs::read_dir(dir.join("cow/.lake/build")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".turbo_build_zygote_")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_rejects_parse_and_elab_errors() {
+        let _guard = native_build_env_guard();
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1");
+        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        let cases = [
+            ("top_level_have", "import Zyg.Root\ndef b : Nat := 2\nhave h_bad : 1 = 1 := rfl\n"),
+            ("invalid_syntax", "import Zyg.Root\ndef b : Nat := 2\n@@@INVALID_SYNTAX@@@\n"),
+            ("non_final_type_err", "import Zyg.Root\ndef bad : Nat := \"not a nat\"\ndef ok : Nat := 1\n"),
+            ("scoped_async_bad_thm", "import Zyg.Root\nset_option Elab.async true in\ntheorem bad : False := by exact True.intro\ndef good : Nat := 42\n"),
+            ("async_err_then_guard_msgs", "import Zyg.Root\nset_option Elab.async true in\ntheorem bad : False := by exact True.intro\n#guard_msgs (drop error) in\n#check nonexistent\n"),
+            ("async_warning_as_error", "import Zyg.Root\nset_option warningAsError true\nset_option Elab.async true\ndef unused (n : Nat) := 1\n"),
+        ];
+        for (label, b_src) in cases {
+            let dir = make_temp_test_dir(&format!("zygote_err_{label}"));
+            let proj = dir.join("proj");
+            write_zygote_fixture(&proj, false, false);
+            fs::write(proj.join("Zyg/B.lean"), b_src).unwrap();
+            let mut store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+            zygote_events(true);
+            let res = build_project_modules_native(&mut store, &proj, &[], "trusted-internal", 1, false, true, None);
+            let evs = zygote_events(false);
+            assert!(res.is_err(), "CoW build-zygote must reject `{label}`");
+            assert!(
+                evs.iter().any(|e| e.kind == "build_zygote_fallback" && e.modules.iter().any(|s| s == "Zyg.B")),
+                "expected CoW fail-closed fallback for Zyg.B on `{label}`: {evs:?}"
+            );
+            assert!(!proj.join(".lake/build/lib/lean/Zyg/B.olean").exists(), "rejected `{label}` must not publish Zyg/B.olean");
+            let retry = build_project_modules_native(&mut store, &proj, &[], "trusted-internal", 1, false, true, None);
+            assert!(retry.is_err(), "rejected `{label}` must not hit cache on retry");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Passing `#guard_msgs` with an expected error must still be accepted by CoW.
+        let dir = make_temp_test_dir("zygote_guard_msgs_ok");
+        let proj = dir.join("proj");
+        write_zygote_fixture(&proj, false, false);
+        fs::write(proj.join("Zyg/B.lean"), "import Zyg.Root\n#guard_msgs (drop error) in\n#check nonexistent\ndef b : Nat := 2\n").unwrap();
+        zygote_events(true);
+        let ok_rep = build_project_modules_native(&mut TurboStore::open(Some(&dir.join("store"))).unwrap(), &proj, &[], "trusted-internal", 1, false, true, None);
+        let evs = zygote_events(false);
+        assert!(ok_rep.is_ok(), "passing #guard_msgs must succeed under CoW: {ok_rep:?}");
+        assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == "Zyg.B")), "expected CoW dispatch for valid #guard_msgs Zyg.B: {evs:?}");
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var(kill);
+        std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_fallback_needs_c_and_kill_switch() {
+        let _guard = native_build_env_guard(); let dir = make_temp_test_dir("zygote_fallback");
+        write_zygote_fixture(&dir.join("proj"), false, true);
+        let cfg = resolve_project_config(&dir.join("proj")).unwrap(); let dag = build_module_dag_with_trust(&cfg, &[], false).unwrap();
+        assert!(dag.nodes["Zyg.C"].needs_c, "extern module must require the C backend");
+        let (kill, sd) = (super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV, dir.join("store"));
+        std::env::set_var(kill, "1"); std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        assert!(BuildZygotePool::select(&cfg, &dag, &sd).is_some(), "Root/A/B form an exact-header group");
+        // F2: thread-shaping argv (`-j8` via `moreLeanArgs`) must fail closed to stock — the child
+        // elaborates encoded args, so no CoW group may be selected at all.
+        write_zygote_fixture(&dir.join("proj_j"), false, false);
+        fs::write(dir.join("proj_j/lakefile.toml"), "name = \"zyg_proj\"\ndefaultTargets = [\"Zyg\"]\n[[lean_lib]]\nname = \"Zyg\"\nglobs = [\"Zyg.+\"]\nmoreLeanArgs = [\"-j8\"]\n").unwrap();
+        let cfgj = resolve_project_config(&dir.join("proj_j")).unwrap();
+        assert!(BuildZygotePool::select(&cfgj, &build_module_dag_with_trust(&cfgj, &[], false).unwrap(), &sd).is_none(), "thread-shaping moreLeanArgs must fail closed to stock");
+        let ucfg = resolve_project_config_with_trust(&dir.join("proj"), true).unwrap();
+        assert!(BuildZygotePool::select(&ucfg, &dag, &sd).is_none(), "untrusted never selects CoW parents");
+        std::env::set_var(kill, "0");
+        assert!(BuildZygotePool::select(&cfg, &dag, &sd).is_none(), "kill-switch must force the stock path");
+        std::env::remove_var(kill); std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        // End-to-end: kill-switch on → Root/A/B dispatch via CoW while the C-backend sibling runs
+        // stock; the needs_c module must still compile and publish.
+        zygote_events(true);
+        build_project_modules_native(&mut TurboStore::open(Some(&sd)).unwrap(), &dir.join("proj"), &[], "trusted-internal", 1, false, true, None).unwrap();
+        let evs = zygote_events(false);
+        assert!(evs.iter().any(|e| e.kind == "build_zygote_dispatch"), "expected CoW dispatch events: {evs:?}");
+        assert!(dir.join("proj/.lake/build/lib/lean/Zyg/C.olean").is_file(), "C-backend module must compile via the stock path");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_zygote_excludes_subprocess_host_effects_without_hanging() {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("zygote_subprocess");
+        let proj = dir.join("proj");
+        write_zygote_fixture(&proj, false, false);
+        // Same exact `import Zyg.Root` header as `Zyg.A` and `Zyg.B`, plus an imported macro
+        // module defining a command elaborator that spawns a subprocess via `IO.Process.output`
+        // (reproducing Verity's 381 `SolidityImportSmoke` modules under `W2-BUILD-ZYGOTE`).
+        fs::write(
+            proj.join("Zyg/Proc.lean"),
+            "import Zyg.Root\nnamespace Zyg\n#eval! do\n  let out ← IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"echo zyg_proc_ok\"] }\n  if out.exitCode != 0 then throw (IO.userError \"proc failed\")\ndef p : Nat := r + 1\nend Zyg\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("Zyg/MacroDef.lean"),
+            "import Lean\nopen Lean Elab Command in\nelab \"run_ext_echo\" : command => do\n  let out ← IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"echo macro_ok\"] }\n  if out.exitCode != 0 then throwError \"ext echo failed\"\n",
+        )
+        .unwrap();
+        for n in ["Use1", "Use2"] {
+            fs::write(
+                proj.join(format!("Zyg/{n}.lean")),
+                format!("import Zyg.MacroDef\nimport Zyg.Root\nrun_ext_echo\ndef u{n} : Nat := Zyg.r\n"),
+            )
+            .unwrap();
+        }
+        let kill = super::build_zygote::BUILD_ZYGOTE_KILL_SWITCH_ENV;
+        std::env::set_var(kill, "1");
+        // Only a deadlock should reach this limit: a slow machine can need over 10 s for `import Lean`.
+        std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "60");
+        zygote_events(true);
+        let rep = build_project_modules_native(
+            &mut TurboStore::open(Some(&dir.join("store"))).unwrap(),
+            &proj,
+            &[],
+            "trusted-internal",
+            1,
+            false,
+            true,
+            None,
+        );
+        let evs = zygote_events(false);
+        std::env::remove_var(kill);
+        std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+        assert!(rep.is_ok(), "subprocess host-effect modules must compile cleanly without CoW deadlock: {rep:?}");
+        // Pure exact-header siblings `Zyg.A` and `Zyg.B` STILL get CoW dispatch, while `Zyg.Proc`,
+        // `Zyg.Use1`, and `Zyg.Use2` bypass CoW and compile via stock `lean`.
+        for pure_m in ["Zyg.A", "Zyg.B"] {
+            assert!(
+                evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == pure_m)),
+                "pure sibling {pure_m} must still use CoW: {evs:?}"
+            );
+        }
+        for host_m in ["Zyg.Proc", "Zyg.Use1", "Zyg.Use2"] {
+            assert!(
+                !evs.iter().any(|e| e.kind == "build_zygote_dispatch" && e.modules.iter().any(|s| s == host_m)),
+                "host-effect module {host_m} must not be dispatched to CoW: {evs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_build_zygote_select_none_on_non_linux() {
+        // F4: non-Linux hosts never select CoW groups; every module takes the stock path.
+        let dir = make_temp_test_dir("zygote_nonlinux");
+        write_zygote_fixture(&dir.join("proj"), false, false);
+        let cfg = resolve_project_config(&dir.join("proj")).unwrap();
+        assert!(BuildZygotePool::select(&cfg, &build_module_dag_with_trust(&cfg, &[], false).unwrap(), &dir.join("store")).is_none(), "CoW must stay Linux-gated");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// W2-C05-BATCH-CAS (d): a 6-module native `local_unaudited` build under the grouped
+    /// batch-commit path seals strictly fewer epoch packs (`dir:epochs` barriers) than the
+    /// `TURBO_LEAN_BATCH_CAS_COMMIT=0` kill-switch, which seals one 1-blob `thm:trace_log` pack
+    /// per module while one batch flush seals exactly one (total barriers no longer
+    /// discriminate: W2-C05 deliberately fsyncs loose data before the batch SQLite `COMMIT`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_w2_batch_cas_e2e_multi_module_fsync_ab() {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("w2_batch_cas_e2e");
+        let run = |tag: &str, kill: bool| -> (usize, usize) {
+            let proj = dir.join(tag);
+            fs::create_dir_all(proj.join("W2")).unwrap(); fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+            fs::write(proj.join("lakefile.toml"), "name = \"w2_batch_proj\"\ndefaultTargets = [\"W2\"]\n[[lean_lib]]\nname = \"W2\"\nglobs = [\"W2.+\"]\n").unwrap();
+            fs::write(proj.join("W2/Root.lean"), "namespace W2\ndef r : Nat := let unusedRoot := 5; 3\nend W2\n").unwrap();
+            for n in ["A", "B", "C"] {
+                fs::write(proj.join(format!("W2/{n}.lean")), format!("import W2.Root\nnamespace W2\ndef v{n} : Nat := let unused{n} := 5; r + 7\ntheorem t{n} : v{n} - 7 = r := rfl\nend W2\n")).unwrap();
+            }
+            fs::write(proj.join("W2/D.lean"), "import W2.A\nimport W2.B\nnamespace W2\ndef vd : Nat := let unusedD := 5; vA + vB\ntheorem tD : vd - vB = vA := rfl\nend W2\n").unwrap();
+            fs::write(proj.join("W2/E.lean"), "import W2.D\nnamespace W2\ntheorem tE : vd - vA = vB := rfl\nend W2\n").unwrap();
+            let recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            crate::db::set_durability_recorder(recorder.clone());
+            let _kill = if kill { ScopedEnvVar::set("TURBO_LEAN_BATCH_CAS_COMMIT", "0") } else { ScopedEnvVar::unset("TURBO_LEAN_BATCH_CAS_COMMIT") };
+            std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", "120");
+            let mut store = TurboStore::open(Some(&dir.join(format!("store_{tag}")))).unwrap();
+            let rep = build_project_modules_native_with_audit(&mut store, &proj, &[], "local_unaudited", 1, false, true, None, false).unwrap();
+            std::env::remove_var("TURBO_LEAN_MODULE_TIMEOUT_SECS");
+            crate::db::clear_durability_recorder();
+            assert_eq!(rep.modules_compiled, 6, "all six modules must compile ({tag}): {rep:?}");
+            let acts: i64 = store.conn.query_row("SELECT count(*) FROM actions WHERE status='completed'", [], |r| r.get(0)).unwrap();
+            assert!(acts >= 6, "every module must publish CAS authority rows ({tag}): {acts}");
+            let evs = recorder.lock().unwrap().clone();
+            (evs.iter().filter(|e| e.starts_with("file:") || e.starts_with("dir:")).count(), evs.iter().filter(|e| *e == "dir:epochs").count())
+        };
+        let (kill_switch, kill_seals) = run("kill", true); let (batched, batched_seals) = run("batch", false);
+        println!("W2-C05-BATCH-CAS fsync A/B: kill-switch={kill_switch} (seals={kill_seals}) batched={batched} (seals={batched_seals})");
+        assert!(batched_seals < kill_seals, "one batch flush must seal strictly fewer epoch packs than per-module kill-switch commits: batched_seals={batched_seals} kill_seals={kill_seals}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lake_hash_accepts_unpadded_short_hex_and_rejects_malformed() -> Result<()> {
+        // Trace input hashes remain strict 16-hex.
+        assert_eq!(lake_input_hash(&serde_json::json!("0123456789abcdef"))?, 0x0123_4567_89ab_cdef);
+        assert!(lake_input_hash(&serde_json::json!("123456789abcdef")).is_err());
+
+        // Sidecar verification accepts unpadded 1..=15-hex (such as `leantar`'s decimal round-trip
+        // stripping leading zeros from all-digit hashes like `"0012345678901234"` -> `"12345678901234"`)
+        // when `recorded_h == actual_h`, and rejects mismatched/malformed sidecars.
+        assert_eq!(u64::from_str_radix("12345678901234", 16)?, 0x0012_3456_7890_1234);
+        let dir = make_temp_test_dir("short_hex_sidecar");
+        let art = dir.join("Mod.olean");
+        let hash_file = dir.join("Mod.olean.hash");
+        // Find a 40-byte valid `.olean` header whose `lake_hash_bytes` has a leading zero nibble (< 16 hex chars).
+        let mut payload = b"olean_______________________________0000".to_vec();
+        let mut actual_h = lake_hash_bytes(&payload);
+        for n in 0u32..1024 {
+            payload[36..40].copy_from_slice(&n.to_le_bytes());
+            actual_h = lake_hash_bytes(&payload);
+            if (actual_h >> 60) == 0 {
+                break;
+            }
+        }
+        assert_eq!(actual_h >> 60, 0, "expected a leading-zero hash within 1024 tries");
+        fs::write(&art, &payload)?;
+        let unpadded = format!("{actual_h:x}");
+        assert!(unpadded.len() <= 15, "unpadded hash `{unpadded}` must be <= 15 chars");
+        fs::write(&hash_file, format!("{unpadded}\n"))?;
+        assert_eq!(verify_and_hash_artifact_bytes(&art, true, true)?, actual_h);
+        // Padded 16-hex still passes.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, format!("{actual_h:016x}\n"))?;
+        assert_eq!(verify_and_hash_artifact_bytes(&art, true, true)?, actual_h);
+        // Mismatched short hex must fail closed.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, format!("{:x}\n", actual_h ^ 1))?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        // Empty, non-hex, and 17-char sidecars must fail closed.
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "123456789abcdeg\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        clear_per_file_artifact_hash_memo();
+        fs::write(&hash_file, "0123456789abcdef0\n")?;
+        assert!(verify_and_hash_artifact_bytes(&art, true, true).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sidecar_clean_stamp_hit_and_fail_closed_invalidation() -> Result<()> {
+        let _guard = BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_sidecar_clean_test_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let shm_dir = dir.join("shm");
+        let build_dir = dir.join(".lake/build");
+        let lib_dir = build_dir.join("lib/lean");
+        let ir_dir = build_dir.join("ir");
+        fs::create_dir_all(&shm_dir)?;
+        fs::create_dir_all(&lib_dir)?;
+        fs::create_dir_all(&ir_dir)?;
+        let prev_home = std::env::var_os("TURBO_LEAN_HOME");
+        std::env::set_var("TURBO_LEAN_HOME", &shm_dir);
+        let olean_path = lib_dir.join("Demo.olean");
+        let ilean_path = lib_dir.join("Demo.ilean");
+        let c_path = ir_dir.join("Demo.c");
+        let trace_path = olean_path.with_extension("trace");
+        let setup_path = ir_dir.join("Demo.setup.json");
+        let olean_hash = PathBuf::from(format!("{}.hash", olean_path.display()));
+        let ilean_hash = PathBuf::from(format!("{}.hash", ilean_path.display()));
+        let c_hash = PathBuf::from(format!("{}.hash", c_path.display()));
+        fs::write(&olean_path, b"olean-dummy-bytes")?;
+        fs::write(&ilean_path, b"ilean-dummy-bytes")?;
+        fs::write(&trace_path, b"{\"depHash\":\"0123456789abcdef\"}")?;
+        fs::write(&setup_path, b"{\"name\":\"Demo\"}")?;
+        fs::write(&olean_hash, b"0123456789abcdef\n")?;
+        fs::write(&ilean_hash, b"fedcba9876543210\n")?;
+        let mut node: ModuleNode = serde_json::from_value(serde_json::json!({
+            "module_name": "Demo", "pkg_name": "demo", "target_name": "Demo", "is_root_pkg": true,
+            "pkg_root": dir, "src_root": dir, "src_path": dir.join("Demo.lean"),
+            "build_lib_lean_dir": lib_dir, "build_native_lib_dir": lib_dir, "build_ir_dir": ir_dir,
+            "olean_path": olean_path, "ilean_path": ilean_path, "c_path": c_path,
+            "is_module": false, "has_prelude": false, "needs_c": false, "needs_co_export": false,
+            "needs_dynlib": false, "precompile_modules": false, "strong_args": [], "weak_args": [],
+            "src_blake3": "deadbeef",
+            "direct_dag_deps": [], "external_olean_deps": [], "expected_all_deps": [],
+            "extern_lib_digests": [], "pkg_config_digest": "",
+            "native_unsupported": Option::<String>::None, "link_unsupported": Option::<String>::None,
+        }))?;
+        let res = (|| -> Result<()> {
+            // Same-tick store (ctime within 50ms of stamp_ns) must NOT persist a racy stamp,
+            // even after sleeping past 50ms before lookup (Astra F1 racy-index invariant).
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "same-tick freshly written sidecar stamp must fail closed"
+            );
+            // Storing once files are older than 50ms persists a valid non-racy stamp.
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            assert!(
+                is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "aged clean sidecars must hit sidecar_clean_v1 stamp"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", false),
+                "allow_shm=false must fail closed"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-2", "dig-1", true),
+                "mod_key mismatch must fail closed"
+            );
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-2", true),
+                "dig mismatch must fail closed"
+            );
+            // Stale `.c.hash` when `!needs_c` must fail closed.
+            fs::write(&c_hash, b"0000000000000000\n")?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "stale .c.hash when !needs_c must fail closed"
+            );
+            fs::remove_file(&c_hash)?;
+            assert!(is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true));
+            // Mutating `.trace` must fail closed.
+            fs::write(&trace_path, b"{\"depHash\":\"tampered\"}")?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "mutated .trace must fail closed"
+            );
+            // Re-stamping after aging hits again.
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            store_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true);
+            assert!(is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true));
+            // Deleting `.setup.json` must fail closed.
+            fs::remove_file(&setup_path)?;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "missing .setup.json must fail closed"
+            );
+            // Switching `needs_c = true` must fail closed.
+            fs::write(&setup_path, b"{\"name\":\"Demo\"}")?;
+            node.needs_c = true;
+            assert!(
+                !is_module_sidecars_clean_cached(&node, &setup_path, "key-1", "dig-1", true),
+                "needs_c change must fail closed"
+            );
+            Ok(())
+        })();
+        match prev_home {
+            Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
+            None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_persistent_dag_incremental_hit_and_fail_closed() -> Result<()> {
+        let _guard = BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ScopedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>, PathBuf, PathBuf);
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) { let _ = std::env::set_current_dir(&self.2); for (k, v) in &self.0 { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } } let _ = fs::remove_dir_all(&self.1); }
+        }
+        let dir = std::env::temp_dir().join(format!("turbo_lean_persistent_dag_test_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        let (shm_dir, proj, orig_cwd) = (dir.join("shm"), dir.join("proj"), std::env::current_dir()?);
+        let _env_restore = ScopedEnv(["TURBO_LEAN_HOME", "TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_NO_WORKTREE_LINK", "TURBO_LEAN_PERSISTENT_DAG", "TURBO_LEAN_EMIT_C", "TURBO_LEAN_LAKE_COMPAT", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV].into_iter().map(|k| (k, std::env::var_os(k))).collect(), dir.clone(), orig_cwd.clone());
+        for k in ["TURBO_LEAN_PERSISTENT_DAG", "TURBO_LEAN_NO_WORKTREE_LINK", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_EMIT_C", "TURBO_LEAN_LAKE_COMPAT", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] { std::env::remove_var(k); }
+        let _ = (fs::create_dir_all(&shm_dir)?, fs::create_dir_all(proj.join("Demo/.lake/Generated"))?);
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\"]\n"), ("Demo.lean", "import Demo.Leaf\ndef rootVal : Nat := leafVal\n"), ("Demo/Leaf.lean", "def leafVal : Nat := 1\n")] { fs::write(proj.join(p), s)?; }
+        let _ = (std::env::set_var("TURBO_LEAN_HOME", &shm_dir), std::thread::sleep(std::time::Duration::from_millis(2100)));
+        let cold_dag = |c: &ProjectConfig, t: &[String]| -> Result<ModuleDag> { std::env::set_var("TURBO_LEAN_PERSISTENT_DAG", "0"); let r = build_module_dag_with_trust(c, t, false); std::env::remove_var("TURBO_LEAN_PERSISTENT_DAG"); r };
+        let (cfg, targets, hits_before) = (resolve_project_config(&proj)?, vec!["Demo".to_string()], dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        let dag1 = build_module_dag_with_trust(&cfg, &targets, false)?; let old_leaf_b3 = dag1.nodes["Demo.Leaf"].src_blake3.clone();
+        assert_eq!((dag1.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (2, hits_before));
+        fs::write(proj.join("Demo/Leaf.lean"), "def leafVal : Nat := 2\n")?; let dag2 = build_module_dag_with_trust(&cfg, &targets, false)?;
+        assert!((dag2.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)) == (2, hits_before + 1) && dag2.nodes["Demo.Leaf"].src_blake3 != old_leaf_b3 && dag2.nodes["Demo"].src_blake3 == dag1.nodes["Demo"].src_blake3);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let (_, h_nl) = (build_module_dag_with_trust(&cfg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg, &targets, false)?.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (2, h_nl + 1));
+        fs::write(proj.join("Demo/.lake/Generated/Extra.lean"), "def nestedExtra : Nat := 5\n")?; let (dag_nl_warm, dag_nl_cold) = (build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_nl + 1 && dag_nl_warm.nodes.len() == 3 && serde_json::to_vec(&dag_nl_warm)? == serde_json::to_vec(&dag_nl_cold)?);
+        let _ = (fs::remove_dir_all(proj.join("Demo/.lake"))?, fs::write(proj.join("Demo/Leaf.lean"), "set_option debug.skipKernelTC true\ndef leafVal : Nat := 3\n")?); assert!(build_module_dag_with_trust(&cfg, &targets, false).is_err());
+        let _ = (fs::write(proj.join("Demo/Extra.lean"), "def extraVal : Nat := 9\n")?, fs::write(proj.join("Demo/Leaf.lean"), "import Demo.Extra\ndef leafVal : Nat := extraVal\n")?);
+        let dag3 = build_module_dag_with_trust(&cfg, &targets, false)?; assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_nl + 1 && dag3.nodes.len() == 3 && dag3.nodes.contains_key("Demo.Extra"));
+        std::env::set_var("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG", "1");
+        let (leaf_p, (_, h_emp)) = (proj.join("Demo/Leaf.lean"), (build_module_dag_with_trust(&cfg, &[], false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)));
+        assert_eq!((build_module_dag_with_trust(&cfg, &[], false)?.nodes.len(), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (3, h_emp + 1));
+        let _ = (fs::create_dir_all(proj.join("Smoke"))?, fs::write(proj.join("Smoke/Extra.lean"), "def smokeVal : Nat := 1\n")?, fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\", \"Smoke.+\"]\n")?);
+        clear_project_config_memo(); let (cfg_ex, ex_link, ex_other) = (resolve_project_config(&proj)?, dir.join("ex_link"), dir.join("ex_other"));
+        let _ = (fs::create_dir_all(&ex_other)?, std::os::unix::fs::symlink(&proj, &ex_link)?);
+        let (_, h_ex0) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg_ex, &targets, false)?.nodes.contains_key("Smoke.Extra"), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (true, h_ex0 + 1));
+        let _ = (std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "Smoke"), std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &ex_link));
+        let (d_ex1_w, d_ex1_c, _) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?, build_module_dag_with_trust(&cfg_ex, &targets, false)?);
+        let _ = (fs::remove_file(&ex_link)?, std::os::unix::fs::symlink(&ex_other, &ex_link)?); let (d_ex2_w, d_ex2_c) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?);
+        let _ = (fs::remove_file(&ex_link)?, std::os::unix::fs::symlink(&proj, &ex_link)?); let (d_ex3_w, d_ex3_c) = (build_module_dag_with_trust(&cfg_ex, &targets, false)?, cold_dag(&cfg_ex, &targets)?);
+        for k in [crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] { std::env::remove_var(k); }
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ex0 + 1 && !d_ex1_w.nodes.contains_key("Smoke.Extra") && d_ex2_w.nodes.contains_key("Smoke.Extra") && !d_ex3_w.nodes.contains_key("Smoke.Extra") && serde_json::to_vec(&d_ex1_w)? == serde_json::to_vec(&d_ex1_c)? && serde_json::to_vec(&d_ex2_w)? == serde_json::to_vec(&d_ex2_c)? && serde_json::to_vec(&d_ex3_w)? == serde_json::to_vec(&d_ex3_c)?);
+        let _ = (fs::remove_dir_all(proj.join("Smoke"))?, fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\"]\n")?, clear_project_config_memo());
+        *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(|| { std::env::set_var("TURBO_LEAN_EMIT_C", "1"); })); fs::write(&leaf_p, "import Demo.Extra\ndef leafVal : Nat := extraVal + 2\n")?;
+        let ((_, h_ec), (d_ec_w, d_ec_c)) = ((build_module_dag_with_trust(&cfg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?)); std::env::remove_var("TURBO_LEAN_EMIT_C");
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ec && d_ec_w.nodes["Demo"].needs_c && serde_json::to_vec(&d_ec_w)? == serde_json::to_vec(&d_ec_c)?);
+        fs::write(&leaf_p, "import Demo.Extra\ndef leafVal : Nat := extraVal + 1\n")?;
+        *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::write(&leaf_p, "import Demo.Extra\n@[export demo_c_sym]\ndef leafVal : Nat := extraVal + 1\n").unwrap(); }));
+        let (_, dag_ce_w, dag_ce_c) = (build_module_dag_with_trust(&cfg, &targets, false)?, build_module_dag_with_trust(&cfg, &targets, false)?, cold_dag(&cfg, &targets)?);
+        assert!(dag_ce_w.nodes["Demo.Leaf"].needs_c && serde_json::to_vec(&dag_ce_w)? == serde_json::to_vec(&dag_ce_c)?);
+        for d in ["A", "B", ".lake/gen_exe/Demo"] { fs::create_dir_all(proj.join(d))?; }
+        for (p, s) in [("A/Main.lean", "def aMain : Nat := 1\n"), ("B/Main.lean", "def bMain : Nat := 2\n"), ("Demo/Main.lean", "def main : IO Unit := pure ()\n")] { fs::write(proj.join(p), s)?; }
+        fs::write(proj.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.*\", \"A.*\", \"B.*\"]\n[[lean_exe]]\nname = \"gencli\"\nroot = \"Demo.Main\"\nsrcDir = \".lake/gen_exe\"\n")?;
+        clear_project_config_memo(); let (cfg_kl, rel_t, b_cwd) = (resolve_project_config(&proj)?, vec!["Main.lean".to_string()], proj.join("B"));
+        std::env::set_current_dir(proj.join("A"))?; *dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { std::env::set_current_dir(&b_cwd).unwrap(); }));
+        let ((_, h_race), (d_race_b_w, d_race_b_c)) = ((build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?));
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_race && d_race_b_w.nodes.contains_key("B.Main") && serde_json::to_vec(&d_race_b_w)? == serde_json::to_vec(&d_race_b_c)?);
+        std::env::set_current_dir(proj.join("A"))?; let (_, d_a_w, d_a_c) = (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?);
+        std::env::set_current_dir(proj.join("B"))?; let (d_b_w, d_b_c) = (build_module_dag_with_trust(&cfg_kl, &rel_t, false)?, cold_dag(&cfg_kl, &rel_t)?);
+        std::env::set_current_dir(&orig_cwd)?; assert!(d_a_w.nodes.contains_key("A.Main") && d_b_w.nodes.contains_key("B.Main") && serde_json::to_vec(&d_a_w)? == serde_json::to_vec(&d_a_c)? && serde_json::to_vec(&d_b_w)? == serde_json::to_vec(&d_b_c)?);
+        let gen_t = vec!["gencli".to_string()]; let (_, h_gl) = (build_module_dag_with_trust(&cfg_kl, &gen_t, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert_eq!((build_module_dag_with_trust(&cfg_kl, &gen_t, false)?.nodes.contains_key("Demo.Main"), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (true, h_gl));
+        fs::write(proj.join(".lake/gen_exe/Demo/Main.lean"), "def main : IO Unit := pure ()\n")?;
+        let (e_gl_w, e_gl_c) = (format!("{:#}", build_module_dag_with_trust(&cfg_kl, &gen_t, false).unwrap_err()), format!("{:#}", cold_dag(&cfg_kl, &gen_t).unwrap_err()));
+        assert!(e_gl_w.contains("shadows sibling library module") && e_gl_w == e_gl_c && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_gl);
+        for d in ["A", "B", ".lake/gen_exe"] { fs::remove_dir_all(proj.join(d))?; } fs::remove_file(proj.join("Demo/Main.lean"))?;
+        let (dep_a, dep_b) = (proj.join(".lake/packages/dep_a"), proj.join(".lake/packages/dep_b"));
+        let _ = (fs::create_dir_all(dep_a.join("DepA"))?, fs::create_dir_all(dep_b.join("DepB"))?);
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", "name = \"dep_a\"\ndefaultTargets = [\"DepA\"]\n[[lean_lib]]\nname = \"DepA\"\nglobs = [\"DepA.+\"]\n")] { fs::write(dep_a.join(p), s)?; }
+        for (p, s) in [("lake-manifest.json", "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_a\",\"configFile\":\"lakefile.toml\"}],\"name\":\"demo\",\"lakeDir\":\".lake\"}"), ("lakefile.toml", "name = \"demo\"\ndefaultTargets = [\"Demo\", \"DepA\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[lean_lib]]\nname = \"Demo\"\n")] { fs::write(proj.join(p), s)?; }
+        let _ = (clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let (cfg_eg, eg_t) = (resolve_project_config(&proj)?, vec!["Demo".to_string(), "dep_a/DepA".to_string()]);
+        let ((_, h_eg0), _) = ((build_module_dag_with_trust(&cfg_eg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), build_module_dag_with_trust(&cfg_eg, &targets, false)?);
+        for ts in [&eg_t[..], &[][..]] { let _ = (build_module_dag_with_trust(&cfg_eg, ts, false)?, build_module_dag_with_trust(&cfg_eg, ts, false)?); }
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_eg0 + 1); fs::write(dep_a.join("DepA/New.lean"), "def depNew : Nat := 42\n")?;
+        for ts in [&eg_t[..], &[][..]] { let (dw, dc) = (build_module_dag_with_trust(&cfg_eg, ts, false)?, cold_dag(&cfg_eg, ts)?); assert!(dw.nodes.contains_key("DepA.New") && serde_json::to_vec(&dw)? == serde_json::to_vec(&dc)?); }
+        let _ = (fs::remove_dir_all(dep_a.join("DepA"))?, fs::create_dir_all(dep_a.join("DepA"))?);
+        let ((_, h_eg1), _) = ((build_module_dag_with_trust(&cfg_eg, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_eg, &targets, false)?, build_module_dag_with_trust(&cfg_eg, &eg_t, false)?, build_module_dag_with_trust(&cfg_eg, &[], false)?));
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_eg1 + 1); fs::remove_dir_all(dep_a.join("DepA"))?;
+        for ts in [&eg_t[..], &[][..]] { assert_eq!(format!("{:#}", build_module_dag_with_trust(&cfg_eg, ts, false).unwrap_err()), format!("{:#}", cold_dag(&cfg_eg, ts, ).unwrap_err())); }
+        let _ = (fs::create_dir_all(dep_a.join("DepA"))?, fs::remove_file(dep_a.join("lakefile.toml"))?);
+        let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".into());
+        let init_git_dep = |d: &Path, toml_s: &str, mod_rel: &str, src_s: &str| -> Result<String> {
+            for (p, s) in [(".gitignore", "/.lake\n/alt\n"), ("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.toml", toml_s), (mod_rel, src_s)] { fs::write(d.join(p), s)?; }
+            assert!(std::process::Command::new("lake").arg("build").current_dir(d).status()?.success());
+            for ga in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(d).status()?.success()); }
+            Ok(String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(d).output()?.stdout)?.trim().to_string())
+        };
+        let dep_b_base = "name = \"dep_b\"\ndefaultTargets = [\"DepB\"]\n[[lean_lib]]\nname = \"DepB\"\nglobs = [\"DepB.+\"]\n";
+        let (mut rev_b, dep_a_inp_lean) = (init_git_dep(&dep_b, dep_b_base, "DepB/Inner.lean", "import Lean\nmacro \"sneaky_cmd\" : command => `(run_cmd pure ())\ndef innerVal : Nat := 7\n")?, "import Lake\nopen Lake DSL\npackage dep_a\ninput_file inp where\n  path := \"inp.txt\"\n@[default_target]\nlean_lib DepA where\n  globs := #[.submodules `DepA]\n  needs := #[`inp]\n");
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("inp.txt", "INP-V1\n"), ("lakefile.lean", dep_a_inp_lean), ("DepA/Entry.lean", "def entryVal : Nat := 8\n")] { fs::write(dep_a.join(p), s)?; }
+        for (p, s) in [("lake-manifest.json", format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_a\",\"configFile\":\"lakefile.lean\"}},{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}")), ("lakefile.toml", format!("name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"Demo\"\n")), ("Demo.lean", "import DepA.Entry\nimport Demo.Leaf\ndef rootVal : Nat := entryVal + leafVal\n".into())] { fs::write(proj.join(p), s)?; }
+        let _ = (clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let (cfg_unbuilt, hits_unb, shm_v14) = (resolve_project_config(&proj)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), crate::shm_cache::staging_shm_dir().join("dag_graph_v14"));
+        let (cnt_before, dag_unbuilt, _) = (fs::read_dir(&shm_v14).map(|r| r.count()).unwrap_or(0), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert!(dag_unbuilt.nodes.contains_key("DepA.Entry") && !dag_unbuilt.nodes["DepA.Entry"].is_root_pkg && fs::read_dir(&shm_v14).map(|r| r.count()).unwrap_or(0) == cnt_before && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hits_unb);
+        let (mut store, dep_a_tgts, dep_a_ol) = (TurboStore::open(Some(&dir.join("cas")))?, vec!["DepA".to_string()], dep_a.join(".lake/build/lib/lean/DepA/Entry.olean"));
+        let _ = (build_project_modules_native(&mut store, &dep_a, &dep_a_tgts, "trusted-internal", 1, false, true, None)?, reset_lake_inputs_tag_memo());
+        for ev_p in [dep_a.join(".lake/build/.turbo_verified_sources.json"), dep_a_ol.clone(), dep_a_ol.with_extension("trace")] {
+            let (saved, rm1, rm2, rs_p, rm3) = (fs::read(&ev_p)?, ev_p.clone(), ev_p.clone(), ev_p.clone(), ev_p.clone());
+            *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm1).unwrap(); }));
+            let ((_, h_rm), (dw, dc)) = ((build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), (build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, cold_dag(&cfg_unbuilt, &targets)?));
+            assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_rm && dw.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dw)? == serde_json::to_vec(&dc)?);
+            let (_, sv_tr) = (fs::write(&ev_p, &saved)?, saved.clone());
+            let _ = (*dag::TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm2).unwrap(); })), *dag::TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap() = Some(Box::new(move || { fs::write(&rs_p, &sv_tr).unwrap(); })), *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = Some(Box::new(move || { fs::remove_file(&rm3).unwrap(); })));
+            let (_, h_tr, (dw2, dc2)) = ((build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, *dag::TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap() = None, *dag::TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap() = None, fs::remove_file(&ev_p)), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), (build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, cold_dag(&cfg_unbuilt, &targets)?));
+            assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_tr && dw2.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dw2)? == serde_json::to_vec(&dc2)?); fs::write(&ev_p, &saved)?;
+        }
+        assert!(!build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?.nodes.contains_key("DepA.Entry"));
+        let (h_path, _) = (dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?); assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_path + 1);
+        let _ = (std::env::set_var("TURBO_LEAN_NO_WORKTREE_LINK", "1"), std::thread::sleep(std::time::Duration::from_millis(20)), fs::write(dep_a.join("lakefile.lean"), dep_a_inp_lean)?, reset_lake_inputs_tag_memo());
+        let (h_opt, dag_opt1, dag_opt2) = (dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?, build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_opt && dag_opt1.nodes.contains_key("DepA.Entry") && dag_opt2.nodes.contains_key("DepA.Entry")); std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
+        let ((_, h_ih), _) = (((build_project_modules_native(&mut store, &dep_a, &dep_a_tgts, "trusted-internal", 1, false, true, None)?, reset_lake_inputs_tag_memo(), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?), dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)), build_module_dag_with_trust(&cfg_unbuilt, &targets, false)?);
+        assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h_ih + 1);
+        let _ = (fs::write(dep_a.join("inp.txt"), b"INP-V2\n")?, clear_project_config_memo(), reset_lake_inputs_tag_memo());
+        let cfg_inp2 = resolve_project_config(&proj)?; let (dag_inp_warm, dag_inp_cold) = (build_module_dag_with_trust(&cfg_inp2, &targets, false)?, cold_dag(&cfg_inp2, &targets)?);
+        assert!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_ih + 1 && dag_inp_warm.nodes.contains_key("DepA.Entry") && serde_json::to_vec(&dag_inp_warm)? == serde_json::to_vec(&dag_inp_cold)?);
+        let _ = (fs::remove_dir_all(dep_a.join(".lake")), fs::remove_file(dep_a.join("lakefile.lean")), fs::remove_file(dep_a.join("inp.txt")));
+        for (p, s) in [("DepA/Entry.lean", "import DepB.Inner\ndef entryVal : Nat := innerVal + 1\n"), (".gitignore", "/.lake\n/exepfx\n")] { fs::write(dep_a.join(p), s)?; }
+        let dep_a_toml_base = format!("name = \"dep_a\"\ndefaultTargets = [\"DepA\"]\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"DepA\"\nglobs = [\"DepA.+\"]\n");
+        for (p, s) in [("lake-manifest.json", format!("{{\"version\":\"1.1.0\",\"packagesDir\":\"..\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"dep_a\",\"lakeDir\":\".lake\"}}")), ("lakefile.toml", dep_a_toml_base.clone())] { fs::write(dep_a.join(p), s)?; }
+        assert!(std::process::Command::new("lake").arg("build").current_dir(&dep_a).status()?.success());
+        fs::write(dep_b.join("lakefile.toml"), format!("{dep_b_base}[[lean_lib]]\nname = \"DepBAlt\"\nsrcDir = \"alt\"\nglobs = [\"DepB.+\"]\n"))?;
+        for ga in [&["add", "."][..], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "alt"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(&dep_b).status()?.success()); }
+        rev_b = String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(&dep_b).output()?.stdout)?.trim().to_string();
+        fs::write(dep_a.join("lakefile.toml"), format!("{dep_a_toml_base}[[lean_lib]]\nname = \"DepBExtra\"\nglobs = [\"DepB.+\"]\n[[lean_lib]]\nname = \"ExePfx\"\nsrcDir = \"exepfx\"\nglobs = [\"CliPfx.+\"]\n"))?;
+        for ga in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]] { assert!(std::process::Command::new(&git_bin).args(ga).current_dir(&dep_a).status()?.success()); }
+        let rev_a = String::from_utf8(std::process::Command::new(&git_bin).args(["rev-parse", "HEAD"]).current_dir(&dep_a).output()?.stdout)?.trim().to_string();
+        let git_manifest = format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_a.git\",\"rev\":\"{rev_a}\",\"inputRev\":\"{rev_a}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}},{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_b.git\",\"rev\":\"{rev_b}\",\"inputRev\":\"{rev_b}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}");
+        let _ = (fs::create_dir_all(proj.join("CliPfx"))?, fs::write(proj.join("CliPfx/Main.lean"), "def main : IO Unit := pure ()\n")?, fs::write(proj.join("lake-manifest.json"), &git_manifest)?, fs::write(proj.join("lakefile.toml"), format!("name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[require]]\nname = \"dep_a\"\ngit = \"https://example.invalid/dep_a.git\"\nrev = \"{rev_a}\"\n[[require]]\nname = \"dep_b\"\ngit = \"https://example.invalid/dep_b.git\"\nrev = \"{rev_b}\"\n[[lean_lib]]\nname = \"Demo\"\n[[lean_exe]]\nname = \"mycli\"\nroot = \"CliPfx.Main\"\n"))?);
+        let (cfg_ext, h0) = { let c = resolve_project_config(&proj)?; let d = build_module_dag_with_trust(&c, &targets, false)?; assert!(!d.nodes.contains_key("DepA.Entry") && !d.nodes.contains_key("DepB.Inner")); (c, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed)) };
+        let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?; assert_eq!(dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed), h0 + 1);
+        let hm = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        fs::write(proj.join("Demo.lean"), "import DepA.Entry\nimport Demo.Leaf\nsneaky_cmd\ndef rootVal : Nat := entryVal + leafVal\n")?;
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("sneaky_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hm);
+        fs::write(proj.join("Demo.lean"), "import DepA.Entry\nimport Demo.Leaf\ndef rootVal : Nat := entryVal + leafVal\n")?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let shadow_olean = dep_a.join(".lake/build/lib/lean/DepB/Inner.olean"); fs::create_dir_all(shadow_olean.parent().unwrap())?; fs::write(&shadow_olean, b"shadow")?;
+        let hs = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("DepB.Inner") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hs);
+        fs::remove_dir_all(shadow_olean.parent().unwrap())?;
+        let c_art = dep_b.join(".lake/build/ir/DepB/Inner.c"); let (orig_c, hc) = (fs::read(&c_art)?, dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        fs::write(&c_art, b"/* tampered c */")?; assert!(build_module_dag_with_trust(&cfg_ext, &targets, false)?.nodes.contains_key("DepB.Inner") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hc);
+        fs::write(&c_art, &orig_c)?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let hf = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::create_dir_all(dep_b.join("alt/DepB"))?; fs::write(dep_b.join("alt/DepB/Inner.lean"), "def innerVal : Nat := 99\n")?;
+        assert!(build_module_dag_with_trust(&cfg_ext, &targets, false)?.nodes["DepB.Inner"].src_path.ends_with("alt/DepB/Inner.lean") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hf);
+        fs::remove_dir_all(dep_b.join("alt"))?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let (exe_targets, he) = (vec!["mycli".to_string()], dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed));
+        assert!(build_module_dag_with_trust(&cfg_ext, &exe_targets, false)?.nodes.contains_key("CliPfx.Main"));
+        fs::create_dir_all(dep_a.join("exepfx/CliPfx"))?; fs::write(dep_a.join("exepfx/CliPfx/Other.lean"), "def o : Nat := 1\n")?; reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &exe_targets, false).unwrap_err()).contains("shadows module prefix `CliPfx`") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == he);
+        fs::remove_dir_all(dep_a.join("exepfx"))?; reset_lake_inputs_tag_memo(); let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let hp = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::write(dep_b.join("untracked.txt"), b"dirty")?; reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("run_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == hp);
+        fs::remove_file(dep_b.join("untracked.txt"))?; reset_lake_inputs_tag_memo(); let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let h_mf = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed);
+        fs::write(proj.join("lake-manifest.json"), format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_a\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"url\":\"https://example.invalid/dep_a.git\",\"rev\":\"{rev_a}\",\"inputRev\":\"{rev_a}\",\"subDir\":null,\"configFile\":\"lakefile.toml\"}},{{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep_b\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep_b\",\"configFile\":\"lakefile.toml\"}}],\"name\":\"demo\",\"lakeDir\":\".lake\"}}"))?;
+        clear_project_config_memo(); reset_lake_inputs_tag_memo();
+        assert!(format!("{:#}", build_module_dag_with_trust(&resolve_project_config(&proj)?, &targets, false).unwrap_err()).contains("run_cmd") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h_mf);
+        fs::write(proj.join("lake-manifest.json"), &git_manifest)?; clear_project_config_memo(); reset_lake_inputs_tag_memo();
+        let cfg_ext = resolve_project_config(&proj)?; let _ = build_module_dag_with_trust(&cfg_ext, &targets, false)?;
+        let h1 = dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed); fs::create_dir_all(dep_a.join("DepB"))?; fs::write(dep_a.join("DepB/Inner.lean"), "def innerVal : Nat := 8\n")?;
+        assert!(format!("{:#}", build_module_dag_with_trust(&cfg_ext, &targets, false).unwrap_err()).contains("Ambiguous module import") && dag::PERSISTENT_DAG_HITS.load(Ordering::Relaxed) == h1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inflight_module_singleflight_deduplicates_concurrent_peers_and_honors_cancel() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = make_temp_test_dir("inflight_singleflight");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let leaders = Arc::new(AtomicUsize::new(0));
+        let followers = Arc::new(AtomicUsize::new(0));
+        // Hold the leader lease on the main thread, spawn 7 concurrent followers, verify
+        // `has_waiter()` becomes true, then drop the leader lease and confirm all 7 wake.
+        let leader = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_abc",
+            &cancel,
+            true,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => {
+                leaders.fetch_add(1, Ordering::SeqCst);
+                l
+            }
+            _ => panic!("first acquirer must become leader"),
+        };
+        let mut handles = Vec::new();
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..7 {
+            let d = dir.clone();
+            let c = Arc::clone(&cancel);
+            let f = Arc::clone(&followers);
+            let st = Arc::clone(&started);
+            handles.push(std::thread::spawn(move || {
+                st.fetch_add(1, Ordering::SeqCst);
+                match publish::try_acquire_or_wait_inflight_module(
+                    &d,
+                    "local_unaudited",
+                    "mod_key_abc",
+                    &c,
+                    true,
+                ) {
+                    publish::InflightAcquireOutcome::FollowerWoke => {
+                        f.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => panic!("concurrent peer must wait as follower"),
+                }
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (started.load(Ordering::SeqCst) < 7 || !leader.has_waiter())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Give all 7 threads a brief moment to enter the `flock` wait loop before releasing.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Refresh-on-poll: deleting `.wait` while a follower is waiting is healed on the next poll.
+        let _ = fs::remove_file(dir.join("inflight_v1").join(format!(
+            "{}.wait",
+            blake3::hash(b"local_unaudited:mod_key_abc").to_hex()
+        )));
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !leader.has_waiter() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(leader.has_waiter(), "follower poll loop must recreate deleted .wait marker");
+        leader.mark_committed();
+        drop(leader);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(leaders.load(Ordering::SeqCst), 1);
+        assert_eq!(followers.load(Ordering::SeqCst), 7);
+        // Late-arriving peer sees `.done` and returns `FollowerWoke` instead of recompiling.
+        assert!(matches!(
+            publish::try_acquire_or_wait_inflight_module(
+                &dir,
+                "local_unaudited",
+                "mod_key_abc",
+                &cancel,
+                true,
+            ),
+            publish::InflightAcquireOutcome::FollowerWoke
+        ));
+        // Stale `.done` (after CAS miss / GC) with `allow_done_shortcut=false` clears `.done` and becomes Leader.
+        let leader_re = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_abc",
+            &cancel,
+            false,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => l,
+            _ => panic!("same-process re-acquire after release must become Leader"),
+        };
+        drop(leader_re);
+        // Cancel flag returns `Cancelled` (never `Bypass`) so cancelled followers never compile.
+        let leader2 = match publish::try_acquire_or_wait_inflight_module(
+            &dir,
+            "local_unaudited",
+            "mod_key_cancel",
+            &cancel,
+            true,
+        ) {
+            publish::InflightAcquireOutcome::Leader(l) => l,
+            _ => panic!("expected leader2"),
+        };
+        let cancel2 = Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            publish::try_acquire_or_wait_inflight_module(
+                &dir,
+                "local_unaudited",
+                "mod_key_cancel",
+                &cancel2,
+                true,
+            ),
+            publish::InflightAcquireOutcome::Cancelled
+        ));
+        drop(leader2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_v5_slean_backend_trust_isolation_and_stock_kernel_replay() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("v5_slean_backend");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("SleanIso"))?;
+        let tc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))?;
+        fs::write(proj_dir.join("lean-toolchain"), &tc)?;
+        fs::write(proj_dir.join("lakefile.toml"), "name = \"slean_iso\"\n[[lean_lib]]\nname = \"SleanIso\"\n")?;
+        fs::write(proj_dir.join("SleanIso/A.lean"), "theorem slean_thm_a : True := True.intro\n")?;
+        fs::write(proj_dir.join("SleanIso/B.lean"), "import SleanIso.A\ntheorem slean_thm_b : True := slean_thm_a\n")?;
+        fs::write(proj_dir.join("SleanIso.lean"), "import SleanIso.B\n")?;
+
+        let cfg = resolve_project_config(&proj_dir)?;
+        let mock_tc = dir.join("mock-slean-tc/bin");
+        fs::create_dir_all(&mock_tc)?;
+        let env_log = dir.join("slean_invocations.log");
+        let mock_lean = mock_tc.join("lean");
+        fs::write(
+            &mock_lean,
+            format!(
+                "#!/bin/sh\nprintf 'PACK=%s CDN=%s PC=%s CUSTOM=%s\\n' \"$SLEAN_PACK\" \"$SLEAN_CDN\" \"$SLEAN_PROOF_CACHE\" \"$SLEAN_TUNE\" >> '{}'\nexec '{}' \"$@\"\n",
+                env_log.display(),
+                cfg.lean_bin.display()
+            ),
+        )?;
+        fs::set_permissions(&mock_lean, fs::Permissions::from_mode(0o755))?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let stg_dir = dir.join("shm_stg");
+        fs::create_dir_all(&stg_dir)?;
+        fs::set_permissions(&stg_dir, fs::Permissions::from_mode(0o700))?;
+        let (_stg_env, _tel_env) = (ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", stg_dir.to_str().unwrap()), ScopedEnvVar::set("TURBO_LEAN_TELEMETRY", "off"));
+        let count_domain = |s: &TurboStore, d: &str| -> i64 {
+            s.conn.query_row("SELECT COUNT(*) FROM actions WHERE trust_domain = ?1", [d], |r| r.get(0)).unwrap()
+        };
+        let markers = [
+            proj_dir.join(".lake/build/lib/lean/SleanIso/A.turbo_slean_untrusted"),
+            proj_dir.join(".lake/build/lib/lean/SleanIso/B.turbo_slean_untrusted"),
+            proj_dir.join(".lake/build/lib/lean/SleanIso.turbo_slean_untrusted"),
+        ];
+
+        // 1. Unaudited `--slean-backend`: scrubs ambient SLEAN_*, enforces SLEAN_PACK=0/SLEAN_CDN=0,
+        //    bypasses SHM & remote push, marks all 3 modules under locked publication, and isolates CAS in `slean_untrusted`.
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_tc.parent().unwrap().to_str().unwrap());
+            let _st = ScopedEnvVar::set("SLEAN_TUNE", "unsafe-override");
+            assert!(validate_audit_domain(SLEAN_UNTRUSTED_DOMAIN, true).is_err());
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, false,
+            )?;
+            let shm_files: Vec<_> = fs::read_dir(&stg_dir)?.filter_map(|e| e.ok()).collect();
+            assert!(shm_files.iter().all(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                !["olean_iface", "file_blake3", "src_hygiene", "sidecar_clean", "dag_graph", "csimp_dep"].iter().any(|p| s.starts_with(p))
+            }), "unaudited slean must bypass SHM digest/sidecar caches: {shm_files:?}");
+            for m in &markers { assert!(m.is_file(), "missing marker {}", m.display()); }
+            fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+            let rep_slean_cas = build_project_modules_native_with_audit(
+                &mut store, &proj_dir, &[], SLEAN_UNTRUSTED_DOMAIN, 0, false, true, None, false,
+            )?;
+            assert_eq!(rep_slean_cas.modules_cached, 3);
+            for m in &markers { assert!(m.is_file(), "missing CAS-restored marker {}", m.display()); }
+        }
+        let logged = fs::read_to_string(&env_log)?;
+        assert!(logged.lines().count() == 3 && logged.lines().all(|l| l == "PACK=0 CDN=0 PC=0 CUSTOM="), "unexpected slean env: {logged}");
+        assert!(count_domain(&store, SLEAN_UNTRUSTED_DOMAIN) >= 3);
+        assert_eq!((count_domain(&store, "local_unaudited"), count_domain(&store, "trusted")), (0, 0));
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?, 0);
+
+        // 2a. (F1/F2) Stock fast-local build on the SAME worktree refuses warm-adoption of marked outputs,
+        //     recompiles all 3 modules with stock Lean (`modules_cached == 0, reused == 0`), and clears all 3 markers.
+        let rep_same_wt = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "local_unaudited", 0, false, true, None, false,
+        )?;
+        assert_eq!((rep_same_wt.modules_compiled, rep_same_wt.modules_cached, rep_same_wt.modules_up_to_date_reused), (3, 0, 0));
+        for m in &markers { assert!(!m.exists(), "marker must clear after stock build: {}", m.display()); }
+        assert_eq!((count_domain(&store, "local_unaudited"), count_domain(&store, "trusted")), (3, 0));
+
+        // 2a-fail. (F1.2) Failed stock CAS restoration over an existing marked slean `.olean` (e.g. missing CAS blob)
+        //          MUST preserve the existing `.turbo_slean_untrusted` marker whenever the marked `.olean` survives.
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_tc.parent().unwrap().to_str().unwrap());
+            fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+            let _ = build_project_modules_native_with_audit(&mut store, &proj_dir, &[], SLEAN_UNTRUSTED_DOMAIN, 0, false, true, None, false)?;
+        }
+        // Mutate `A.olean` bytes slightly (preserving `b"olean"` header + `.turbo_slean_untrusted` marker) so stock
+        // CAS restore cannot take `fast_verified_tiers` and must enter `wipe_existing_module_artifacts_except` + `materialize_into_worktree`.
+        let a_olean = proj_dir.join(".lake/build/lib/lean/SleanIso/A.olean");
+        let mut a_bytes = fs::read(&a_olean)?;
+        let flip_idx = a_bytes.len() - 1;
+        a_bytes[flip_idx] ^= 0x01;
+        fs::write(&a_olean, &a_bytes)?;
+        let a_blob: String = store.conn.query_row(
+            "SELECT ao.blob_hash FROM action_outputs ao JOIN actions a ON a.action_key = ao.action_key WHERE a.trust_domain = 'local_unaudited' AND ao.rel_path LIKE '%A.olean' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let dag_f12 = build_module_dag(&cfg, &[])?;
+        let a_node = dag_f12.nodes.get("SleanIso.A").expect("SleanIso.A node");
+        let (blob_p, blob_bak) = (store.blob_path(&a_blob), dir.join("a_blob_bak"));
+        fs::rename(&blob_p, &blob_bak)?;
+        super::publish::wipe_existing_module_artifacts_except(a_node, false, &std::collections::HashSet::from([a_olean.clone()]))?;
+        let mat_err = store.materialize_into_worktree(&proj_dir, "slean_iso", &[crate::db::BlobEntry {
+            rel_path: ".lake/build/lib/lean/SleanIso/A.olean".into(), kind: "olean".into(), blob_hash: a_blob.clone(), size_bytes: a_bytes.len() as u64,
+        }]);
+        fs::rename(&blob_bak, &blob_p)?;
+        assert!(mat_err.is_err(), "CAS materialization must fail when blob is missing");
+        assert!(a_olean.is_file() && markers[0].is_file(), "existing marked `.olean` must keep its `.turbo_slean_untrusted` marker across cleanup + failed CAS replacement");
+        super::publish::wipe_existing_module_artifacts_except(a_node, false, &std::collections::HashSet::new())?;
+        assert!(!a_olean.exists() && !markers[0].exists(), "removing `.olean` must also remove its `.turbo_slean_untrusted` marker");
+
+        // 2b. (F2) Cold-worktree stock fast-local AND stock-only audited builds against retained `slean_untrusted` CAS:
+        //     both observe 0 cache hits and compile all 3 modules from scratch.
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_stock = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "local_unaudited", 0, false, true, None, false,
+        )?;
+        assert_eq!((rep_stock.modules_compiled, rep_stock.modules_cached, rep_stock.modules_up_to_date_reused), (3, 0, 0));
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_stock_aud = build_project_modules_native_with_audit(
+            &mut store, &proj_dir, &[], "trusted", 0, false, true, None, true,
+        )?;
+        let trusted_units: i64 = store.conn.query_row("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit' AND trust_domain = 'trusted'", [], |r| r.get(0))?;
+        assert_eq!((rep_stock_aud.modules_compiled, rep_stock_aud.modules_cached, trusted_units), (3, 0, 3));
+        store.conn.execute("DELETE FROM actions WHERE trust_domain = 'trusted'", [])?;
+        store.conn.execute("DELETE FROM kernel_audited_oleans_auth", [])?;
+        store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", [])?;
+
+        // 3a. (F3) Semantic forgery (undeclared custom axiom injected into a valid-header `.olean` by faulty
+        //     `--slean-backend`) passes artifact publication, reaches the stock `ZygoteWorker` replay subprocess,
+        //     and is rejected specifically at the kernel replay/audit gate with ZERO `trusted` rows minted.
+        let forged_a = dir.join("ForgedA.lean");
+        fs::write(&forged_a, "axiom sneaky_slean_ax : False\ntheorem slean_thm_a : True := False.elim sneaky_slean_ax\n")?;
+        let bad_lean = dir.join("bad-slean");
+        fs::write(
+            &bad_lean,
+            format!(
+                "#!/bin/sh\nfor x in \"$@\"; do\n  if [ -z \"$init_done\" ]; then set --; init_done=1; fi\n  case \"$x\" in *SleanIso/A.lean) set -- \"$@\" '{}';; *) set -- \"$@\" \"$x\";; esac\ndone\nexec '{}' \"$@\"\n",
+                forged_a.display(),
+                cfg.lean_bin.display()
+            ),
+        )?;
+        fs::set_permissions(&bad_lean, fs::Permissions::from_mode(0o755))?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, bad_lean.to_str().unwrap());
+            let bad_trace = ScopedSchedulerTrace::start(None);
+            let err = crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, true,
+            ).expect_err("forged slean `.olean` with undeclared axiom must fail stock kernel replay");
+            let err_s = format!("{err:#}");
+            assert!(bad_trace.take_events().iter().any(|e| e.kind == "audit_subprocess_start"), "forgery must reach stock audit subprocess: {err_s}");
+            assert!(err_s.contains("sneaky_slean_ax") || err_s.contains("KernelGate") || err_s.contains("axiom"), "unexpected replay error: {err_s}");
+        }
+        assert_eq!(count_domain(&store, "trusted"), 0);
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?, 0);
+
+        // 3b. (F3) Valid `--slean-backend --audit` compiles all 3 modules via `slean`, replays EVERY module
+        //     through stock `cfg.lean_bin`'s `ZygoteWorker`, clears all 3 markers after replay, and records
+        //     individual authenticated `kernel_audited_oleans_auth` rows for `SleanIso`, `SleanIso.A`, `SleanIso.B`.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        fs::write(&env_log, "")?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_lean.to_str().unwrap());
+            let (audit_cmd, _) = crate::zygote::kernel_reader_command(&store.root, &cfg, "", &[], false)?;
+            let expected_zname = crate::zygote::compute_zygote_bin_name(&cfg.lean_bin, Some(&cfg.toolchain), crate::zygote::ZYGOTE_EMBEDDED_MODULES);
+            assert_eq!(Path::new(audit_cmd.get_program()).file_name().and_then(|s| s.to_str()), Some(expected_zname.as_str()));
+            let trace = ScopedSchedulerTrace::start(None);
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store, true, vec![], proj_dir.clone(), "trusted".into(), 0, false, None, true,
+            )?;
+            assert!(trace.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        }
+        for m in &markers { assert!(!m.exists(), "audited replay must clear marker {}", m.display()); }
+        assert_eq!(fs::read_to_string(&env_log)?.lines().count(), 3, "mock slean invoked strictly for 3 module compiles");
+        assert_eq!(store.conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit' AND trust_domain = 'trusted'", [], |r| r.get(0))?, 3);
+        let mut stmt = store.conn.prepare("SELECT DISTINCT module_name FROM kernel_audited_oleans_auth ORDER BY module_name")?;
+        let audited_mods: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        assert_eq!(audited_mods, vec!["SleanIso".to_string(), "SleanIso.A".to_string(), "SleanIso.B".to_string()]);
+
+        // 3c. (F1.1) Waived `audit_exempt` leaf test module (`SleanIso`) under `--slean-backend --audit` MUST retain its
+        //     `.turbo_slean_untrusted` marker across finalization so stock fast-local warm adoption never trusts it.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        fs::write(
+            proj_dir.join("SleanIso.lean"),
+            "import SleanIso.B\nimport Lean\nopen Lean Elab Command in\nrun_cmd liftCoreM (addDecl (.axiomDecl { name := `waived_slean_probe_ax, levelParams := [], type := mkConst ``False, isUnsafe := false }))\n",
+        )?;
+        {
+            let _sb = ScopedEnvVar::set(SLEAN_BACKEND_ENV, mock_lean.to_str().unwrap());
+            let _hyg = ScopedEnvVar::set("TURBO_LEAN_HYGIENE_TEST_MODULES", "SleanIso");
+            let rep_ex = build_project_modules_native_with_audit(
+                &mut store, &proj_dir, &[], "trusted", 0, false, true, None, true,
+            )?;
+            assert_eq!(rep_ex.modules_outside_publication_gate, vec!["SleanIso".to_string()]);
+        }
+        assert!(markers[2].is_file(), "audit_exempt slean module must retain `.turbo_slean_untrusted` marker");
+        assert!(!markers[0].exists() && !markers[1].exists());
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

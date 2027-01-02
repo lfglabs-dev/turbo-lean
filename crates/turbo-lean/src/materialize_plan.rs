@@ -202,6 +202,76 @@ mod tests {
         Ok(())
     }
 
+    /// Plan a hardlink for one package blob, run `between` after planning, then execute the plan.
+    #[cfg(unix)]
+    fn materialize_after_planned_hardlink(
+        tag: &str,
+        between: fn(&std::path::Path),
+        check: impl FnOnce(Result<usize>, &std::path::Path, &std::path::Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("turbo_lean_{tag}_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let wt = dir.join("wt");
+        fs::create_dir_all(&wt)?;
+        let mut store = TurboStore::open(Some(&dir.join("cache")))?;
+        let bytes = vec![0x5au8; 64 * 1024];
+        let hash = store.store_immutable_blob(&bytes, "olean", "trusted", 0)?;
+        let cas = store.blob_path(&hash);
+        // The planner proposes a hardlink only for an inode this process owns.
+        assert!(crate::db::is_exclusively_created_immutable_cas_inode(&fs::metadata(&cas)?, &hash));
+        let out = BlobEntry { blob_hash: hash, kind: "olean".into(), size_bytes: bytes.len() as u64,
+            rel_path: ".lake/packages/dep/.lake/build/lib/lean/Dep.olean".into() };
+        let hooked = cas.clone();
+        crate::db::set_before_materialize_exec_hook(Some(std::sync::Arc::new(move |_| between(&hooked))));
+        let res = store.materialize_into_worktree(&wt, "proj", std::slice::from_ref(&out));
+        crate::db::set_before_materialize_exec_hook(None);
+        let checked = check(res, &wt.join(&out.rel_path), &cas, &bytes);
+        let _ = fs::remove_dir_all(&dir);
+        checked
+    }
+
+    #[cfg(unix)]
+    fn disown(cas: &std::path::Path) {
+        let m = fs::metadata(cas).unwrap();
+        crate::db::unseal_cas_inode(m.dev(), m.ino());
+    }
+
+    /// Ownership of a CAS inode can lapse between planning and execution: the registry is bounded
+    /// and other installs evict its oldest pins. The plan must then copy, not fail the build.
+    #[cfg(unix)]
+    #[test]
+    fn test_planned_hardlink_copies_when_inode_ownership_lapses() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        materialize_after_planned_hardlink("hl_lapsed", disown, |res, dst, cas, bytes| {
+            assert_eq!(res?, 1);
+            let (d, c) = (fs::metadata(dst)?, fs::metadata(cas)?);
+            assert_ne!((d.dev(), d.ino()), (c.dev(), c.ino()), "an unowned inode must not be linked");
+            assert_eq!(d.permissions().mode() & 0o777, 0o444);
+            assert_eq!(fs::read(dst)?, bytes);
+            assert_eq!(c.nlink(), 1, "the abandoned link must be removed");
+            Ok(())
+        })
+    }
+
+    /// The copy fallback verifies the source: altered bytes still fail and install nothing.
+    #[cfg(unix)]
+    #[test]
+    fn test_planned_hardlink_fallback_rejects_altered_blob() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fn alter(cas: &std::path::Path) {
+            disown(cas);
+            let mut b = fs::read(cas).unwrap();
+            b[0] ^= 0xff;
+            fs::set_permissions(cas, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(cas, &b).unwrap();
+            fs::set_permissions(cas, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        materialize_after_planned_hardlink("hl_altered", alter, |res, dst, _, _| {
+            assert!(res.is_err() && !dst.exists());
+            Ok(())
+        })
+    }
+
     #[test]
     fn test_materialize_plan_worktree_warm_restore_and_security_gates() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("turbo_lean_mat_plan_{}_{}", std::process::id(), crate::pack::next_tmp_id()));

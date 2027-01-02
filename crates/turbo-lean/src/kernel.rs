@@ -15,8 +15,8 @@ pub const KERNEL_ENGINE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE_FROM_C
 pub const CON_LECHE_BIN_ENV: &str = "TURBO_CON_LECHE_BIN";
 pub const CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV: &str = "TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256";
 pub const CON_LECHE_ALLOWLIST_SHA256_ENV: &str = "TURBO_CON_LECHE_ALLOWLIST_SHA256";
-pub const PINNED_CON_LECHE_REV: &str = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0";
-pub const PINNED_CON_LECHE_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+pub const PINNED_CON_LECHE_REV: &str = "4b413316a972b63468800e19d9180c1b6c64bcad";
+pub const PINNED_CON_LECHE_TOOLCHAIN: &str = "leanprover/lean4:v4.37.1";
 pub const BRIDGE_CON_LECHE_BIN_REL: &str =
     "verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche";
 pub const CON_LECHE_RECEIPT_REL: &str = "benchmarks/h3_con_leche_native_receipt.json";
@@ -24,6 +24,9 @@ pub const CON_LECHE_PROBE_HELP_TIMEOUT: Duration = Duration::from_secs(2);
 pub const CON_LECHE_REQUIRED_HELP_FLAGS: [&str; 4] =
     ["--olean", "--search-path", "--verified", "--jobs"];
 pub const CON_LECHE_SEMANTIC_FLAGS: &str = "--verified --olean";
+/// Bump whenever independent-root verification semantics change. This tag
+/// binds both shard authority and the action keys carried by CI/PR receipts.
+pub(crate) const CON_LECHE_ROOT_POLICY: &str = "independent-main-closures-v1";
 pub const DEFAULT_MAX_CON_LECHE_JOBS: usize = 8;
 pub const ALIEN_BIN_ENV: &str = "TURBO_ALIEN_BIN";
 pub const ALIEN_SHA256_ENV: &str = "TURBO_ALIEN_SHA256";
@@ -276,18 +279,26 @@ impl KernelProvenance {
             h.update(&(field.len() as u64).to_le_bytes());
             h.update(field.as_bytes());
         }
+        if matches!(self.kernel_engine, ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both) {
+            h.update(&(CON_LECHE_ROOT_POLICY.len() as u64).to_le_bytes());
+            h.update(CON_LECHE_ROOT_POLICY.as_bytes());
+        }
         Some(h.finalize().to_hex().to_string())
     }
 
-    /// Canonical kernel provenance tag bound into CI action keys:
-    /// `:kernel:{engine}:{rev}:{bin_digest}`.
+    /// CI action and receipt key tag. Only ConLeche engines bind the root policy.
     pub fn ci_action_kernel_tag(&self) -> String {
         let (rev, dig) = match self.kernel_engine {
             ResolvedKernelEngine::Standard => (None, None),
             ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => (self.con_leche_rev.as_deref(), self.con_leche_bin_digest.as_deref()),
             ResolvedKernelEngine::Alien | ResolvedKernelEngine::BothAlien => (self.alien_rev.as_deref(), self.alien_bin_digest.as_deref()),
         };
-        format!(":kernel:{}:{}:{}", self.kernel_engine.as_str(), rev.unwrap_or("none"), dig.unwrap_or("none"))
+        let mut tag = format!(":kernel:{}:{}:{}", self.kernel_engine.as_str(), rev.unwrap_or("none"), dig.unwrap_or("none"));
+        if matches!(self.kernel_engine, ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both) {
+            tag.push(':');
+            tag.push_str(CON_LECHE_ROOT_POLICY);
+        }
+        tag
     }
 
     /// Downgrade provenance to `Standard` after a fail-closed `auto` fallback (e.g. `con-leche`
@@ -472,6 +483,17 @@ fn load_receipt_allowed_sha256s(
             receipt_path.display()
         )
     })?;
+    for (field, expected) in [
+        ("/con_leche/toolchain", PINNED_CON_LECHE_TOOLCHAIN),
+        ("/con_leche/rev", PINNED_CON_LECHE_REV),
+    ] {
+        if val.pointer(field).and_then(|v| v.as_str()) != Some(expected) {
+            return Err(format!(
+                "receipt `{}` requires {field} = {expected}",
+                receipt_path.display()
+            ));
+        }
+    }
     let mut allowed = BTreeSet::new();
     for ptr in ["/con_leche/binary_sha256", "/native_build/binary_sha256"] {
         if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
@@ -2023,15 +2045,17 @@ pub struct CsimpImportPolicyDecision {
     /// module (not project-owned), sorted and de-duplicated.
     pub imported_allow: Vec<String>,
     /// `(owner module, theorem)` pairs owned by project modules that the configured allowlist
-    /// does not cover, sorted and de-duplicated.
-    pub requires_explicit_allow: Vec<(String, String)>,
+    /// does not cover, sorted and de-duplicated. `PendingSemantic`: scraped hints for routing and
+    /// diagnostics only — never exported as user authority, and terminal `Denied` only on an
+    /// admission route that lacks the verified semantic evidence (W1.5-CSIMP-D).
+    pub pending_semantic: Vec<(String, String)>,
 }
 
 impl CsimpImportPolicyDecision {
     /// Whether the zero-config default plus the configured allowlist already satisfy the policy,
-    /// so the run can proceed without a manual `[csimp] allow` entry.
+    /// so no rule is left pending mandatory semantic verification.
     pub fn is_zero_config_satisfied(&self) -> bool {
-        self.requires_explicit_allow.is_empty()
+        self.pending_semantic.is_empty()
     }
 }
 
@@ -2069,15 +2093,17 @@ pub fn csimp_pattern_allows(configured_allow: &[String], theorem: &str) -> bool 
 /// pairs observed in a module's transitive compiled-import cone.
 ///
 /// An entry whose owner module is not in `owned_modules` (the project's own module names) is
-/// auto-allowed; an entry owned by a project module must already be admitted by
-/// `configured_allow` to keep the manual gate for the project's own replacements.
+/// auto-allowed; an entry owned by a project module that `configured_allow` does not admit stays
+/// `PendingSemantic` and routes to mandatory semantic verification at admission (W1.5-CSIMP-D):
+/// unknown ownership stays unresolved until compilation, so scraped pairs never preempt the
+/// kernel gate.
 pub fn decide_csimp_import_policy(
     owned_modules: &BTreeSet<String>,
     entries: &[(String, String)],
     configured_allow: &[String],
 ) -> CsimpImportPolicyDecision {
     let mut imported: BTreeSet<String> = BTreeSet::new();
-    let mut requires: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending: BTreeSet<(String, String)> = BTreeSet::new();
     for (owner, theorem) in entries {
         let theorem = theorem.trim();
         if theorem.is_empty() {
@@ -2085,7 +2111,7 @@ pub fn decide_csimp_import_policy(
         }
         if owned_modules.contains(owner.trim()) {
             if !csimp_pattern_allows(configured_allow, theorem) {
-                requires.insert((owner.trim().to_string(), theorem.to_string()));
+                pending.insert((owner.trim().to_string(), theorem.to_string()));
             }
         } else {
             imported.insert(theorem.to_string());
@@ -2093,46 +2119,73 @@ pub fn decide_csimp_import_policy(
     }
     CsimpImportPolicyDecision {
         imported_allow: imported.into_iter().collect(),
-        requires_explicit_allow: requires.into_iter().collect(),
+        pending_semantic: pending.into_iter().collect(),
+    }
+}
+
+/// Effective zero-config `csimp` posture: the exported allowlist plus the `PendingSemantic`
+/// routing decision (W1.5-CSIMP-D).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CsimpEffectivePolicy {
+    /// The configured patterns plus the zero-config auto-allowed imported entries, trimmed,
+    /// sorted and de-duplicated. Scraped project-owned names are never manufactured into this
+    /// allowlist (no `*` is invented for them): they stay [`Self::pending_semantic`] hints.
+    pub allowlist: Vec<String>,
+    /// Unmatched project-owned `(owner, theorem)` pairs routed to mandatory semantic verification.
+    pub pending_semantic: Vec<(String, String)>,
+}
+
+/// Resolve the effective `csimp` posture without preempting semantic verification: unmatched
+/// project-owned rules stay `PendingSemantic` (mandatory in-kernel verification at admission;
+/// a route without that evidence still rejects) instead of erroring in the preflight.
+pub fn effective_csimp_policy_posture(
+    owned_modules: &BTreeSet<String>,
+    entries: &[(String, String)],
+    configured_allow: &[String],
+) -> CsimpEffectivePolicy {
+    let decision = decide_csimp_import_policy(owned_modules, entries, configured_allow);
+    let mut allowlist: Vec<String> = configured_allow
+        .iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    allowlist.extend(decision.imported_allow);
+    allowlist.sort();
+    allowlist.dedup();
+    CsimpEffectivePolicy {
+        allowlist,
+        pending_semantic: decision.pending_semantic,
     }
 }
 
 /// Fail-closed effective `csimp` allowlist: the configured patterns plus the zero-config
 /// auto-allowed imported entries, sorted and de-duplicated.
 ///
-/// Errors before any expensive work when a project-owned `@[csimp]` theorem is not covered by
-/// the configured allowlist, naming the offending entries and how to allow them.
+/// Refuses when a project-owned `@[csimp]` theorem is still pending mandatory semantic
+/// verification and the route carries no semantic evidence: full in-kernel verification is then
+/// required. A matching allowlist pattern records requested intent only — it is never
+/// authorization for an unverified edge, so the refusal never suggests waiving the missing
+/// proof through `[csimp] allow` or `TURBO_LEAN_ALLOWED_CSIMP`.
 pub fn effective_csimp_policy_allowlist(
     owned_modules: &BTreeSet<String>,
     entries: &[(String, String)],
     configured_allow: &[String],
 ) -> Result<Vec<String>> {
-    let decision = decide_csimp_import_policy(owned_modules, entries, configured_allow);
-    if !decision.is_zero_config_satisfied() {
-        let listed = decision
-            .requires_explicit_allow
+    let posture = effective_csimp_policy_posture(owned_modules, entries, configured_allow);
+    if !posture.pending_semantic.is_empty() {
+        let listed = posture
+            .pending_semantic
             .iter()
             .map(|(m, t)| format!("`{t}` (module `{m}`)"))
             .collect::<Vec<_>>()
             .join(", ");
         anyhow::bail!(
-            "[TurboLean.KernelGate] csimp import policy decided before expensive work: \
-             project-owned `@[csimp]` theorem(s) {listed} are not covered by the configured \
-             allowlist; add them under `[csimp] allow = [\"...\"]` in `turbo-lean.toml` (or set \
-             `TURBO_LEAN_ALLOWED_CSIMP`), or drop the `@[csimp]` attribute. Imported \
-             dependency-module replacements are auto-allowed; project-owned replacements keep \
-             the manual gate"
+            "[TurboLean.KernelGate] csimp import policy refused: semantic verification evidence \
+             is absent for project-owned `@[csimp]` theorem(s) {listed}; this route cannot \
+             proceed without full semantic kernel verification. A matching allowlist pattern \
+             records requested intent only and never authorizes an unverified edge. Imported \
+             dependency-module replacements are auto-allowed; project-owned replacements must \
+             be verified in-kernel, or drop the `@[csimp]` attribute"
         );
     }
-    let mut effective: Vec<String> = configured_allow
-        .iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    effective.extend(decision.imported_allow);
-    effective.sort();
-    effective.dedup();
-    Ok(effective)
+    Ok(posture.allowlist)
 }
 
 /// Canonical module name of one `exported_imports` token.
@@ -2977,11 +3030,11 @@ mod tests {
             ("Verity.Own".to_string(), "Verity.slow_eq_fast".to_string()),
         ];
 
-        // Empty config: imported dependency entries auto-allowed, project-owned entry gated.
+        // Empty config: imported dependency entries auto-allowed, project-owned entry pending.
         let decision = decide_csimp_import_policy(&owned, &entries, &[]);
         assert_eq!(decision.imported_allow, vec!["Batteries.scan_eq"]);
         assert_eq!(
-            decision.requires_explicit_allow,
+            decision.pending_semantic,
             vec![("Verity.Own".to_string(), "Verity.slow_eq_fast".to_string())]
         );
         assert!(!decision.is_zero_config_satisfied());
@@ -2989,7 +3042,7 @@ mod tests {
         // Covered config: zero-config satisfied.
         let decision =
             decide_csimp_import_policy(&owned, &entries, &["Verity.slow_eq_fast".to_string()]);
-        assert!(decision.requires_explicit_allow.is_empty());
+        assert!(decision.pending_semantic.is_empty());
         assert!(decision.is_zero_config_satisfied());
 
         // Deterministic: same inputs, same decision.
@@ -3029,19 +3082,28 @@ mod tests {
         .unwrap();
         assert_eq!(effective, vec!["a_eq", "b_eq", "z_eq"]);
 
-        // Uncovered owned entries fail closed with the actionable fix.
+        // Uncovered owned entries stay `PendingSemantic` in the posture (W1.5-CSIMP-D routing)
+        // and the fail-closed allowlist still refuses without evidence.
         let mut owned2 = BTreeSet::new();
         owned2.insert("Verity.Own".to_string());
-        let err = effective_csimp_policy_allowlist(
-            &owned2,
-            &[("Verity.Own".to_string(), "slow_eq_fast".to_string())],
-            &[],
-        )
-        .unwrap_err();
+        let entries2 = [("Verity.Own".to_string(), "slow_eq_fast".to_string())];
+        let posture = effective_csimp_policy_posture(&owned2, &entries2, &[]);
+        assert_eq!(
+            posture.pending_semantic,
+            vec![("Verity.Own".to_string(), "slow_eq_fast".to_string())]
+        );
+        assert_eq!(posture.allowlist, Vec::<String>::new());
+        let err = effective_csimp_policy_allowlist(&owned2, &entries2, &[]).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("slow_eq_fast"), "error must name the theorem: {msg}");
-        assert!(msg.contains("[csimp] allow"), "error must name the fix: {msg}");
-        assert!(msg.contains("turbo-lean.toml"), "error must name the file: {msg}");
+        assert!(
+            msg.contains("semantic verification evidence is absent")
+                && msg.contains("full semantic kernel verification")
+                && !msg.contains("[csimp] allow")
+                && !msg.contains("TURBO_LEAN_ALLOWED_CSIMP"),
+            "error must state the missing evidence, require in-kernel verification, and never \
+             suggest a name waiver: {msg}"
+        );
     }
 
     #[test]
@@ -3380,11 +3442,14 @@ exit 0
         // Receipt SHA-256 pin (`TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256=1`): rejects mismatch, accepts match.
         let receipt_path = ws.join(CON_LECHE_RECEIPT_REL);
         std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &receipt_path,
-            format!(r#"{{"con_leche":{{"binary_sha256":"{wrong_digest}"}}}}"#),
-        )
-        .unwrap();
+        let mut receipt = serde_json::json!({
+            "con_leche": {
+                "rev": PINNED_CON_LECHE_REV,
+                "toolchain": PINNED_CON_LECHE_TOOLCHAIN,
+                "binary_sha256": wrong_digest
+            }
+        });
+        std::fs::write(&receipt_path, receipt.to_string()).unwrap();
         let auto_bad_receipt = resolve_kernel_engine_in_workspace_with_policy_env(
             KernelEngineSelection::Auto,
             PINNED_CON_LECHE_TOOLCHAIN,
@@ -3405,11 +3470,18 @@ exit 0
         )
         .is_err());
 
-        std::fs::write(
-            &receipt_path,
-            format!(r#"{{"native_build":{{"binary_sha256":"{real_digest}"}}}}"#),
-        )
-        .unwrap();
+        receipt["native_build"] = serde_json::json!({"binary_sha256": real_digest});
+        // A matching binary alone cannot authorize a receipt from the rollback compiler.
+        for (field, value) in [
+            ("toolchain", "leanprover/lean4:v4.36.0"),
+            ("rev", "wrong-revision"),
+        ] {
+            let mut stale = receipt.clone();
+            stale["con_leche"][field] = serde_json::json!(value);
+            std::fs::write(&receipt_path, stale.to_string()).unwrap();
+            assert!(load_receipt_allowed_sha256s(Some(&ws)).unwrap_err().contains(field));
+        }
+        std::fs::write(&receipt_path, receipt.to_string()).unwrap();
         let auto_good_receipt = resolve_kernel_engine_in_workspace_with_policy_env(
             KernelEngineSelection::Auto,
             PINNED_CON_LECHE_TOOLCHAIN,
@@ -3592,14 +3664,30 @@ exit 0
             4,
             "CI action kernel tags must be pairwise distinct across Standard, ConLeche(A), ConLeche(B), Both: {tags:?}"
         );
+        for p in &provs[1..] {
+            let engine = p.kernel_engine.as_str();
+            let digest = p.con_leche_bin_digest.as_deref().unwrap();
+            let old_tag = format!(":kernel:{engine}:{PINNED_CON_LECHE_REV}:{digest}");
+            assert_ne!(p.ci_action_kernel_tag(), old_tag);
+            let mut legacy = blake3::Hasher::new();
+            legacy.update(b"turbo-lean-kernel-audit-v2\n");
+            for field in [engine, PINNED_CON_LECHE_REV, digest, "--verified --olean", PINNED_CON_LECHE_TOOLCHAIN] {
+                legacy.update(&(field.len() as u64).to_le_bytes());
+                legacy.update(field.as_bytes());
+            }
+            assert_ne!(p.shard_cache_digest().unwrap(), legacy.finalize().to_hex().to_string());
+            let fallback = p.downgrade_to_standard("declined".to_owned());
+            assert_eq!(fallback.ci_action_kernel_tag(), ":kernel:standard:none:none");
+            assert!(fallback.shard_cache_digest().is_none());
+        }
         assert!(tags.contains(":kernel:standard:none:none"));
         assert!(tags.contains(&format!(
-            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_a}"
+            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_a}:independent-main-closures-v1"
         )));
         assert!(tags.contains(&format!(
-            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_b}"
+            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_b}:independent-main-closures-v1"
         )));
-        assert!(tags.contains(&format!(":kernel:both:{PINNED_CON_LECHE_REV}:{dig_a}")));
+        assert!(tags.contains(&format!(":kernel:both:{PINNED_CON_LECHE_REV}:{dig_a}:independent-main-closures-v1")));
     }
 
     #[cfg(unix)]

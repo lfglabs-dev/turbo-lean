@@ -345,7 +345,10 @@ pub(crate) fn ensure_store_locks_dir_durable(store_root: &Path) -> Result<PathBu
         anc = p.parent();
     }
     if open_file_in_dir_nofollow(&locks_fd, STORE_TREE_DURABLE_MARKER, false, false).is_err() {
-        write_in_store_subdir_durable(&raw_store, "locks", STORE_TREE_DURABLE_MARKER, 0o644, b"1\n")?;
+        // `W2-FSYNC-BATCH`: write the marker through the already-open `locks` fd without
+        // re-barring the store root — every ancestor that names `locks/` (including the store
+        // root itself) was synced by the walks above, so a root barrier here only repeats work.
+        write_in_dir_fd_nofollow(&locks_fd, None, STORE_TREE_DURABLE_MARKER, 0o644, true, |f| f.write_all(b"1\n"))?;
     }
     Ok(abs_locks)
 }
@@ -354,7 +357,15 @@ pub(crate) fn open_store_lock_durable(store_root: &Path, name: &str) -> Result<F
     let _ = ensure_store_locks_dir_durable(store_root)?;
     let created = open_store_lock_file(store_root, name, false).is_err();
     let file = open_store_lock_file(store_root, name, true)?;
-    if created { sync_store_subdir(store_root, "locks")?; }
+    if created {
+        // `W2-FSYNC-BATCH`: a lock file's on-disk existence needs no durability — flock
+        // ownership dies with the process and every user re-creates the file on demand. Under
+        // an active build batch the barrier joins the build-scope flush; with no open batch
+        // (or one already closed for flushing) it is taken immediately.
+        if !defer_anchored_store_dir_sync(store_root, &store_root.join("locks")) {
+            sync_store_subdir(store_root, "locks")?;
+        }
+    }
     Ok(file)
 }
 
@@ -412,6 +423,21 @@ impl Drop for SingleflightLease {
     }
 }
 
+impl SingleflightLease {
+    /// Un-leased leader marker for `--ephemeral`: no kernel `flock` (its `lock_file` is a
+    /// throwaway `/dev/null` fd) and fencing token 0: nothing of this lease is attributable.
+    pub fn leader_without_lease(action_key: &str, toolchain: &str, kind: &str) -> Self {
+        Self {
+            unit_stage: None,
+            action_key: action_key.to_string(),
+            toolchain: toolchain.to_string(),
+            kind: kind.to_string(),
+            fencing_token: 0,
+            lock_file: std::fs::File::open("/dev/null").expect("open /dev/null as ephemeral lease fd"),
+        }
+    }
+}
+
 pub enum SingleflightOutcome {
     CacheHit {
         outputs: Vec<BlobEntry>,
@@ -419,6 +445,9 @@ pub enum SingleflightOutcome {
     },
     Leader(SingleflightLease),
 }
+
+/// One leader module in a [`TurboStore::stage_and_publish_module_cas_batch`] call.
+pub(crate) struct ModuleCasBatchItem { pub action_key: String, pub dur_ms: i64, pub blob_items: Vec<(String, Vec<u8>, String, String, u64)> }
 
 const WORKTREE_LEASES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS worktree_leases (
@@ -919,12 +948,28 @@ enum CasRollbackEntry {
     RestoreDisplaced { hash: String, dest: PathBuf, created_key: (u64, u64), old_key: (u64, u64), rb_path: PathBuf },
 }
 
+/// `stage_blob_batch` plan: loose staged CAS blob (`None` = reuse an intact one) or
+/// bytes absorbed into the open immutable epoch packfile (`W1-EPOCH`).
+enum StagedPlan {
+    Loose(Option<PrivateStagedCasBlob>),
+    Epoch,
+}
+
 pub struct TurboStore {
     pub root: PathBuf,
     pub conn: Connection,
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
     cas_rollback_journal: std::cell::RefCell<Vec<CasRollbackEntry>>,
+    /// Open epoch packfile writer (`W1-EPOCH`); sealed + registered on batch end or drain.
+    pub(crate) epoch: std::cell::RefCell<Option<crate::epoch_pack::EpochWriter>>,
     authority_snapshot: std::cell::RefCell<AuthoritySnapshot>,
+    /// True for [`TurboStore::open_ephemeral`]: every write path fails closed and the
+    /// speculative check path must stay zero-lock and zero-publish.
+    pub ephemeral: bool,
+    /// Worktree root recorded by [`Self::ephemeral_staging_dir`]: nested zygote helpers that
+    /// only see `&TurboStore` (prefix-outline emission, audited-shard fallbacks) must stage
+    /// into the same private per-agent dir via [`Self::fast_staging_dir`], never the shared one.
+    recorded_worktree: std::cell::RefCell<Option<PathBuf>>,
 }
 
 /// Per-batch snapshot of the replay / audit authority rows for one `(toolchain_hash,
@@ -999,10 +1044,17 @@ pub(crate) fn sqlite_tuning_pragmas(remote: bool) -> &'static str {
 }
 
 impl Drop for TurboStore {
-    fn drop(&mut self) { self.rollback_cas_journal(false); }
+    fn drop(&mut self) {
+        let _ = self.drain_open_epoch(crate::epoch_pack::EPOCH_DRAIN_BUDGET); // bounded epoch drain
+        self.rollback_cas_journal(false);
+    }
 }
 
-fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+fn sqlite_busy_retry<T>(op: impl FnMut() -> Result<T>) -> Result<T> { sqlite_busy_retry_until(op, None) }
+
+/// Bounded retry for `SQLITE_BUSY`/`SQLITE_LOCKED`: gives up once `deadline` passes so a
+/// bounded drain path can never block on a contended store past its own budget.
+fn sqlite_busy_retry_until<T>(mut op: impl FnMut() -> Result<T>, deadline: Option<std::time::Instant>) -> Result<T> {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let start = std::time::Instant::now();
     for attempt in 0..8 {
@@ -1012,7 +1064,7 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
                     err.downcast_ref::<rusqlite::Error>()
                         .and_then(rusqlite::Error::sqlite_error_code),
                     Some(DatabaseBusy | DatabaseLocked)
-                ) && start.elapsed().as_secs() < 30 =>
+                ) && start.elapsed().as_secs() < 30 && deadline.is_none_or(|d| std::time::Instant::now() < d) =>
             {
                 let delay = 1 << attempt;
                 let jitter = SystemTime::now()
@@ -1028,13 +1080,25 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
     op()
 }
 
-fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+pub(crate) fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    // `open_ephemeral` sets `PRAGMA query_only=1`: every write path must fail closed there.
+    let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap_or(0);
+    anyhow::ensure!(query_only == 0, "ephemeral store is read-only; refusing write transaction");
     sqlite_busy_retry(|| {
         Ok(rusqlite::Transaction::new_unchecked(
             conn,
             rusqlite::TransactionBehavior::Immediate,
         )?)
     })
+}
+
+/// [`write_tx`] that additionally caps the connection's SQLite busy wait at `deadline`
+/// (the 30 s default is restored before returning) so `BEGIN IMMEDIATE` honors the budget.
+pub(crate) fn write_tx_deadline(conn: &Connection, deadline: Option<std::time::Instant>) -> Result<rusqlite::Transaction<'_>> {
+    if let Some(budget) = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now())) { let _ = conn.busy_timeout(budget); }
+    let res = sqlite_busy_retry_until(|| Ok(rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?), deadline);
+    if deadline.is_some() { let _ = conn.busy_timeout(std::time::Duration::from_secs(30)); }
+    res
 }
 
 fn begin_bulk_write<'a>(
@@ -1065,11 +1129,35 @@ impl TurboStore {
             conn,
             inflight_staged_shards: std::cell::RefCell::new(None),
             cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
+            epoch: std::cell::RefCell::new(None),
             authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+            ephemeral: false,
+            recorded_worktree: std::cell::RefCell::new(None),
         };
         crate::pack::replay_pending_deferred_packs(&mut store)?;
 
         Ok(store)
+    }
+
+    /// Open a strictly read-only store for `--ephemeral` speculative agent checks: the SQLite
+    /// connection is `SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only=1`, so any stray write
+    /// fails loudly instead of taking a `BEGIN IMMEDIATE` write lock. Deferred-pack replay,
+    /// cold bootstrap and schema migration are skipped; a cold or older store is refused.
+    pub fn open_ephemeral(custom_root: Option<&Path>) -> Result<Self> {
+        let root = custom_root.map_or_else(crate::shm_cache::cache_root, Path::to_path_buf);
+        let db_path = root.join("state.db");
+        anyhow::ensure!(check_store_sqlite_files_nofollow(&root)?.is_some_and(|n| n >= 4096), "store not initialized; run non-ephemeral once ({})", db_path.display());
+        crate::shm_cache::register_store_root(&root);
+        let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        conn.execute_batch("PRAGMA query_only = 1;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(version >= STATE_DB_SCHEMA_VERSION, "store not initialized; run non-ephemeral once (user_version {version})");
+        Ok(Self { root, conn, ephemeral: true, inflight_staged_shards: std::cell::RefCell::new(None),
+                  cas_rollback_journal: std::cell::RefCell::new(Vec::new()), epoch: std::cell::RefCell::new(None),
+                  authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+                  recorded_worktree: std::cell::RefCell::new(None) })
     }
 
     fn open_db(root: &Path) -> Result<Connection> {
@@ -1573,6 +1661,22 @@ impl TurboStore {
         (meta.mtime(), mtime_nsec, meta.len() as i64)
     }
 
+    /// `extract_file_stat_tuple` of `path` as a cache key for its content: while the stat is too
+    /// young to tell two versions apart (`ContentStamp`), a digest of the content is mixed in.
+    /// Take it before reading the content it is to stand for.
+    pub(crate) fn file_stat_key(path: &Path) -> Option<(i64, i64, i64)> {
+        let observed_ns = crate::zygote::wall_clock_ns();
+        let stamp = crate::zygote::ContentStamp::of(path, &fs::metadata(path).ok()?, observed_ns)?;
+        let (s, content) = (stamp.sig, stamp.digest.map_or(0, |d| i64::from_le_bytes(d[..8].try_into().unwrap())));
+        Some((s.mtime_sec, s.mtime_nsec ^ s.ctime_nsec.wrapping_mul(31) ^ (s.ino as i64).wrapping_mul(131) ^ content, s.size as i64))
+    }
+
+    /// `file_stat_key`, for content that was read before: `None` unless `path` still holds it.
+    pub(crate) fn file_stat_key_of(path: &Path, src_blake3: &str) -> Option<(i64, i64, i64)> {
+        let key = Self::file_stat_key(path)?;
+        (blake3::hash(&fs::read(path).ok()?).to_hex().as_str() == src_blake3).then_some(key)
+    }
+
     /// Batch-lookup `(split_key, SplitResult)` by `(path_key, mtime_sec, mtime_nsec, size_bytes)`
     /// via a single SQLite join across `file_stat_cache` and `file_split_cache` without reading file contents.
     pub fn batch_get_file_splits_by_stat(
@@ -1669,6 +1773,12 @@ impl TurboStore {
     /// Return a RAM-backed `tmpfs` staging directory (`/dev/shm/turbo-lean-staging-<uid>`) when available,
     /// falling back to `self.root.join("staging")` so temporary `.lean` shard files never touch disk.
     pub fn fast_staging_dir(&self) -> PathBuf {
+        // An ephemeral check that already pinned its private per-agent staging (via
+        // `ephemeral_staging_dir`) keeps every nested zygote helper in that same private dir.
+        let recorded = if self.ephemeral { self.recorded_worktree.borrow().clone() } else { None };
+        if let Some(wt) = recorded {
+            return self.ephemeral_staging_dir(&wt);
+        }
         crate::shm_cache::register_store_root(&self.root);
         if Path::new("/dev/shm").is_dir() || std::env::var("TURBO_LEAN_STAGING_DIR").is_ok() {
             if let Some(dir) = crate::shm_cache::ensure_verified_private_staging_dir(None) {
@@ -1690,6 +1800,26 @@ impl TurboStore {
             let _ = fs::create_dir_all(&fallback);
             fallback
         }
+    }
+
+    /// Private per-agent, per-worktree scratch for `--ephemeral` checks: under the RAM-backed
+    /// shm staging area (never inside the shared store), keyed by agent id + worktree BLAKE3.
+    pub fn ephemeral_staging_dir(&self, worktree_root: &Path) -> PathBuf {
+        crate::shm_cache::register_store_root(&self.root);
+        *self.recorded_worktree.borrow_mut() = Some(worktree_root.to_path_buf());
+        let base = crate::shm_cache::ensure_verified_private_staging_dir(Some("eph")).unwrap_or_else(|| std::env::temp_dir().join(format!("turbo-lean-eph-{}", unsafe { libc::geteuid() })));
+        let agent = std::env::var("TURBO_LEAN_AGENT_ID").ok().map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v != "." && v != ".." && !v.contains(['/', '\\', '\0']))
+            .unwrap_or_else(|| format!("agent-{}", std::process::id()));
+        let worktree_blake3 = blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex().to_string();
+        let dir = base.join(&agent).join(&worktree_blake3[..32]);
+        let _ = fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        dir
     }
 
     /// Batch-lookup multiple theorem shard keys in a single SQLite pass, verifying that the
@@ -1935,22 +2065,24 @@ impl TurboStore {
             .and_then(|mut st| st.query_row(params![blob_hash], |r| r.get(0)).optional())
             .ok()
             .flatten();
-        match recorded {
+        let loose = match recorded {
             Some(sz) => matches!(
                 probe_blob_digest(&path, blob_hash, sz.max(0) as u64),
                 BlobDisk::Intact
             ),
             None => read_cas_blob_verified(&path, blob_hash, None).is_some(),
-        }
+        };
+        loose || self.read_blob_epoch(blob_hash).is_some()
     }
 
-    /// Digest-checked presence test for every output blob of an action.
+    /// Digest-checked presence test for every output blob of an action (epoch-backed blobs are
+    /// intact once their committed pack digest-verifies them).
     fn entries_intact_on_disk(&self, entries: &[BlobEntry]) -> bool {
         entries.iter().all(|e| {
             matches!(
                 probe_blob_digest(&self.blob_path(&e.blob_hash), &e.blob_hash, e.size_bytes),
                 BlobDisk::Intact
-            )
+            ) || self.read_blob_epoch(&e.blob_hash).is_some()
         })
     }
 
@@ -2012,6 +2144,20 @@ impl TurboStore {
         Ok(Some(entries))
     }
 
+    pub(crate) fn has_any_module_unit_action(&self, trust_domain: &str) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM actions
+                 WHERE (trust_domain = ?1 OR (?1 = 'local_unaudited' AND trust_domain = 'trusted'))
+                   AND status = 'completed' AND kind = 'module_unit'
+                 LIMIT 1",
+            )
+            .and_then(|mut st| st.query_row(params![trust_domain], |_| Ok(1i64)).optional())
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     pub(crate) fn get_cached_action_duration_ms(
         &self,
         action_key: &str,
@@ -2032,10 +2178,59 @@ impl TurboStore {
         dur.filter(|&d| d > 0).map(|d| d as u64)
     }
 
+    /// W1.5-WARM-A census-only miss metadata probe (`TURBO_LEAN_REFUSAL_CENSUS=1`): read-only,
+    /// never materializes a disallowed row, never writes. Distinguishes why `action_key` has no
+    /// consumable row in `trust_domain`: `no_action` (absent everywhere), `wrong_domain` (present
+    /// only under other domains), `incomplete` (in-domain row exists but is not completed or has
+    /// no outputs), `missing_blob` (completed in-domain row whose output blobs fail the digest
+    /// re-check). `None`: the row looks consumable, so the miss has another cause.
+    pub fn probe_action_miss_reason(&self, action_key: &str, trust_domain: &str) -> Option<&'static str> {
+        let rows: Vec<(String, String)> = self.conn.prepare_cached("SELECT status, trust_domain FROM actions WHERE action_key = ?1").ok()?
+            .query_map(params![action_key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?
+            .collect::<std::result::Result<Vec<_>, _>>().ok()?;
+        if rows.is_empty() { return Some("no_action"); }
+        let in_domain = |d: &str| d == trust_domain || (trust_domain == "local_unaudited" && d == "trusted");
+        if !rows.iter().any(|(_, d)| in_domain(d)) { return Some("wrong_domain"); }
+        if !rows.iter().any(|(s, d)| in_domain(d) && s == "completed") { return Some("incomplete"); }
+        let outs: Vec<BlobEntry> = self.conn.prepare_cached(
+            "SELECT b.blob_hash, b.kind, b.size_bytes, ao.rel_path FROM actions a \
+             JOIN action_outputs ao ON ao.action_key = a.action_key JOIN blobs b ON b.blob_hash = ao.blob_hash \
+             WHERE a.action_key = ?1 AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted')) \
+             AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')",
+        ).ok()?
+        .query_map(params![action_key, trust_domain], |r| Ok(BlobEntry {
+            blob_hash: r.get(0)?, kind: r.get(1)?, size_bytes: r.get::<_, i64>(2)? as u64, rel_path: r.get(3)?,
+        })).ok()?
+        .collect::<std::result::Result<Vec<_>, _>>().ok()?;
+        if outs.is_empty() { return Some("incomplete"); }
+        if !self.entries_intact_on_disk(&outs) { return Some("missing_blob"); }
+        None
+    }
+
     pub fn get_cached_action(
         &self,
         action_key: &str,
         trust_domain: &str,
+    ) -> Result<Option<Vec<BlobEntry>>> {
+        let mut deferred = Vec::new();
+        let res = self.get_cached_action_deferred(action_key, trust_domain, &mut deferred)?;
+        if !deferred.is_empty() {
+            self.flush_deferred_action_hits(&mut deferred);
+        }
+        Ok(res)
+    }
+
+    /// Read-only CAS action lookup that defers pure `hit_count` bookkeeping into
+    /// `deferred_hits` when all backing blobs have fresh `last_accessed` (`< 60s`),
+    /// so iterative multi-module builds commit all hit counts in a single SQLite write
+    /// transaction (`V4-BATCH-CAS-LOOKUP`) instead of one `BEGIN IMMEDIATE` per module.
+    /// When any blob has stale `last_accessed` (`>= 60s`), updates `hit_count` and
+    /// `last_accessed` immediately to preserve the exact pre-existing GC protection window.
+    pub fn get_cached_action_deferred(
+        &self,
+        action_key: &str,
+        trust_domain: &str,
+        deferred_hits: &mut Vec<String>,
     ) -> Result<Option<Vec<BlobEntry>>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT b.blob_hash, b.kind, b.size_bytes, ao.rel_path, b.last_accessed
@@ -2075,26 +2270,141 @@ impl TurboStore {
             return Ok(None);
         }
 
-        if let Ok(tx) = write_tx(&self.conn) {
-            if let Err(error) = tx.execute(
-                "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
-                params![action_key],
-            ) {
-                eprintln!(
-                    "Action hit-count update on cache hit for {action_key} failed: {error:#}"
-                );
-            }
-            if needs_touch {
-                let _ = tx.execute(
-                    "UPDATE blobs SET last_accessed = ?1
-                     WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
-                    params![now, action_key],
-                );
-            }
-            let _ = tx.commit();
+        if needs_touch {
+            self.record_cached_action_hits([(action_key, true)], deferred_hits);
+        } else {
+            deferred_hits.push(action_key.to_string());
         }
-
         Ok(Some(entries))
+    }
+
+    /// Batched read-only CAS action lookup for `action_keys` (`WHERE a.action_key IN (...)` in
+    /// bounded 64-key SQLite chunks) returning `(entries, needs_touch)` per hit without yet
+    /// bumping `hit_count`, so callers can commit hit accounting only for actions consumed.
+    pub(crate) fn get_cached_actions_batch_raw(&self, action_keys: &[&str], trust_domain: &str) -> Result<std::collections::HashMap<String, (Vec<BlobEntry>, bool)>> {
+        if action_keys.is_empty() { return Ok(std::collections::HashMap::new()); }
+        let mut seen_keys = std::collections::HashSet::with_capacity(action_keys.len());
+        let unique_keys: Vec<&str> = action_keys.iter().copied().filter(|&k| seen_keys.insert(k)).collect();
+        let (now, mut raw_entries) = (now_unix(), std::collections::HashMap::<String, (Vec<BlobEntry>, bool)>::with_capacity(unique_keys.len()));
+        for chunk in unique_keys.chunks(64) {
+            let ph = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT a.action_key, b.blob_hash, b.kind, b.size_bytes, ao.rel_path, b.last_accessed FROM actions a JOIN action_outputs ao ON ao.action_key = a.action_key JOIN blobs b ON b.blob_hash = ao.blob_hash WHERE a.action_key IN ({ph}) AND (a.trust_domain = ?1 OR (?1 = 'local_unaudited' AND a.trust_domain = 'trusted')) AND a.status = 'completed' AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted') ORDER BY a.action_key ASC, ao.rel_path ASC");
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+            bind_vals.push(&trust_domain);
+            bind_vals.extend(chunk.iter().map(|k| k as &dyn rusqlite::ToSql));
+            let mut rows = stmt.query(bind_vals.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let (ak, last_acc): (String, i64) = (row.get(0)?, row.get(5)?);
+                let slot = raw_entries.entry(ak).or_insert_with(|| (Vec::new(), false));
+                if now - last_acc >= 60 { slot.1 = true; }
+                slot.0.push(BlobEntry { blob_hash: row.get(1)?, kind: row.get(2)?, size_bytes: row.get::<_, i64>(3)? as u64, rel_path: row.get(4)? });
+            }
+        }
+        if raw_entries.is_empty() { return Ok(std::collections::HashMap::new()); }
+        let mut seen_blobs = std::collections::HashSet::new();
+        let unique_blobs: Vec<(String, u64)> = raw_entries.values().flat_map(|(es, _)| es.iter().map(|e| (e.blob_hash.clone(), e.size_bytes))).filter(|k| seen_blobs.insert(k.clone())).collect();
+        let store_root = self.root.as_path();
+        let probe_chunk = |chunk: &[(String, u64)]| -> Vec<bool> {
+            chunk.iter().map(|(h, sz)| matches!(probe_blob_digest(&if canonical_digest(h) { store_root.join("blobs").join(&h[..2]).join(h) } else { PathBuf::new() }, h, *sz), BlobDisk::Intact)).collect()
+        };
+        let loose_ok: Vec<bool> = if unique_blobs.len() < 32 { probe_chunk(&unique_blobs) } else {
+            let (shm_scope, workers) = (crate::shm_cache::ThreadShmScope::capture(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8));
+            let (shm_ref, chunk_sz) = (&shm_scope, unique_blobs.len().div_ceil(workers).max(1));
+            std::thread::scope(|s| {
+                enum Work<'a> { Spawned(std::thread::ScopedJoinHandle<'a, Vec<bool>>), Inline(Vec<bool>) }
+                let jobs: Vec<Work<'_>> = unique_blobs.chunks(chunk_sz).map(|chunk| match std::thread::Builder::new().spawn_scoped(s, move || { let _g = shm_ref.enter(); probe_chunk(chunk) }) {
+                    Ok(jh) => Work::Spawned(jh), Err(_) => Work::Inline(probe_chunk(chunk)),
+                }).collect();
+                jobs.into_iter().flat_map(|w| match w { Work::Spawned(jh) => jh.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), Work::Inline(v) => v }).collect()
+            })
+        };
+        let intact_map: std::collections::HashMap<(String, u64), bool> = unique_blobs.into_iter().zip(loose_ok).map(|((h, sz), ok)| { let full = ok || self.read_blob_epoch(&h).is_some(); ((h, sz), full) }).collect();
+        Ok(raw_entries.into_iter().filter(|(_, (es, _))| !es.is_empty() && es.iter().all(|e| intact_map.get(&(e.blob_hash.clone(), e.size_bytes)).copied().unwrap_or(false))).collect())
+    }
+
+    pub(crate) fn record_cached_action_hits<'a>(&self, hits: impl IntoIterator<Item = (&'a str, bool)>, deferred_hits: &mut Vec<String>) {
+        let mut touch_counts: std::collections::BTreeMap<&'a str, i64> = std::collections::BTreeMap::new();
+        for (ak, needs_touch) in hits { if needs_touch { *touch_counts.entry(ak).or_insert(0) += 1; } else { deferred_hits.push(ak.to_string()); } }
+        if touch_counts.is_empty() { return; }
+        let (now, touch_sql) = (now_unix(), "UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)");
+        let batch_ok = write_tx(&self.conn).ok().is_some_and(|tx| {
+            let mut stmt_err = false;
+            for (&ak, &delta) in &touch_counts {
+                if let Err(error) = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]) {
+                    eprintln!("Action hit-count update on cache hit for {ak} failed: {error:#}"); stmt_err = true; break;
+                }
+                if tx.execute(touch_sql, params![now, ak]).is_err() { stmt_err = true; break; }
+            }
+            !stmt_err && tx.commit().is_ok()
+        });
+        if !batch_ok {
+            for (ak, delta) in touch_counts {
+                if let Ok(tx) = write_tx(&self.conn) {
+                    let _ = tx.execute("UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2", params![delta, ak]);
+                    let _ = tx.execute(touch_sql, params![now, ak]); let _ = tx.commit();
+                }
+            }
+        }
+    }
+
+    pub fn get_cached_actions_batch_deferred(&self, action_keys: &[&str], trust_domain: &str, deferred_hits: &mut Vec<String>) -> Result<std::collections::HashMap<String, Vec<BlobEntry>>> {
+        let valid = self.get_cached_actions_batch_raw(action_keys, trust_domain)?;
+        self.record_cached_action_hits(action_keys.iter().filter_map(|&k| valid.get(k).map(|(_, t)| (k, *t))), deferred_hits);
+        Ok(valid.into_iter().map(|(k, (v, _))| (k, v)).collect())
+    }
+
+    /// Flush all deferred CAS action `hit_count` updates in a single deduplicated SQLite
+    /// write transaction, falling back to per-key best-effort updates if the batch
+    /// transaction fails (preventing one transient error from discarding the batch).
+    pub fn flush_deferred_action_hits(&self, deferred_hits: &mut Vec<String>) {
+        if deferred_hits.is_empty() {
+            return;
+        }
+        let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for key in deferred_hits.drain(..) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        let batch_ok = match write_tx(&self.conn) {
+            Ok(tx) => {
+                let mut stmt_err = false;
+                for (action_key, delta) in &counts {
+                    if let Err(error) = tx.execute(
+                        "UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2",
+                        params![delta, action_key],
+                    ) {
+                        eprintln!(
+                            "Action hit-count update on cache hit for {action_key} failed: {error:#}"
+                        );
+                        stmt_err = true;
+                        break;
+                    }
+                }
+                if stmt_err {
+                    false
+                } else if let Err(error) = tx.commit() {
+                    eprintln!("Batched action hit-count commit failed: {error:#}");
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(error) => {
+                eprintln!("Batched action hit-count transaction start failed: {error:#}");
+                false
+            }
+        };
+        if !batch_ok {
+            for (action_key, delta) in counts {
+                if let Ok(tx) = write_tx(&self.conn) {
+                    let _ = tx.execute(
+                        "UPDATE actions SET hit_count = hit_count + ?1 WHERE action_key = ?2",
+                        params![delta, action_key],
+                    );
+                    let _ = tx.commit();
+                }
+            }
+        }
     }
 
     /// Crash-safe Singleflight acquisition using OS kernel `flock` + monotonic fencing tokens.
@@ -2309,6 +2619,11 @@ impl TurboStore {
         if let Some(dirs) = batch_dirs {
             dirs.insert(parent.to_owned());
             dirs.extend(ensure_dir_tracking(parent, &self.root)?);
+        } else if dir_sync_batch_active() {
+            defer_anchored_store_dir_sync(&self.root, parent);
+            for dir in ensure_dir_tracking(parent, &self.root)? {
+                defer_anchored_store_dir_sync(&self.root, &dir);
+            }
         } else {
             sync_store_dir(&self.root, parent)?;
             for dir in ensure_dir_tracking(parent, &self.root)? {
@@ -2424,11 +2739,22 @@ impl TurboStore {
         let owned = is_exclusively_created_immutable_cas_inode(&meta, hash)
             || (allow_committed_row && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash = ?1 AND inode = ?2)", params![hash, ino], |r| r.get::<_, bool>(0))?);
         if !owned || !verify_open_cas_blob_ref(&mut file, hash, expected_len)? { return Ok(None); }
-        durability_barrier(&file)?;
+        // `W2-FSYNC-BATCH`: CAS reuse barriers join the build-scope flush — the probed bytes are
+        // the ones a previous build already made durable (nothing is written here), so the
+        // in-batch skip stays covered by the digest-probe eviction contract; shard rename
+        // barriers drop for the same reason as in `sync_published_anchored`.
+        cas_blob_durability_barrier(&file)?;
         if let Some(parent) = dest.parent() {
             let ancestors = ensure_dir_tracking(parent, &self.root)?;
-            sync_store_dir(&self.root, parent)?;
-            for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            if dir_sync_batch_active() {
+                if !is_cas_blob_shard_dir(Some(&self.root), parent) {
+                    defer_anchored_store_dir_sync(&self.root, parent);
+                }
+                for dir in ancestors { defer_anchored_store_dir_sync(&self.root, &dir); }
+            } else {
+                sync_store_dir(&self.root, parent)?;
+                for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            }
         }
         Ok(Some(ino))
     }
@@ -2438,10 +2764,10 @@ impl TurboStore {
         else { PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false).map(Some) }
     }
 
-    fn resolve_or_install_cas_blob(&self, dest: &Path, hash: &str, bytes: &[u8], staged_opt: Option<PrivateStagedCasBlob>, allow_committed_row: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+    fn resolve_or_install_cas_blob(&self, dest: &Path, hash: &str, bytes: &[u8], staged_opt: Option<PrivateStagedCasBlob>, allow_committed_row: bool, allow_defer_dir: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
         if let Some(ino) = self.reusable_cas_inode(dest, hash, bytes.len() as u64, allow_committed_row)? { return Ok(ino); }
         let st = match staged_opt { Some(s) => s, None => PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false)? };
-        st.install_onto(dest, hash, false, rb_out)
+        st.install_onto(dest, hash, false, allow_defer_dir, rb_out)
     }
 
     fn swap_cas_blob_and_sync_ledger(&self, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool, force_replace: bool, touch_access: bool, precheck_nlink_one: Option<(u64, u64)>) -> Result<bool> {
@@ -2451,7 +2777,7 @@ impl TurboStore {
                 let Ok((_, cur_m)) = open_store_regular_nofollow(&self.root, dest) else { return Ok(false); };
                 if (cur_m.dev(), cur_m.ino()) != exp_key || cur_m.nlink() != 1 { return Ok(false); }
             }
-            let new_ino = staged.install_onto(dest, hash, force_replace, &mut rb_entries)?;
+            let new_ino = staged.install_onto(dest, hash, force_replace, false, &mut rb_entries)?;
             let updated = if touch_access { tx.execute("UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3", params![new_ino, now_unix(), hash])? }
                 else { tx.execute("UPDATE blobs SET inode = ?1 WHERE blob_hash = ?2", params![new_ino, hash])? };
             anyhow::ensure!(updated == 1, "CAS blob {hash} missing from ledger");
@@ -2510,7 +2836,7 @@ impl TurboStore {
         let locks = cas_exclusive_locks(&dest)?;
         let mut rb_entries = Vec::new();
         let body = (|| -> Result<()> {
-            let inode = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, true, &mut rb_entries)?;
+            let inode = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, true, false, &mut rb_entries)?;
             tx.execute(BLOBS_SYNC_UPSERT_SQL, params![hash, kind, bytes.len() as i64, inode, now_unix(), pin_level, trust_domain])?;
             Ok(())
         })();
@@ -2543,7 +2869,11 @@ impl TurboStore {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
-        let mut plan: Vec<(String, &[u8], String, Option<PrivateStagedCasBlob>)> = Vec::new();
+        // Every seal happens before any lock; the sealed epochs register atomically with this
+        // batch's `blobs` rows inside the one `write_tx` below (SPEC_CARDS_WAVE1.md:23).
+        let mut sealed = Vec::new();
+        if let Some(se) = self.seal_epoch_if(|w| w.should_seal())? { sealed.push(se); }
+        let mut plan: Vec<(String, &[u8], String, StagedPlan)> = Vec::new();
         let (mut planned_seen, mut borrowed, mut kinds) = (
             std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashMap::new(),
         );
@@ -2570,8 +2900,18 @@ impl TurboStore {
                 } else {
                     validate_cas_digest_gate(&hash)?;
                     let dest = self.blob_path(&hash);
-                    let st = self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?;
-                    plan.push((hash.clone(), bytes.as_slice(), kind.clone(), st));
+                    // Epoch packs absorb untrusted, non-`.lake/build`/`.trace` blobs with no loose
+                    // file to reuse or repair; trusted unit staging keeps loose inode ownership.
+                    let epoch_routed = !guarded && trust_domain != "trusted"
+                        && !rel_path.starts_with(".lake/build") && !rel_path.ends_with(".trace")
+                        && stat_store_nofollow(&self.root, &dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    let staged = if epoch_routed {
+                        self.epoch_append(&hash, bytes)?;
+                        StagedPlan::Epoch
+                    } else {
+                        StagedPlan::Loose(self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?)
+                    };
+                    plan.push((hash.clone(), bytes.as_slice(), kind.clone(), staged));
                     planned_seen.insert(hash.clone());
                 }
             }
@@ -2579,6 +2919,9 @@ impl TurboStore {
             entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
         }
 
+        // Seal this batch's epoch before taking any lock: the pack bytes become durable
+        // (1 fdatasync + linkat + 1 dir fsync) with no `BEGIN IMMEDIATE` / stripe lock held.
+        if let Some(se) = self.seal_epoch_if(|w| !w.is_empty())? { sealed.push(se); }
         let tx = write_tx(&self.conn)?;
         let stripe_locks = {
             let r = self.lock_cas_stripes_for_hashes(entries.iter().map(|e| e.blob_hash.as_str()));
@@ -2589,9 +2932,13 @@ impl TurboStore {
             std::collections::HashMap::with_capacity(plan.len());
         let mut rb_entries = Vec::new();
         let body = (|| -> Result<()> {
-            for (hash, bytes, kind, staged_opt) in plan {
+            for (hash, bytes, kind, staged) in plan {
                 let dest = self.blob_path(&hash);
-                let ino = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?;
+                let ino = match staged {
+                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, false, &mut rb_entries)?,
+                    // Epoch-backed blobs have no loose inode; the sealed pack is their backing store.
+                    StagedPlan::Epoch => 0,
+                };
                 seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
             }
             if guarded {
@@ -2617,6 +2964,10 @@ impl TurboStore {
             for (hash, (inode, size, kind)) in &seen_blobs {
                 ins_blob.execute(params![hash, kind, size, inode, now, pin_level, trust_domain])?;
             }
+            // `epoch_blobs` rows commit in this same transaction: no concurrent reader can
+            // observe a `blobs` row (inode 0) without its sealed-pack backing row, or vice versa.
+            let mut ins_epoch = tx.prepare_cached("INSERT OR IGNORE INTO epoch_blobs (blob_hash, epoch_id, off, len) VALUES (?1, ?2, ?3, ?4)")?;
+            for se in &sealed { for e in &se.entries { ins_epoch.execute(params![e.blob_hash, se.epoch_id as i64, e.off as i64, e.len as i64])?; } }
             Ok(())
         })();
         let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
@@ -2632,6 +2983,190 @@ impl TurboStore {
         }
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(entries)
+    }
+
+    /// `W2-C05-BATCH-CAS`: stage + publish N singleflight-leased leader modules in ONE atomic
+    /// `BEGIN IMMEDIATE ... COMMIT` — one publication guard, one ingest guard, one epoch-seal
+    /// pair and one stripe-lock set for the whole batch; any error rolls back every row and
+    /// unlinks staged blobs (zero partial authority). Loose-blob data fsyncs and deferred
+    /// `DirSyncBatch` directory barriers drain BEFORE the `COMMIT`
+    /// ([`Self::sync_batch_durability_pre_commit`]), so no committed row can reference an
+    /// unsynced loose blob or parent directory after a crash; epoch packs seal with immediate
+    /// barriers, so pack bytes are durable before rows are visible.
+    pub(crate) fn stage_and_publish_module_cas_batch(
+        &mut self, leaders: &[(SingleflightLease, ModuleCasBatchItem)], trust_domain: &str, pin_level: i64,
+    ) -> Result<Vec<Vec<BlobEntry>>> {
+        if leaders.is_empty() { return Ok(Vec::new()); }
+        let _pub_guard = acquire_cas_publication_guard(&self.root)?;
+        let ingest = (trust_domain == "trusted").then(|| self.native_ingest_guard()).transpose()?;
+        let (now, checked) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
+        if checked { ensure_checked_integrity_pragmas(&self.conn)?; }
+        let mut sealed = Vec::new();
+        if let Some(se) = self.seal_epoch_if(|w| w.should_seal())? { sealed.push(se); }
+        let mut plan: Vec<(String, &[u8], String, StagedPlan)> = Vec::new();
+        let (mut planned_seen, mut borrowed, mut kinds) = (std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashMap::new());
+        let mut module_entries: Vec<Vec<BlobEntry>> = Vec::with_capacity(leaders.len());
+        for (_, item) in leaders {
+            let mut entries = Vec::with_capacity(item.blob_items.len());
+            for (pre_hash, bytes, kind, rel_path, size_bytes) in &item.blob_items {
+                let hash = if pre_hash.is_empty() { blake3::hash(bytes).to_hex().to_string() } else { pre_hash.clone() };
+                if checked {
+                    anyhow::ensure!(!rel_path.starts_with("thm:") || (rel_path == "thm:csimp_posture" && kind == "csimp_posture") || (rel_path == "thm:trace_log" && kind == "trace_log"), "Unsupported native metadata kind");
+                    anyhow::ensure!(*size_bytes == bytes.len() as u64 && blake3::hash(bytes).to_hex().as_str() == hash, "Native batch payload mismatch");
+                    if let Some(first) = kinds.insert(hash.clone(), kind.as_str()) { anyhow::ensure!(first == kind.as_str(), "Ambiguous native batch kind"); }
+                }
+                if !planned_seen.contains(&hash) && !borrowed.contains(&hash) {
+                    if checked && self.reference_native_blob(&hash, kind, rel_path, bytes, None)? {
+                        borrowed.insert(hash.clone());
+                    } else {
+                        validate_cas_digest_gate(&hash)?;
+                        let dest = self.blob_path(&hash);
+                        // Epoch packs absorb untrusted, non-`.lake/build`/`.trace` blobs with no
+                        // loose file to reuse or repair; trusted unit staging keeps loose inode
+                        // ownership (stage_blob_batch parity).
+                        let epoch_routed = !checked && trust_domain != "trusted" && !rel_path.starts_with(".lake/build") && !rel_path.ends_with(".trace") && stat_store_nofollow(&self.root, &dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        let staged = if epoch_routed { self.epoch_append(&hash, bytes)?; StagedPlan::Epoch } else { StagedPlan::Loose(self.prestage_cas_if_needed(&dest, &hash, bytes, !checked)?) };
+                        plan.push((hash.clone(), bytes.as_slice(), kind.clone(), staged));
+                        planned_seen.insert(hash.clone());
+                    }
+                }
+                let actual_size = if *size_bytes > 0 { *size_bytes } else { bytes.len() as u64 };
+                entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
+            }
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            module_entries.push(entries);
+        }
+        if let Some(se) = self.seal_epoch_if(|w| !w.is_empty())? { sealed.push(se); }
+        let (mut manifest_hashes, mut waiter_counts) = (Vec::with_capacity(leaders.len()), Vec::with_capacity(leaders.len()));
+        for ((lease, _), entries) in leaders.iter().zip(&module_entries) {
+            let mut mh = blake3::Hasher::new();
+            for o in entries { mh.update(o.rel_path.as_bytes()); mh.update(b":"); mh.update(o.blob_hash.as_bytes()); mh.update(b"\n"); }
+            manifest_hashes.push(mh.finalize().to_hex().to_string());
+            waiter_counts.push(self.seal_singleflight_waiters(&lease.action_key));
+        }
+        let mut unit_stages: Vec<UnitStage> = (0..leaders.len()).map(|_| UnitStage { pin: pin_level, ..Default::default() }).collect();
+        let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> = std::collections::HashMap::with_capacity(plan.len());
+        let mut rb_entries = Vec::new();
+        let tx = write_tx(&self.conn)?;
+        let stripe_locks = { let r = self.lock_cas_stripes_for_hashes(module_entries.iter().flatten().map(|e| e.blob_hash.as_str())); if checked { r.context("Unit CAS shard busy")? } else { r? } };
+        let _pragma_guard = (!checked).then(|| lower_bulk_integrity_pragmas(&self.conn));
+        let body = (|| -> Result<()> {
+            for (hash, bytes, kind, staged) in plan {
+                let dest = self.blob_path(&hash);
+                let ino = match staged {
+                    StagedPlan::Loose(staged_opt) => self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !checked, true, &mut rb_entries)?,
+                    StagedPlan::Epoch => 0,
+                };
+                seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
+            }
+            #[cfg(test)] AFTER_UNIT_STAGE.with(|hook| { if let Some(run) = hook.take() { run(); } });
+            for hash in &borrowed {
+                let count = tx.execute("UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2 WHERE blob_hash=?3 AND trust_domain='trusted'", params![pin_level, now, hash])?;
+                anyhow::ensure!(count == 1, "CAS reference disappeared");
+            }
+            let mut ins_blob = tx.prepare_cached(BLOBS_SYNC_UPSERT_SQL)?;
+            for (hash, (inode, size, kind)) in &seen_blobs {
+                ins_blob.execute(params![hash, kind, size, inode, now, pin_level, trust_domain])?;
+            }
+            // `epoch_blobs` rows commit in this same transaction: no concurrent reader can
+            // observe a `blobs` row (inode 0) without its sealed-pack backing row, or vice versa.
+            let mut ins_epoch = tx.prepare_cached("INSERT OR IGNORE INTO epoch_blobs (blob_hash, epoch_id, off, len) VALUES (?1, ?2, ?3, ?4)")?;
+            for se in &sealed { for e in &se.entries { ins_epoch.execute(params![e.blob_hash, se.epoch_id as i64, e.off as i64, e.len as i64])?; } }
+            drop((ins_blob, ins_epoch));
+            for ((lease, _), entries) in leaders.iter().zip(&module_entries) {
+                for o in entries {
+                    if matches!(probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes), BlobDisk::Intact) || self.read_blob_epoch(&o.blob_hash).is_some() { continue; }
+                    anyhow::bail!("Refusing to publish action {}: CAS blob {} ({}) missing or torn on disk", lease.action_key, o.blob_hash, o.rel_path);
+                }
+            }
+            for (mi, (lease, item)) in leaders.iter().enumerate() {
+                let entries = &module_entries[mi];
+                if checked {
+                    for out in entries {
+                        let hash = &out.blob_hash;
+                        if borrowed.contains(hash) { self.require_unit_peer(out)?; }
+                        let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
+                        if let Some((ino, _, _)) = seen_blobs.get(hash) { anyhow::ensure!(*ino == meta.ino() as i64, "Unit staging inode changed"); }
+                        unit_stages[mi].inodes.insert(hash.clone(), meta.ino());
+                    }
+                    for out in entries { self.check_unit_output(out, &unit_stages[mi])?; }
+                }
+                tx.execute("UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'", [])?;
+                let fencing_token: i64 = tx.query_row("SELECT val FROM meta_counters WHERE name = 'fencing_seq'", [], |r| r.get(0))?;
+                let act_updated = tx.execute(ACTION_UPSERT_SQL, params![lease.action_key, lease.toolchain, lease.kind, fencing_token, manifest_hashes[mi], item.dur_ms, 0, 0, trust_domain, now, waiter_counts[mi]])?;
+                if act_updated > 0 {
+                    tx.execute("DELETE FROM action_outputs WHERE action_key = ?1", params![lease.action_key])?;
+                    let mut ins_out = tx.prepare_cached("INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES (?1, ?2, ?3)")?;
+                    for o in entries { ins_out.execute(params![lease.action_key, o.rel_path, o.blob_hash])?; }
+                }
+                if waiter_counts[mi] > 0 { tx.execute("UPDATE meta_counters SET val = val + ?1 WHERE name = 'coalesced_waits'", params![waiter_counts[mi]])?; }
+            }
+            Ok(())
+        })();
+        // `W2-C05-BATCH-CAS` crash-durability ordering: after the body succeeds, loose blob data
+        // bytes and every deferred `DirSyncBatch` directory barrier become durable BEFORE the
+        // SQLite `COMMIT`, so no committed `actions`/`blobs` row can ever reference an unsynced
+        // loose blob or unsynced parent directory after a crash (a faulted barrier rolls back).
+        let body = body.and_then(|()| self.sync_batch_durability_pre_commit(&seen_blobs));
+        let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
+        drop(stripe_locks);
+        drop(_pragma_guard);
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
+        commit_res?;
+        if checked {
+            // Best-effort post-commit maintenance: the COMMIT already published authority, so a
+            // `.done` marker I/O error must never return `Err` after committed rows.
+            for (mi, (lease, _)) in leaders.iter().enumerate() { let _ = self.write_singleflight_done(&lease.action_key, &module_entries[mi]); }
+        }
+        Ok(module_entries)
+    }
+
+    /// Durability barrier before the batch `COMMIT`: ensure every loose blob's data bytes and
+    /// deferred `DirSyncBatch` directory barriers are durable BEFORE SQLite commits. On Linux
+    /// (production, without a test durability recorder), a batch of `>= 16` loose blobs uses
+    /// `syncfs()` on the store root fd — propagating any real writeback error (`EIO`/`ENOSPC`/etc.)
+    /// fail-closed while falling back to per-file `durability_barrier` only on unsupported/denied
+    /// `syncfs` (`ENOSYS`/`EOPNOTSUPP`/`EINVAL`/`EPERM`/`EACCES`) or for any blob/dir residing on a
+    /// different mount (`st_dev != root_dev`). Vanished-directory ENOENT checks remain fail-closed.
+    fn sync_batch_durability_pre_commit(&self, seen_blobs: &std::collections::HashMap<String, (i64, i64, String)>) -> Result<()> {
+        // Snapshot deferred directory barriers BEFORE `syncfs` so any concurrent worker deferral
+        // enqueued after `syncfs` starts remains queued for the next flush and is never elided.
+        let deferred_dirs = take_current_dir_sync_batch_entries();
+        let loose_count = seen_blobs.values().filter(|(ino, _, _)| *ino != 0).count();
+        #[cfg(target_os = "linux")]
+        let synced_root_dev: Option<u64> = if loose_count >= 16 && !durability_hook_active() {
+            let root_fd = open_dir_fd(&self.root, false)
+                .with_context(|| format!("open store root {} for syncfs barrier", self.root.display()))?;
+            let root_dev = root_fd.metadata()?.dev();
+            if unsafe { libc::syncfs(root_fd.as_raw_fd()) } == 0 {
+                Some(root_dev)
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM | libc::EACCES)) {
+                    None
+                } else {
+                    return Err(anyhow::Error::new(err))
+                        .with_context(|| format!("syncfs durability barrier failed for {}", self.root.display()));
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let synced_root_dev: Option<u64> = None;
+        for (hash, (ino, _, _)) in seen_blobs {
+            if *ino != 0 {
+                let (f, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
+                #[cfg(unix)]
+                let covered = synced_root_dev.is_some_and(|d| meta.dev() == d);
+                #[cfg(not(unix))]
+                let covered = false;
+                if !covered {
+                    durability_barrier(&f)?;
+                }
+            }
+        }
+        flush_deferred_dir_entries(&deferred_dirs, synced_root_dev)
     }
 
     /// Batch-insert pre-linked immutable CAS blobs `(blob_hash, kind, size_bytes, inode)` in a single SQLite transaction.
@@ -2763,7 +3298,8 @@ impl TurboStore {
         Ok(hashes.iter().all(|h| self.blob_intact_by_row(h)))
     }
 
-    /// Read and digest-verify a CAS blob (transparently decompressing cold `TLZ1` blobs).
+    /// Read and digest-verify a CAS blob (transparently decompressing cold `TLZ1` blobs), with a
+    /// committed-epoch-pack fallback when no loose file is present (`W1-EPOCH`).
     pub(crate) fn read_verified_blob(&self, blob_hash: &str) -> Option<Vec<u8>> {
         let path = self.blob_path(blob_hash);
         let recorded: Option<i64> = self
@@ -2773,6 +3309,15 @@ impl TurboStore {
             .ok()
             .flatten();
         read_cas_blob_verified(&path, blob_hash, recorded.map(|sz| sz.max(0) as u64))
+            .or_else(|| self.read_blob_epoch(blob_hash))
+    }
+
+    /// Read a blob out of the committed epoch pack its `epoch_blobs` row points at.
+    pub(crate) fn read_blob_epoch(&self, blob_hash: &str) -> Option<Vec<u8>> {
+        let row: (i64, i64, i64) = self.conn
+            .prepare_cached("SELECT epoch_id, off, len FROM epoch_blobs WHERE blob_hash = ?1").ok()?
+            .query_row(params![blob_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()?;
+        crate::epoch_pack::read_blob_in_epoch(&self.root, row.0.max(0) as u64, blob_hash, row.1.max(0) as u64, row.2.max(0) as u64)
     }
 
     pub fn batch_get_theorem_shards_readonly(
@@ -3195,7 +3740,8 @@ impl TurboStore {
             if !matches!(
                 probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes),
                 BlobDisk::Intact
-            ) {
+            ) && self.read_blob_epoch(&o.blob_hash).is_none()
+            {
                 anyhow::bail!(
                     "Refusing to publish action {}: CAS blob {} ({}) missing or torn on disk",
                     lease.action_key,
@@ -3237,20 +3783,7 @@ impl TurboStore {
         )?;
 
         let act_updated = tx.execute(
-            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
-                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
-             VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(action_key) DO UPDATE SET
-                status = 'completed',
-                fencing_token = excluded.fencing_token,
-                output_manifest_hash = excluded.output_manifest_hash,
-                duration_ms = excluded.duration_ms,
-                peak_pss_bytes = excluded.peak_pss_bytes,
-                heartbeats = excluded.heartbeats,
-                trust_domain = excluded.trust_domain,
-                updated_at = excluded.updated_at,
-                hit_count = actions.hit_count + excluded.hit_count
-             WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+            ACTION_UPSERT_SQL,
             params![
                 lease.action_key,
                 lease.toolchain,
@@ -3341,7 +3874,7 @@ impl TurboStore {
             let locks = cas_exclusive_locks(&dest)?;
             let mut rb_entries = Vec::new();
             let body = (|| -> Result<()> {
-                let inode = self.resolve_or_install_cas_blob(&dest, &blob_hash, bytes, staged_opt, true, &mut rb_entries)?;
+                let inode = self.resolve_or_install_cas_blob(&dest, &blob_hash, bytes, staged_opt, true, false, &mut rb_entries)?;
                 let fencing_token: i64 = tx.query_row(
                     "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq' RETURNING val",
                     [], |r| r.get(0),
@@ -4423,24 +4956,31 @@ impl TurboStore {
     }
 
     /// The bytes of blob `blob_hash`, decompressed in memory and checked against its BLAKE3,
-    /// without rewriting the stored file: for small metadata blobs a build only reads.
+    /// without rewriting the stored file: for small metadata blobs a build only reads. Falls back
+    /// to the committed epoch pack when no intact loose file backs the blob (`W1-EPOCH`).
     pub fn read_blob_verified(&self, blob_hash: &str) -> Result<Vec<u8>> {
-        let src = self.blob_path(blob_hash);
-        let (mut f, _) = open_store_regular_nofollow(&self.root, &src).with_context(|| {
-            format!("CAS blob {} at {} is not a regular file", blob_hash, src.display())
-        })?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        if bytes.starts_with(b"TLZ1") {
-            bytes = decompress_tlz1(&bytes)
-                .with_context(|| format!("Failed to decompress TLZ1 blob {}", blob_hash))?;
+        let read_loose = || -> Result<Vec<u8>> {
+            let src = self.blob_path(blob_hash);
+            let (mut f, _) = open_store_regular_nofollow(&self.root, &src).with_context(|| {
+                format!("CAS blob {} at {} is not a regular file", blob_hash, src.display())
+            })?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            if bytes.starts_with(b"TLZ1") {
+                bytes = decompress_tlz1(&bytes)
+                    .with_context(|| format!("Failed to decompress TLZ1 blob {}", blob_hash))?;
+            }
+            anyhow::ensure!(
+                blake3::hash(&bytes).to_hex().as_str() == blob_hash,
+                "CAS blob {} does not match its hash",
+                blob_hash
+            );
+            Ok(bytes)
+        };
+        match read_loose() {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => self.read_blob_epoch(blob_hash).ok_or(e),
         }
-        anyhow::ensure!(
-            blake3::hash(&bytes).to_hex().as_str() == blob_hash,
-            "CAS blob {} does not match its hash",
-            blob_hash
-        );
-        Ok(bytes)
     }
 
     /// Ensure a CAS blob on disk is uncompressed (if it was cold-compressed with `TLZ1`),
@@ -4463,6 +5003,7 @@ impl TurboStore {
             Ok((file, _)) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && canonical_digest(blob_hash) => {
                 let raw = crate::pack::recover_packed_blob(self, blob_hash)
+                    .or_else(|| self.read_blob_epoch(blob_hash))
                     .with_context(|| format!("CAS blob {blob_hash} is missing"))?;
                 self.swap_cas_blob_and_sync_ledger(&src, blob_hash, &raw, false, false, true, None)?;
                 return Ok(src);
@@ -5807,6 +6348,213 @@ pub(crate) fn durability_barrier(f: &File) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Data-only crash-durability barrier (`fdatasync`): file bytes are durable without metadata.
+pub(crate) fn durability_barrier_data(f: &File) -> std::io::Result<()> {
+    if let Some(hook) = DURABILITY_HOOK.with(|h| h.borrow().clone()) {
+        return hook(f);
+    }
+    f.sync_data()
+}
+
+/// Build-scoped directory-barrier batching (`W2-FSYNC-BATCH`). Each build installs its own
+/// build-local batch ([`DirSyncBatchScope::new`]) and binds the same instance onto every worker
+/// thread it spawns ([`DirSyncBatchScope::bind`]); while a batch is open on the calling thread,
+/// the publish/CAS funnels below defer and dedup their directory barriers into that batch,
+/// flushed once by [`finish_dir_sync_batch`] at the end of the build. CAS-blob staging-byte
+/// barriers skip while batched ([`cas_blob_durability_barrier`]) and CAS blob-shard rename
+/// barriers are dropped: a crash under a batch can leave a DB-rowed blob missing or torn on
+/// disk; the digest probe on read detects both and evicts fail-closed (the same recovery
+/// contract as the `W1-EPOCH` pack route). SQLite, lock and epoch-pack barriers keep their
+/// immediate semantics, and with no open batch every funnel barriers exactly as before. Batches
+/// are isolated per build and per nested scope — concurrent builds cannot drain or steal each
+/// other's barriers or errors.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum DeferredDirSync {
+    /// Store-anchored directory, flushed through `open_anchored_dir_fd`; a vanished store
+    /// directory is an integrity error, so ENOENT fails closed.
+    AnchoredStore { store_root: PathBuf, dir: PathBuf },
+    /// Build-output directory (`.lake` publish parent); ENOENT is skipped — a rollback or
+    /// stale-artifact cleanup can remove it after its publish deferred the barrier (a removed
+    /// directory has nothing left to make durable, and the removal itself is covered by its
+    /// parent's deferred barrier or next-run orphan cleanup) — while every other open error
+    /// fails closed.
+    BuildOutputDir(PathBuf),
+}
+
+pub(crate) struct DirSyncBatchInner {
+    closed: bool,
+    entries: std::collections::BTreeSet<DeferredDirSync>,
+}
+
+pub(crate) type DirSyncBatch = std::sync::Arc<std::sync::Mutex<DirSyncBatchInner>>;
+
+thread_local! {
+    static CURRENT_DIR_SYNC_BATCH: std::cell::RefCell<Vec<DirSyncBatch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII binding of a build-local batch onto the current thread. `new()` creates the build's own
+/// batch and drains it on drop (best-effort, so an early error or panic unwind never strands
+/// deferred barriers); `bind()` attaches an existing build's batch to a worker thread.
+pub(crate) struct DirSyncBatchScope {
+    batch: DirSyncBatch,
+    owner: bool,
+}
+
+impl DirSyncBatchScope {
+    pub(crate) fn new() -> Self {
+        Self::push(std::sync::Arc::new(std::sync::Mutex::new(DirSyncBatchInner { closed: false, entries: Default::default() })), true)
+    }
+    pub(crate) fn bind(batch: DirSyncBatch) -> Self {
+        Self::push(batch, false)
+    }
+    fn push(batch: DirSyncBatch, owner: bool) -> Self {
+        CURRENT_DIR_SYNC_BATCH.with(|s| s.borrow_mut().push(batch.clone()));
+        Self { batch, owner }
+    }
+    /// Close the batch (later deferrals return `false` so callers barrier immediately), then
+    /// barrier every drained entry — continuing through all remaining entries even after a
+    /// failure — and surface the first error.
+    pub(crate) fn finish(self) -> Result<()> {
+        let out = finish_dir_sync_batch(&self.batch);
+        drop(self);
+        out
+    }
+}
+
+impl Drop for DirSyncBatchScope {
+    fn drop(&mut self) {
+        CURRENT_DIR_SYNC_BATCH.with(|s| {
+            let mut stack = s.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|b| std::sync::Arc::ptr_eq(b, &self.batch)) { stack.remove(pos); }
+        });
+        if self.owner {
+            if let Err(e) = finish_dir_sync_batch(&self.batch) {
+                eprintln!("[turbo-lean] deferred directory durability barrier failed: {e:#}");
+            }
+        }
+    }
+}
+
+/// The build batch bound on this thread, if any (innermost for nested scopes).
+pub(crate) fn current_dir_sync_batch() -> Option<DirSyncBatch> {
+    CURRENT_DIR_SYNC_BATCH.with(|s| s.borrow().last().cloned())
+}
+
+/// True when this thread runs inside an open (not yet finished) build-local batch.
+pub(crate) fn dir_sync_batch_active() -> bool {
+    current_dir_sync_batch().is_some_and(|b| !b.lock().unwrap_or_else(|e| e.into_inner()).closed)
+}
+
+fn defer_dir_sync_entry(entry: DeferredDirSync) -> bool {
+    let Some(batch) = current_dir_sync_batch() else { return false };
+    let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+    // `closed` is synchronized under the same mutex as enqueueing: a deferral that races the
+    // finish drain reports `false` instead of joining a flush that will never carry it.
+    if inner.closed {
+        return false;
+    }
+    inner.entries.insert(entry);
+    true
+}
+
+/// Collect a store-anchored directory for one deduplicated barrier at the end of the build;
+/// `false` = barrier now.
+pub(crate) fn defer_anchored_store_dir_sync(store_root: &Path, dir: &Path) -> bool {
+    defer_dir_sync_entry(DeferredDirSync::AnchoredStore { store_root: store_root.to_path_buf(), dir: dir.to_path_buf() })
+}
+
+/// Collect a build-output directory for the end-of-build flush; `false` = barrier now.
+pub(crate) fn defer_build_output_dir_sync(dir: &Path) -> bool {
+    defer_dir_sync_entry(DeferredDirSync::BuildOutputDir(dir.to_path_buf()))
+}
+
+/// Close `batch` to further deferrals and barrier every drained entry, continuing through all
+/// remaining entries even when one fails, and surfacing the first error.
+fn finish_dir_sync_batch(batch: &DirSyncBatch) -> Result<()> {
+    let entries = {
+        let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        std::mem::take(&mut inner.entries)
+    };
+    let mut first_err = None;
+    for entry in &entries {
+        if let Err(e) = sync_deferred_dir(entry) { first_err = first_err.or(Some(e)); }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// Drain and fsync every directory barrier deferred into this thread's open build batch WITHOUT
+/// closing it: later deferrals keep batching and [`DirSyncBatchScope::finish`] still flushes the
+/// tail. Used by the batch CAS commit path to make deferred barriers durable BEFORE the SQLite
+/// `COMMIT`; a vanished store directory keeps failing closed (first error surfaced).
+fn take_current_dir_sync_batch_entries() -> std::collections::BTreeSet<DeferredDirSync> {
+    let Some(batch) = current_dir_sync_batch() else { return Default::default(); };
+    let mut inner = batch.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut inner.entries)
+}
+
+fn flush_deferred_dir_entries(entries: &std::collections::BTreeSet<DeferredDirSync>, synced_dev: Option<u64>) -> Result<()> {
+    let mut first_err = None;
+    for entry in entries { if let Err(e) = sync_deferred_dir_with_dev(entry, synced_dev) { first_err = first_err.or(Some(e)); } }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn sync_deferred_dir(entry: &DeferredDirSync) -> Result<()> {
+    sync_deferred_dir_with_dev(entry, None)
+}
+
+fn sync_deferred_dir_with_dev(entry: &DeferredDirSync, synced_dev: Option<u64>) -> Result<()> {
+    match entry {
+        DeferredDirSync::AnchoredStore { store_root, dir } => {
+            let anchor = (!store_root.as_os_str().is_empty()).then_some(store_root.as_path());
+            // Fail closed on ENOENT: a vanished store directory is an integrity error.
+            let f = open_anchored_dir_fd(anchor, dir, false)
+                .with_context(|| format!("Failed to open deferred store dir `{}` for fsync", dir.display()))?;
+            #[cfg(unix)]
+            if synced_dev.is_some_and(|d| f.metadata().is_ok_and(|m| m.dev() == d)) {
+                return Ok(());
+            }
+            durability_barrier(&f).with_context(|| format!("Failed to fsync deferred store dir `{}`", dir.display()))
+        }
+        DeferredDirSync::BuildOutputDir(dir) => match open_dir_fd(dir, false) {
+            Ok(df) => {
+                #[cfg(unix)]
+                if synced_dev.is_some_and(|d| df.metadata().is_ok_and(|m| m.dev() == d)) {
+                    return Ok(());
+                }
+                durability_barrier(&df).with_context(|| format!("Failed to fsync deferred dir `{}`", dir.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("Failed to open deferred dir `{}` for fsync", dir.display())),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn durability_hook_active() -> bool {
+    DURABILITY_HOOK.with(|h| h.borrow().is_some())
+}
+
+/// File-barrier helper for CAS blob publication/reuse ONLY (`reusable_cas_inode`, CAS blob
+/// puts): skipped while a build-local batch is open — the bytes are digest-verified on every
+/// read and a crash-torn blob is evicted fail-closed by the next probe (W1-EPOCH contract).
+/// Every non-CAS funnel keeps its unconditional `durability_barrier`.
+pub(crate) fn cas_blob_durability_barrier(f: &File) -> std::io::Result<()> {
+    if dir_sync_batch_active() { return Ok(()); }
+    durability_barrier(f)
+}
+
+/// True when `dir` is a CAS blob shard (`blobs/<2-hex>` under `store_anchor`), i.e. only holds
+/// content-addressed renames whose loss a crash detects via the digest probe.
+pub(crate) fn is_cas_blob_shard_dir(store_anchor: Option<&Path>, dir: &Path) -> bool {
+    let Some(root) = store_anchor else { return false };
+    let Some(name) = dir.file_name() else { return false };
+    let Some(parent) = dir.parent() else { return false };
+    parent.file_name() == Some(std::ffi::OsStr::new("blobs"))
+        && dir.starts_with(root)
+        && parse_cas_shard_prefix(name).is_ok()
+}
+
 type DurabilityHook = std::sync::Arc<dyn Fn(&File) -> std::io::Result<()> + Send + Sync>;
 
 thread_local! {
@@ -5852,7 +6600,7 @@ pub(crate) fn clear_durability_recorder() {
     DURABILITY_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
-fn next_staging_nanos() -> u128 {
+pub(crate) fn next_staging_nanos() -> u128 {
     #[cfg(test)]
     if let Some(n) = STAGING_NANOS_HOOK.with(|h| *h.borrow()) {
         return n;
@@ -5975,6 +6723,22 @@ const BLOBS_SYNC_UPSERT_SQL: &str =
         size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
         pin_level = MAX(blobs.pin_level, excluded.pin_level),
         trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END";
+
+const ACTION_UPSERT_SQL: &str =
+    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                          output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+     VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+     ON CONFLICT(action_key) DO UPDATE SET
+        status = 'completed',
+        fencing_token = excluded.fencing_token,
+        output_manifest_hash = excluded.output_manifest_hash,
+        duration_ms = excluded.duration_ms,
+        peak_pss_bytes = excluded.peak_pss_bytes,
+        heartbeats = excluded.heartbeats,
+        trust_domain = excluded.trust_domain,
+        updated_at = excluded.updated_at,
+        hit_count = actions.hit_count + excluded.hit_count
+     WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'";
 
 fn verify_open_cas_blob_ref(file: &mut File, hash: &str, expected_len: u64) -> Result<bool> {
     let mut buf = Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
@@ -6113,11 +6877,13 @@ impl PrivateStagedCasBlob {
         let mut out = Self { store_root: store_root.to_path_buf(), staging_path, key: (0, 0), created_dirs, published: false };
         f.write_all(bytes)?;
         out.key = seal_exclusively_created_cas_inode_mode(Some(store_root), &f, &out.staging_path, 0o444, hash, false)?;
-        durability_barrier(&f)?;
+        // `W2-FSYNC-BATCH`: CAS blob put — the only staging barrier allowed to join the batch
+        // (torn-blob recovery is governed by the digest-probe eviction contract).
+        cas_blob_durability_barrier(&f)?;
         Ok(out)
     }
 
-    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, allow_defer_dir: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
         let mut finish_link = |s: &mut Self| {
             update_sealed_cas_anchor(s.key, Some(&s.staging_path), dest);
             let _ = unlink_store_nofollow(&s.store_root, &s.staging_path);
@@ -6151,7 +6917,19 @@ impl PrivateStagedCasBlob {
         }
         let (_, dm) = open_store_regular_nofollow(&self.store_root, dest)?;
         anyhow::ensure!((dm.dev(), dm.ino()) == self.key, "Lost CAS publication ownership");
-        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs)?;
+        if allow_defer_dir && dir_sync_batch_active() {
+            // Enqueue and deduplicate BOTH the blob shard dir (`blobs/<2-hex>`) and its created
+            // ancestors in `DirSyncBatch` so the pre-COMMIT flush guarantees persistence of every
+            // directory entry (zero dropped shard barriers, O(unique_dirs) instead of O(N)).
+            if let Some(parent) = dest.parent() {
+                defer_anchored_store_dir_sync(&self.store_root, parent);
+            }
+            for dir in &self.created_dirs {
+                defer_anchored_store_dir_sync(&self.store_root, dir);
+            }
+        } else {
+            sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs, false)?;
+        }
         Ok(self.key.1 as i64)
     }
 }
@@ -6339,6 +7117,8 @@ impl NativeStaging {
         };
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        // `W2-FSYNC-BATCH`: native snapshots are not CAS blob puts — the staging-byte barrier
+        // stays unconditional.
         durability_barrier(&file)?;
         let meta = file.metadata()?;
         anyhow::ensure!(
@@ -6578,6 +7358,7 @@ fn stage_and_publish_durable_ext<T, P, Pub>(
     immutable_cas_hash: Option<&str>,
     dest: &Path,
     created: &[PathBuf],
+    cas_blob: bool,
     populate: P,
     publish: Pub,
 ) -> std::io::Result<T>
@@ -6599,7 +7380,10 @@ where
                 store_anchor, &f, &staging, mode, hash,
             )?);
         }
-        durability_barrier(&f)?;
+        // `W2-FSYNC-BATCH`: only CAS blob publication may suppress its staging-byte barrier
+        // under a batch (digest-probe recovery); every other caller stays unconditionally
+        // immediate.
+        if cas_blob { cas_blob_durability_barrier(&f)?; } else { durability_barrier(&f)?; }
         let out = publish(&f, &staging, dest)?;
         #[cfg(unix)]
         if let Some(sk) = sealed_key {
@@ -6609,7 +7393,7 @@ where
                 update_sealed_cas_anchor(sk, Some(&staging), dest);
             }
         }
-        sync_published_anchored(store_anchor, dest, created)?;
+        sync_published_anchored(store_anchor, dest, created, cas_blob)?;
         Ok(out)
     })();
     drop(f);
@@ -6637,7 +7421,7 @@ where
     Pub: FnOnce(&File, &Path, &Path) -> std::io::Result<T>,
 {
     stage_and_publish_durable_ext(
-        None, stage_dir, stem, mode, None, dest, created, populate, publish,
+        None, stage_dir, stem, mode, None, dest, created, false, populate, publish,
     )
 }
 
@@ -6944,7 +7728,7 @@ pub(crate) fn remove_dir_tree_at_nofollow(parent_fd: &File, name: &str) -> std::
     }
     Ok(())
 }
-fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> {
+fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, sync: bool, bytes: &[u8]) -> Result<()> {
     if !store_root.as_os_str().is_empty() && !store_root.exists() {
         if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()); }
         fs::create_dir_all(store_root)?;
@@ -6952,10 +7736,13 @@ fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &st
     let root_fd = open_dir_fd(store_root, false)?;
     let sub_opt = match subdir { Some(s) => Some(child_directory(&root_fd, std::ffi::OsStr::new(s), true)?), None => None };
     let dir_fd = sub_opt.as_ref().unwrap_or(&root_fd);
-    Ok(write_in_dir_fd_nofollow(dir_fd, Some(&root_fd).filter(|_| sub_opt.is_some()), leaf, mode, true, |f| f.write_all(bytes))?)
+    Ok(write_in_dir_fd_nofollow(dir_fd, Some(&root_fd).filter(|_| sub_opt.is_some()), leaf, mode, sync, |f| f.write_all(bytes))?)
 }
-pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, bytes) }
-pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, bytes) }
+pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, true, bytes) }
+/// Volatile (`rename`-atomic but not fsynced) store-dir write for advisory receipts: losing the
+/// leaf to a crash only resets the hint it caches, so it never justifies file/dir barriers.
+pub(crate) fn write_in_store_subdir_volatile(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, false, bytes) }
+pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, true, bytes) }
 pub(crate) fn list_dir_entries_fd(dir_fd: &File) -> std::io::Result<Vec<(std::ffi::OsString, u8)>> {
     use std::os::unix::{ffi::OsStringExt, io::AsRawFd};
     let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -7691,7 +8478,7 @@ pub(crate) fn publish_durable_link(
     if link_regular_nofollow(src, dest).is_ok() {
         if let Ok((_, dst_meta)) = open_regular_nofollow(dest) {
             if dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino() {
-                return sync_published_anchored(None, dest, created);
+                return sync_published_anchored(None, dest, created, false);
             }
         }
         let _ = fs::remove_file(dest);
@@ -7740,14 +8527,14 @@ pub(crate) fn publish_verified_durable_blob_anchored(
                 if buf.len() as u64 != expected_len || blake3::hash(&buf).to_hex().as_str() != expected_hash {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "staged hardlink digest mismatch"));
                 }
-                durability_barrier(&f)?;
+                cas_blob_durability_barrier(&f)?;
                 #[cfg(test)]
                 if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) { hook(src, dest); }
                 let ino = meta.ino() as i64;
                 drop(f);
                 rename_cas_output_anchored(dst_anchor, &staged_link, dest)?;
                 update_sealed_cas_anchor((meta.dev(), meta.ino()), None, dest);
-                sync_published_anchored(dst_anchor, dest, created)?;
+                sync_published_anchored(dst_anchor, dest, created, true)?;
                 Ok(ino)
             })();
             let _ = unlink_anchored_nofollow(dst_anchor, &staged_link);
@@ -7763,7 +8550,7 @@ pub(crate) fn publish_verified_durable_blob_anchored(
     };
     if src_open.is_none() { raw_fallback = Some(get_verified_raw(&mut raw_fallback)?); }
     stage_and_publish_durable_ext(
-        dst_anchor, parent, &stem, 0o444, Some(expected_hash), dest, created,
+        dst_anchor, parent, &stem, 0o444, Some(expected_hash), dest, created, true,
         |dst_file| {
             #[cfg(target_os = "linux")]
             if let Some((ref src_file, _)) = src_open {
@@ -7816,14 +8603,27 @@ pub(crate) fn write_bytes_durable(
     stage_and_rename_durable(dest, "file", 0o644, created, |f| f.write_all(bytes))
 }
 
-fn sync_published_anchored(store_anchor: Option<&Path>, dest: &Path, created: &[PathBuf]) -> std::io::Result<()> {
+fn sync_published_anchored(store_anchor: Option<&Path>, dest: &Path, created: &[PathBuf], allow_defer: bool) -> std::io::Result<()> {
+    let batched = allow_defer && dir_sync_batch_active();
+    let anchored = |dir: &Path| -> std::io::Result<()> {
+        if batched {
+            // An empty store anchor keeps the plain-path (`open_dir_fd`) flush semantics.
+            defer_anchored_store_dir_sync(store_anchor.unwrap_or(Path::new("")), dir);
+            Ok(())
+        } else {
+            let f = open_anchored_dir_fd(store_anchor, dir, false)?;
+            durability_barrier(&f)
+        }
+    };
     if let Some(parent) = dest.parent() {
-        let f = open_anchored_dir_fd(store_anchor, parent, false)?;
-        durability_barrier(&f)?;
+        // Under a batch, CAS blob-shard rename barriers are dropped: a crash can leave a rowed
+        // blob missing, which the digest probe detects and evicts fail-closed.
+        if !(batched && is_cas_blob_shard_dir(store_anchor, parent)) {
+            anchored(parent)?;
+        }
     }
     for dir in created {
-        let f = open_anchored_dir_fd(store_anchor, dir, false)?;
-        durability_barrier(&f)?;
+        anchored(dir)?;
     }
     Ok(())
 }
@@ -8035,6 +8835,7 @@ pub(crate) fn write_blob_bytes_checked(
         Some(hash),
         dest,
         &created_dirs,
+        true,
         |f| f.write_all(bytes),
         |f, staging_path, dst| {
             let staged_ino = f.metadata()?.ino() as i64;
@@ -8143,12 +8944,22 @@ pub(crate) fn ensure_blob_file(
                         && decompress_tlz1(&buf)
                             .is_some_and(|raw| blake3::hash(&raw).to_hex().as_str() == hash)));
             if verified {
-                durability_barrier(&f)?;
+                cas_blob_durability_barrier(&f)?;
                 if let Some(parent) = dest.parent() {
                     let ancestors = ensure_dir_tracking(parent, store_root)?;
-                    sync_store_dir(store_root, parent)?;
-                    for dir in ancestors {
-                        sync_store_dir(store_root, &dir)?;
+                    if dir_sync_batch_active() {
+                        // Shard renames are probe-verified (see `sync_published_anchored`).
+                        if !is_cas_blob_shard_dir(Some(store_root), parent) {
+                            defer_anchored_store_dir_sync(store_root, parent);
+                        }
+                        for dir in ancestors {
+                            defer_anchored_store_dir_sync(store_root, &dir);
+                        }
+                    } else {
+                        sync_store_dir(store_root, parent)?;
+                        for dir in ancestors {
+                            sync_store_dir(store_root, &dir)?;
+                        }
                     }
                 }
                 return Ok((meta.ino() as i64, len as i64));
@@ -8444,7 +9255,9 @@ fn install_blob_in_dir_checked(
             if linked? { return Ok("hardlink"); }
         }
 
-        anyhow::ensure!(requested != Some(MaterializeMode::Hardlink), "verified hardlink unavailable");
+        // A planned hardlink can become impossible after planning: the bounded inode registry may
+        // have dropped its pin, or `linkat` may fail (EXDEV, EMLINK). Bytes that failed the digest
+        // check returned above. A verified copy is always admissible, so install one.
 
         // Read and verify the regular source descriptor once; never re-open `src` by pathname afterward.
         let (src_bytes, src_file, effective_hash) = {
@@ -10628,6 +11441,99 @@ mod tests {
     }
 
     #[test]
+    fn test_dir_sync_batch_build_local_isolation_and_enoent_policy() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("turbo_lean_dirsync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let build = base.join("build");
+        let gone = base.join("build_vanished");
+        fs::create_dir_all(&build)?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        set_durability_recorder(log.clone());
+        let take_log = || -> Vec<String> { std::mem::take(&mut *log.lock().unwrap()) };
+        let count = |evs: &[String], label: &str| evs.iter().filter(|e| *e == label).count();
+
+        // No open batch on this thread: deferral refuses and callers keep immediate semantics.
+        assert!(!dir_sync_batch_active() && !defer_build_output_dir_sync(&build));
+        sync_dir(&build)?;
+        assert_eq!(take_log().len(), 1, "a refused deferral must barrier immediately");
+
+        // Build-local isolation: two concurrent threads each bind their own batch instance and
+        // flush exactly their own entries — neither drains, closes, nor observes the other's.
+        std::thread::scope(|s| {
+            for tag in ["a", "b"] {
+                let base = base.clone();
+                s.spawn(move || {
+                    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                    set_durability_recorder(log.clone());
+                    let take = || std::mem::take(&mut *log.lock().unwrap());
+                    let scope = DirSyncBatchScope::new();
+                    let (own, label) = (base.join(format!("build_{tag}")), format!("dir:build_{tag}"));
+                    fs::create_dir_all(&own).unwrap();
+                    assert!(defer_build_output_dir_sync(&own) && defer_build_output_dir_sync(&own));
+                    assert!(take().is_empty(), "deferred barriers must not flush immediately");
+                    let retained = DirSyncBatchScope::bind(scope.batch.clone());
+                    scope.finish().unwrap();
+                    let evs = take();
+                    assert_eq!(count(&evs, &label), 1, "duplicate deferrals must dedupe, isolated per build: {evs:?}");
+                    assert!(!evs.iter().any(|e| e.starts_with("dir:build_") && *e != label), "{evs:?}");
+                    // Closed synchronization: even while a worker binding still holds the finished
+                    // batch on this thread, closed=true refuses deferrals so fallback barriers run.
+                    assert!(!dir_sync_batch_active() && !defer_build_output_dir_sync(&base.join("build_late")));
+                    drop(retained);
+                    sync_dir(&own).unwrap();
+                    assert_eq!(take().len(), 1, "post-finish deferral must barrier immediately");
+                    clear_durability_recorder();
+                });
+            }
+        });
+
+        // Nested scopes: the inner finish flushes only the inner batch and closes only it; the
+        // outer batch keeps collecting and flushes (deduped) at its own finish.
+        let outer = DirSyncBatchScope::new();
+        assert!(defer_build_output_dir_sync(&build));
+        {
+            let inner_dir = base.join("build_inner");
+            fs::create_dir_all(&inner_dir)?;
+            let inner = DirSyncBatchScope::new();
+            assert!(defer_build_output_dir_sync(&inner_dir));
+            inner.finish()?;
+            let evs = take_log();
+            assert_eq!(count(&evs, "dir:build_inner"), 1, "{evs:?}");
+            assert!(!evs.iter().any(|e| *e == "dir:build") && defer_build_output_dir_sync(&inner_dir), "an inner finish must neither drain nor close the outer batch: {evs:?}");
+        }
+        assert!(defer_build_output_dir_sync(&build), "outer batch must still be open");
+        outer.finish()?;
+        let evs = take_log();
+        assert_eq!((count(&evs, "dir:build"), count(&evs, "dir:build_inner")), (1, 1), "outer entries dedupe and flush at the outer finish: {evs:?}");
+
+        // ENOENT policy split: a vanished build-output dir (rollback / stale-artifact cleanup
+        // after its publish deferred the barrier) is skipped, while a store path that cannot be
+        // opened fails the flush closed.
+        let scope = DirSyncBatchScope::new();
+        assert!(defer_build_output_dir_sync(&gone));
+        scope.finish().expect("a vanished BuildOutputDir must be skipped, not fail closed");
+
+        // finish() continues past an error: every remaining entry is still barriered and the
+        // first error is surfaced (BTreeSet order puts the failing AnchoredStore first).
+        {
+            let store_dir = base.join("store");
+            fs::create_dir_all(&store_dir)?;
+            let scope = DirSyncBatchScope::new();
+            assert!(defer_anchored_store_dir_sync(&store_dir, &store_dir.join("missing_locks")) && defer_build_output_dir_sync(&gone) && defer_build_output_dir_sync(&build));
+            let err = scope.finish().expect_err("missing AnchoredStore subdir must fail closed (ENOENT)");
+            assert!(err.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)), "{err:#}");
+            let evs = take_log();
+            assert_eq!(count(&evs, "dir:build"), 1, "finish must still flush entries after the failure: {evs:?}");
+            assert_eq!(count(&evs, "dir:build_vanished"), 0, "vanished BuildOutputDir must not barrier");
+        }
+        assert!(!dir_sync_batch_active());
+
+        clear_durability_recorder();
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
     fn test_staging_collision_retries_and_preserves_preexisting_leftovers() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "turbo_lean_staging_collision_{}",
@@ -11639,6 +12545,7 @@ mod tests {
                     Some(&orig_hash),
                     &blocking_dest_dir,
                     &[],
+                    false,
                     |f| f.write_all(&orig_b),
                     |f, staging_p, dst_p| {
                         let m = f.metadata()?;
@@ -15099,6 +16006,230 @@ mod sealpolicy {
             assert!(collapse_olean_file_hugepages(&big_olean));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod w2_batch_cas {
+    use super::*;
+
+    fn w2_batch_leaders(store: &mut TurboStore, n: usize, tag: &str) -> Result<Vec<(SingleflightLease, ModuleCasBatchItem)>> {
+        let mut leaders = Vec::new();
+        for i in 0..n {
+            let action_key = format!("w2batch-{tag}-{i}");
+            let blob_items: Vec<(String, Vec<u8>, String, String, u64)> = (0..2).map(|j| { let b = format!("{tag}-{i}-{j}-payload").into_bytes(); let n = b.len() as u64; (String::new(), b, "olean".to_string(), format!(".lake/build/lib/lean/M{i}_{j}.olean"), n) }).collect();
+            match store.acquire_singleflight(&action_key, "testtc", "module_unit", "trusted")? {
+                SingleflightOutcome::Leader(lease) => leaders.push((lease, ModuleCasBatchItem { action_key, dur_ms: 5, blob_items })),
+                SingleflightOutcome::CacheHit { .. } => panic!("unexpected cache hit for {tag}-{i}"),
+            }
+        }
+        Ok(leaders)
+    }
+
+    fn w2_count(store: &TurboStore, sql: &str) -> i64 {
+        store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// (a) A multi-module batch commit populates every `actions`/`action_outputs`/`blobs` row
+    /// atomically and survives a fresh `TurboStore::open` readback.
+    #[test]
+    fn w2_batch_cas_multi_module_commit_populates_rows_and_survives_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2batch-a-{}", crate::pack::next_tmp_id())); let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 3, "a")?;
+        let payload = |i: usize, j: usize| format!("a-{i}-{j}-payload").into_bytes();
+        let module_entries = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        assert_eq!(module_entries.len(), 3); for (mi, entries) in module_entries.iter().enumerate() {
+            assert_eq!(entries.len(), 2, "module {mi} must publish both blobs");
+            for (j, e) in entries.iter().enumerate() { assert_eq!(e.blob_hash, blake3::hash(&payload(mi, j)).to_hex().to_string()); }
+        }
+        for i in 0..3 {
+            let key = format!("w2batch-a-{i}");
+            assert_eq!(w2_count(&store, &format!("SELECT count(*) FROM actions WHERE action_key='{key}' AND status='completed' AND trust_domain='trusted'")), 1, "action row for {key}");
+            assert_eq!(w2_count(&store, &format!("SELECT count(*) FROM action_outputs WHERE action_key='{key}'")), 2, "action_outputs rows for {key}");
+            assert!(store.root.join("locks").join(format!("{key}.done")).is_file());
+        }
+        assert_eq!(w2_count(&store, "SELECT count(*) FROM blobs WHERE kind='olean'"), 6, "all six batch blobs registered");
+        drop((leaders, store));
+        let reopened = TurboStore::open(Some(&dir))?;
+        for i in 0..3 {
+            let outputs = reopened.get_cached_action(&format!("w2batch-a-{i}"), "trusted")?.unwrap_or_else(|| panic!("fresh-open readback missing w2batch-a-{i}"));
+            for (j, o) in outputs.iter().enumerate() { let b = payload(i, j); assert_eq!(o.size_bytes, b.len() as u64); assert_eq!(reopened.read_verified_blob(&o.blob_hash).as_deref(), Some(b.as_slice())); }
+        }
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// (b) A tamper in one module of a batch rolls back the ENTIRE SQLite transaction — zero
+    /// partial authority rows, `.done` markers cleaned, leases reusable — and a clean retry
+    /// re-stages the tampered blob and succeeds.
+    #[test]
+    fn w2_batch_cas_tamper_rolls_back_entire_transaction() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2batch-b-{}", crate::pack::next_tmp_id())); let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 3, "b")?;
+        let tampered = leaders[1].1.blob_items[0].1.clone();
+        let tamper_path = store.blob_path(&blake3::hash(&tampered).to_hex().to_string());
+        let tamper = move || {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tamper_path.with_extension(format!("tamper{}", std::process::id()));
+            fs::write(&tmp, &tampered).unwrap(); fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444)).unwrap(); fs::rename(&tmp, &tamper_path).unwrap();
+        };
+        AFTER_UNIT_STAGE.with(|h| h.set(Some(Box::new(tamper))));
+        let err = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0).expect_err("tampered unit blob must fail the whole batch");
+        assert!(format!("{err:#}").contains("Unit staging inode changed"), "{err:#}");
+        assert!(store.conn.is_autocommit(), "transaction must be fully unwound");
+        for i in 0..3 {
+            let key = format!("w2batch-b-{i}");
+            assert_eq!(w2_count(&store, &format!("SELECT count(*) FROM actions WHERE action_key='{key}'")), 0, "no actions row for {key}");
+            assert_eq!(w2_count(&store, &format!("SELECT count(*) FROM action_outputs WHERE action_key='{key}'")), 0, "no action_outputs row for {key}"); assert!(!store.root.join("locks").join(format!("{key}.done")).exists());
+        }
+        let hash0 = blake3::hash(b"b-0-0-payload").to_hex().to_string();
+        assert_eq!(w2_count(&store, "SELECT count(*) FROM blobs WHERE kind='olean' AND inode > 0"), 0, "zero blob authority rows survive"); assert!(!store.conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash=?1)", params![hash0], |r| r.get::<_, bool>(0))?);
+        drop(leaders); let leaders = w2_batch_leaders(&mut store, 3, "b")?;
+        let entries = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        for (i, es) in entries.iter().enumerate() { assert_eq!(es.len(), 2, "module {i} fully published on retry"); }
+        drop(leaders);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// (c) Crash-durability ordering inside an open `DirSyncBatchScope`: loose blob data fsyncs
+    /// and deferred directory barriers drain BEFORE the SQLite `COMMIT` — a faulted pre-commit
+    /// barrier fails the whole batch with zero committed rows (the old ordering committed first
+    /// and flushed after, so a committed row could reference an unsynced blob or directory).
+    #[test]
+    fn w2_batch_cas_durability_barriers_precede_sqlite_commit() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2batch-d-{}", crate::pack::next_tmp_id())); let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 1, "d")?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new())); let scope = DirSyncBatchScope::new();
+        set_durability_recorder_with_fault(log.clone(), Some("file:"));
+        assert!(store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0).is_err(), "unsynced loose blob data must fail the batch before COMMIT");
+        assert!(store.conn.is_autocommit() && w2_count(&store, "SELECT count(*) FROM actions") == 0 && w2_count(&store, "SELECT count(*) FROM blobs") == 0, "zero rows survive a faulted pre-commit barrier");
+        set_durability_recorder_with_fault(log.clone(), Some("dir:staging"));
+        assert!(defer_anchored_store_dir_sync(&store.root, &store.root.join("staging")));
+        assert!(store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0).is_err(), "a deferred dir barrier must drain and fail the batch before COMMIT");
+        assert!(store.conn.is_autocommit() && w2_count(&store, "SELECT count(*) FROM actions") == 0, "zero rows survive a faulted deferred dir barrier");
+        set_durability_recorder(log.clone());
+        assert!(defer_anchored_store_dir_sync(&store.root, &store.root.join("staging")));
+        assert_eq!(store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?[0].len(), 2, "clean run inside the batch scope still commits");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| *e == "dir:staging").count(), 1, "deferred staging barrier drained pre-commit, not re-flushed at scope finish");
+        scope.finish()?; clear_durability_recorder();
+        drop(leaders); let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// (d) A post-commit `.done` marker I/O failure is best-effort maintenance: the batch still
+    /// returns `Ok` with every committed authority row intact — no `Err` after the irreversible
+    /// `COMMIT` (the old code returned `Err`, triggering caller cleanup on committed rows).
+    #[test]
+    fn w2_batch_cas_done_marker_failure_after_commit_still_ok() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("w2batch-e-{}", crate::pack::next_tmp_id())); let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 1, "e")?;
+        set_durability_recorder_with_fault(std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new())), Some("file:.w2batch-e-0.done"));
+        let entries = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0).expect("post-commit `.done` I/O failure must not fail the committed batch"); clear_durability_recorder();
+        assert_eq!(entries[0].len(), 2, "committed entries returned");
+        assert!(w2_count(&store, "SELECT count(*) FROM actions WHERE action_key='w2batch-e-0' AND status='completed' AND trust_domain='trusted'") == 1 && w2_count(&store, "SELECT count(*) FROM action_outputs WHERE action_key='w2batch-e-0'") == 2, "committed action + output rows intact");
+        drop(leaders); let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// V3-FSYNC-COLLAPSE: `PrivateStagedCasBlob::install_onto` joins the active `DirSyncBatchScope`
+    /// (`allow_defer = true`), deduplicating `<CAS>/` and `<CAS>/blobs/` directory barriers across
+    /// all blobs in a batch (O(1) dir fsyncs instead of O(N)) while still draining before `COMMIT`.
+    #[test]
+    fn v3_fsync_collapse_install_onto_defers_and_dedups_store_dirs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v3fsync-{}", crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 8, "v3f")?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let scope = DirSyncBatchScope::new();
+        set_durability_recorder(log.clone());
+        let entries = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        assert_eq!(entries.len(), 8);
+        clear_durability_recorder();
+        scope.finish()?;
+        let events = log.lock().unwrap().clone();
+        let dir_syncs: Vec<&String> = events.iter().filter(|e| e.starts_with("dir:")).collect();
+        let blobs_dir_syncs = dir_syncs.iter().filter(|e| e.as_str() == "dir:blobs").count();
+        let shard_dir_syncs = dir_syncs
+            .iter()
+            .filter(|e| e.strip_prefix("dir:").is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+            .count();
+        assert_eq!(blobs_dir_syncs, 1, "expected 1 deduplicated dir:blobs fsync for 16 blobs, got {blobs_dir_syncs}: {dir_syncs:?}");
+        assert!(shard_dir_syncs >= 1 && shard_dir_syncs <= 16, "expected deduplicated shard dir barriers (never dropped) for 16 blobs, got {shard_dir_syncs}: {dir_syncs:?}");
+        drop(leaders);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_batch_cas_lookup_defers_and_flushes_hits_in_one_tx() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("v4batchhit-{}", crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TurboStore::open(Some(&dir))?;
+        let leaders = w2_batch_leaders(&mut store, 3, "v4h")?;
+        let _ = store.stage_and_publish_module_cas_batch(&leaders, "trusted", 0)?;
+        let keys: Vec<String> = leaders.iter().map(|(l, _)| l.action_key.clone()).collect();
+        drop(leaders);
+        let mut deferred = Vec::new();
+        for k in &keys {
+            let hit = store.get_cached_action_deferred(k, "trusted", &mut deferred)?;
+            assert!(hit.is_some(), "expected CAS hit for {k}");
+        }
+        // Hit key 0 a second time to verify deduplicated delta aggregation.
+        assert!(store.get_cached_action_deferred(&keys[0], "trusted", &mut deferred)?.is_some());
+        assert_eq!(deferred.len(), 4, "fresh hits should be buffered before flush");
+        let pre_hits: i64 = store.conn.query_row(
+            "SELECT SUM(hit_count) FROM actions",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(pre_hits, 0, "no per-lookup write transaction should have run for fresh blobs");
+        store.flush_deferred_action_hits(&mut deferred);
+        assert!(deferred.is_empty(), "deferred queue must be drained on flush");
+        let post_hits: i64 = store.conn.query_row(
+            "SELECT SUM(hit_count) FROM actions",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(post_hits, 4, "all 4 hits (including deduplicated key 0) must commit in the batched flush");
+        // Verify stale `last_accessed` (>= 60s old) touches immediately to preserve GC safety.
+        let stale_ts = now_unix() - 3600;
+        store.conn.execute(
+            "UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)",
+            params![stale_ts, &keys[1]],
+        )?;
+        assert!(store.get_cached_action_deferred(&keys[1], "trusted", &mut deferred)?.is_some());
+        assert!(deferred.is_empty(), "stale-blob hit must flush immediately, not defer");
+        let refreshed_ts: i64 = store.conn.query_row(
+            "SELECT MIN(b.last_accessed) FROM blobs b JOIN action_outputs ao ON ao.blob_hash = b.blob_hash WHERE ao.action_key = ?1",
+            params![&keys[1]],
+            |r| r.get(0),
+        )?;
+        assert!(refreshed_ts > stale_ts, "stale blob last_accessed must refresh immediately");
+        // Verify multi-key `WHERE action_key IN (...)` batch lookup (>64 keys, dupes, misses, fresh + stale).
+        let extra = w2_batch_leaders(&mut store, 70, "v5b")?;
+        let _ = store.stage_and_publish_module_cas_batch(&extra, "local_unaudited", 0)?;
+        let mut req_keys: Vec<String> = extra.iter().map(|(l, _)| l.action_key.clone()).collect();
+        drop(extra);
+        let stale_batch_key = req_keys[5].clone();
+        store.conn.execute("UPDATE blobs SET last_accessed = ?1 WHERE blob_hash IN (SELECT blob_hash FROM action_outputs WHERE action_key = ?2)", params![stale_ts, &stale_batch_key])?;
+        req_keys.extend([req_keys[0].clone(), "nonexistent_action_key_v5".to_string()]);
+        let req_refs: Vec<&str> = req_keys.iter().map(String::as_str).collect();
+        let batch_map = store.get_cached_actions_batch_deferred(&req_refs, "local_unaudited", &mut deferred)?;
+        assert_eq!((batch_map.len(), deferred.len()), (70, 70));
+        store.flush_deferred_action_hits(&mut deferred);
+        let dup_hits: i64 = store.conn.query_row("SELECT hit_count FROM actions WHERE action_key = ?1", params![&req_keys[0]], |r| r.get(0))?;
+        let stale_hits: i64 = store.conn.query_row("SELECT hit_count FROM actions WHERE action_key = ?1", params![&stale_batch_key], |r| r.get(0))?;
+        let batch_refreshed_ts: i64 = store.conn.query_row("SELECT MIN(b.last_accessed) FROM blobs b JOIN action_outputs ao ON ao.blob_hash = b.blob_hash WHERE ao.action_key = ?1", params![&stale_batch_key], |r| r.get(0))?;
+        assert!(dup_hits == 2 && stale_hits == 1 && batch_refreshed_ts > stale_ts);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -168,11 +168,34 @@ pub(crate) struct PinnedMemoRecord {
     pub(crate) olean_stat: crate::zygote::OleanFileStatSig,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum ClosureChild {
+    Prebuilt {
+        module: String,
+        olean_path: PathBuf,
+        canon: PathBuf,
+    },
+    Module {
+        module: String,
+        olean_path: PathBuf,
+        pkg_root: PathBuf,
+    },
+    /// Delegation from `prebuilt_closure_export_info` (when `lake_trace_inputs` is `None`)
+    /// to `lake_closure_export_info_inner` for the same module: traverse its children without
+    /// adding a duplicate self-pair.
+    DelegateModule {
+        module: String,
+        pkg_root: PathBuf,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct LakeClosureCache {
     pub(super) manifests: HashMap<(PathBuf, bool), CachedPkgManifest>,
     pub(super) exp_memo: HashMap<(PathBuf, String, bool, bool), Option<LakeModuleExportInfo>>,
     pub(super) pb_exp_memo: HashMap<(PathBuf, bool, bool), Option<LakeModuleExportInfo>>,
+    pub(super) mod_direct_children: HashMap<(PathBuf, String, bool, bool), Vec<ClosureChild>>,
+    pub(super) pb_direct_children: HashMap<(PathBuf, bool, bool), Vec<ClosureChild>>,
     pub(super) pinned_memo: HashMap<(PathBuf, String, String, bool, bool), PinnedMemoRecord>,
     pub(super) cutoff_pins: HashMap<(PathBuf, String), CutoffPinBaseline>,
     pub(super) clean_git_pin_memo: HashMap<PathBuf, bool>,
@@ -240,6 +263,9 @@ impl LakeClosureCache {
         }
     }
 
+    /// Seed a pre-verified `LakeModuleExportInfo` into `exp_memo` without populating
+    /// `mod_direct_children` (only used by check-time caches, never `DepClosureMemo`;
+    /// `collect_prebuilt_olean_closure` intentionally fails closed if an adjacency entry is absent).
     pub(crate) fn seed_module_export_info(
         &mut self,
         pkg_root: PathBuf,
@@ -2015,20 +2041,24 @@ pub(super) enum TrustCandidate<'a> {
     Exe(&'a LeanExeConfig),
 }
 
-/// What a target passes Lake when Lake compiles one of its modules, apart from its `needs`: its
-/// arguments, options and platform setting. An executable's root is compiled as the one module
-/// of a library made from the executable's config, which copies these fields.
-type TargetBuild<'a> = (&'a [String], &'a [String], &'a LeanOptionsMap, Option<bool>);
+/// A shared module artifact must come from the same source directory with the
+/// same declared file inputs, arguments, options and platform setting.
+/// Other target dependencies are validated separately by target_needs_refusal.
+type TargetBuild<'a> = (&'a Path, &'a [String], &'a [String], &'a [String], &'a LeanOptionsMap, Option<bool>);
 
 fn target_build(target: TrustCandidate<'_>) -> TargetBuild<'_> {
     match target {
         TrustCandidate::Lib(l) => (
+            l.src_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+            &l.needs,
             &l.more_lean_args,
             &l.weak_lean_args,
             &l.lean_options,
             l.platform_independent,
         ),
         TrustCandidate::Exe(e) => (
+            e.src_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+            &e.needs,
             &e.more_lean_args,
             &e.weak_lean_args,
             &e.lean_options,
@@ -3111,7 +3141,7 @@ pub(super) fn pinned_trust_grant(
 /// executable whose root is `module_name` when `is_exe_target`, else a library) when it is not
 /// one of those. Each passes
 /// [`target_needs_refusal`] for its own `target_needs` (one with none is read by its own config
-/// alone), then compiles the module with the spec's own target's arguments, options and
+/// alone), then compiles the module with the same source directory, inputs, arguments, options and
 /// platform setting ([`PinnedTrustRefusal::DivergentBuildConfig`]). An undeclared spec target
 /// refuses.
 pub(super) fn pinned_trust_targets_refusal(
@@ -3326,7 +3356,6 @@ pub(super) fn prebuilt_closure_export_info(
     cache: &mut LakeClosureCache,
     mod_visiting: &mut HashSet<(PathBuf, String)>,
     pb_visiting: &mut HashSet<PathBuf>,
-    pb_closure_opt: Option<&mut Vec<(String, PathBuf)>>,
 ) -> Option<LakeModuleExportInfo> {
     let canon = fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf());
     let memo_key = (
@@ -3334,17 +3363,14 @@ pub(super) fn prebuilt_closure_export_info(
         strict_policy,
         cache.allow_stale_manifest_hydration,
     );
-    if pb_closure_opt.is_none() {
-        if let Some(cached) = cache.pb_exp_memo.get(&memo_key) {
-            return *cached;
-        }
+    if let Some(cached) = cache.pb_exp_memo.get(&memo_key) {
+        return *cached;
     }
     if !pb_visiting.insert(canon.clone()) {
         return None;
     }
     let had_cycle_ancestor = !mod_visiting.is_empty() || pb_visiting.len() > 1;
-    let mut local_pairs: Vec<(String, PathBuf)> = Vec::new();
-    let collect_pairs = pb_closure_opt.is_some();
+    let mut local_children: Vec<ClosureChild> = Vec::new();
     let res = (|| -> Option<LakeModuleExportInfo> {
         let mapped_spec_opt = resolve_source_spec_for_prebuilt_olean(cfg, olean_path);
         if let Some(ref mapped_spec) = mapped_spec_opt {
@@ -3368,19 +3394,19 @@ pub(super) fn prebuilt_closure_export_info(
         let (mut info, is_mod, tv) = prebuilt_artifact_traces(olean_path)?;
         if lake_trace_inputs(&tv).is_none() {
             let mapped_spec = mapped_spec_opt?;
-            return lake_closure_export_info_inner(
+            let delegated = lake_closure_export_info_inner(
                 cfg,
                 &mapped_spec,
                 strict_policy,
                 cache,
                 mod_visiting,
                 pb_visiting,
-                if collect_pairs {
-                    Some(&mut local_pairs)
-                } else {
-                    None
-                },
-            );
+            )?;
+            local_children.push(ClosureChild::DelegateModule {
+                module: mapped_spec.module_name.clone(),
+                pkg_root: mapped_spec.pkg_root.clone(),
+            });
+            return Some(delegated);
         }
         let actual_imports_h = recorded_trace_imports_hash(&tv)?;
         if !cfg.lean_githash.is_empty() && cfg.lean_githash != "lean-not-installed" {
@@ -3424,22 +3450,22 @@ pub(super) fn prebuilt_closure_export_info(
             let sub_exp = match site {
                 ImportSite::Toolchain => continue,
                 ImportSite::Prebuilt(sub_olean) => {
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), sub_olean.clone()));
-                    }
-                    prebuilt_closure_export_info(
+                    let sub_canon =
+                        fs::canonicalize(&sub_olean).unwrap_or_else(|_| sub_olean.clone());
+                    let sub_exp = prebuilt_closure_export_info(
                         cfg,
                         strict_policy,
                         &sub_olean,
                         cache,
                         mod_visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
-                    )?
+                    )?;
+                    local_children.push(ClosureChild::Prebuilt {
+                        module: sub_imp.module.clone(),
+                        olean_path: sub_olean,
+                        canon: sub_canon,
+                    });
+                    sub_exp
                 }
                 ImportSite::Module(sub_spec) => {
                     if cache.allows_cutoff_parsed_import(
@@ -3451,22 +3477,20 @@ pub(super) fn prebuilt_closure_export_info(
                     {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), spec_olean_path(&sub_spec)));
-                    }
-                    lake_closure_export_info_inner(
+                    let sub_exp = lake_closure_export_info_inner(
                         cfg,
                         &sub_spec,
                         strict_policy,
                         cache,
                         mod_visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
-                    )?
+                    )?;
+                    local_children.push(ClosureChild::Module {
+                        module: sub_imp.module.clone(),
+                        olean_path: spec_olean_path(&sub_spec),
+                        pkg_root: sub_spec.pkg_root.clone(),
+                    });
+                    sub_exp
                 }
                 ImportSite::Unresolved => return None,
             };
@@ -3498,11 +3522,9 @@ pub(super) fn prebuilt_closure_export_info(
     })();
     pb_visiting.remove(&canon);
     if let Some(info) = res {
+        cache.pb_direct_children.insert(memo_key.clone(), local_children);
         cache.pb_exp_memo.insert(memo_key, Some(info));
-        if let Some(out_pairs) = pb_closure_opt {
-            out_pairs.extend(local_pairs);
-        }
-    } else if pb_closure_opt.is_none() && !had_cycle_ancestor {
+    } else if !had_cycle_ancestor {
         cache.pb_exp_memo.insert(memo_key, None);
     }
     res
@@ -3523,7 +3545,6 @@ pub(crate) fn prebuilt_olean_export_info(
         cache,
         &mut mod_visiting,
         &mut pb_visiting,
-        None,
     )
 }
 
@@ -3545,7 +3566,6 @@ pub(crate) fn lake_closure_export_info(
         cache,
         visiting,
         &mut pb_visiting,
-        None,
     )
 }
 
@@ -3556,7 +3576,6 @@ pub(super) fn lake_closure_export_info_inner(
     cache: &mut LakeClosureCache,
     visiting: &mut HashSet<(PathBuf, String)>,
     pb_visiting: &mut HashSet<PathBuf>,
-    out_closure_opt: Option<&mut Vec<(String, PathBuf)>>,
 ) -> Option<LakeModuleExportInfo> {
     let visit_key = (spec.pkg_root.clone(), spec.module_name.clone());
     let memo_key = (
@@ -3565,17 +3584,14 @@ pub(super) fn lake_closure_export_info_inner(
         strict_policy,
         cache.allow_stale_manifest_hydration,
     );
-    if out_closure_opt.is_none() {
-        if let Some(cached) = cache.exp_memo.get(&memo_key) {
-            return *cached;
-        }
+    if let Some(cached) = cache.exp_memo.get(&memo_key) {
+        return *cached;
     }
     if !visiting.insert(visit_key.clone()) {
         return None;
     }
     let had_cycle_ancestor = visiting.len() > 1 || !pb_visiting.is_empty();
-    let mut local_pairs: Vec<(String, PathBuf)> = Vec::new();
-    let collect_pairs = out_closure_opt.is_some();
+    let mut local_children: Vec<ClosureChild> = Vec::new();
     let res = (|| -> Option<LakeModuleExportInfo> {
         let olean_path = spec_olean_path(spec);
         if !cfg.lean_githash.is_empty() && cfg.lean_githash != "lean-not-installed" {
@@ -3789,9 +3805,8 @@ pub(super) fn lake_closure_export_info_inner(
                     } else if manifest_entry.is_some() {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), pb_olean.clone()));
-                    }
+                    let pb_canon =
+                        fs::canonicalize(&pb_olean).unwrap_or_else(|_| pb_olean.clone());
                     let sub_exp = prebuilt_closure_export_info(
                         cfg,
                         strict_policy,
@@ -3799,12 +3814,12 @@ pub(super) fn lake_closure_export_info_inner(
                         cache,
                         visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
                     )?;
+                    local_children.push(ClosureChild::Prebuilt {
+                        module: sub_imp.module.clone(),
+                        olean_path: pb_olean,
+                        canon: pb_canon,
+                    });
                     for e in lake_import_trace_entries(is_mod, sub_imp, &sub_exp) {
                         import_entries.push(e);
                     }
@@ -3863,9 +3878,6 @@ pub(super) fn lake_closure_export_info_inner(
                     {
                         return None;
                     }
-                    if collect_pairs {
-                        local_pairs.push((sub_imp.module.clone(), sub_olean));
-                    }
                     let sub_exp = lake_closure_export_info_inner(
                         cfg,
                         &sub_spec,
@@ -3873,12 +3885,12 @@ pub(super) fn lake_closure_export_info_inner(
                         cache,
                         visiting,
                         pb_visiting,
-                        if collect_pairs {
-                            Some(&mut local_pairs)
-                        } else {
-                            None
-                        },
                     )?;
+                    local_children.push(ClosureChild::Module {
+                        module: sub_imp.module.clone(),
+                        olean_path: sub_olean,
+                        pkg_root: sub_spec.pkg_root.clone(),
+                    });
                     for e in lake_import_trace_entries(is_mod, sub_imp, &sub_exp) {
                         import_entries.push(e);
                     }
@@ -4099,11 +4111,9 @@ pub(super) fn lake_closure_export_info_inner(
     })();
     visiting.remove(&visit_key);
     if let Some(info) = res {
+        cache.mod_direct_children.insert(memo_key.clone(), local_children);
         cache.exp_memo.insert(memo_key, Some(info));
-        if let Some(out_pairs) = out_closure_opt {
-            out_pairs.extend(local_pairs);
-        }
-    } else if out_closure_opt.is_none() && !had_cycle_ancestor {
+    } else if !had_cycle_ancestor {
         cache.exp_memo.insert(memo_key, None);
     }
     res
@@ -5423,10 +5433,27 @@ pub(super) fn is_clean_git_pinned_pkg(
     pkg_base_name: &str,
     pkg_root: &Path,
 ) -> bool {
-    !is_root_pkg
-        && manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root).is_some_and(
-            |rev| is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)),
-        )
+    if is_root_pkg { return false; }
+    let Some(rev) = manifest_pinned_git_rev_for_pkg(cfg, pkg_name, pkg_base_name, pkg_root)
+        else { return false };
+    if is_clean_pinned_git_checkout(pkg_root, rev, package_by_root(cfg, pkg_root)) {
+        return true;
+    }
+    // A subDir is clean only if its exact manifest checkout is clean, the
+    // package is a tree in that commit, and no link redirects the package.
+    let Some(mp) = cfg.manifest_packages.iter().find(|mp| mp.pkg_type == "git"
+        && mp.dir == pkg_root && mp.rev.as_deref() == Some(rev)) else { return false };
+    let repo = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)
+        .join(module_name_to_rel_slash(&mp.name).replace('/', "."));
+    let Ok(prefix) = pkg_root.strip_prefix(&repo) else { return false };
+    let Some(path) = prefix.to_str() else { return false };
+    if path.is_empty() || pkg_root.canonicalize().ok().as_deref() != Some(pkg_root)
+        || !repo.join(".git").is_dir() || !is_clean_pinned_git_checkout(&repo, rev, None)
+    { return false; }
+    crate::trusted_tools::git_readonly_checkout(&repo).is_ok_and(|mut git| {
+        git.arg("-C").arg(&repo).args(["cat-file", "-t", &format!("{rev}:{path}")])
+            .output().is_ok_and(|out| out.status.success() && out.stdout == b"tree\n")
+    })
 }
 
 pub(super) fn is_git_pinned_manifest_package(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) -> bool {
@@ -5458,6 +5485,8 @@ pub(super) struct DepClosureMemo {
     pub(super) dep_cone_closure: HashMap<String, Option<Vec<(String, PathBuf)>>>,
     /// The search path Lean resolves cone modules along in this build's trust mode.
     pub(super) dep_cone_search_dirs: Option<Vec<PathBuf>>,
+    /// Memoized `(module, .olean)` source-hygiene checks across `collect_prebuilt_olean_closure`.
+    pub(super) hygiene_ok: HashSet<(String, PathBuf)>,
 }
 
 impl DepClosureMemo {
@@ -5480,6 +5509,7 @@ impl DepClosureMemo {
             prebuilt_unit_memo: HashMap::new(),
             dep_cone_closure: HashMap::new(),
             dep_cone_search_dirs: None,
+            hygiene_ok: HashSet::new(),
         }
     }
 
@@ -5533,24 +5563,99 @@ impl DepClosureMemo {
         }
         let mut mod_visiting = HashSet::new();
         let mut pb_visiting = HashSet::new();
-        let mut pairs = vec![(imp.to_string(), pb_path.to_path_buf())];
-        let res = prebuilt_closure_export_info(
+        let validated = prebuilt_closure_export_info(
             cfg,
             false,
             pb_path,
             &mut self.lake_closure_cache,
             &mut mod_visiting,
             &mut pb_visiting,
-            Some(&mut pairs),
-        )
-        .and_then(|_| {
+        );
+        let res = validated.and_then(|_| {
+            // Reconstruct the exact transitive `(module, olean_path)` closure in O(V + E)
+            // from the memoized direct-child adjacency lists instead of re-traversing diamonds.
+            enum BfsNode {
+                Pb(PathBuf),
+                Mod(PathBuf, String),
+            }
+            let allow_stale = self.lake_closure_cache.allow_stale_manifest_hydration;
+            let root_canon =
+                fs::canonicalize(pb_path).unwrap_or_else(|_| pb_path.to_path_buf());
+            let mut pairs = vec![(imp.to_string(), pb_path.to_path_buf())];
+            let mut seen_pb: HashSet<PathBuf> = HashSet::new();
+            let mut seen_mod: HashSet<(PathBuf, String)> = HashSet::new();
+            let mut queue: VecDeque<BfsNode> = VecDeque::new();
+            seen_pb.insert(root_canon.clone());
+            queue.push_back(BfsNode::Pb(root_canon));
+            while let Some(node) = queue.pop_front() {
+                let children = match node {
+                    BfsNode::Pb(c) => {
+                        let Some(ch) = self
+                            .lake_closure_cache
+                            .pb_direct_children
+                            .get(&(c, false, allow_stale))
+                        else {
+                            // Intentional fail-closed exit if a memoized node lacks direct children
+                            // (e.g., symlink swap between canonicalize calls or seeded cache).
+                            return None;
+                        };
+                        ch
+                    }
+                    BfsNode::Mod(pkg_root, mod_name) => {
+                        let Some(ch) = self
+                            .lake_closure_cache
+                            .mod_direct_children
+                            .get(&(pkg_root, mod_name, false, allow_stale))
+                        else {
+                            // Intentional fail-closed exit if a memoized node lacks direct children.
+                            return None;
+                        };
+                        ch
+                    }
+                };
+                for child in children {
+                    match child {
+                        ClosureChild::Prebuilt {
+                            module,
+                            olean_path,
+                            canon,
+                        } => {
+                            pairs.push((module.clone(), olean_path.clone()));
+                            if seen_pb.insert(canon.clone()) {
+                                queue.push_back(BfsNode::Pb(canon.clone()));
+                            }
+                        }
+                        ClosureChild::Module {
+                            module,
+                            olean_path,
+                            pkg_root,
+                        } => {
+                            pairs.push((module.clone(), olean_path.clone()));
+                            if seen_mod.insert((pkg_root.clone(), module.clone())) {
+                                queue.push_back(BfsNode::Mod(pkg_root.clone(), module.clone()));
+                            }
+                        }
+                        ClosureChild::DelegateModule { module, pkg_root } => {
+                            if seen_mod.insert((pkg_root.clone(), module.clone())) {
+                                queue.push_back(BfsNode::Mod(pkg_root.clone(), module.clone()));
+                            }
+                        }
+                    }
+                }
+            }
             let allowed = crate::splitter::allowed_axioms();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.dedup_by(|a, b| a.0 == b.0);
-            pairs
-                .iter()
-                .all(|(m, p)| verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_ok())
-                .then_some(pairs)
+            for (m, p) in &pairs {
+                let hkey = (m.clone(), p.clone());
+                if !self.hygiene_ok.contains(&hkey) {
+                    if verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_err() {
+                        return None;
+                    }
+                    self.hygiene_ok.insert(hkey);
+                }
+            }
+            Some(pairs)
         });
         self.pb_olean_closure.insert(key, res.clone());
         res
@@ -5743,26 +5848,86 @@ pub(super) fn collect_fresh_dep_pkg_closure(
             initial_spec.module_name.clone(),
         ));
         queue.push_back((initial_spec.clone(), None));
+        let check_raw_mtime = crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root);
         while let Some((cur, parent_olean_mtime)) = queue.pop_front() {
-            let Ok(src) = fs::read_to_string(&cur.src_path) else {
+            if !check_raw_mtime
+                && (cur.pkg_root != initial_spec.pkg_root
+                    || cur.module_name != initial_spec.module_name)
+            {
+                let sub_key = (
+                    cur.pkg_root.clone(),
+                    cur.module_name.clone(),
+                    importer_needs_c,
+                );
+                if let Some(sub_cached) = memo.fresh_closure.get(&sub_key) {
+                    match sub_cached {
+                        Ok(Some(sub_pairs)) => {
+                            olean_pairs.extend(sub_pairs.iter().cloned());
+                            continue;
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(msg) => anyhow::bail!("{msg}"),
+                    }
+                }
+            }
+            let is_git_pinned = !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur);
+            let (hdr, disallowed_host, src_opt, an_blake3_opt) =
+                if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+                    if is_git_pinned {
+                        if an.hygiene.has_checking_weakening_option {
+                            let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                            splitter::reject_git_pinned_dep_checking_weakening(&raw)
+                                .with_context(|| {
+                                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                                })?;
+                        }
+                    } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
+                        let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
+                        cfg, &cur, &an,
+                    );
+                    (an.header.clone(), dis, None, Some(an.blake3))
+                } else {
+                    let Ok(src) = fs::read_to_string(&cur.src_path) else {
+                        return Ok(None);
+                    };
+                    if is_git_pinned {
+                        splitter::reject_git_pinned_dep_checking_weakening(&src).with_context(|| {
+                            format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                        })?;
+                    } else {
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src);
+                    let hdr = parse_header_info(&src);
+                    (hdr, dis, Some(src), None)
+                };
+            if disallowed_host || hdr.header_error.is_some() {
+                return Ok(None);
+            }
+            let Some(expected_lake_inputs) = memo.expected_lake_inputs.as_deref() else {
                 return Ok(None);
             };
-            if !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur) {
-                splitter::reject_git_pinned_dep_checking_weakening(&src).with_context(|| {
-                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
-                })?;
-            } else {
-                splitter::reject_checking_weakening_for_module(&cur.module_name, &src).with_context(
-                    || format!("Module {} ({})", cur.module_name, cur.src_path.display()),
-                )?;
-            }
-            if spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src) {
+            if load_cached_pkg_manifest(&mut memo.manifests, cfg, &cur, true, expected_lake_inputs)
+                .is_none()
+            {
                 return Ok(None);
             }
-            let hdr = parse_header_info(&src);
-            if hdr.header_error.is_some() {
-                return Ok(None);
-            }
+            let src = match src_opt {
+                Some(s) => s,
+                None => match fs::read_to_string(&cur.src_path) {
+                    Ok(s) if an_blake3_opt.is_none_or(|b| *blake3::hash(s.as_bytes()).as_bytes() == b) => s,
+                    _ => return Ok(None),
+                },
+            };
             let rel_slash = module_name_to_rel_slash(&cur.module_name);
             let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
             let Some(cur_olean_mtime) = is_dep_olean_fresh(
@@ -6053,6 +6218,94 @@ pub(crate) const SHM_OLEAN_ARTSET_NAMESPACE: &str = "olean_artset_v1";
 #[allow(dead_code)]
 pub(crate) const SHM_OLEAN_TIER_NAMESPACE: &str = "olean_tier_v1";
 
+/// Cross-process shm namespace for fail-closed stat-bound Lake sidecar cleanliness stamps.
+pub(crate) const SHM_SIDECAR_CLEAN_NAMESPACE: &str = "sidecar_clean_v1";
+const SIDECAR_CLEAN_SAME_TICK_NS: i128 = 50_000_000;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedSidecarCleanStamp {
+    epoch: String,
+    canon_olean_bytes: Vec<u8>,
+    mod_key: String,
+    dig: String,
+    needs_c: bool,
+    stamp_ns: i128,
+    sidecar_stats: Vec<(Vec<u8>, crate::zygote::OleanFileStatSig)>,
+}
+
+fn collect_module_sidecar_stats(node: &ModuleNode, setup_path: &Path) -> Option<Vec<(Vec<u8>, crate::zygote::OleanFileStatSig)>> {
+    let mut paths = vec![
+        node.olean_path.clone(),
+        node.olean_path.with_extension("trace"),
+        setup_path.to_path_buf(),
+        PathBuf::from(format!("{}.hash", node.olean_path.display())),
+        PathBuf::from(format!("{}.hash", node.ilean_path.display())),
+    ];
+    if node.needs_c { paths.push(PathBuf::from(format!("{}.hash", node.c_path.display()))); }
+    if node.is_module {
+        let ir_p = node.olean_path.with_extension("ir");
+        let ir_sig_p = PathBuf::from(format!("{}.sig", ir_p.display()));
+        for p in [PathBuf::from(format!("{}.server", node.olean_path.display())), PathBuf::from(format!("{}.private", node.olean_path.display())), ir_p] {
+            paths.push(PathBuf::from(format!("{}.hash", p.display())));
+        }
+        if fs::symlink_metadata(&ir_sig_p).is_ok() {
+            paths.push(PathBuf::from(format!("{}.hash", ir_sig_p.display())));
+        } else if fs::symlink_metadata(format!("{}.hash", ir_sig_p.display())).is_ok() {
+            return None;
+        }
+    }
+    paths.into_iter().map(|p| {
+        let sig = path_regular_stat_sig_nofollow(&p)?;
+        (sig.size > 0 && crate::zygote::dev_records_subsecond_timestamps(&sig))
+            .then(|| (p.as_os_str().as_encoded_bytes().to_vec(), sig))
+    }).collect()
+}
+
+pub(crate) fn is_module_sidecars_clean_cached(node: &ModuleNode, setup_path: &Path, mod_key: &str, dig: &str, allow_shm: bool) -> bool {
+    if !allow_shm || !node.external_olean_deps.is_empty()
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || !crate::shm_cache::path_is_on_local_fs(&node.olean_path)
+    {
+        return false;
+    }
+    if !node.needs_c && fs::symlink_metadata(format!("{}.hash", node.c_path.display())).is_ok() { return false; }
+    let (Some(canon_bytes), Some(live_stats)) = (canon_artifact_path_bytes(&node.olean_path), collect_module_sidecar_stats(node, setup_path)) else {
+        return false;
+    };
+    let now_ns = crate::zygote::wall_clock_ns();
+    if now_ns <= 0 || !live_stats.iter().all(|(_, s)| s.ctime_ns() < now_ns - SIDECAR_CLEAN_SAME_TICK_NS) { return false; }
+    let fname = shm_file_hash_cache_file_name(&canon_bytes);
+    let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(SHM_SIDECAR_CLEAN_NAMESPACE, &fname) else { return false; };
+    serde_json::from_slice::<CachedSidecarCleanStamp>(&bytes).is_ok_and(|s| {
+        s.epoch == crate::TURBO_LEAN_BUILD_EPOCH && s.canon_olean_bytes == canon_bytes
+            && s.mod_key == mod_key && s.dig == dig && s.needs_c == node.needs_c
+            && s.stamp_ns > 0 && s.sidecar_stats == live_stats
+            && live_stats.iter().all(|(_, st)| st.ctime_ns() < s.stamp_ns - SIDECAR_CLEAN_SAME_TICK_NS)
+    })
+}
+
+pub(crate) fn store_module_sidecars_clean_cached(node: &ModuleNode, setup_path: &Path, mod_key: &str, dig: &str, allow_shm: bool) {
+    if !allow_shm || !node.external_olean_deps.is_empty()
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || !crate::shm_cache::path_is_on_local_fs(&node.olean_path)
+    {
+        return;
+    }
+    let stamp_ns = crate::zygote::wall_clock_ns();
+    if stamp_ns <= 0 { return; }
+    let (Some(canon_bytes), Some(sidecar_stats)) = (canon_artifact_path_bytes(&node.olean_path), collect_module_sidecar_stats(node, setup_path)) else { return; };
+    if !sidecar_stats.iter().all(|(_, st)| st.ctime_ns() < stamp_ns - SIDECAR_CLEAN_SAME_TICK_NS) {
+        return;
+    }
+    let stamp = CachedSidecarCleanStamp {
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), canon_olean_bytes: canon_bytes.clone(),
+        mod_key: mod_key.to_string(), dig: dig.to_string(), needs_c: node.needs_c, stamp_ns, sidecar_stats,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = crate::shm_cache::write_verified_private_shm_file(SHM_SIDECAR_CLEAN_NAMESPACE, &shm_file_hash_cache_file_name(&canon_bytes), &bytes);
+    }
+}
+
 /// Directory-only canonicalization memo (P4-H3 Slice C / C1): NEVER memoizes file stats or file
 /// absence; cleared on memo-window reset, publication, exclusive publication flock, and foreign
 /// code execution (`invalidate_git_filter_memo`).
@@ -6134,6 +6387,8 @@ pub(crate) const SHM_SRC_ANALYSIS_NAMESPACE: &str = "src_analysis_v1";
 /// function of the `.lean` file's bytes alone — policy allowlists (`allowed_axioms`,
 /// `TURBO_LEAN_ALLOWED_CSIMP`, `TURBO_LEAN_ALLOWED_IMPLEMENTED_BY`, `host_effects.trust`) are
 /// ALWAYS evaluated live against these raw facts (C8/M12).
+fn default_true() -> bool { true }
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CachedSourceAnalysis {
     pub(crate) canon_path_bytes: Vec<u8>,
@@ -6148,6 +6403,16 @@ pub(crate) struct CachedSourceAnalysis {
     pub(crate) elab_host_effects_reject_pure_macros: bool,
     pub(crate) reads_host_state: bool,
     pub(crate) pinned_reads_host_state: bool,
+    #[serde(default = "default_true")]
+    pub(crate) reads_host_state_non_audited: bool,
+    #[serde(default = "default_true")]
+    pub(crate) pinned_reads_host_state_non_audited: bool,
+    #[serde(default)]
+    pub(crate) invoked_audited_modules: Vec<String>,
+    #[serde(default)]
+    pub(crate) host_read_binding_only: bool,
+    #[serde(default = "default_true")]
+    pub(crate) may_invoke_imported_host_reader: bool,
     pub(crate) uses_include_str: bool,
     #[serde(default)]
     pub(crate) public_export_digest: String,
@@ -7186,11 +7451,7 @@ pub(crate) type FileStatFingerprint = Option<(i64, i64, i64)>;
 
 #[inline]
 pub(crate) fn path_stat_fingerprint(path: &Path) -> FileStatFingerprint {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some(TurboStore::extract_file_stat_tuple(&meta))
+    path.is_file().then(|| TurboStore::file_stat_key(path))?
 }
 
 #[inline]
@@ -7559,8 +7820,16 @@ pub(crate) fn load_source_analysis_cached(
         splitter::source_may_execute_elab_host_effects(&src, false);
     let elab_host_effects_reject_pure_macros =
         splitter::source_may_execute_elab_host_effects(&src, true);
-    let reads_host_state = splitter::source_may_read_host_state(&src);
-    let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
+    let invoked_audited_modules = splitter::invoked_audited_syntax_modules(&src);
+    let reads_host_state_non_audited =
+        splitter::source_may_read_host_state_excluding_audited(&src);
+    let pinned_reads_host_state_non_audited =
+        splitter::pinned_dep_source_may_read_host_state_excluding_audited(&src);
+    let reads_host_state = reads_host_state_non_audited || !invoked_audited_modules.is_empty();
+    let pinned_reads_host_state =
+        pinned_reads_host_state_non_audited || !invoked_audited_modules.is_empty();
+    let host_read_binding_only = reads_host_state && splitter::source_host_read_is_binding_only(&src);
+    let may_invoke_imported_host_reader = splitter::source_may_invoke_imported_host_reader(&src);
     let uses_include_str = source_uses_include_str(&src);
     let b3_hex = blake3::Hash::from(b3).to_hex().to_string();
     let (public_export_digest, private_body_digest) =
@@ -7579,6 +7848,11 @@ pub(crate) fn load_source_analysis_cached(
         elab_host_effects_reject_pure_macros,
         reads_host_state,
         pinned_reads_host_state,
+        reads_host_state_non_audited,
+        pinned_reads_host_state_non_audited,
+        invoked_audited_modules,
+        host_read_binding_only,
+        may_invoke_imported_host_reader,
         uses_include_str,
         public_export_digest,
         private_body_digest,
@@ -9505,6 +9779,7 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
         );
     }
     validate_materialized_artifacts(cfg)?;
+    let slean_bin_opt = super::active_slean_backend_bin()?;
     let lean_bin_digest = cached_lean_bin_digest(&cfg.lean_bin)?;
     let mut prefix = blake3::Hasher::new();
     prefix.update(b"turbo-lean-module-cas-v8\n");
@@ -9516,6 +9791,10 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     update_lp(&mut prefix, b"toolchain", cfg.toolchain.as_bytes());
     update_lp(&mut prefix, b"githash", cfg.lean_githash.as_bytes());
     update_lp(&mut prefix, b"lean_bin_digest", &lean_bin_digest);
+    if let Some(ref sb) = slean_bin_opt {
+        let sb_digest = cached_lean_bin_digest(sb)?;
+        update_lp(&mut prefix, b"slean_backend_digest", &sb_digest);
+    }
     update_lp(&mut prefix, b"os", std::env::consts::OS.as_bytes());
     update_lp(&mut prefix, b"arch", std::env::consts::ARCH.as_bytes());
     update_lp(&mut prefix, b"pkg_cfg", node.pkg_config_digest.as_bytes());
@@ -9645,6 +9924,243 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     let primary = finalize_with_needs_c(prefix, needs_c_override);
     Ok((primary, fallback))
 }
+
+// ---- W1.5-WARM-B: refusal reason mask + `local-policy-v1` identity wrapper. ----
+// The v8 keys above stay the ONLY keys for `CacheEligibility::Normal`. A `LocalOnly` module wraps
+// each of its v8 variants with the mandatory identity components below; until WARM-C activates
+// reuse the wrapped key is carried (census-observable) but never answers a lookup.
+
+/// Reason-mask bits for [`CacheEligibility`] (W1.5-WARM-B). Policy bits mark an unallowlisted
+/// `@[csimp]`/`@[implemented_by]` refusal, dep bits an inherited one, hard bits mirror the locked
+/// census cause names in order. Deterministic and census-independent, so the mask (and the
+/// `local-policy-v1` key it feeds) is identical with `TURBO_LEAN_REFUSAL_CENSUS` on or off.
+pub(crate) const LR_POLICY_CSIMP: u64 = 1 << 0; pub(crate) const LR_POLICY_IMPLEMENTED_BY: u64 = 1 << 1;
+pub(crate) const LR_DEP_POLICY: u64 = 1 << 2; pub(crate) const LR_DEP_HARD: u64 = 1 << 3;
+pub(crate) const LR_LOCAL_HOST_BINDING: u64 = 1 << 4;
+pub(crate) const LR_POLICY_LCPROOF: u64 = 1 << 5;
+pub(crate) const LR_POLICY_UNSAFE_CAST: u64 = 1 << 6;
+pub(crate) const LR_INVALID_SOURCE: u64 = 1 << 8; pub(crate) const LR_TEST_OR_WAIVER: u64 = 1 << 9;
+pub(crate) const LR_HOST_READ: u64 = 1 << 10; pub(crate) const LR_UNCOVERED_INCLUDE: u64 = 1 << 11;
+pub(crate) const LR_ELAB_EFFECT: u64 = 1 << 12; pub(crate) const LR_EXTERN_OR_UNSAFE_IO: u64 = 1 << 13;
+pub(crate) const LR_UNKNOWN_INPUT: u64 = 1 << 14; pub(crate) const LR_POLICY_MASK: u64 = LR_POLICY_CSIMP | LR_POLICY_IMPLEMENTED_BY | LR_LOCAL_HOST_BINDING | LR_POLICY_LCPROOF | LR_POLICY_UNSAFE_CAST;
+
+/// Census-independent refusal reason mask for one module already known refused by
+/// `node_cache_excluded_for_mode`. Every hard predicate that fires sets its bit; an unavailable
+/// analysis, unreadable source, or bytes that no longer match the DAG-keyed digest is itself hard
+/// (`LR_INVALID_SOURCE`), and a refusal without a derivable cause is `LR_UNKNOWN_INPUT` (unknown ⇒
+/// `Never`). Mirrors the hard predicates of `census_note_analysis_causes` and
+/// `source_ineligible_for_stamp_reuse_from_analysis` without depending on the opt-in census —
+/// except that hard elaboration/unsafe features are derived independently of the policy
+/// attributes, so they can never be masked into the policy-only tier.
+pub(crate) fn self_refusal_reason_mask(cfg: &ProjectConfig, node: &ModuleNode) -> u64 {
+    let Some(an) = load_source_analysis_cached(&node.src_path).ok()
+        .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+    else { return LR_INVALID_SOURCE; };
+    let f = an.root_runtime_flags;
+    let mut m = 0u64;
+    if an.hygiene.waived_as_test_module(&node.module_name) || splitter::hygiene_test_module(&node.module_name)
+        || splitter::hygiene_negative_control_module(&node.module_name) { m |= LR_TEST_OR_WAIVER; }
+    let in_ws_pkg = !cfg.is_untrusted
+        && canonicalize_dir_cached(&cfg.root_pkg.pkg_root).is_some_and(|root_canon| {
+            canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
+                pr.starts_with(&root_canon)
+                    && std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
+                        .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
+            })
+        });
+    let effective_reads_host = an.reads_host_state_non_audited
+        || an.invoked_audited_modules.iter().any(|m| {
+            cfg.is_untrusted || !splitter::host_effects_trusted(m)
+        });
+    let binding_only_ws = in_ws_pkg && effective_reads_host && an.host_read_binding_only;
+    if effective_reads_host { m |= if binding_only_ws { LR_LOCAL_HOST_BINDING } else { LR_HOST_READ }; }
+    if f.has_extern_or_unsafe_io { m |= LR_EXTERN_OR_UNSAFE_IO; }
+    if an.elab_host_effects_allow_pure_macros && !binding_only_ws {
+        // Hard elaboration/unsafe-IO/ASLR predicates (`run_cmd`, `ptrAddrUnsafe`, `unsafeIO`,
+        // `@[extern]`, raw macros, …) are re-derived from the analysed bytes with policy-only
+        // attributes (`csimp`, `implemented_by`) stripped. If the stripped source still triggers
+        // `source_may_execute_elab_host_effects`, only a demonstrably binding-only pure-unsafe
+        // module (`source_unsafe_pure_is_binding_only`: `unsafeCast`/`lcProof` with zero host
+        // reads, zero `#<ident>` invocations, and zero non-binding elab triggers) may enter
+        // `LocalOnly(LR_POLICY_UNSAFE_CAST | LR_POLICY_LCPROOF)`; everything else stays hard `LR_ELAB_EFFECT`.
+        let raw_opt = fs::read(&node.src_path).ok().filter(|raw| *blake3::hash(raw).as_bytes() == an.blake3)
+            .and_then(|raw| String::from_utf8(raw).ok());
+        let Some(raw) = raw_opt else { return LR_INVALID_SOURCE; };
+        let mut out = String::with_capacity(raw.len()); let (bytes, mut i) = (raw.as_bytes(), 0);
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i; while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                out.push_str(match &raw[start..i] { "csimp" | "implemented_by" => "tl_pol_ok", tok => tok });
+            } else { let ch = raw[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); }
+        }
+        if splitter::source_may_execute_elab_host_effects(&out, false) {
+            if in_ws_pkg {
+                match splitter::source_unsafe_pure_is_binding_only(&raw) {
+                    Some(true) => m |= LR_POLICY_UNSAFE_CAST,
+                    Some(false) => m |= LR_POLICY_LCPROOF,
+                    None => m |= LR_ELAB_EFFECT,
+                }
+            } else {
+                m |= LR_ELAB_EFFECT;
+            }
+        }
+    }
+    // The stamp check is the only authority for include coverage (and re-derives host reads /
+    // unknown-package input on exactly the analysed bytes). When an in-workspace package module
+    // is binding-only and has no `include_str`, `in_ws_pkg` already verified package membership.
+    if binding_only_ws && !an.uses_include_str {
+        // Package membership & workspace containment already verified by `in_ws_pkg`.
+    } else if super::host_effects::source_ineligible_for_stamp_reuse_from_analysis(cfg, &node.pkg_root, &node.module_name, &node.src_path, &an) {
+        m |= LR_UNCOVERED_INCLUDE;
+    }
+    if f.has_csimp && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { m |= LR_POLICY_CSIMP; }
+    if f.has_implemented_by && !splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") { m |= LR_POLICY_IMPLEMENTED_BY; }
+    if m == 0 { LR_UNKNOWN_INPUT } else { m }
+}
+
+/// One Merkle-bound expected import: the module name, the resolved origin artifact bytes, the full
+/// artifact-set digest (public `.olean` plus `.olean.server`/`.olean.private`/`.ilean`/IR
+/// companions, content-hashed — never mtime-only) and the recursive identity of the import's own
+/// transitive input closure.
+pub(crate) struct LocalPolicyImport { pub(crate) name: String, pub(crate) origin: Vec<u8>, pub(crate) artifact_set_digest: String, pub(crate) recursive_inputs: String }
+
+/// One declared file/directory read: canonical path bytes, kind, byte size and content digest.
+/// For directories the digest is the sorted-membership digest from
+/// `lake_build::local_policy_dir_read_digest` (entry name, kind, size, content per entry).
+pub(crate) struct LocalPolicyDeclaredRead { pub(crate) canonical_path: Vec<u8>, pub(crate) is_dir: bool, pub(crate) size: u64, pub(crate) content_digest: Vec<u8> }
+
+/// Complete mandatory `local-policy-v1` identity inputs for one `CacheEligibility::LocalOnly`
+/// module — nothing here is implied by the v8 argument list alone. Owned so a collector can build
+/// it from resolved project state and tests can construct it directly.
+pub(crate) struct LocalPolicyIdentity {
+    /// Trust domain, e.g. `local_unaudited`; the `LR_*` reason mask that made this `LocalOnly`.
+    pub(crate) domain: String, pub(crate) reason_mask: u64,
+    /// Full effective `current_policy_identity_with_posture`: policy/schema epoch, exact
+    /// normalized csimp/unsafe/implemented_by/FFI/host-trust/test/waiver settings and the built-in
+    /// audited-module ownership table, with the bound transitive compiled `csimp` closure.
+    pub(crate) policy_identity: String,
+    /// Posture evidence state: 0 = unavailable, 1 = observed empty, 2 = observed non-empty.
+    /// Observed empty ≠ unavailable; for `module`-mode importers importing `module`-mode deps
+    /// under `PublicExport`/`MetaExport`, Lean loads only `.olean` + `.ir` + `.ir.sig` (never
+    /// `.olean.private`/`.olean.server`/`.ilean`), so those projected artifacts completely
+    /// determine all loaded extension-bearing state for that edge even in state 0.
+    pub(crate) posture_state: u8,
+    /// Ordered resolved inputs, each tagged: every `LEAN_PATH` entry in order, `LEAN_SRC_PATH`
+    /// (present or explicitly absent), sysroot, package roots, working directory, resolved
+    /// toolchain runtime libraries, manifest/config identity bytes and the selected target.
+    pub(crate) resolved_inputs: Vec<(&'static [u8], Vec<u8>)>,
+    /// Actual Lean setup bytes (the resolved setup JSON, including the ordered load list) and
+    /// response bytes (the canonical ordered `lean` argv actually spawned).
+    pub(crate) setup_bytes: Vec<u8>, pub(crate) response_bytes: Vec<u8>,
+    /// Ordered plugin/load paths with content digests (extension-bearing artifacts).
+    pub(crate) plugins: Vec<(Vec<u8>, [u8; 32])>,
+    /// The actual sanitized child environment, sorted by name bytes, length-framed by the wrapper;
+    /// `None` value = variable absent (absent ≠ empty). Nonsemantic volatile and secret-bearing
+    /// variables are scrubbed before hashing and before every trusted compile executes, so the
+    /// hashed env is exactly the inherited env (no unhashed `LD_PRELOAD`/`LAKE`/… leak); for these
+    /// `LocalOnly` identities the extended ambient scrubber
+    /// ([`local_policy_env_scrubbed_local_only`]) additionally drops `TURBO_LEAN_*` and agent/CI
+    /// session variables from both the hashed and the executed env.
+    pub(crate) child_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) imports: Vec<LocalPolicyImport>, pub(crate) declared_reads: Vec<LocalPolicyDeclaredRead>,
+}
+
+/// Nonsemantic volatile variables scrubbed from the child environment before hashing and before
+/// execution: session/shell bookkeeping and scheduler sizing that cannot change elaboration
+/// output, so a key must not rotate when they do.
+const LOCAL_POLICY_VOLATILE_ENV: &[&str] = &["_", "OLDPWD", "PWD", "SHLVL", "LS_COLORS", "TERM", "COLORTERM", "DISPLAY", "XAUTHORITY", "WINDOWID", "SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_AUTH_SOCK", "LC_TERMINAL", "HISTFILE", "SHELL", "HOSTNAME", "COLUMNS", "LINES", "LEAN_NUM_THREADS", "LEAN_STACK_SIZE_KB"];
+
+/// Whether `name` is scrubbed from the sanitized child env: a volatile session variable, or a
+/// secret-bearing or launcher variable (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) under the same
+/// pattern [`scrub_untrusted_env`] applies at exec time. Shared by the trusted compile-command
+/// builder, so a variable excluded from the hash is also removed from the executed child env —
+/// nothing reaches compilation unhashed and unscrubbed. Secrets are never hashed and never appear
+/// in diagnostics.
+///
+/// W2-WARM-LOCAL-REUSE (Astra v1): this narrow baseline is the *only* scrubber for
+/// non-[`CacheEligibility::LocalOnly`] compilations — a `Never`/host-read elaborator (or an
+/// audited build) that legitimately calls `IO.getEnv "CI"` or `IO.getEnv "CLAUDE_PROJECT_DIR"`
+/// keeps 100% of its original parent env contract. The extended ambient scrubber is
+/// [`local_policy_env_scrubbed_local_only`].
+pub(crate) fn local_policy_env_scrubbed(name: &str) -> bool {
+    let ku = name.to_ascii_uppercase();
+    LOCAL_POLICY_VOLATILE_ENV.contains(&ku.as_str()) || ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"].iter().any(|s| ku.contains(s))
+        || ["AWS_", "GH_", "GITHUB_", "GIT_", "OPENAI_", "ANTHROPIC_"].iter().any(|s| ku.starts_with(s))
+        || matches!(ku.as_str(), "LAKE" | "LAKE_HOME" | "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES")
+}
+
+/// The extended ambient scrubber, applied strictly to [`CacheEligibility::LocalOnly`] compilations
+/// (solely a policy refusal: `mask_is_policy_only`, so zero host-read/elab-effect bits — no
+/// elaboration in the child can observe any of these) and shared by BOTH the hashed
+/// [`local_policy_child_env`] and the executed `LocalOnly` child spawn env, preserving hash ==
+/// exec. On top of [`local_policy_env_scrubbed`] it drops every `TURBO_LEAN_*` knob — policy
+/// knobs are already bound in the key via `policy_identity` (the kernel policy digest), and the
+/// rest of `TURBO_LEAN_*` (census/profile/telemetry/debug flags, `TURBO_LEAN_HOME`,
+/// `TURBO_LEAN_GIT`, fork scheduling) is parent-side only — and the agent/CI harness variables
+/// (`CLAUDE*`, `SANDBOXED_*`, `AI_AGENT`, `CARGO_*`, `RUSTUP_*`, CI session vars) that churn per
+/// invocation. Binding them rotated the `local-policy-v1` key on every run whose parent env
+/// differed (a census or debug flag toggled, a new agent session), permanently orphaning the
+/// cold-published `LocalOnly` entries and re-elaborating every policy-refused module on every
+/// warm build (Step 2, bottleneck #1). The spawned child is the plain toolchain `lean` binary,
+/// which reads none of these.
+pub(crate) fn local_policy_env_scrubbed_local_only(name: &str) -> bool {
+    let ku = name.to_ascii_uppercase();
+    if ku.starts_with("TURBO_LEAN_") || ku.starts_with("CLAUDE") || ku.starts_with("SANDBOXED_")
+        || ku.starts_with("CARGO_") || ku.starts_with("RUSTUP_") || ku.starts_with("AGENT_")
+        || ku.starts_with("RUNNER_") || ku.starts_with("CI_") || ku.starts_with("BUILDKITE_")
+        || ku.starts_with("TEAMCITY_") || ku.starts_with("TRAVIS_") || ku.starts_with("DRONE_")
+        || matches!(ku.as_str(), "AI_AGENT" | "CI" | "CIRCLECI" | "APPVEYOR" | "GITLAB_CI" | "TF_BUILD" | "BUILD_NUMBER" | "BUILD_URL" | "JOB_NAME" | "JENKINS_URL")
+    { return true; }
+    local_policy_env_scrubbed(name)
+}
+
+/// The actual sanitized child environment for a trusted module compile, mirroring
+/// `build_module_compile_command`'s trusted overrides (`PATH`, `LEAN_PATH`, `LD_LIBRARY_PATH`) on
+/// top of the scrubbed parent environment, sorted by name bytes. Present variables hash as
+/// `Some(value)`; the wrapper frames an absent variable distinctly, so absent ≠ empty. Only ever
+/// consumed for [`CacheEligibility::LocalOnly`] lookups, so the extended ambient scrubber applies
+/// on both the hashed and the executed side (hash == exec, W2-WARM-LOCAL-REUSE).
+pub(crate) fn local_policy_child_env(lean_bin: &Path, lean_path_env: &str, ld_library_path_env: &str) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut env: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = std::env::vars_os()
+        .filter(|(k, _)| !local_policy_env_scrubbed_local_only(&k.to_string_lossy())).map(|(k, v)| (k.to_string_lossy().into_owned().into_bytes(), Some(v.to_string_lossy().into_owned().into_bytes()))).collect();
+    env.extend([("PATH".as_bytes().to_vec(), Some(super::dag::verifier_path(lean_bin).into_bytes())), ("LEAN_PATH".as_bytes().to_vec(), Some(lean_path_env.as_bytes().to_vec())), ("LD_LIBRARY_PATH".as_bytes().to_vec(), Some(ld_library_path_env.as_bytes().to_vec()))]);
+    env.into_iter().collect()
+}
+
+pub(crate) fn local_policy_path_bytes(p: &Path) -> Vec<u8> { p.to_string_lossy().into_owned().into_bytes() }
+
+/// Wrap each v8 variant (`primary`, optional C-superset fallback) with the length-prefixed BLAKE3
+/// `local-policy-v1` identity: domain, reason mask, every mandatory component of `id`, then the v8
+/// key itself. Both variants share the identical prefix so a `LocalOnly` module's pair stays a pair.
+pub(crate) fn wrap_local_policy_key_pair(id: &LocalPolicyIdentity, v8_primary: &str, v8_fallback: Option<&str>) -> (String, Option<String>) {
+    let mut h = blake3::Hasher::new(); h.update(b"turbo-lean-local-policy-v1\n");
+    update_lp(&mut h, b"domain", id.domain.as_bytes()); h.update(&id.reason_mask.to_le_bytes());
+    update_lp(&mut h, b"policy_identity", id.policy_identity.as_bytes()); h.update(&[id.posture_state]);
+    h.update(&(id.resolved_inputs.len() as u64).to_le_bytes());
+    for (tag, value) in &id.resolved_inputs { update_lp(&mut h, tag, value); }
+    update_lp(&mut h, b"setup_bytes", &id.setup_bytes); update_lp(&mut h, b"response_bytes", &id.response_bytes);
+    h.update(&(id.plugins.len() as u64).to_le_bytes());
+    for (path, digest) in &id.plugins { update_lp(&mut h, b"plugin_path", path); h.update(digest); }
+    h.update(&(id.child_env.len() as u64).to_le_bytes());
+    for (name, value) in &id.child_env { update_lp(&mut h, b"env_name", name); match value { Some(v) => update_lp(&mut h, b"env_value", v), None => update_lp(&mut h, b"env_absent", b"") } }
+    h.update(&(id.imports.len() as u64).to_le_bytes());
+    for imp in &id.imports { update_lp(&mut h, b"import_name", imp.name.as_bytes()); update_lp(&mut h, b"import_origin", &imp.origin); update_lp(&mut h, b"import_artifacts", imp.artifact_set_digest.as_bytes()); update_lp(&mut h, b"import_inputs", imp.recursive_inputs.as_bytes()); }
+    h.update(&(id.declared_reads.len() as u64).to_le_bytes());
+    for r in &id.declared_reads { update_lp(&mut h, b"read_path", &r.canonical_path); h.update(&[u8::from(r.is_dir)]); h.update(&r.size.to_le_bytes()); h.update(&r.content_digest); }
+    let wrap = |v8: &str| { let mut w = h.clone(); update_lp(&mut w, b"v8_key", v8.as_bytes()); w.finalize().to_hex().to_string() };
+    (wrap(v8_primary), v8_fallback.map(wrap))
+}
+
+/// W1.5-WARM-C: whether local CAS reuse for [`CacheEligibility::LocalOnly`] modules is active for a
+/// run — trusted-workspace fast-local builds only (`local_unaudited`, no kernel audit; the only
+/// mode whose eligibility classifies anything `LocalOnly`). Audit, untrusted, PR and CI modes
+/// never read or promote `LocalOnly` entries and keep the WARM-B default deny.
+pub(crate) fn local_reuse_active(kernel_audit: bool, trust_domain: &str) -> bool {
+    !kernel_audit
+        && trust_domain == "local_unaudited"
+        && super::active_slean_backend_bin().ok().flatten().is_none()
+}
+
 pub(crate) fn record_verified_dep_source(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -9654,22 +10170,48 @@ pub(crate) fn record_verified_dep_source(
     olean_digests: &HashMap<String, String>,
     tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
 ) {
-    let tainted = compute_tainted_elab_host_effect_modules(cfg, dag);
-    let mut one_shot_cache: HashMap<PathBuf, (VerifiedDepManifest, bool)> = HashMap::new();
-    let ws_inputs = workspace_lake_inputs_digest(cfg).ok();
-    record_verified_dep_source_cached(
+    record_verified_dep_sources_batch(
         cfg,
         dag,
-        node,
-        tainted.contains(&node.module_name),
-        olean_artifact_digest,
-        kernel_audited,
+        &[(node, olean_artifact_digest, kernel_audited)],
         olean_digests,
         tier_digests,
-        &mut one_shot_cache,
-        false,
-        ws_inputs.as_deref(),
     );
+}
+
+pub(crate) fn record_verified_dep_sources_batch(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    items: &[(&ModuleNode, &str, bool)],
+    olean_digests: &HashMap<String, String>,
+    tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let tainted = compute_tainted_elab_host_effect_modules(cfg, dag);
+    let mut manifest_cache: HashMap<PathBuf, (VerifiedDepManifest, bool)> = HashMap::new();
+    let ws_inputs = workspace_lake_inputs_digest(cfg).ok();
+    for &(node, olean_artifact_digest, kernel_audited) in items {
+        record_verified_dep_source_cached(
+            cfg,
+            dag,
+            node,
+            tainted.contains(&node.module_name),
+            olean_artifact_digest,
+            kernel_audited,
+            olean_digests,
+            tier_digests,
+            &mut manifest_cache,
+            true,
+            ws_inputs.as_deref(),
+        );
+    }
+    for (pkg_root, (manifest, dirty)) in &mut manifest_cache {
+        if *dirty && flush_verified_dep_manifest_atomic(pkg_root, manifest) {
+            *dirty = false;
+        }
+    }
 }
 
 pub(crate) fn record_locally_rebuilt_sources(
@@ -9990,6 +10532,8 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
         || cfg.lean_githash.len() != 40
+        || (fast_local_unaudited
+            && fs::symlink_metadata(node.olean_path.with_extension("turbo_slean_untrusted")).is_ok())
     {
         return None;
     }
@@ -12513,6 +13057,20 @@ mod tests {
         ];
         assert_eq!(got, want);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_build_compares_source_directory_and_file_inputs() {
+        let lib = make_test_lean_lib("La", vec![], vec![]);
+        let mut other = lib.clone();
+        let original = target_build(TrustCandidate::Lib(&lib));
+        other.src_dir = Some(PathBuf::from("."));
+        assert_eq!(original, target_build(TrustCandidate::Lib(&other)));
+        other.src_dir = Some(PathBuf::from("src"));
+        assert_ne!(original, target_build(TrustCandidate::Lib(&other)));
+        other.src_dir = None;
+        other.needs.push("input".into());
+        assert_ne!(original, target_build(TrustCandidate::Lib(&other)));
     }
 
     #[test]

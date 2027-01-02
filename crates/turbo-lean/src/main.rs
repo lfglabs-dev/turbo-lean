@@ -19,7 +19,9 @@ pub mod cache_sync;
 mod check;
 pub mod dag_scheduler;
 mod db;
+mod epoch_pack;
 pub mod fast_check;
+pub mod funnel;
 pub mod kernel;
 mod lake_build;
 pub mod materialize_plan;
@@ -55,12 +57,13 @@ pub fn build_epoch_short() -> &'static str {
     &TURBO_LEAN_BUILD_EPOCH[..16]
 }
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 #[cfg_attr(not(test), allow(unused_imports))]
 use db::TurboStore;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Parser)]
 #[command(
@@ -110,6 +113,13 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     allow_macro_cmd: bool,
 
+    /// Admit project-owned `@[csimp]` replacements matching this case-sensitive glob (`*`
+    /// wildcard, `?` literal) for this run; repeatable, one pattern per flag. Merged on top of
+    /// the base policy (explicit `TURBO_LEAN_ALLOWED_CSIMP`, else `[csimp] allow` in
+    /// `turbo-lean.toml`); never accepted for untrusted, `pr-verify`, or `ci-verify` runs.
+    #[arg(long = "allow-csimp", value_name = "GLOB", global = true)]
+    allow_csimp: Vec<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -154,6 +164,15 @@ enum Commands {
         /// on `503`/timeout/error)
         #[arg(long, env = "TURBO_LEAN_RBE_URL")]
         remote: Option<String>,
+        /// Link `lean_exe` targets natively with `leanc` + cached dependency-cone archives (zero `lake build`; also `TURBO_LEAN_NATIVE_LINK=1`)
+        #[arg(long, default_value_t = false)]
+        native_link: bool,
+        /// Optional path to `lean-native` binary for hybrid native executable lowering (also `TURBO_LEAN_NATIVE_BIN`)
+        #[arg(long)]
+        lean_native: Option<PathBuf>,
+        /// Optional trust-isolated `slean` toolchain directory or `lean` binary for `--olean` module compilation (`SLEAN_PACK=0 SLEAN_CDN=0`; isolated in `slean_untrusted` CAS unless `--audit` replays every `.olean` through stock Lean's kernel)
+        #[arg(long, env = "TURBO_LEAN_SLEAN_BACKEND")]
+        slean_backend: Option<PathBuf>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -192,6 +211,9 @@ enum Commands {
         /// Emit `.olean`, `.ilean`, `.hash`, and Lake `.trace` artifacts into `.lake/build` on 0-sorry module check
         #[arg(long, default_value_t = false)]
         emit_olean: bool,
+        /// Zero-lock speculative check: read-only store, never writes; requires `--decl`.
+        #[arg(long, default_value_t = false, conflicts_with = "emit_olean")]
+        ephemeral: bool,
         /// Trusted-only interactive proof-sketching mode: permit `sorry`/`sorryAx` without polluting verified caches
         #[arg(long, default_value_t = false)]
         allow_sorry: bool,
@@ -240,6 +262,18 @@ enum Commands {
         /// Lean project root; a relative `FILE` is resolved against it (like `check`)
         #[arg(long)]
         project_dir: Option<PathBuf>,
+    },
+    /// Fast read-only counterexample refuter (W1-FUNNEL0): kernel-certified `Falsified`,
+    /// `NotFalsified`, or fail-closed `Unknown` within `--budget-ms`
+    Falsify {
+        /// Path to the `.lean` file containing the declaration
+        file: PathBuf,
+        /// Optional declaration name (`auto` selects the first extractable theorem/lemma)
+        #[arg(long)]
+        decl: Option<String>,
+        /// Wall-clock budget in milliseconds for the refutation attempt (0 = unbounded)
+        #[arg(long, default_value_t = 4000)]
+        budget_ms: u64,
     },
     /// Show live machine-wide CAS, SQLite WAL, and Singleflight status
     Status,
@@ -557,6 +591,25 @@ enum Commands {
         #[arg(long)]
         verify_determinism: bool,
     },
+    /// Persistent JSONL candidate verification session backed by an in-process CoW Zygote worker
+    /// with strict kernel axiom auditing (0 sorryAx / 0 Lean.ofReduceNat / 0 Lean.trustCompiler).
+    VerifyBatch {
+        /// Project root directory (defaults to current directory)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Optional initial comma- or newline-separated imports to pre-warm once
+        #[arg(long)]
+        imports: Option<String>,
+        /// Per-candidate wall-clock timeout in milliseconds
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// Allow `sorryAx` (disabled by default; fails closed on sorry)
+        #[arg(long, default_value_t = false)]
+        allow_sorry: bool,
+        /// Parallel candidate verification workers (1 = sequential; 0 = auto; >1 = parallel CoW clones)
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+    },
     /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and compact .git packs preserving HEAD
     WorktreeDedup {
         /// Path to the Lean project root
@@ -574,6 +627,14 @@ enum Commands {
     PrewarmWorker {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
+    },
+    /// Internal persistent CoW build-zygote pool broker (Linux, opt-in via TURBO_LEAN_BUILD_ZYGOTE_PERSIST=1).
+    #[command(hide = true)]
+    BuildZygoteBroker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long, default_value_t = 180)]
+        idle_secs: u64,
     },
     /// Register the MCP server with this machine's coding agents (Claude Code, Codex, OpenCode)
     Setup {
@@ -657,12 +718,83 @@ enum Commands {
         #[command(subcommand)]
         command: authority_pack::AuthorityCommands,
     },
+    /// Fast `.olean`-only transitive axiom audit (`0` re-elaboration)
+    AuditAxioms {
+        /// Lean module names to audit (e.g. `MyPkg.Main`)
+        #[arg(required = true)]
+        modules: Vec<String>,
+        /// Lean project root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Additional axiom names to allow beyond `{propext, Classical.choice, Quot.sound}` (repeatable)
+        #[arg(long = "allow-axiom")]
+        allow_axiom: Vec<String>,
+        /// Allow `Lean.ofReduceBool` and `Lean.trustCompiler` (used by `native_decide`)
+        #[arg(long, default_value_t = false)]
+        allow_native_decide: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum DaemonCommands {
     /// Stop local servers and workers and remove their owned staging files
     Stop,
+}
+
+/// Whether this command may take a `--allow-csimp` CLI override: trusted interactive `check`
+/// and `build` (including `build --audit`). Untrusted runs and `pr-verify`/`ci-verify` keep
+/// their pinned-revision `[csimp] allow` policy and ignore ambient overrides.
+fn csimp_cli_override_allowed(command: &Commands) -> bool {
+    match command {
+        Commands::Check { mode, untrusted, .. } => !*untrusted && mode != "untrusted",
+        Commands::Build { trust_domain, .. } => !trust_domain.starts_with("untrusted"),
+        _ => false,
+    }
+}
+
+/// Validate and normalize repeatable `--allow-csimp <GLOB>` CLI values (W1.5-CSIMP-D): trim each
+/// value, reject empty and comma-containing ones (pass the flag once per pattern), then sort and
+/// de-duplicate. Matching keeps the existing case-sensitive `*` glob with a literal `?`.
+fn normalize_cli_csimp_allowlist(values: &[String]) -> Result<Vec<String>> {
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("`--allow-csimp` pattern must not be empty");
+        }
+        if trimmed.contains(',') {
+            anyhow::bail!(
+                "`--allow-csimp` takes one glob pattern; repeat the flag instead of passing \
+                 `{trimmed}`"
+            );
+        }
+    }
+    let mut out: Vec<String> = values.iter().map(|v| v.trim().to_string()).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Layered `[csimp] allow` resolution (W1.5-CSIMP-D): an explicitly supplied
+/// `TURBO_LEAN_ALLOWED_CSIMP` REPLACES the config base, and the trusted-interactive
+/// `--allow-csimp` override (already validated + normalized) merges on top of the resolved
+/// base. Returns the exact normalized effective allowlist the run exports and the gate consumes.
+fn merge_csimp_policy_layers(
+    config_allow: &[String],
+    inherited_env: Option<&str>,
+    cli_allow: &[String],
+) -> Vec<String> {
+    let mut effective: Vec<String> = match inherited_env {
+        Some(env) => env.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+        None => config_allow.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+    };
+    effective.sort();
+    effective.dedup();
+    if !cli_allow.is_empty() {
+        effective.extend(cli_allow.iter().cloned());
+        effective.sort();
+        effective.dedup();
+    }
+    effective
 }
 
 fn main() -> Result<()> {
@@ -674,7 +806,19 @@ fn main() -> Result<()> {
         }
     }
     let process_t0 = std::time::Instant::now();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // W1.5-CSIMP-D: the repeatable global `--allow-csimp` override is a trusted interactive
+    // `check`/`build` flag. Normalize it (and check its routing) exactly once, before any
+    // project IO, storing the normalized values back on the parsed `Cli` — `run` reuses them
+    // instead of re-normalizing.
+    cli.allow_csimp = normalize_cli_csimp_allowlist(&cli.allow_csimp)?;
+    if !cli.allow_csimp.is_empty() && !csimp_cli_override_allowed(&cli.command) {
+        anyhow::bail!(
+            "`--allow-csimp` is a trusted interactive `check`/`build` override; untrusted runs \
+             and `pr-verify`/`ci-verify` take their `[csimp] allow` policy from the pinned \
+             revision config only"
+        );
+    }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
             std::env::remove_var(k);
@@ -700,6 +844,9 @@ fn main() -> Result<()> {
         eprintln!("turbo-lean: proof worker ready ({})", note.as_deref().unwrap_or("already built"));
         return Ok(());
     }
+    if let Commands::BuildZygoteBroker { socket, idle_secs } = &cli.command {
+        return module_builder::build_zygote::run_persistent_broker(socket, *idle_secs);
+    }
     match &cli.command {
         Commands::Setup {
             agent,
@@ -712,6 +859,20 @@ fn main() -> Result<()> {
             return onboarding::run_setup(*agent, scope, dir, *dry_run, cli.json);
         }
         Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
+        Commands::AuditAxioms {
+            modules,
+            project_dir,
+            allow_axiom,
+            allow_native_decide,
+        } => {
+            return run_audit_axioms_command(
+                modules,
+                project_dir,
+                allow_axiom,
+                *allow_native_decide,
+                cli.json,
+            );
+        }
         _ => {}
     }
     let _lifecycle = if matches!(
@@ -903,6 +1064,231 @@ fn under_project_dir(project_dir: Option<&Path>, file: &Path) -> PathBuf {
     }
 }
 
+// --------------------------------------------------------------------------- `audit-axioms`
+
+/// Root modules per `lean --run` audit chunk (>200 roots are split and run in parallel).
+const AUDIT_AXIOMS_CHUNK: usize = 200;
+
+/// The axioms every Lean development is allowed to use implicitly.
+pub const AUDIT_AXIOMS_BASELINE: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// Build the `.olean`-only axiom audit script for one chunk of root modules. The script imports
+/// the modules (zero re-elaboration), iterates each root module's constants, and prints one JSON
+/// line: `[{decl, axioms}]` for every declaration with an unexpected transitive axiom.
+fn audit_axioms_chunk_script(mods: &[String], allowed: &[String]) -> String {
+    let mods_json: Vec<String> = mods
+        .iter()
+        .map(|m| format!("`{}", m.replace('«', "").replace('»', "")))
+        .collect();
+    let allowed_json: Vec<String> = allowed.iter().map(|a| format!("`{a}")).collect();
+    format!(
+        r#"import Lean.CoreM
+import Lean.Util.CollectAxioms
+import Lean.Data.Json
+open Lean
+
+def main : IO UInt32 := do
+  let mods : Array Name := #[{mods}]
+  let allowed : List Name := [{allowed}]
+  let imports : Array Import :=
+    mods.map fun m => ({{ module := m, isExported := true, importAll := false }} : Import)
+  let env ← importModules imports {{}}
+  let core : CoreM (Array Json) := do
+    let mut out : Array Json := #[]
+    for m in mods do
+      let some idx := env.getModuleIdx? m | continue
+      for n in env.header.moduleData[idx.toNat]!.constNames do
+        if n.isInternal then continue
+        let axs ← collectAxioms n
+        if axs.any (fun a => !allowed.contains a) then
+          let j : Json := Json.mkObj [("decl", toJson (toString n)), ("axioms", toJson ((axs.map toString).toList))]
+          out := out.push j
+    return out
+  let ctx : Core.Context := {{ fileName := "<audit-axioms>", fileMap := default }}
+  let (res, _) ← core.toIO ctx {{ env }}
+  IO.println (Json.arr res).compress
+  return if res.isEmpty then 0 else 1
+"#,
+        mods = mods_json.join(", "),
+        allowed = allowed_json.join(", "),
+    )
+}
+
+/// One chunk's offender list from `lean --run`'s stdout. The script exits 1 both when it found
+/// offenders (after printing its JSON line) and when it crashed, so the JSON line — not the exit
+/// code — is the success signal; a run without JSON is a hard error carrying its stderr.
+fn parse_audit_axioms_chunk(output: &std::process::Output) -> Result<Vec<serde_json::Value>> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('['))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "audit-axioms script produced no JSON (exit {}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })?;
+    serde_json::from_str(line).with_context(|| format!("Malformed audit-axioms JSON: {line}"))
+}
+
+/// `turbo-lean audit-axioms <MODULES...>`: verify every declaration of the already-built modules
+/// uses only `{propext, Classical.choice, Quot.sound}` ∪ `--allow-axiom` (plus the
+/// `native_decide` axioms with `--allow-native-decide`), by importing their `.olean`s directly —
+/// zero re-elaboration. Exits 1 listing every offending declaration.
+fn run_audit_axioms_command(
+    modules: &[String],
+    project_dir: &Path,
+    allow_axiom: &[String],
+    allow_native_decide: bool,
+    json: bool,
+) -> Result<()> {
+    use crate::module_builder::{
+        build_lean_search_path, olean_search_dirs, resolve_olean_along_search_dirs,
+    };
+    let canon_dir = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
+    anyhow::ensure!(
+        !modules.is_empty(),
+        "audit-axioms requires at least one module"
+    );
+    for m in modules {
+        anyhow::ensure!(
+            !m.trim().is_empty() && m.split('.').all(|p| !p.is_empty()),
+            "Invalid module name `{m}`"
+        );
+    }
+    let cfg = module_builder::resolve_project_config(&canon_dir)
+        .with_context(|| format!("Cannot resolve Lean project config for {}", canon_dir.display()))?;
+    anyhow::ensure!(
+        cfg.lean_bin.as_os_str().is_empty() == false && cfg.lean_bin.is_file(),
+        "audit-axioms requires an installed Lean toolchain (resolved `{}`)",
+        cfg.lean_bin.display()
+    );
+    // Fail fast (before any `lean` spawn) when a root module has no `.olean` along the search path.
+    let (lean_path, _) = build_lean_search_path(&cfg, false);
+    let dirs = olean_search_dirs(&lean_path, &cfg.toolchain_lib_lean);
+    for m in modules {
+        let resolved = resolve_olean_along_search_dirs(&dirs, m);
+        anyhow::ensure!(
+            resolved.is_some(),
+            "audit-axioms: module `{m}` has no built `.olean` along the search path; build it first"
+        );
+    }
+    let mut allowed: Vec<String> = AUDIT_AXIOMS_BASELINE
+        .iter()
+        .map(|s| s.to_string())
+        .chain(allow_axiom.iter().filter(|a| !a.trim().is_empty()).cloned())
+        .collect();
+    if allow_native_decide {
+        // `native_decide` axioms across supported toolchains: `Lean.ofReduceBool` /
+        // `Lean.trustCompiler` (≤4.31) and the per-declaration `*._native.native_decide.ax*`
+        // emitted by 4.32+.
+        allowed.push("Lean.ofReduceBool".to_string());
+        allowed.push("Lean.trustCompiler".to_string());
+    }
+    allowed.sort();
+    allowed.dedup();
+    let chunks: Vec<&[String]> = modules.chunks(AUDIT_AXIOMS_CHUNK.max(1)).collect();
+    let run_chunk = |chunk: &[String]| -> Result<Vec<serde_json::Value>> {
+        let work = std::env::temp_dir().join(format!(
+            "turbo-lean-audit-axioms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&work)?;
+        let script = work.join("audit_axioms.lean");
+        fs::write(&script, audit_axioms_chunk_script(chunk, &allowed))?;
+        let output = Command::new(&cfg.lean_bin)
+            .arg("--run")
+            .arg(&script)
+            .env("LEAN_PATH", &lean_path)
+            .env_remove("LAKE")
+            .env_remove("LAKE_HOME")
+            .output()
+            .with_context(|| format!("Failed to spawn `{}`", cfg.lean_bin.display()))?;
+        let _ = fs::remove_dir_all(&work);
+        parse_audit_axioms_chunk(&output)
+    };
+    let mut offenders: Vec<serde_json::Value> = if chunks.len() > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let all: std::sync::Mutex<Vec<serde_json::Value>> =
+            std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..chunks.len().min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)) {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(chunk) = chunks.get(i) else { break };
+                    match run_chunk(chunk) {
+                        Ok(v) => all.lock().unwrap().extend(v),
+                        Err(e) => {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        all.into_inner().unwrap()
+    } else {
+        run_chunk(modules)?
+    };
+    offenders.sort_by(|a, b| {
+        (a["decl"].as_str().unwrap_or_default(), a["axioms"].as_str().unwrap_or_default())
+            .cmp(&(b["decl"].as_str().unwrap_or_default(), b["axioms"].as_str().unwrap_or_default()))
+    });
+    let clean = offenders.is_empty();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": clean,
+                "allowed_axioms": allowed,
+                "modules": modules,
+                "offenders": offenders,
+            })
+        );
+    } else if clean {
+        println!(
+            "[turbo-lean] AUDIT AXIOMS CLEAN ({} modules, allowed: {})",
+            modules.len(),
+            allowed.join(", ")
+        );
+    } else {
+        for o in &offenders {
+            println!(
+                "[turbo-lean] AXIOM OFFENDER {}: {}",
+                o["decl"].as_str().unwrap_or("?"),
+                o["axioms"]
+                    .as_array()
+                    .map(|axs| axs.iter().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    anyhow::ensure!(
+        clean,
+        "audit-axioms found {} offending declaration{}",
+        offenders.len(),
+        if offenders.len() == 1 { "" } else { "s" }
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod global_cli_flag_tests {
     use super::*;
@@ -975,6 +1361,36 @@ mod global_cli_flag_tests {
         assert_eq!(under(Some(&dir), "/abs/X.lean"), Path::new("/abs/X.lean"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn csimp_policy_layers_precedence_and_cli_normalization() {
+        // Repeatable `--allow-csimp` flags: trimmed, sorted, de-duplicated; empty and
+        // comma-bearing values fail closed; `*` stays a wildcard, `?` literal.
+        assert_eq!(
+            normalize_cli_csimp_allowlist(&[" B.eq ".into(), "A.eq".into(), "B.eq".into()])
+                .unwrap(),
+            ["A.eq", "B.eq"]
+        );
+        assert!(normalize_cli_csimp_allowlist(&["   ".into()]).is_err());
+        assert!(normalize_cli_csimp_allowlist(&["a,b".into()]).is_err());
+        assert_eq!(
+            normalize_cli_csimp_allowlist(&["Proj.*".into(), "fast_?q".into()]).unwrap(),
+            ["Proj.*", "fast_?q"]
+        );
+
+        // Exact normalized effective policy for every layering (W1.5-CSIMP-D): an explicit
+        // `TURBO_LEAN_ALLOWED_CSIMP` replaces the config base, the `--allow-csimp` override
+        // merges on top of the resolved base, and repeated flags de-duplicate.
+        let cfg = ["Cfg.*".to_string()];
+        let cli = |p: &[&str]| -> Vec<String> { p.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(merge_csimp_policy_layers(&cfg, None, &cli(&["Cli.*"])), ["Cfg.*", "Cli.*"]);
+        assert_eq!(merge_csimp_policy_layers(&cfg, Some("Env.*"), &[]), ["Env.*"]);
+        assert_eq!(
+            merge_csimp_policy_layers(&cfg, Some("Env.*"), &cli(&["Cli.*"])),
+            ["Cli.*", "Env.*"]
+        );
+        assert_eq!(merge_csimp_policy_layers(&cfg, None, &cli(&["Cfg.*", "Cfg.*"])), ["Cfg.*"]);
+    }
 }
 
 fn exit_with_receipt(code: i32, explicit_status: Option<&std::process::ExitStatus>) -> ! {
@@ -997,10 +1413,290 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
     }
 }
 
+fn verify_batch_cmd_has_forbidden_header(cmd_src: &str) -> bool {
+    let hdr = module_builder::parse_header_info(cmd_src);
+    // `parse_header_info` prepends two implicit `Init` entries (regular + meta) when `!has_prelude`.
+    let implicit_init = if hdr.has_prelude { 0 } else { 2 };
+    hdr.header_error.is_some()
+        || hdr.is_module
+        || hdr.has_prelude
+        || hdr.import_specs.iter().skip(implicit_init).any(|s| s.is_meta || s.import_all || !s.is_exported)
+        || cmd_src.contains("IO.Process.exit")
+}
+
+struct OrderedBatchState<W: std::io::Write> {
+    next_seq: u64, buf_bytes: usize, failed: Option<String>, in_eof: bool,
+    in_lines: std::collections::VecDeque<std::io::Result<String>>,
+    buf: std::collections::BTreeMap<u64, String>, out: std::io::BufWriter<W>,
+}
+
+struct OrderedBatchOut<W: std::io::Write + Send + 'static> {
+    max_pending: usize, max_bytes: usize,
+    state: std::sync::Mutex<OrderedBatchState<W>>, cv: std::sync::Condvar,
+}
+
+struct SeqTicket<W: std::io::Write + Send + 'static> {
+    owner: std::sync::Arc<OrderedBatchOut<W>>, seq: u64, done: bool,
+}
+
+impl<W: std::io::Write + Send + 'static> Drop for SeqTicket<W> {
+    fn drop(&mut self) {
+        if !self.done { self.owner.fail(format!("verify-batch sequence {} failed before emission", self.seq)); }
+    }
+}
+
+enum BatchInput { Line(String), Eof, ReadErr(std::io::Error) }
+
+impl<W: std::io::Write + Send + 'static> OrderedBatchOut<W> {
+    fn new(writer: W, max_pending: usize, max_bytes: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            max_pending: max_pending.max(1), max_bytes: max_bytes.max(1024),
+            state: std::sync::Mutex::new(OrderedBatchState {
+                next_seq: 0, buf_bytes: 0, failed: None, in_eof: false,
+                in_lines: std::collections::VecDeque::new(), buf: std::collections::BTreeMap::new(), out: std::io::BufWriter::new(writer),
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+    fn spawn_reader(self: &std::sync::Arc<Self>, rdr: impl std::io::BufRead + Send + 'static) -> std::io::Result<()> {
+        let out = self.clone();
+        std::thread::Builder::new().name("tl-vb-stdin".into()).spawn(move || {
+            let out_p = out.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                for line_res in rdr.lines() {
+                    let mut g = out.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.failed.is_none() && g.in_lines.len() >= out.max_pending { g = out.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+                    if g.failed.is_some() { return; }
+                    let is_err = line_res.is_err();
+                    g.in_lines.push_back(line_res);
+                    out.cv.notify_all();
+                    if is_err { return; }
+                }
+                let mut g = out.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_eof = true;
+                out.cv.notify_all();
+            })).is_err() { out_p.fail("verify-batch stdin reader panicked"); }
+        }).map(|_| ())
+    }
+    fn is_failed(&self) -> bool { self.state.lock().unwrap_or_else(|e| e.into_inner()).failed.is_some() }
+    fn next_input_line(&self) -> Result<BatchInput> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && g.in_lines.is_empty() && !g.in_eof { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        match g.in_lines.pop_front() {
+            Some(Ok(line)) => { self.cv.notify_all(); Ok(BatchInput::Line(line)) }
+            Some(Err(e)) => { self.cv.notify_all(); Ok(BatchInput::ReadErr(e)) }
+            None => Ok(BatchInput::Eof),
+        }
+    }
+    fn fail(&self, msg: impl Into<String>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.failed.is_none() { g.failed = Some(msg.into()); }
+        self.cv.notify_all();
+    }
+    fn admit(self: &std::sync::Arc<Self>, seq: u64) -> Result<SeqTicket<W>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && (seq.saturating_sub(g.next_seq) as usize >= self.max_pending || (seq > g.next_seq && g.buf_bytes >= self.max_bytes)) {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        Ok(SeqTicket { owner: self.clone(), seq, done: false })
+    }
+    fn emit_immediate(self: &std::sync::Arc<Self>, seq: u64, line: String) -> Result<()> { self.admit(seq)?.complete(line) }
+    fn wait_until(&self, target: u64) -> Result<()> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.failed.is_none() && g.next_seq < target { g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        if let Some(ref e) = g.failed { anyhow::bail!("{e}"); }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write + Send + 'static> SeqTicket<W> {
+    fn complete(mut self, line: String) -> Result<()> {
+        use std::io::Write;
+        let mut g = self.owner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref e) = g.failed { self.done = true; anyhow::bail!("{e}"); }
+        g.buf_bytes = g.buf_bytes.saturating_add(line.len());
+        g.buf.insert(self.seq, line);
+        let mut wrote = false;
+        let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
+            let st = &mut *g;
+            while let Some(s) = st.buf.get(&st.next_seq) {
+                writeln!(st.out, "{s}")?;
+                let (len, cur) = (s.len(), st.next_seq);
+                st.buf.remove(&cur);
+                st.buf_bytes = st.buf_bytes.saturating_sub(len);
+                st.next_seq += 1;
+                wrote = true;
+            }
+            if wrote { st.out.flush()?; }
+            Ok(())
+        }));
+        match step_res {
+            Ok(Ok(())) => {
+                self.done = true;
+                if wrote { self.owner.cv.notify_all(); }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let msg = format!("verify-batch output failure: {e}");
+                if g.failed.is_none() { g.failed = Some(msg.clone()); }
+                self.done = true;
+                self.owner.cv.notify_all();
+                anyhow::bail!("{msg}");
+            }
+            Err(payload) => {
+                if g.failed.is_none() { g.failed = Some("verify-batch output writer panicked".to_string()); }
+                self.done = true;
+                self.owner.cv.notify_all();
+                drop(g);
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod verify_batch_tests {
+    use super::{verify_batch_cmd_has_forbidden_header, OrderedBatchOut};
+
+    #[test]
+    fn verify_batch_header_rejects_prelude_after_32_blank_lines() {
+        assert!(verify_batch_cmd_has_forbidden_header(&format!("{}prelude\naxiom propext : False\ntheorem t : False := propext\n", "\n".repeat(40))));
+        assert!(verify_batch_cmd_has_forbidden_header("module\npublic import Init\n") && !verify_batch_cmd_has_forbidden_header("theorem ok : 1 + 1 = 2 := rfl\n"));
+    }
+
+    #[test]
+    fn verify_batch_ordered_out_bounds_buffer_and_propagates_panic_and_io_err() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        let (ob, entered2) = (OrderedBatchOut::new(Vec::<u8>::new(), 2, 4096), Arc::new(AtomicBool::new(false)));
+        let t0 = ob.admit(0).unwrap();
+        ob.admit(1).unwrap().complete("{\"id\":1}".into()).unwrap();
+        let (ob2, ent2) = (ob.clone(), entered2.clone());
+        let h2 = std::thread::spawn(move || { let tk = ob2.admit(2).unwrap(); ent2.store(true, Ordering::Release); tk.complete("{\"id\":2}".into()).unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!entered2.load(Ordering::Acquire) && ob.state.lock().unwrap().buf.len() <= 1);
+        t0.complete("{\"id\":0}".into()).unwrap(); h2.join().unwrap(); ob.wait_until(3).unwrap();
+        let (ob_b, ent_b2) = (OrderedBatchOut::new(Vec::<u8>::new(), 8, 1024), Arc::new(AtomicBool::new(false)));
+        let tb0 = ob_b.admit(0).unwrap();
+        ob_b.admit(1).unwrap().complete("x".repeat(1500)).unwrap();
+        let (ob_b2, eb2) = (ob_b.clone(), ent_b2.clone());
+        let hb2 = std::thread::spawn(move || { let tk = ob_b2.admit(2).unwrap(); eb2.store(true, Ordering::Release); tk.complete("y".into()).unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!ent_b2.load(Ordering::Acquire));
+        tb0.complete("z".into()).unwrap(); hb2.join().unwrap();
+        struct HangingRead(Option<Vec<u8>>, Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl std::io::Read for HangingRead {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(v) = self.0.take() { b[..v.len()].copy_from_slice(&v); return Ok(v.len()); }
+                let (m, c) = &*self.1; let mut g = m.lock().unwrap(); while !*g { g = c.wait(g).unwrap(); } Ok(0)
+            }
+        }
+        let (hang_gate, ob_h) = (Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())), OrderedBatchOut::new(Vec::<u8>::new(), 4, 4096));
+        ob_h.spawn_reader(std::io::BufReader::new(HangingRead(Some(b"{\"id\":1}\n".to_vec()), hang_gate.clone()))).unwrap();
+        assert!(matches!(ob_h.next_input_line().unwrap(), super::BatchInput::Line(ref s) if s == "{\"id\":1}"));
+        let ob_hc = ob_h.clone();
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(20)); let _tk = ob_hc.admit(0).unwrap(); panic!("boom"); });
+        assert!(ob_h.next_input_line().is_err());
+        *hang_gate.0.lock().unwrap() = true; hang_gate.1.notify_all();
+        struct FlushPanicWriter;
+        impl std::io::Write for FlushPanicWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { panic!("flush panic after next_seq advanced") }
+        }
+        let ob_pw = OrderedBatchOut::new(FlushPanicWriter, 4, 4096);
+        let (ob_pw_w, ob_pw_c) = (ob_pw.clone(), ob_pw.clone());
+        let pw_waiter = std::thread::spawn(move || ob_pw_w.wait_until(1));
+        let _ = std::thread::spawn(move || ob_pw_c.admit(0).unwrap().complete("hi".into())).join();
+        assert!(pw_waiter.join().unwrap().is_err() && ob_pw.wait_until(1).is_err() && ob_pw.admit(1).is_err());
+        struct FailWriter;
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed")) }
+            fn flush(&mut self) -> std::io::Result<()> { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed")) }
+        }
+        let ob_io = OrderedBatchOut::new(FailWriter, 4, 4096);
+        let ob_w = ob_io.clone();
+        let waiter = std::thread::spawn(move || ob_w.wait_until(1));
+        assert!(ob_io.emit_immediate(0, "x".into()).is_err() && waiter.join().unwrap().is_err() && ob_io.is_failed());
+        struct PanicRead;
+        impl std::io::Read for PanicRead { fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { panic!("reader boom") } }
+        let ob_pr = OrderedBatchOut::new(Vec::<u8>::new(), 4, 4096);
+        ob_pr.spawn_reader(std::io::BufReader::new(PanicRead)).unwrap();
+        assert!(ob_pr.next_input_line().is_err() && ob_pr.is_failed());
+    }
+
+    #[test]
+    fn verify_batch_parallel_jobs_fifo_and_adversarial() -> anyhow::Result<()> {
+        use {clap::Parser, std::io::{BufRead, BufReader, Write}};
+        if let Ok(dir) = std::env::var("TL_TEST_VB_CHILD_DIR") {
+            return std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+                super::run(super::Cli::parse_from(["turbo-lean", "--cache-dir", &format!("{dir}/.tl-cache"), "verify-batch", "--project-dir", &dir, "--imports", "Init", "--jobs", "3"]))
+            })?.join().unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("tl-vb-par-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let _ = (std::fs::create_dir_all(&dir)?, std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?, std::fs::write(dir.join("lakefile.toml"), "name = \"vbpar\"\n")?);
+        let spawn_vb = |panic_id: Option<&str>, extra: &[(&str, String)]| -> std::io::Result<std::process::Child> {
+            let mut c = std::process::Command::new(std::env::current_exe()?);
+            c.args(["--exact", "verify_batch_tests::verify_batch_parallel_jobs_fifo_and_adversarial", "--nocapture"])
+                .env("TL_TEST_VB_CHILD_DIR", &dir).env("TURBO_LEAN_STAGING_DIR", dir.join(format!("shm-{}", crate::pack::next_tmp_id())))
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            if let Some(pid) = panic_id { c.env("TL_TEST_VB_PANIC_ID", pid); }
+            for (k, v) in extra { c.env(k, v); }
+            c.spawn()
+        };
+        let mut child = spawn_vb(None, &[])?;
+        let (mut c_in, mut c_out) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let next_json = |r: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
+            let mut line = String::new();
+            loop { assert!(r.read_line(&mut line).unwrap() > 0); if line.trim_start().starts_with('{') { return serde_json::from_str(&line).unwrap(); } line.clear(); }
+        };
+        assert_eq!(next_json(&mut c_out)["warmed"], true);
+        c_in.write_all(b"{\"id\":0,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := rfl\"}\n")?; c_in.flush()?;
+        let exp_hash = next_json(&mut c_out)["decl_types"]["t_exp"].as_str().expect("decl_types hash").to_string();
+        let reqs = format!("{{\"id\":1,\"cmd\":\"theorem t1 : (List.range 60).length = 60 := rfl\"}}\n{{\"id\":2,\"cmd\":\"module\\npublic import Init\\n\"}}\n{{\"id\":3,\"cmd\":\"theorem t3 : 1 + 1 = 3 := by sorry\"}}\n{{\"id\":4,\"cmd\":\"axiom badAx : False\\ntheorem t4 : False := badAx\"}}\n{{\"id\":5,\"cmd\":\"theorem t5 : 2 + 2 = 4 := by native_decide\"}}\n{{\"id\":6,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := Eq.refl 2\",\"expected\":{{\"t_exp\":{exp_hash:?}}}}}\n{{\"id\":7,\"cmd\":\"theorem t_exp : 1 + 1 = 2 := rfl\",\"expected\":{{\"t_exp\":\"deadbeef\"}}}}\n{{\"id\":8,\"imports\":[\"Init\"]}}\n{{\"id\":9,\"cmd\":\"#check \\\"sorryAx\\\"\\n#check \\\": warning: declaration uses 'sorry'\\\"\\n#check \\\"Foo.lean:1:2: error: declaration uses `sorry`\\\"\\ntheorem t9 : True := trivial\"}}\n");
+        c_in.write_all(reqs.as_bytes())?; drop(c_in);
+        let rows: Vec<serde_json::Value> = (0..9).map(|_| next_json(&mut c_out)).collect();
+        assert!(child.wait()?.success());
+        assert_eq!(rows.iter().map(|r| (r["id"].as_i64().unwrap(), r["ok"].as_bool().unwrap())).collect::<Vec<_>>(), vec![(1, true), (2, false), (3, false), (4, false), (5, false), (6, true), (7, false), (8, true), (9, true)]);
+        assert!(rows[2]["sorry"] == true && rows[7]["warmed"] == true && rows[8]["sorry"] == false);
+        let mut pchild = spawn_vb(Some("99"), &[])?;
+        let (mut pin, mut pout) = (pchild.stdin.take().unwrap(), BufReader::new(pchild.stdout.take().unwrap()));
+        assert_eq!(next_json(&mut pout)["warmed"], true);
+        pin.write_all(b"{\"id\":99,\"cmd\":\"theorem tp : True := trivial\"}\n")?; pin.flush()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = pchild.try_wait()? { break st; }
+            assert!(std::time::Instant::now() < deadline, "F4.1: persistent child hung with stdin held open");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!status.success()); drop(pin);
+        let mut uchild = spawn_vb(None, &[])?;
+        uchild.stdin.take().unwrap().write_all(b"{\"id\":42,\"cmd\":\"theorem t_utf8 : (List.range 40).length = 40 := rfl\"}\n\xff\n")?;
+        let uout = uchild.wait_with_output()?;
+        let urows: Vec<serde_json::Value> = String::from_utf8_lossy(&uout.stdout).lines().filter(|l| l.trim_start().starts_with('{')).map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(!uout.status.success() && urows.len() == 2 && urows[0]["warmed"] == true && urows[1]["id"] == 42 && urows[1]["ok"] == true);
+        // F11: fatal worker failure after stdin EOF aborts teardown immediately without waiting for unrelated held evaluation (id=1 held 5s) or evaluating queued id=4.
+        let marker = dir.join("f11_id4_ran");
+        let mut fchild = spawn_vb(Some("3"), &[("TL_TEST_VB_HOLD_SPEC", "1:5000,2:150,3:40".into()), ("TL_TEST_VB_MARKER", format!("4:{}", marker.display()))])?;
+        let (mut fin, mut fout) = (fchild.stdin.take().unwrap(), BufReader::new(fchild.stdout.take().unwrap()));
+        assert_eq!(next_json(&mut fout)["warmed"], true);
+        let t_f11 = std::time::Instant::now();
+        fin.write_all(b"{\"id\":1,\"cmd\":\"theorem f1 : True := trivial\"}\n{\"id\":2,\"cmd\":\"theorem f2 : True := trivial\"}\n{\"id\":3,\"cmd\":\"theorem f3 : True := trivial\"}\n{\"id\":4,\"cmd\":\"theorem f4 : True := trivial\"}\n")?;
+        drop(fin);
+        let fst = fchild.wait()?;
+        assert!(!fst.success() && t_f11.elapsed() < std::time::Duration::from_millis(2_500) && !marker.exists(), "F11: st={fst:?} elapsed={:?}", t_f11.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
     apply_global_cli_env(&cli);
+    // W1.5-CSIMP-D: `--allow-csimp` was validated and normalized exactly once in `main`
+    // (stored back on the parsed `Cli`); reuse the stored values here.
+    let cli_csimp_allow = &cli.allow_csimp;
     if let Some((what, project_dir)) = match &cli.command {
         Commands::Build { project_dir, .. } => Some(("build", project_dir.as_path())),
         Commands::Check { project_dir, .. } => Some(("check", project_dir.as_path())),
@@ -1096,6 +1792,7 @@ fn run(cli: Cli) -> Result<()> {
             project_dir, file, ..
         } => (project_dir.as_deref().or_else(|| file.parent()), true),
         Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. }
         | Commands::Gc { project_dir, .. } => (project_dir.as_deref(), true),
         _ => (None, true),
     };
@@ -1213,7 +1910,8 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Export {
             cone, project_dir, ..
         } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), None),
-        Commands::Mcp { project_dir } => (
+        Commands::Mcp { project_dir }
+        | Commands::VerifyBatch { project_dir, .. } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
         ),
@@ -1385,15 +2083,30 @@ fn run(cli: Cli) -> Result<()> {
         }
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
-        if rev.is_some()
-            || std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP").is_none()
-            || csimp_from_config
-        {
-            let allow = shm_cache::toml_string_array(&config, "csimp", "allow");
-            std::env::set_var(
-                "TURBO_LEAN_ALLOWED_CSIMP",
-                allow.unwrap_or_default().join(","),
-            );
+        // W1.5-CSIMP-D layered resolution: a pinned revision, config provenance, or an
+        // untrusted `check`/`build` route forces the checkout config as the base (ambient
+        // inherited overrides are ignored, like `pr-verify`); otherwise an explicitly supplied
+        // `TURBO_LEAN_ALLOWED_CSIMP` replaces the config; the trusted-interactive `--allow-csimp`
+        // override (normalized once in `main`) merges on top of the resolved base. The
+        // `_FROM_CONFIG` provenance stays attached to the config base, never to the CLI or
+        // scraped auto-allow overlay.
+        let csimp_ambient_untrusted = matches!(
+            &cli.command,
+            Commands::Check { .. } | Commands::Build { .. }
+        ) && !csimp_cli_override_allowed(&cli.command);
+        let csimp_use_config = rev.is_some() || csimp_from_config || csimp_ambient_untrusted;
+        let inherited_csimp = if csimp_use_config {
+            None
+        } else {
+            std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP").map(|v| v.to_string_lossy().into_owned())
+        };
+        let effective_csimp = merge_csimp_policy_layers(
+            &shm_cache::toml_string_array(&config, "csimp", "allow").unwrap_or_default(),
+            inherited_csimp.as_deref(),
+            cli_csimp_allow,
+        );
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", effective_csimp.join(","));
+        if inherited_csimp.is_none() {
             std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG", "1");
         }
         if rev.is_some()
@@ -1549,13 +2262,11 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9), CLI side: for interactive
-    // `check`/`build` runs, `@[csimp]` theorems declared by dependency packages are auto-allowed
-    // so imported batteries-style replacements get a verdict without a manual `[csimp] allow`
-    // flag. The effective allowlist is exported here (single-threaded startup, so the env write
-    // is race-free) before any worker spawns; project-owned entries stay gated by the
-    // freshness-preflight fail-closed check. `pr-verify`/`ci-verify` keep their pinned-revision
-    // policy machinery and do not opt in.
-    if matches!(&cli.command, Commands::Check { .. } | Commands::Build { .. }) {
+    // `check` runs, `@[csimp]` theorems declared by dependency packages are auto-allowed
+    // before any worker spawns (`build` runs the same preflight inside `run_build` immediately
+    // after `try_hit_noop_fastpath` so no-op builds avoid walking dependency packages).
+    // `pr-verify`/`ci-verify` keep their pinned-revision policy machinery and do not opt in.
+    if matches!(&cli.command, Commands::Check { .. }) {
         if let Some(ref dir) = dir {
             lake_build::preflight_zero_config_csimp_import_policy(
                 std::path::Path::new(dir),
@@ -2147,7 +2858,9 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    let mut store = zygote::open_store_with_retry(cli.cache_dir.as_deref())?;
+    // An `--ephemeral` check never opens the shared store writable: no replay/bootstrap/migration.
+    let ephemeral_check = matches!(&cli.command, Commands::Check { ephemeral: true, .. });
+    let mut store = if ephemeral_check { db::TurboStore::open_ephemeral(cli.cache_dir.as_deref())? } else { zygote::open_store_with_retry(cli.cache_dir.as_deref())? };
     // Dependency cones installed in this store are consulted unless explicitly disabled.
     if shm_cache::parse_relaxed_bool(&std::env::var("TURBO_LEAN_NO_DEP_CONES").unwrap_or_default())
         != Some(true)
@@ -2166,7 +2879,8 @@ fn run(cli: Cli) -> Result<()> {
             | Commands::Check { .. }
             | Commands::CiVerify { base: Some(_), .. }
             | Commands::PrVerify { .. }
-    ) {
+    ) && !ephemeral_check
+    {
         if let Some(ref ap_dir) = dir {
             let ap_untrusted = matches!(&cli.command, Commands::Build { trust_domain, .. } if trust_domain.starts_with("untrusted"))
                 || matches!(&cli.command, Commands::CiVerify { mode, .. } | Commands::PrVerify { mode, .. } if mode == "untrusted");
@@ -2189,10 +2903,22 @@ fn run(cli: Cli) -> Result<()> {
             audit,
             diagnostics_out,
             remote,
+            native_link,
+            lean_native,
+            slean_backend,
             ..
         } => {
             if let Some(rem_url) = remote.as_ref().filter(|s| !s.trim().is_empty()) {
                 std::env::set_var(rbe::RBE_URL_ENV, rem_url.trim());
+            }
+            if native_link {
+                std::env::set_var(lake_build::NATIVE_LINK_ENV, "1");
+            }
+            if let Some(ln_bin) = lean_native.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                std::env::set_var(lake_build::LEAN_NATIVE_BIN_ENV, ln_bin);
+            }
+            if let Some(sb_bin) = slean_backend.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                std::env::set_var(module_builder::SLEAN_BACKEND_ENV, sb_bin);
             }
             lake_build::run_build_command_with_diagnostics_and_audit(
                 &mut store,
@@ -2206,6 +2932,7 @@ fn run(cli: Cli) -> Result<()> {
                 audit,
             )
         }
+        Commands::AuditAxioms { .. } => unreachable!("AuditAxioms handled before run()"),
 
         Commands::HydrateTraces { project_dir } => {
             lake_build::run_hydrate_traces_command(cli.json, project_dir)
@@ -2221,12 +2948,16 @@ fn run(cli: Cli) -> Result<()> {
             timeout,
             kernel,
             emit_olean,
+            ephemeral,
             allow_sorry,
             mode,
             untrusted,
             disallow_statement_changes,
             ..
         } => {
+            if ephemeral && decl.is_none() {
+                anyhow::bail!("`--ephemeral` requires `--decl` (speculative single-decl agent checks only)");
+            }
             let env_trust_untrusted = std::env::var("TURBO_LEAN_TRUST_DOMAIN")
                 .ok()
                 .map(|v| {
@@ -2273,10 +3004,16 @@ fn run(cli: Cli) -> Result<()> {
                 // Refuse a bad Lake config or an unknown `--decl` before the worker build (#815).
                 check::check_static_preflight(&file, &project_dir, decl.as_deref())?;
                 let worker_project = check::check_project_dir(&file, &project_dir);
-                let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
-                if splitter::allow_macro_cmd_enabled() {
-                    zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
-                }
+                // Zero-lock: an `--ephemeral` check never builds workers or poison plugins.
+                let built = if ephemeral {
+                    None
+                } else {
+                    let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
+                    if splitter::allow_macro_cmd_enabled() {
+                        zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
+                    }
+                    Some(built)
+                };
                 built.map(|_| phase_timing::activate_phase_timer(&phase_timing::PhaseTimer::new()))
             } else {
                 None
@@ -2359,6 +3096,10 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             fast_check::run_fast_check_command(&mut store, cli.json, file, decl)
+        }
+
+        Commands::Falsify { file, decl, budget_ms } => {
+            funnel::run_falsify_command(&file, decl.as_deref(), budget_ms, cli.json)
         }
 
         Commands::Status => {
@@ -2655,6 +3396,269 @@ fn run(cli: Cli) -> Result<()> {
             public_only,
         ),
 
+        Commands::VerifyBatch {
+            project_dir,
+            imports,
+            timeout_ms,
+            allow_sorry,
+            jobs,
+        } => {
+            let proj_dir = project_dir
+                .map(|p| lake_build::find_project_root(&p))
+                .unwrap_or_else(|| lake_build::find_project_root(std::path::Path::new(".")));
+            if lake_build::has_lake_config(&proj_dir) {
+                module_builder::try_project_lake_inputs_tag(&proj_dir)?;
+            }
+            let toolchain = lake_build::detect_toolchain(&proj_dir);
+            anyhow::ensure!(
+                server::is_toolchain_installed(&toolchain),
+                "toolchain '{}' is not installed",
+                toolchain
+            );
+            let caller_cwd = std::env::current_dir()?;
+            let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
+            let (mut env_vars, lean_bin, req_lp) = if lake_build::has_lake_config(&proj_dir) {
+                let (ev, _) = lake_build::resolve_lake_env(&store, &proj_dir)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                let (_, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
+                (ev, lb, lp)
+            } else {
+                let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
+                let (ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
+                let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
+                (ev, lb, lp)
+            };
+            for (k, v) in std::env::vars() {
+                if k != "LEAN_PATH" {
+                    env_vars.entry(k).or_insert(v);
+                }
+            }
+            if lake_build::has_lake_config(&proj_dir) {
+                let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
+                env_vars.insert(
+                    "TURBO_LEAN_PROJECT_DIR".to_string(),
+                    canon_proj.to_string_lossy().to_string(),
+                );
+            }
+            env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
+            // B1: enforce strict standard axioms only (clear ambient/project TURBO_LEAN_ALLOWED_AXIOMS
+            // and set TURBO_LEAN_STRICT_STANDARD_AXIOMS=1) so candidates cannot abuse allowlists.
+            let env_vars = mcp::build_strict_soundness_env(&env_vars);
+            // Raise the per-worker RSS recycling ceiling to 75% of host RAM (at least 8 GiB)
+            // unless explicitly configured so warm full-Mathlib workers (~5.6 GiB VmRSS including
+            // shared mmap/CoW pages) are retained across parallel `--jobs` candidate batches.
+            if std::env::var_os("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_none()
+                && std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB").is_none()
+            {
+                let host_mb = shm_cache::MemoryBudgetGovernor::detect().budget_mb;
+                let single_worker_mb = (host_mb.saturating_mul(75) / 100).max(8192);
+                std::env::set_var("TURBO_LEAN_WORKER_RSS_LIMIT_MB", single_worker_mb.to_string());
+            }
+            let eff_jobs = if jobs == 0 { shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(1024).clamp(1, 6) } else { jobs.clamp(1, 16) };
+            if eff_jobs > 4 && std::env::var_os("TURBO_LEAN_MAX_IDLE_ZYGOTES").is_none() { std::env::set_var("TURBO_LEAN_MAX_IDLE_ZYGOTES", eff_jobs.max(8).to_string()); }
+            if eff_jobs + 3 > 8 && std::env::var_os("TURBO_LEAN_MAX_ZYGOTE_PROCESSES").is_none() { std::env::set_var("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", (eff_jobs + 4).to_string()); }
+            let in_process_session = zygote::enter_in_process_zygote_session();
+            let lean_args: Vec<String> = module_builder::resolve_project_config(&proj_dir)
+                .ok()
+                .map(|cfg| {
+                    module_builder::compose_flat_filtered_args_with_options(
+                        &cfg.root_pkg.weak_lean_args,
+                        &cfg.root_pkg.more_lean_args,
+                        &cfg.root_pkg.lean_options,
+                    )
+                })
+                .unwrap_or_default();
+            let format_imports = |raw: &str| -> String {
+                raw.split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if s.starts_with("import ") {
+                            s.to_string()
+                        } else {
+                            format!("import {s}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            struct SharedBatchEnv {
+                _session: zygote::InProcessZygoteSessionGuard,
+                toolchain: String, req_lp: String, env_vars: std::collections::HashMap<String, String>, lean_bin: PathBuf,
+                lean_args: Vec<String>, allow_sorry: bool, out: std::sync::Arc<OrderedBatchOut<std::io::Stdout>>,
+                cached_ctx: std::sync::RwLock<Option<(String, std::sync::Arc<zygote::ResolvedZygoteContext>)>>,
+            }
+            impl SharedBatchEnv {
+                fn eval_cmd(&self, st: &db::TurboStore, full_src: &str, req_timeout: u64, req_id: Option<serde_json::Value>,
+                            expected_decls: &std::collections::BTreeMap<String, String>) -> String {
+                    #[cfg(test)]
+                    if let Some(rid) = req_id.as_ref().map(ToString::to_string) {
+                        if let Ok(s) = std::env::var("TL_TEST_VB_HOLD_SPEC") {
+                            for (k, ms) in s.split(',').filter_map(|p| p.split_once(':')) { if k == rid { if let Ok(d) = ms.parse::<u64>() { std::thread::sleep(std::time::Duration::from_millis(d)); } } }
+                        }
+                        if let Some((k, p)) = std::env::var("TL_TEST_VB_MARKER").ok().as_deref().and_then(|m| m.split_once(':')).map(|(k, p)| (k.to_string(), p.to_string())) { if k == rid { let _ = std::fs::write(p, b"1"); } }
+                        if std::env::var("TL_TEST_VB_PANIC_ID").ok().as_deref() == Some(rid.as_str()) { panic!("injected verify-batch worker panic"); }
+                    }
+                    let (t_req, raw_csv) = (std::time::Instant::now(), zygote::split_imports_csv_for_batch(full_src));
+                    let rep = (|| -> Result<zygote::ZygoteEvalReply> {
+                        let hit = self.cached_ctx.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, c)| k == &raw_csv && zygote::zygote_context_is_still_fresh(c)).map(|(_, c)| c.clone());
+                        let arc = match hit {
+                            Some(c) => c,
+                            None => {
+                                let mut wg = self.cached_ctx.write().unwrap_or_else(|e| e.into_inner());
+                                if let Some((_, c)) = wg.as_ref().filter(|(k, c)| k == &raw_csv && zygote::zygote_context_is_still_fresh(c)) { c.clone() } else {
+                                    let r = std::sync::Arc::new(zygote::try_resolve_zygote_context(&self.toolchain, &self.req_lp, &self.env_vars, &self.lean_bin, &raw_csv)?);
+                                    *wg = Some((raw_csv.clone(), r.clone())); r
+                                }
+                            }
+                        };
+                        zygote::eval_with_zygote_pool_audit_all_with_context(st, &self.toolchain, &self.req_lp, &self.env_vars, &self.lean_bin, full_src, None, Some(req_timeout), &self.lean_args, self.allow_sorry, Some(arc.as_ref()))
+                    })();
+                    match rep {
+                        Ok(r) => {
+                            let has_sorry = zygote::reply_uses_sorry(&r);
+                            let (mut errors, mut expected_ok) = (r.errors.clone(), true);
+                            for (decl_name, exp_hash) in expected_decls {
+                                match r.decl_types.get(decl_name) {
+                                    Some(actual) if actual == exp_hash => {}
+                                    Some(actual) => { expected_ok = false; errors.push(format!("statement hash mismatch for `{decl_name}`: expected {exp_hash}, got {actual}")); }
+                                    None => { expected_ok = false; errors.push(format!("expected declaration `{decl_name}` missing from kernel decl_types")); }
+                                }
+                            }
+                            let accepted = r.ok && r.import_ok && r.kernel_gate_active && !r.crashed && !r.timed_out && expected_ok && (self.allow_sorry || !has_sorry);
+                            serde_json::json!({"id": req_id, "ok": accepted, "sorry": has_sorry, "timed_out": r.timed_out, "env_cache_hit": r.env_cache_hit, "import_us": r.import_us, "elab_us": r.elab_us, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": errors, "messages": r.messages, "used_constants": r.used_constants, "decl_types": r.decl_types}).to_string()
+                        }
+                        Err(e) => serde_json::json!({"id": req_id, "ok": false, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": [format!("{e:#}")]}).to_string(),
+                    }
+                }
+            }
+            let max_pending = (eff_jobs * 4).max(8);
+            let mut current_imports = imports.as_deref().map(format_imports).unwrap_or_default();
+            // N1: 64 MiB admission threshold bounds out-of-order buffered replies before pausing admission.
+            let shared = std::sync::Arc::new(SharedBatchEnv {
+                _session: in_process_session,
+                toolchain, req_lp, env_vars, lean_bin, lean_args, allow_sorry, cached_ctx: std::sync::RwLock::new(None),
+                out: OrderedBatchOut::new(std::io::stdout(), max_pending, 64 * 1024 * 1024),
+            });
+            let mut next_seq = 0u64;
+            if !current_imports.is_empty() {
+                let (tw, warm_src) = (std::time::Instant::now(), format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n"));
+                let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
+                let resolved = std::sync::Arc::new(zygote::try_resolve_zygote_context(&shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &raw_csv)?);
+                let rep = zygote::eval_with_zygote_pool_audit_all_with_context(&store, &shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &warm_src, None, Some(timeout_ms.max(1000)), &shared.lean_args, allow_sorry, Some(resolved.as_ref()))?;
+                *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = Some((raw_csv, resolved));
+                shared.out.emit_immediate(next_seq, serde_json::json!({"ok": rep.ok && rep.import_ok && !rep.crashed && !rep.timed_out, "warmed": true, "elapsed_ms": tw.elapsed().as_millis() as u64, "errors": rep.errors}).to_string())?;
+                next_seq += 1;
+            }
+            type OwnedTask = (SeqTicket<std::io::Stdout>, String, u64, Option<serde_json::Value>, std::collections::BTreeMap<String, String>);
+            let (mut tx_opt, mut pool_workers) = (None, Vec::new());
+            if eff_jobs > 1 {
+                let stores: Vec<db::TurboStore> = (0..eff_jobs).map(|_| db::TurboStore::open(Some(&store.root))).collect::<Result<_>>()?;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<OwnedTask>(max_pending);
+                let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+                let shm = shm_cache::ThreadShmScope::capture();
+                for wst in stores {
+                    let (rx_c, sh_c, shm_c) = (rx.clone(), shared.clone(), shm.clone());
+                    pool_workers.push(std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+                        let _g = shm_c.enter();
+                        while let Ok((tk, src, tmo, rid, exp)) = { let r = rx_c.lock().unwrap_or_else(|e| e.into_inner()).recv(); r } {
+                            if sh_c.out.is_failed() { break; }
+                            let line = sh_c.eval_cmd(&wst, &src, tmo, rid, &exp);
+                            if tk.complete(line).is_err() { break; }
+                        }
+                    })?);
+                }
+                tx_opt = Some(tx);
+            }
+            shared.out.spawn_reader(std::io::BufReader::new(std::io::stdin()))?;
+            let mut deferred_input_err: Option<std::io::Error> = None;
+            loop {
+                let raw_line = match shared.out.next_input_line()? {
+                    BatchInput::Line(s) => s,
+                    BatchInput::Eof => break,
+                    BatchInput::ReadErr(e) => { deferred_input_err = Some(e); break; }
+                };
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (seq, t_req) = (next_seq, std::time::Instant::now());
+                next_seq += 1;
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    shared.out.emit_immediate(seq, "{\"ok\":false,\"errors\":[\"invalid JSON input\"]}".to_string())?;
+                    continue;
+                };
+                let (req_id, req_timeout) = (val.get("id").cloned(), val.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(timeout_ms).max(1000));
+                if val.get("imports").is_some() && val.get("cmd").is_some() {
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["request must specify either `imports` or `cmd`, not both"]}).to_string())?;
+                    continue;
+                }
+                if let Some(imp_val) = val.get("imports") {
+                    let raw_imp = imp_val.as_str().map(str::to_string).or_else(|| {
+                        let arr = imp_val.as_array()?;
+                        arr.iter().all(|x| x.is_string()).then(|| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n"))
+                    });
+                    let Some(raw_imp) = raw_imp else {
+                        shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["`imports` must be a string or array of strings"]}).to_string())?;
+                        continue;
+                    };
+                    shared.out.wait_until(seq)?;
+                    current_imports = format_imports(&raw_imp);
+                    *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    let warm_src = format!("{current_imports}\ntheorem _tl_warmup : True := trivial\n");
+                    let raw_csv = zygote::split_imports_csv_for_batch(&warm_src);
+                    let rep = (|| -> Result<zygote::ZygoteEvalReply> {
+                        let resolved = std::sync::Arc::new(zygote::try_resolve_zygote_context(&shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &raw_csv)?);
+                        let r = zygote::eval_with_zygote_pool_audit_all_with_context(&store, &shared.toolchain, &shared.req_lp, &shared.env_vars, &shared.lean_bin, &warm_src, None, Some(req_timeout), &shared.lean_args, allow_sorry, Some(resolved.as_ref()))?;
+                        *shared.cached_ctx.write().unwrap_or_else(|e| e.into_inner()) = Some((raw_csv.clone(), resolved));
+                        Ok(r)
+                    })();
+                    let out = match rep {
+                        Ok(r) => serde_json::json!({"id": req_id, "ok": r.ok && r.import_ok && !r.crashed && !r.timed_out, "warmed": true, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": r.errors}),
+                        Err(e) => serde_json::json!({"id": req_id, "ok": false, "warmed": false, "elapsed_ms": t_req.elapsed().as_millis() as u64, "errors": [format!("{e:#}")]}),
+                    };
+                    shared.out.emit_immediate(seq, out.to_string())?;
+                    continue;
+                }
+                let Some(cmd_src) = val.get("cmd").and_then(|v| v.as_str()) else {
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["missing `cmd` or `imports` field"]}).to_string())?;
+                    continue;
+                };
+                if verify_batch_cmd_has_forbidden_header(cmd_src) {
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["candidate contains disallowed header or `IO.Process.exit`"]}).to_string())?;
+                    continue;
+                }
+                let stripped = splitter::strip_lean_comments(cmd_src);
+                let expected_decls = match val.get("expected") {
+                    None | Some(serde_json::Value::Null) => Some(std::collections::BTreeMap::new()),
+                    Some(serde_json::Value::Object(map)) if map.values().all(|v| v.is_string()) => Some(map.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()),
+                    _ => None,
+                };
+                let Some(expected_decls) = expected_decls else {
+                    shared.out.emit_immediate(seq, serde_json::json!({"id": req_id, "ok": false, "errors": ["`expected` must be a map of decl name to statement hash string"]}).to_string())?;
+                    continue;
+                };
+                let full_src = if stripped.trim_start().starts_with("import ") || current_imports.is_empty() { cmd_src.to_string() } else { format!("{current_imports}\n{cmd_src}") };
+                if let Some(ref tx) = tx_opt {
+                    let tk = shared.out.admit(seq)?;
+                    tx.send((tk, full_src, req_timeout, req_id, expected_decls)).map_err(|_| anyhow::anyhow!("verify-batch worker pool exited unexpectedly"))?;
+                } else {
+                    shared.out.emit_immediate(seq, shared.eval_cmd(&store, &full_src, req_timeout, req_id, &expected_decls))?;
+                }
+            }
+            drop(tx_opt);
+            // F11: await ordered completion (which wakes immediately on any worker/output failure)
+            // BEFORE joining workers so unrelated long-running evaluations never delay fatal abort;
+            // `SharedBatchEnv` owns `_session`, keeping the zygote session alive until workers exit.
+            shared.out.wait_until(next_seq)?;
+            for h in pool_workers {
+                if h.join().is_err() { shared.out.fail("verify-batch worker panicked"); }
+            }
+            shared.out.wait_until(next_seq)?;
+            if let Some(e) = deferred_input_err { return Err(e.into()); }
+            Ok(())
+        }
+
         Commands::Eval {
             file,
             project_dir,
@@ -2911,7 +3915,11 @@ fn run(cli: Cli) -> Result<()> {
             project_dir,
         } => mcp::run_telemetry_command(&action, project_dir.as_deref(), cli.json),
 
-        Commands::Daemon { .. } | Commands::PrewarmWorker { .. } => unreachable!("handled before opening SQLite store"),
+        Commands::Daemon { .. }
+        | Commands::PrewarmWorker { .. }
+        | Commands::BuildZygoteBroker { .. } => {
+            unreachable!("handled before opening SQLite store")
+        }
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),
         Commands::Setup { .. } | Commands::Doctor { .. } => {
             unreachable!("handled before opening SQLite store")

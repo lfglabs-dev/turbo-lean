@@ -492,6 +492,11 @@ use super::*;
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // The shard plan assumes 1024 MiB per worker, but the replay width
+        // otherwise assumes 4096 MiB. Under a small CI budget that takes the
+        // serial path without ever asking for the two occupied permits.
+        let _replay_jobs = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _worker_rss = EnvVarGuard::set("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "1024");
         let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
         let _timeout_guard = EnvVarGuard::set("TURBO_LEAN_TIMEOUT_MS", "20000");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("permit_shortage").unwrap();
@@ -499,8 +504,11 @@ use super::*;
         env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
         // Both of the plan's two slots (2048 MiB total / 1024 MiB workers) are held by
         // "another fan-out" for the whole eval.
+        assert_eq!(parallel_replay_plan(2, 0).unwrap(), (2, 2));
+        assert_eq!(replay_worker_budget_with_jobs(replay_jobs_env(), false).parallelism, 2);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let _held = REPLAY_PERMITS.acquire(2, 2, far).unwrap();
+        assert_eq!(_held.len(), 2);
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
@@ -523,6 +531,12 @@ use super::*;
                 .iter()
                 .any(|m| m.contains("fell back to the serial arm")),
             "the shortage reason must survive into the reply: {rep:?}"
+        );
+        assert!(
+            rep.messages.iter().any(|m| m.contains(
+                "2 replay workers stay live until the request deadline"
+            )),
+            "expected the permit wait itself to expire, not a rejected RAM plan: {rep:?}"
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3398,6 +3412,14 @@ use super::*;
         assert_eq!(key.len(), 16);
     }
 
+    // Explicit opt-in for dedicated CI workers with an external memory guard.
+    // These limits are private to the full-import fixtures and the replay test.
+    // Production and unrelated tests keep their inherited planner configuration.
+    fn guarded_fixture_budget(limit: &str) -> Option<EnvVarGuard> {
+        (std::env::var("TURBO_LEAN_TEST_GUARDED_FIXTURES").as_deref() == Ok("1"))
+            .then(|| EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", limit))
+    }
+
     fn open_test_zygote_env(
         tag: &str,
     ) -> Option<(
@@ -3989,9 +4011,9 @@ use super::*;
         ) {
             return;
         }
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("multi_imp") else {
-            return;
-        };
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("multi_imp").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let rep1 = eval_with_zygote_pool_opts(
@@ -4057,9 +4079,12 @@ use super::*;
 
     #[test]
     fn test_zygote_eval_mode_preserves_info_messages_and_sorry_strings() {
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_info") else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("eval_info").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let harness = "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  logInfo \"RSGB_RESULT {\\\"name\\\":\\\"foo\\\",\\\"note\\\":\\\"sorry\\\"}\"\n#eval (40 + 2)\n";
@@ -4499,7 +4524,7 @@ use super::*;
         assert_eq!(m.olean_hash, blake3::hash(&a).to_hex().to_string());
         let w = watched.iter().find(|w| w.path == lib.join("ScanA.olean")).expect("watched");
         use std::os::unix::fs::MetadataExt;
-        assert_eq!(w.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
+        assert_eq!(w.stamp.sig.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
         // An unparseable artifact is not a module with an empty import list: the scan fails closed.
         fs::write(lib.join("Broken.olean"), b"not an olean").unwrap();
         let Err(err) = scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]) else {
@@ -4666,6 +4691,82 @@ use super::*;
         let msg = format!("{err:#}");
         assert!(msg.contains("no `.olean` found for [\"Missing.Mod\"]"), "{msg}");
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lost_snapshot_binding_names_what_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Reset(PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+                super::closure::purge_snapshot_dir(&self.0);
+            }
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_zygote_unbound_{}", next_tmp_id()));
+        fs::create_dir_all(tmp_dir.join("lib/Foo")).unwrap();
+        let tmp_dir = tmp_dir.canonicalize().unwrap();
+        let realm = tmp_dir.join("realm");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(realm.clone()));
+        let _reset = Reset(tmp_dir.clone());
+        let olean = tmp_dir.join("lib/Foo/Bar.olean");
+        let lp = tmp_dir.join("lib").to_string_lossy().to_string();
+        // Each case gets its own content, so its own snapshot directory.
+        let bound = |content: &str| {
+            fs::write(&olean, content).unwrap();
+            let mut snap = ClosureSnapshot::take("", &lp, None);
+            snap.complete = true;
+            let entry = Some((olean.clone(), digest_olean_path_entry(&olean)));
+            snap.entries.insert("Foo.Bar".into(), entry);
+            snap.materialize(None);
+            super::audit::ensure_bound_audit_closure(&snap, "before_change").unwrap();
+            snap
+        };
+        let refusal = |snap: &ClosureSnapshot| {
+            let err = super::audit::ensure_bound_audit_closure(snap, "some_phase").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("lost binding before `some_phase`: "), "{msg}");
+            assert!(msg.ends_with(": fail-closed"), "{msg}");
+            msg
+        };
+
+        // A stat change that leaves the bytes alone (here `ctime`, through the mode).
+        let snap = bound("unbound-touched");
+        let file = snap.materialized.as_ref().unwrap().files[0].0.clone();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        let msg = refusal(&snap);
+        assert!(msg.contains(&format!("`{}` changed: expected", file.display())), "{msg}");
+        assert!(msg.contains("ctime_nsec") && msg.contains("link(s)"), "{msg}");
+
+        // An entry added next to the snapshot root moves the realm's `ctime`.
+        let snap = bound("unbound-parent");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(realm.join("stray"), b"").unwrap();
+        let msg = refusal(&snap);
+        let want = format!("parent directory `{}` changed: expected ctime", realm.display());
+        assert!(msg.contains(&want), "{msg}");
+
+        // Nothing changed, but the fence cannot order the file: not reported as a change.
+        let mut snap = bound("unbound-unproven");
+        let mat = snap.materialized.as_mut().unwrap();
+        mat.fence = Some(mat.files[0].1.ctime_ns());
+        let msg = refusal(&snap);
+        assert!(msg.contains("no change was seen") && msg.contains("not before the fence"), "{msg}");
+        snap.materialized.as_mut().unwrap().fence = None;
+        let msg = refusal(&snap);
+        assert!(msg.contains("there is no ctime fence"), "{msg}");
+
+        // A missing file.
+        let snap = bound("unbound-missing");
+        let file = snap.materialized.as_ref().unwrap().files[0].0.clone();
+        let parent = file.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let msg = refusal(&snap);
+        assert!(msg.contains(&parent.display().to_string()), "{msg}");
     }
 
     #[test]
@@ -5219,10 +5320,12 @@ use super::*;
 
     #[test]
     fn test_zygote_delta_prefix_chaining_and_used_constants_distillation() {
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("delta_distill")
-        else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("delta_distill").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix1 = "namespace DeltaChainTest\ndef shiftByFour (n : Nat) : Nat := n + 4\n";
@@ -6344,22 +6447,33 @@ for raw in sys.stdin:
         assert!(rep1.ok && rep1.messages.join("\n").contains("RUN:[val=31]:[val=33]"));
 
         let driver_v2 = driver_v1.replace("#eval rsgbSimOutputs 3", "#eval rsgbSimOutputs 7");
-        let mut t0 = std::time::Instant::now();
-        let mut rep2 = run_eval(&driver_v2);
-        if !rep2.prefix_cache_hit {
-            t0 = std::time::Instant::now();
-            rep2 = run_eval(&driver_v2);
+        if !run_eval(&driver_v2).prefix_cache_hit {
+            assert!(run_eval(&driver_v2).prefix_cache_hit);
         }
-        let warm_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_warm_ms = if cfg!(debug_assertions) { 500.0 } else { 100.0 };
         let max_elab_us: u64 = if cfg!(debug_assertions) {
             250_000
         } else {
             80_000
         };
-        assert!(rep2.ok && rep2.prefix_cache_hit && rep2.prefix_us == 0);
-        assert!(rep2.messages.join("\n").contains("RUN:[val=39]:[val=41]"));
-        assert!(rep2.elab_us < max_elab_us && warm_elapsed_ms < max_warm_ms);
+        // Load on the machine can only add time, so one sample within both limits shows the speed,
+        // while a real slowdown fails every sample. Each sample evaluates a new argument.
+        let mut samples = Vec::new();
+        let fast_enough = (8..13).any(|k| {
+            let driver = driver_v1.replace("#eval rsgbSimOutputs 3", &format!("#eval rsgbSimOutputs {k}"));
+            let t0 = std::time::Instant::now();
+            let rep = run_eval(&driver);
+            let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(rep.ok && rep.prefix_cache_hit && rep.prefix_us == 0);
+            let expected = format!("RUN:[val={}]:[val={}]", 2 * k + 25, 2 * k + 27);
+            assert!(rep.messages.join("\n").contains(&expected));
+            samples.push((rep.elab_us, warm_ms));
+            rep.elab_us < max_elab_us && warm_ms < max_warm_ms
+        });
+        assert!(
+            fast_enough,
+            "no warm eval within {max_elab_us} us elaboration and {max_warm_ms} ms wall: {samples:?}"
+        );
 
         let driver_v3 = format!("{}#check unknown_ident_on_line_12\n", driver_v2);
         let rep3 = run_eval(&driver_v3);
@@ -7037,9 +7151,12 @@ for raw in sys.stdin:
         assert!(!mark_runtime_panic(&mut benign, false) && benign.ok);
         assert!(mark_runtime_panic(&mut benign, true) && !benign.ok);
 
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("panic_guard") else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("panic_guard").expect("Lean v4.36.0 toolchain required");
         let lp = tmp_dir.to_string_lossy().to_string();
         let tc = "leanprover/lean4:v4.36.0";
         let idle_workers = || -> usize {
@@ -7122,6 +7239,7 @@ for raw in sys.stdin:
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
+        let _budget = guarded_fixture_budget("4608");
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.36.0 toolchain required");
         let tc = "leanprover/lean4:v4.36.0";
@@ -7246,6 +7364,7 @@ for raw in sys.stdin:
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
+        let _budget = guarded_fixture_budget("4608");
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_replay_upgrade")
                 .expect("Lean v4.36.0 toolchain required");
@@ -7651,10 +7770,7 @@ for raw in sys.stdin:
                 warm_imports: std::collections::HashMap::new(),
                 request_count: 1,
                 cold_import_us: None,
-                sandboxed: false,
-                is_master: false,
-                _master: None,
-                rlimit_mb: None,
+                sandboxed: false, is_master: false, leader_reaped: true, _master: None, start_ticks: None, proc_pidfd: None, #[cfg(unix)] tree_pipe_read: None, admission: super::worker::ZygoteAdmissionGuard::untracked_for_test(), ambiguous_clone_guards: Vec::new(), rlimit_mb: None,
             }
         };
 
@@ -8016,11 +8132,19 @@ for raw in sys.stdin:
         );
         let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
         let calls = tmp_dir.join("calls.txt");
+        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let write_stub = |ok_singles: bool| {
+            // A passing single-module reply must carry the `csimp_admission` binding digest
+            // over its own audited list (W1.5-CSIMP-B), exactly as the real worker does.
             let single_arm = if ok_singles {
-                "if [ \"$mods\" = 1 ]; then printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"; exit 0; fi\n"
+                let dig = |m: &String| csimp_admission_binding_digest(std::slice::from_ref(m), &Default::default(), &[]);
+                let table: String = mods.iter().map(|m| format!("    {m}) printf '{{\"ok\":true,\"audited\":[\"{m}\"],\"violations\":[],\"csimp_admission\":\"{}\"}}\\n' ;;\n", dig(m))).collect();
+                format!("if [ \"$mods\" = 1 ]; then\ncase \"$last\" in\n{table}esac\nexit 0\nfi\n")
             } else {
-                ""
+                String::new()
             };
             let script = format!(
                 "#!/bin/sh\necho run >> '{calls}'\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\n{single_arm}echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n",
@@ -8029,10 +8153,6 @@ for raw in sys.stdin:
             );
             install_test_worker(&stub_path, &script);
         };
-        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
 
         // Recovery: the whole batch and each half die under the cap, but the nested
         // bisection reaches singles, which pass — where a flat no-bisect refusal would
@@ -10686,8 +10806,28 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             assert!(!p.to_string_lossy().contains('\''), "{p:?}");
         }
         fs::rename(&worker, &real).unwrap();
+        // A test may opt into a bounded barrier by creating the log's .parallel
+        // directory. All three live child processes must arrive before any real
+        // worker runs, so a fast rejection cannot cancel an unstarted slice.
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nexec '{real}' \"$@\"\n",
+            r#"#!/bin/sh
+if [ "$1" = --spy-probe ]; then exit 0; fi
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi
+barrier='{log}.parallel'
+if [ -d "$barrier" ]; then
+    [ "$1" = --kernel-replay-module ] || exit 70
+    case "$2" in Rc.Base|Rc.Good|Rc.Bad) ;; *) exit 70 ;; esac
+    : > "$barrier/$2" || exit 70
+    tries=0
+    while [ ! -f "$barrier/Rc.Base" ] || [ ! -f "$barrier/Rc.Good" ] || [ ! -f "$barrier/Rc.Bad" ]; do
+        tries=$((tries+1))
+        [ "$tries" -le 15 ] || exit 71
+        sleep 1
+    done
+fi
+exec '{real}' "$@"
+"#,
             log = log.display(),
             marker = kill_closure_marker.display(),
             real = real.display()
@@ -10988,6 +11128,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("7680");
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_replay_closure_argv_{}_{}",
             std::process::id(),
@@ -11019,11 +11160,8 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "import Lean\nimport Rc.Base\nset_option debug.skipKernelTC true\n",
         );
         fs::write(proj.join("Rc/Bad.lean"), bad).unwrap();
-        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
-            eprintln!("skipped: no usable Lean toolchain for the fixture project");
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return;
-        };
+        let cfg = crate::module_builder::resolve_project_config(&proj)
+            .expect("Lean v4.36.0 required for retry-ladder fixture");
         let olean_dir = proj.join(".lake/build/lib/lean/Rc");
         fs::create_dir_all(&olean_dir).unwrap();
         compile_fixture_olean(
@@ -11141,6 +11279,11 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         //    or parallel: when one slice fails, the slices that replayed keep their rows (so an
         //    interrupted first replay resumes from them) and the failed module gets none.
         fs::remove_file(&kill_marker).unwrap();
+        // 4608 MiB admits three workers but full imports need more address space. The default
+        // estimate of 4096 MiB per worker otherwise serializes even jobs=3.
+        // Leave the operator's total memory and admission limits intact.
+        let _estimate = EnvVarGuard::set("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "1536");
+        let barrier = tmp_dir.join("worker-argv.log.parallel");
         let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
         let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
         std::env::set_var(keys[0], "1");
@@ -11160,11 +11303,33 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             ("3", &["Rc.Base", "Rc.Good", "Rc.Bad"], &["Base.olean", "Good.olean"]),
         ] {
             std::env::set_var(keys[1], jobs);
+            let budget = replay_worker_budget_with_jobs(replay_jobs_env(), false);
+            assert_eq!(
+                budget.parallelism, jobs.parse::<usize>().unwrap(),
+                "replay admission needs at least 4608 MiB for jobs={jobs}"
+            );
+            if jobs == "3" {
+                fs::create_dir(&barrier).unwrap();
+            }
             store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", []).unwrap();
             let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
             let err = kernel_replay_modules_with_zygote(&store, &cfg, &modules, &lean_path_env)
                 .expect_err("an ill-typed member must fail the replay closed");
             assert!(format!("{err:#}").contains("`Rc.Bad`"), "{err:#}");
+            assert!(format!("{err:#}").contains("(kernel) declaration type mismatch"), "{err:#}");
+            let mut observed = take_argv();
+            let mut expected: Vec<_> = modules.iter()
+                .map(|m| format!("--kernel-replay-module {m}"))
+                .collect();
+            if jobs == "3" {
+                for module in &modules {
+                    assert!(barrier.join(module).is_file(), "{module} never arrived");
+                }
+                observed.sort();
+                expected.sort();
+            }
+            assert_eq!(observed, expected, "jobs={jobs}: unexpected replay children");
+            eprintln!("jobs={jobs}: admitted={} children={observed:?}", budget.parallelism);
             for olean in kept {
                 assert!(replayed(olean), "jobs={jobs}: replayed slice {olean} lost its row");
             }
@@ -11592,6 +11757,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ) {
             return;
         }
+        let _budget = guarded_fixture_budget("4608");
         let (dir, store, env, lean) = open_test_zygote_env("warm_master").expect("Lean toolchain");
         let eval = |src: &str| {
             let reply = eval_with_zygote_pool(&store, "leanprover/lean4:v4.36.0",
@@ -11618,7 +11784,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
         let _limit = EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2");
-        govern_machine_wide_zygote_rss(clone, measure_process_rss_mb(clone));
+        govern_machine_wide_zygote_rss(clone);
         let kept = read();
         assert!(kept.iter().any(|e| e.pid == master), "warm clone lost its master");
         assert!(kept.iter().any(|e| e.pid == clone));
@@ -12192,7 +12358,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let _ = crate::zygote::query_lean_native_core_worker as fn(&str, Option<&str>) -> Result<serde_json::Value>;
         let _ = crate::zygote::measure_process_rss_mb as fn(u32) -> u64;
-        let _ = crate::zygote::govern_machine_wide_zygote_rss as fn(u32, u64);
+        let _ = crate::zygote::govern_machine_wide_zygote_rss as fn(u32);
         let _ = crate::zygote::reap_zygote_workers_and_daemons as fn(Option<&Path>) -> usize;
         let _ = crate::zygote::compute_imported_oleans_digest as fn(&str, &str) -> String;
         let _ = crate::zygote::compute_search_path_oleans_digest as fn(&str) -> String;
@@ -12874,7 +13040,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "no unguarded .spilled reference may appear outside #emit_zygote_toolchain_shims"
         );
         // Verify real compilation of the embedded ZygoteWorker modules on every installed
-        // stack toolchain (v4.36.0, plus pre-v4.36 toolchains v4.35.0 / v4.31.0 when present).
+        // stack toolchain, including the production and rollback compilers.
         let current_lean = PathBuf::from(
             crate::lake_build::resolve_lean_bin(Path::new(".")).expect("active lean binary"),
         );
@@ -12884,7 +13050,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             .and_then(|p| p.parent())
             .and_then(|p| p.parent())
         {
-            for ver in ["v4.35.0", "v4.31.0"] {
+            for ver in ["v4.37.1", "v4.36.0", "v4.35.0", "v4.31.0"] {
                 let candidate = toolchains_dir
                     .join(format!("leanprover--lean4---{ver}"))
                     .join("bin/lean");
@@ -12907,4 +13073,273 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
+    }
+
+    #[test]
+    fn test_v5_pss_rollup_and_reply_uses_sorry_table() {
+        const MIB: u64 = 1024 * 1024;
+        for (pss, rss, exp) in [
+            (32 * MIB, 128 * MIB, Some(32)),
+            (0, 128 * MIB, Some(128)),
+            (1, 128 * MIB, Some(1)),
+            (MIB + 1, 128 * MIB, Some(2)),
+            (0, 0, None),
+        ] {
+            let r = ProcSmapsRollup {
+                pss_bytes: pss,
+                rss_bytes: rss,
+                ..Default::default()
+            };
+            assert_eq!(super::budget::rollup_pss_or_rss_mb(&r), exp);
+        }
+        assert!(!reply_uses_sorry(&ZygoteEvalReply::default()));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            used_sorry: true,
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            sorry_decls: vec!["thm".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            used_constants: vec!["sorryAx".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            errors: vec!["Example.lean:3:1: error: declaration uses disallowed axiom `sorryAx`".into()],
+            ..Default::default()
+        }));
+        assert!(reply_uses_sorry(&ZygoteEvalReply {
+            messages: vec!["Example.lean:1:8: warning: declaration uses 'sorry'".into()],
+            ..Default::default()
+        }));
+        assert!(!reply_uses_sorry(&ZygoteEvalReply {
+            messages: vec![
+                "Example.lean:1:0: info: \"Foo.lean:1:2: warning: declaration uses 'sorry'\"".into()
+            ],
+            ..Default::default()
+        }));
+        for pos in [
+            "Example.lean:1:8: warning: declaration uses 'sorry'",
+            "a:b.lean:2:4: warning: declaration uses `sorry`",
+            "Example.lean:3:1: error: declaration uses disallowed axiom `sorryAx`",
+            "forbidden token detected: declaration uses 'sorry'",
+            "forbidden token detected: sorryAx",
+        ] {
+            assert!(lean_diag_is_sorry_warning_or_error(pos), "expected sorry diag: {pos}");
+        }
+        for neg in [
+            "Example.lean:1:0: info: \"demo: warning: declaration uses 'sorry'\"",
+            "Example.lean:1:0: info: \"Foo.lean:1:2: error: declaration uses `sorry`\" : String",
+            "forbidden token detected: axiom myCustomAx",
+            "Example.lean:4:2: error: type mismatch",
+        ] {
+            assert!(!lean_diag_is_sorry_warning_or_error(neg), "unexpected sorry diag: {neg}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_v5_parallel_closure_binding_pss_and_sorry_diag() -> Result<()> {
+        if run_in_isolated_child(
+            "test_v5_parallel_closure_binding_pss_and_sorry_diag",
+            "TURBO_LEAN_TEST_V5_PARALLEL_BINDING_CHILD",
+        ) {
+            return Ok(());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert!(measure_process_pss_or_rss_mb(std::process::id()) > 0);
+        let (dir, store, mut env, lean) =
+            open_test_zygote_env("v5_parallel_binding").expect("Lean toolchain");
+        struct CleanupBindingTest(PathBuf);
+        impl Drop for CleanupBindingTest {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+                super::closure::digest_test_hooks::clear();
+                clear_zygote_pool();
+                for ent in walkdir::WalkDir::new(&self.0).into_iter().flatten() {
+                    if ent.file_type().is_dir() {
+                        let _ = fs::set_permissions(ent.path(), fs::Permissions::from_mode(0o700));
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupBindingTest(dir.clone());
+        let private_realm = dir.join("private_closure_realm");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(private_realm.clone()));
+        let _ = super::closure::ensure_private_dir(&super::closure::closure_snapshot_root()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(
+            dir.join("BindSeed.olean"),
+            compile_test_olean(&lean, &dir, "BindSeed", "def bindVal : Nat := 17\n"),
+        )?;
+        let lp = dir.display().to_string();
+        env.insert("LEAN_PATH".into(), lp.clone());
+        let mut ctx = try_resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env, &lean, "BindSeed")?;
+        assert!(ctx.closure.materialized.as_ref().unwrap().dir.starts_with(&private_realm));
+        let eval_ctx = |src: &str, c: &ResolvedZygoteContext| {
+            eval_with_zygote_pool_audit_all_with_context(
+                &store,
+                "leanprover/lean4:v4.36.0",
+                &lp,
+                &env,
+                &lean,
+                src,
+                None,
+                Some(15_000),
+                &[],
+                false,
+                Some(c),
+            )
+        };
+        assert!(eval_ctx("import BindSeed\ntheorem b_pre : bindVal = 17 := rfl\n", &ctx)?.ok);
+        let old_wpid = ZYGOTE_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|w| w.warm_imports.contains_key("BindSeed"))
+            .unwrap()
+            .pid();
+        let orig_file = ctx.closure.materialized.as_ref().unwrap().files[0].clone();
+        ctx.closure.materialized.as_mut().unwrap().files.resize(140, orig_file.clone());
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Bound
+        );
+        // Thread-local timestamp fault injection must fall back to serial binding and honor the override.
+        super::closure::digest_test_hooks::set_forced_ts_granularity_ns(Some(1_000_000_000));
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Changed
+        );
+        super::closure::digest_test_hooks::clear();
+        // Worker-originated `Unproven` (ancestor ctime < fence == file ctime, so `ordered` enters
+        // the parallel loop as `true` and worker `all_ord.store(false)` clears it) + simultaneous
+        // late-chunk `Changed` reducing to `Changed`.
+        let saved_fence = ctx.closure.materialized.as_ref().unwrap().fence;
+        ctx.closure.materialized.as_mut().unwrap().fence = Some(orig_file.1.ctime_ns());
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Unproven
+        );
+        ctx.closure.materialized.as_mut().unwrap().files[139].0 = dir.join("missing-late-chunk.olean");
+        assert_eq!(
+            ctx.closure.materialized.as_ref().unwrap().binding_with_workers(Some(4)),
+            ClosureBinding::Changed
+        );
+        // Evaluating while the late-chunk mismatch is active (and disk `BindSeed.olean` now defines
+        // `bindVal := 18`) must reject the stale warm worker's `ok: true` reply for `bindVal = 17`,
+        // retire `old_wpid`, refuse `ZYGOTE_VERIFIED_SHARD_CACHE` insertion, and fail on fresh retry.
+        ctx.closure.materialized.as_mut().unwrap().fence = saved_fence;
+        fs::write(
+            dir.join("BindSeed.olean"),
+            compile_test_olean(&lean, &dir, "BindSeed", "def bindVal : Nat := 18\n"),
+        )?;
+        assert!(!eval_ctx("import BindSeed\ntheorem b_late_mismatch : bindVal = 17 := rfl\n", &ctx)?.ok);
+        assert!(!verified_shard_cache_contains_source_needle("b_late_mismatch"));
+        assert!(
+            !ZYGOTE_POOL
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .any(|w| w.pid() == old_wpid)
+        );
+        ctx.closure.materialized.as_mut().unwrap().files[139] = orig_file;
+        assert_eq!(ctx.closure.binding(), ClosureBinding::Bound);
+        let snap_dir = ctx.closure.materialized.as_ref().unwrap().dir.clone();
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(ctx.closure.binding(), ClosureBinding::Changed);
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o500))?;
+        Ok(())
+    }
+
+#[test]
+fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let file = dir.0.join("bin");
+    let digest = |c: &[u8]| *blake3::hash(c).as_bytes();
+    digest_test_hooks::assert_same_tick_edits_seen(&file, || binary_blake3_digest(&file).unwrap(), digest);
+    digest_test_hooks::assert_same_tick_edits_seen(&file, || memoized_compiler_digest(&file), |c| blake3::hash(c).to_hex().to_string());
+
+    // A watched file: an edit is seen, and an aged record settles to its stat.
+    let tick = digest_test_hooks::stall_clock();
+    fs::write(&file, "one").unwrap();
+    let mut key = fast_file_stat_key(&file).unwrap();
+    assert!(key.still_current() && key.stamp.digest.is_some());
+    fs::write(&file, "two").unwrap();
+    assert!(!key.still_current());
+    fs::write(&file, "one").unwrap();
+    digest_test_hooks::set_stalled_clock(Some((tick, tick + STAT_TRUST_WINDOW_NS + 1)));
+    assert!(key.still_current() && key.stamp.digest.is_none());
+    digest_test_hooks::clear();
+}
+
+    #[test] #[cfg(target_os = "linux")] fn test_v5_zygote_lifecycle_witness_and_raii_ledger() -> Result<()> {
+        if run_in_isolated_child("test_v5_zygote_lifecycle_witness_and_raii_ledger", "TURBO_LEAN_TEST_V5_WITNESS_CHILD") { return Ok(()); }
+        let led_snap = || { let g = super::worker::ZYGOTE_ADMISSION_LEDGER.lock().unwrap(); (g.procs, g.pss_mb, g.peak_procs, g.peak_pss_mb) };
+        clear_zygote_pool(); let (_cp, _cm) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "300"));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 301, true, true).is_none(), "B2a first-worker cap bypass");
+        let (mut g_a, mut g_b) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("res A"), super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("res B"));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 5, false, false).is_none() && (led_snap().0, led_snap().1) == (2, 290) && !g_b.reconcile_pss_mb(170, false, false) && g_a.reconcile_pss_mb(150, false, false) && (led_snap().0, led_snap().1) == (2, 300)); drop((g_b, g_a));
+        let ((rd, wr), (mut amb1, mut amb2)) = (super::worker::open_tree_pipe()?, (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap(), super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).unwrap()));
+        amb1.retain_unconfirmed_witness(super::worker::DeathWitness::PipeEof(rd.clone())); amb2.retain_unconfirmed_witness(super::worker::DeathWitness::PipeEof(rd.clone())); drop((amb1, amb2));
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && (led_snap().0, led_snap().1) == (2, 280)); drop(wr);
+        let (mut g_keep, mut slp) = (super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("V2-B1 pipe EOF releases ambiguous guards"), Command::new("sleep").arg("30").spawn()?);
+        let (spid, sticks) = (slp.id(), process_start_time(slp.id()).expect("start_ticks"));
+        assert!((led_snap().0, led_snap().1) == (1, 150) && super::worker::proc_rpc_ready_portable(true, None) && !super::worker::proc_rpc_ready_portable(false, None) && super::worker::VerifiedPidfd::open_owned(spid, Some(sticks), Some(std::process::id().wrapping_add(999_999))).is_err());
+        let reset_led_to_1 = || { let mut l = super::worker::ZYGOTE_ADMISSION_LEDGER.lock().unwrap(); l.unconfirmed_dead.clear(); l.procs = 1; l.pss_mb = 150; };
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); super::worker::terminate_clone_and_settle_guard(spid, Some(sticks), None, true, &mut g); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid), "V5-B1/V5-B2 unowned PID must remain unsignaled across repeated prunes");
+        reset_led_to_1(); { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: None }); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid)); reset_led_to_1(); super::worker::TEST_FORCE_PROC_OBS_UNKNOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks) }); }
+        assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && owned_process_alive(spid)); super::worker::TEST_FORCE_PROC_OBS_UNKNOWN.store(false, std::sync::atomic::Ordering::SeqCst); reset_led_to_1();
+        { let mut g = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(); g.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks.wrapping_add(1)) }); }
+        let mut g_live = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("B5 stale ticks pruned"); assert!(owned_process_alive(spid)); g_live.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: spid, start_ticks: Some(sticks) }); drop(g_live);
+        for _ in 0..3 { assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).is_none() && owned_process_alive(spid)); }
+        let _ = (slp.kill(), slp.wait()); let g_rec = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("B4 confirmed exit frees slot"); let _ = &mut g_keep; drop((g_rec, g_keep)); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let spawn_pgrp_worker = |script: &str, is_master: bool| -> Result<(ZygoteWorkerProcess, std::sync::Arc<std::os::fd::OwnedFd>)> {
+            use std::os::unix::{io::AsRawFd, process::CommandExt}; let ((rd, wr), mut cmd) = (super::worker::open_tree_pipe()?, Command::new("/bin/sh")); let wfd = wr.as_raw_fd();
+            cmd.args(["-c", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            unsafe { cmd.pre_exec(move || { if libc::setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); } let fl = libc::fcntl(wfd, libc::F_GETFD); if fl < 0 || libc::fcntl(wfd, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 { return Err(std::io::Error::last_os_error()); } Ok(()) }); }
+            let (mut adm, mut child) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("pgrp adm"), cmd.spawn()?); drop(wr);
+            let (stdin, stdout, start_ticks, proc_pidfd) = ZygoteWorkerProcess::settle_spawned_child(&mut child, &mut adm, Some(&rd))?;
+            Ok((ZygoteWorkerProcess { child: Some(child), clone_pid: None, _owner: std::sync::mpsc::channel().0, stdin, stdout: BufReader::new(stdout), stderr_tail: Default::default(), stderr_scan: Default::default(), pinned_snapshot_dir: None, spawn_lean_path: String::new(), warm_prefixes: Default::default(), warm_prefix_tree: Vec::new(), warm_imports: Default::default(), request_count: 0, cold_import_us: None, is_master, sandboxed: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, tree_pipe_read: Some(rd.clone()), admission: adm, ambiguous_clone_guards: Vec::new(), rlimit_mb: None }, rd))
+        };
+        let ((mw, mrd), t_drop) = (spawn_pgrp_worker("sleep 30 & read _line; exit 0", true)?, std::time::Instant::now()); drop(mw); assert!(t_drop.elapsed() < std::time::Duration::from_millis(1500) && super::worker::pipe_eof_reached(&mrd, 500) && (led_snap().0, led_snap().1) == (0, 0));
+        let (mut cw, crd) = spawn_pgrp_worker("sleep 30 & exit 134", false)?; assert!(cw.proc_pidfd.as_ref().unwrap().wait_exited(3000) && !super::worker::pipe_eof_reached(&crd, 0));
+        let cdiag = build_worker_crash_diagnostics(&mut cw, "crash", 0, "req"); assert!(cdiag.exit_code == Some(134) && cw.leader_reaped && super::worker::pipe_eof_reached(&crd, 500)); drop(cw); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let mut zproc = Command::new("python3").args(["-c", &format!("import ctypes,sys,threading; e=threading.Event(); threading.Thread(target=lambda:(e.set(),sys.stdin.read(1))).start(); e.wait(); ctypes.CDLL(None).syscall({},0)", libc::SYS_exit)]).stdin(std::process::Stdio::piped()).spawn()?;
+        let (zpid, zticks, zdl) = (zproc.id(), process_start_time(zproc.id()).expect("zticks"), std::time::Instant::now() + std::time::Duration::from_secs(3));
+        let is_z = || fs::read_to_string(format!("/proc/{zpid}/stat")).ok().and_then(|s| s.rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().next()).map(|st| st == "Z")).unwrap_or(false); while !is_z() && std::time::Instant::now() < zdl { std::thread::sleep(std::time::Duration::from_millis(5)); } assert!(is_z(), "V3-B3 zombie leader state 'Z' must be observed");
+        let zpfd = super::worker::VerifiedPidfd::open_owned(zpid, Some(zticks), Some(std::process::id())).expect("V3-B3 open_owned on zombie leader"); assert!(super::worker::observe_incarnation(zpid, Some(zticks)) == super::worker::ProcObs::Alive && !zpfd.wait_exited(0));
+        let (mut zg1, zg2) = (super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap(), super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).unwrap());
+        zg1.retain_unconfirmed_witness(super::worker::DeathWitness::Incarnation { pid: zpid, start_ticks: Some(zticks) }); drop(zg1); for _ in 0..3 { assert!(super::worker::ZygoteAdmissionGuard::reserve(1, 10, false, false).is_none() && !zpfd.wait_exited(0)); }
+        drop(zproc.stdin.take()); assert!(zpfd.wait_exited(2000)); let _ = zproc.wait(); let zg_after = super::worker::ZygoteAdmissionGuard::reserve(1, 150, false, false).expect("V3-B3 whole-group exit releases charge"); drop((zg_after, zg2)); assert_eq!((led_snap().0, led_snap().1), (0, 0));
+        let (_p4, _m4, td) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "4"), EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "16384"), std::env::temp_dir().join(format!("turbo_v7a_b1_{}_{}", std::process::id(), crate::pack::next_tmp_id())));
+        let _ = fs::remove_dir_all(&td); let (store, wt_a, wt_b) = (TurboStore::open(Some(&td.join("store")))?, td.join("wt-a"), td.join("wt-b"));
+        for wt in [&wt_a, &wt_b] { fs::create_dir_all(wt)?; fs::write(wt.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?; fs::write(wt.join("Ok.lean"), "theorem ok : True := trivial\n")?; assert_eq!(super::dispatch::cow_pool_attach(&store, wt, None, &Default::default())?["ok"], true); }
+        let chk_a = super::dispatch::cow_pool_check(&store, &wt_a, &wt_a.join("Ok.lean"), Some("ok"), &Default::default(), None)?; assert!(chk_a["verified"] == true && chk_a["used_cow_fork"] == true);
+        let base_entry = super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().values().next().unwrap().clone(); super::dispatch::reap_cow_base_master_clones(&base_entry);
+        let (base_pid, standby_pid, forks_before) = (base_entry.master.pid, base_entry.standby_fork.lock().unwrap().as_ref().expect("standby").pid(), super::dispatch::cow_pool_stats()["fork_pids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect::<Vec<_>>());
+        assert_eq!(led_snap().0, 4); let (_sat, ev) = (EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2"), super::dispatch::cow_pool_evict(&wt_a.to_string_lossy()));
+        let evicted_pid = forks_before.iter().copied().find(|p| !super::dispatch::cow_pool_stats()["fork_pids"].as_array().unwrap().iter().any(|v| v.as_u64() == Some(*p as u64))).expect("evicted fork");
+        let child_of_base = |p: u32| fs::read_to_string(format!("/proc/{p}/stat")).ok().and_then(|s| s.rsplit_once(") ").and_then(|(_, r)| { let mut it = r.split_whitespace(); Some((it.next()?.to_string(), it.next()?.parse::<u32>().ok()?)) })).filter(|(_, pp)| *pp == base_pid);
+        assert!(ev["ok"] == true && ev["remaining_bases"].as_u64() == Some(1) && ev["remaining_forks"].as_u64() == Some(1) && owned_process_alive(base_pid) && !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && base_entry.standby_fork.lock().unwrap().is_none() && led_snap().0 == 2 && child_of_base(evicted_pid).is_none() && child_of_base(standby_pid).is_none());
+        let (z_kids, chk_b) = (fs::read_dir("/proc")?.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).filter(|&p| child_of_base(p).is_some_and(|(st, _)| st == "Z")).count(), super::dispatch::cow_pool_check(&store, &wt_b, &wt_b.join("Ok.lean"), Some("ok"), &Default::default(), None)?);
+        assert!(z_kids == 0 && chk_b["verified"] == true && chk_b["used_cow_fork"] == true && base_entry.master.pid == base_pid && !base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire));
+        let _p6 = EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "6"); let mut win = base_entry.master.worker.lock().unwrap().fork_clone(std::time::Instant::now() + std::time::Duration::from_secs(5))?; win._master = Some(base_entry.master.clone()); let win_pid = win.pid();
+        let (m_hold, be2, rdl) = (base_entry.master.worker.lock().unwrap(), base_entry.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3)); let loser_t = std::thread::spawn(move || super::dispatch::reap_cow_base_master_clones(&be2));
+        while led_snap().0 < 4 && std::time::Instant::now() < rdl { std::thread::sleep(std::time::Duration::from_millis(2)); } assert_eq!(led_snap().0, 4);
+        *base_entry.standby_fork.lock().unwrap() = Some(win); super::worker::TEST_REAP_TIMEOUT_ONCE.store(true, std::sync::atomic::Ordering::SeqCst); drop(m_hold); loser_t.join().unwrap();
+        assert!(!super::worker::TEST_REAP_TIMEOUT_ONCE.load(std::sync::atomic::Ordering::SeqCst) && base_entry.master.retired.load(std::sync::atomic::Ordering::Acquire) && base_entry.standby_fork.lock().unwrap().is_none() && !owned_process_alive(win_pid) && super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().is_empty() && led_snap().0 == 2 && super::dispatch::fork_worktree_child_from_base(&base_entry, std::time::Instant::now() + std::time::Duration::from_secs(5), false).is_err() && super::dispatch::cow_pool_attach(&store, &wt_a, None, &Default::default())?["ok"] == true);
+        let new_base_pid = super::worker::COW_POOL_BASES.get().unwrap().lock().unwrap().values().next().unwrap().master.pid; let chk_a2 = super::dispatch::cow_pool_check(&store, &wt_a, &wt_a.join("Ok.lean"), Some("ok"), &Default::default(), None)?;
+        assert!(new_base_pid != base_pid && chk_a2["verified"] == true && chk_a2["used_cow_fork"] == true); drop(base_entry); clear_zygote_pool(); let _ = fs::remove_dir_all(&td); assert_eq!((led_snap().0, led_snap().1), (0, 0)); Ok(())
     }

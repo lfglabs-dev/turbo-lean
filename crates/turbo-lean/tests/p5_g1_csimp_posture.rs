@@ -97,6 +97,8 @@ fn run_turbo(cache_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Out
         .arg(cache_dir)
         .args(args)
         .env_remove("TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST")
+        .env_remove("TURBO_LEAN_ALLOWED_CSIMP")
+        .env_remove("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG")
         .env("TURBO_LEAN_NO_DAEMON", "1")
         .env("TURBO_LEAN_NO_TELEMETRY", "1")
         .env("TURBO_LEAN_JOBS", "2")
@@ -171,6 +173,22 @@ fn find_blob_file(cache_dir: &Path, blob_hash: &str) -> Option<PathBuf> {
         cache_dir.join("blobs").join(blob_hash),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Posture blob stored on the standalone `csimp_obs` action (unpublished, policy-tainted
+/// modules never get a `module_unit` CAS entry — their observation still must persist).
+fn query_csimp_obs_posture_blob_hash(cache_dir: &Path) -> Option<String> {
+    let conn = rusqlite::Connection::open(cache_dir.join("state.db")).expect("open state.db");
+    conn.query_row(
+        "SELECT ao.blob_hash FROM actions a \
+         JOIN action_outputs ao ON ao.action_key = a.action_key \
+         WHERE a.kind = 'csimp_obs' AND ao.rel_path = 'thm:csimp_posture' \
+         ORDER BY a.rowid DESC LIMIT 1",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
 }
 
 #[test]
@@ -1070,21 +1088,12 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchA.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
-    let consumer_src = "\
-import BranchB
-
-theorem consumer_ok : slowId 2 = 2 := rfl
-";
+    // W1.5-CSIMP-B ownership boundary: each branch OWNS its theorem and both endpoints (the
+    // registering module must BE the theorem's declaring module), so the registrations stay
+    // per-branch with disjoint root names.
+    fs::write(proj.join("BranchA.lean"), "def slowIdA (n : Nat) : Nat := n\ndef fastIdA (n : Nat) : Nat := n\ntheorem slowIdA_eq_fastIdA : @slowIdA = @fastIdA := rfl\nattribute [csimp] slowIdA_eq_fastIdA\n").unwrap();
+    fs::write(proj.join("BranchB.lean"), "def slowIdB (n : Nat) : Nat := n\ndef fastIdB (n : Nat) : Nat := n\ntheorem slowIdB_eq_fastIdB : @slowIdB = @fastIdB := rfl\nattribute [csimp] slowIdB_eq_fastIdB\n").unwrap();
+    let consumer_src = "import BranchB\n\ntheorem consumer_ok : slowIdB 2 = 2 := rfl\n";
     fs::write(proj.join("ConsumerB.lean"), consumer_src).unwrap();
 
     // 1. Build sibling retroactive `attribute [csimp]` modules together (`BranchA`, `BranchB`, `ConsumerB`).
@@ -1121,32 +1130,29 @@ theorem consumer_ok : slowId 2 = 2 := rfl
 
     let a_blob = read_csimp_posture_blob_json(&cache, a_keys[0].1.as_ref().unwrap());
     let b_blob_global = read_csimp_posture_blob_json(&cache, b_keys_global[0].1.as_ref().unwrap());
-    let expected_global = "global:slowId->fastId:slowId_eq_fastId";
+    let expected_global_a = "global:slowIdA->fastIdA:slowIdA_eq_fastIdA";
+    let expected_global_b = "global:slowIdB->fastIdB:slowIdB_eq_fastIdB";
     assert!(
         a_blob["csimp_entries"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str() == Some(expected_global)),
-        "BranchA must record {expected_global}: {a_blob}"
+            .any(|v| v.as_str() == Some(expected_global_a)),
+        "BranchA must record {expected_global_a}: {a_blob}"
     );
     assert!(
         b_blob_global["csimp_entries"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str() == Some(expected_global)),
-        "BranchB MUST record {expected_global} without sibling masking by BranchA: {b_blob_global}"
+            .any(|v| v.as_str() == Some(expected_global_b)),
+        "BranchB MUST record {expected_global_b} without sibling masking by BranchA: {b_blob_global}"
     );
     let consumer_key_global = c_keys_global[0].0.clone();
 
     // 2. Change `BranchB` from global `attribute [csimp]` to `attribute [scoped csimp]` in namespace `S`
     //    while `BranchA` retains global `attribute [csimp]` and `ConsumerB.lean` stays byte-identical!
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nnamespace S\nattribute [scoped csimp] slowId_eq_fastId\nend S\n",
-    )
-    .unwrap();
+    fs::write(proj.join("BranchB.lean"), "def slowIdB (n : Nat) : Nat := n\ndef fastIdB (n : Nat) : Nat := n\ntheorem slowIdB_eq_fastIdB : @slowIdB = @fastIdB := rfl\nnamespace S\nattribute [scoped csimp] slowIdB_eq_fastIdB\nend S\n").unwrap();
     assert_eq!(fs::read_to_string(proj.join("ConsumerB.lean")).unwrap(), consumer_src);
 
     let build_scoped_out = run_turbo(
@@ -1183,7 +1189,7 @@ theorem consumer_ok : slowId 2 = 2 := rfl
         .find_map(|(k, b)| (k != &b_keys_global[0].0).then(|| b.clone()).flatten())
         .expect("BranchB scoped posture blob hash");
     let b_blob_scoped = read_csimp_posture_blob_json(&cache, &b_blob_scoped_hash);
-    let expected_scoped = "scoped:S:slowId->fastId:slowId_eq_fastId";
+    let expected_scoped = "scoped:S:slowIdB->fastIdB:slowIdB_eq_fastIdB";
     assert!(
         b_blob_scoped["csimp_entries"]
             .as_array()
@@ -1719,11 +1725,8 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
+    // Self-owned registration (W1.5-CSIMP-B ownership boundary: registering module == theorem owner).
+    fs::write(proj.join("BranchB.lean"), "def slowId (n : Nat) : Nat := n\ndef fastId (n : Nat) : Nat := n\ntheorem slowId_eq_fastId : @slowId = @fastId := rfl\nattribute [csimp] slowId_eq_fastId\n").unwrap();
     fs::write(
         proj.join("Mid.lean"),
         "import BranchB\n\ndef midVal : Nat := slowId 5\n",
@@ -2182,11 +2185,8 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
 ",
     )
     .unwrap();
-    fs::write(
-        proj.join("BranchB.lean"),
-        "import Upstream\nattribute [csimp] slowId_eq_fastId\n",
-    )
-    .unwrap();
+    // Self-owned registration (W1.5-CSIMP-B ownership boundary: registering module == theorem owner).
+    fs::write(proj.join("BranchB.lean"), "def slowId (n : Nat) : Nat := n\ndef fastId (n : Nat) : Nat := n\ntheorem slowId_eq_fastId : @slowId = @fastId := rfl\nattribute [csimp] slowId_eq_fastId\n").unwrap();
     fs::write(
         proj.join("Mid.lean"),
         "import BranchB\n\ndef midVal : Nat := slowId 9\n",
@@ -2293,4 +2293,552 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
             "saturated-pool rollback (jobs={jobs}) must not panic and must recover exact posture"
         );
     }
+}
+
+/// W1.5-CSIMP-A: the semantic evidence extractor + augmented-root ProvedRuns closure land
+/// WITHOUT granting admission. A genuine project `@[csimp]` rule must keep the exact
+/// pre-existing posture: the audited build stays green, `transitive_csimp_posture_digest`
+/// is still emitted, and the CAS `thm:csimp_posture` blob still enumerates exactly the one
+/// flat `global:from->to:thm` registration (registering module, scope, theorem, from, to) —
+/// no new admission decision, no extra posture entry, no weakened gate.
+#[test]
+fn g1_csimp_a_evidence_extractor_keeps_posture_and_admission_unchanged() {
+    let tmp = TempDir::new("csimp_a_evidence");
+    let proj = tmp.0.join("proj");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let toolchain = repo_toolchain();
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(
+        proj.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage csimpaposture\n\nlean_lib Root\n",
+    )
+    .unwrap();
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"*\"]\n").unwrap();
+    fs::write(
+        proj.join("Root.lean"),
+        "\
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := rfl
+def usesSlow : Nat := slowA 3
+",
+    )
+    .unwrap();
+
+    let build_out = run_turbo(
+        &cache,
+        &[
+            "build",
+            "--audit",
+            "--no-daemon",
+            "--no-telemetry",
+            "--json",
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "Root",
+        ],
+        &[],
+    );
+    assert!(
+        build_out.status.success(),
+        "CSIMP-A must keep the audited build green:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json = parse_last_json(&build_out, "csimp-a posture build");
+    let posture = build_json["transitive_csimp_posture_digest"]
+        .as_str()
+        .expect("CSIMP-A must keep the transitive_csimp_posture_digest posture gate");
+    assert!(is_hex64(posture));
+
+    let keys = query_module_action_keys_and_csimp_blobs(&cache, "Root.olean");
+    assert_eq!(keys.len(), 1, "expected 1 CAS entry for Root: {keys:?}");
+    let blob_hash = keys[0]
+        .1
+        .as_ref()
+        .expect("Root must carry a thm:csimp_posture blob");
+    let blob = read_csimp_posture_blob_json(&cache, blob_hash);
+    let entries = blob["csimp_entries"].as_array().expect("csimp_entries array");
+    assert_eq!(
+        entries.len(),
+        1,
+        "CSIMP-A must not add or grant any admission decision: {entries:?}"
+    );
+    assert_eq!(
+        entries[0].as_str(),
+        Some("global:slowA->fastA:slowA_eq_fastA"),
+        "extractor must keep the exact flat (scope:from->to:theorem) registration enumeration: {entries:?}"
+    );
+}
+/// Shared W1.5-CSIMP-B fixture: a fresh project on the repo toolchain with the given libs,
+/// `turbo-lean.toml`, optional `Dep.lean` and `Root.lean`, plus the single build invocation.
+fn csimp_b_fixture(
+    tmp_name: &str,
+    libs: &str,
+    config: &str,
+    dep_src: Option<&str>,
+    root_src: &str,
+) -> (TempDir, PathBuf, PathBuf) {
+    let tmp = TempDir::new(tmp_name);
+    let proj = tmp.0.join("proj");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(proj.join("lean-toolchain"), format!("{}\n", repo_toolchain())).unwrap();
+    fs::write(proj.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\n\npackage csimpb\n\n{libs}\n")).unwrap();
+    fs::write(proj.join("turbo-lean.toml"), config).unwrap();
+    if let Some(dep) = dep_src {
+        fs::write(proj.join("Dep.lean"), dep).unwrap();
+    }
+    fs::write(proj.join("Root.lean"), root_src).unwrap();
+    (tmp, proj, cache)
+}
+
+fn csimp_b_build(cache: &Path, proj: &Path) -> Output {
+    run_turbo(
+        cache,
+        &[
+            "build",
+            "--audit",
+            "--no-daemon",
+            "--no-telemetry",
+            "--json",
+            "--project-dir",
+            proj.to_str().unwrap(),
+            "Root",
+        ],
+        &[],
+    )
+}
+
+/// W1.5-CSIMP-B (a): a plain project-owned `@[csimp]` registration proving universal equality
+/// (`rfl`) is admitted SEMANTICALLY at `checkCSimpEntry` — with no name waiver configured at
+/// all — and the audited build stays green with the full posture gate intact.
+#[test]
+fn g1_csimp_b_semantic_admission_without_name_waiver() {
+    let (_tmp, proj, cache) = csimp_b_fixture(
+        "csimp_b_admit",
+        "lean_lib Root\n",
+        "[csimp]\nallow = []\n",
+        None,
+        "\
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := rfl
+def usesSlow : Nat := slowA 3
+",
+    );
+    let build_out = csimp_b_build(&cache, &proj);
+    assert!(
+        build_out.status.success(),
+        "W1.5-CSIMP-B must admit a semantically valid project `@[csimp]` without a name waiver:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json = parse_last_json(&build_out, "csimp-b admission build");
+    let posture = build_json["transitive_csimp_posture_digest"]
+        .as_str()
+        .expect("semantic admission must keep the transitive posture gate");
+    assert!(is_hex64(posture));
+    // `allow = []` leaves the registration policy-unallowlisted: the module is deliberately
+    // never published (pre-existing P9 policy taint), but the compiled posture observation
+    // must still persist on the standalone `csimp_obs` action — fail-closed on store errors.
+    let blob_hash = query_csimp_obs_posture_blob_hash(&cache)
+        .expect("Root's compiled csimp posture observation must persist (csimp_obs action)");
+    let entries =
+        read_csimp_posture_blob_json(&cache, &blob_hash)["csimp_entries"]
+            .as_array()
+            .expect("csimp_entries array")
+            .clone();
+    assert_eq!(entries.len(), 1, "admitted registration observed exactly once: {entries:?}");
+    assert_eq!(
+        entries[0].as_str(),
+        Some("global:slowA->fastA:slowA_eq_fastA"),
+        "observed registration must stay exact: {entries:?}"
+    );
+}
+
+/// W1.5-CSIMP-B (b): an unsound mutant — an external LHS override registering a replacement
+/// for declarations owned by ANOTHER module — is rejected even though the `*` name pattern is
+/// configured: the ownership conjunct of `Admit(e)` never short-circuits on a name match.
+/// (In-cone imports elaborate with flattened names, so the override cites the dep-owned
+/// declarations bare; the observed entry still resolves their owner to `Dep`.)
+#[test]
+fn g1_csimp_b_external_lhs_override_rejected_despite_star_pattern() {
+    let (_tmp, proj, cache) = csimp_b_fixture(
+        "csimp_b_mutant",
+        "lean_lib Dep\nlean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        Some(
+            "\
+def slowD (n : Nat) : Nat := n
+def fastD (n : Nat) : Nat := slowD n
+",
+        ),
+        "\
+import Dep
+
+@[csimp] theorem dep_eq : @slowD = @fastD := rfl
+def usesDep : Nat := slowD 3
+",
+    );
+    let build_out = csimp_b_build(&cache, &proj);
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+    assert!(!build_out.status.success(), "W1.5-CSIMP-B must reject a cross-module `@[csimp]` override despite `allow=[\"*\"]`:\n{combined}");
+    assert!(
+        combined.contains("csimp replacement") && combined.contains("forbidden"),
+        "rejection must be the KernelGate csimp admission verdict:\n{combined}"
+    );
+}
+
+/// W1.5-CSIMP-B (b2): a downstream module re-registering a DEP-owned equivalence theorem
+/// (`attribute [csimp] slowD_eq_fastD` in `Root`, where the theorem and both endpoints are
+/// declared in `Dep`) must fail the ownership conjunct of `Admit(e)` — the registering module
+/// must BE the theorem's owner — even under `allow = ["*"]`.
+#[test]
+fn g1_csimp_b_downstream_reregistration_of_dep_theorem_rejected() {
+    let (_tmp, proj, cache) = csimp_b_fixture(
+        "csimp_b_rereg",
+        "lean_lib Dep\nlean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        Some("def slowD (n : Nat) : Nat := n\ndef fastD (n : Nat) : Nat := slowD n\ntheorem slowD_eq_fastD : @slowD = @fastD := rfl\n"),
+        "import Dep\nattribute [csimp] slowD_eq_fastD\ndef usesDep : Nat := slowD 3\n",
+    );
+    let build_out = csimp_b_build(&cache, &proj);
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+    assert!(
+        !build_out.status.success()
+            && combined.contains("csimp replacement")
+            && combined.contains("forbidden"),
+        "W1.5-CSIMP-B must reject a downstream re-registration of a dep-owned theorem \
+         (ownership conjunct), not admit it under the `*` name pattern:\n{combined}"
+    );
+}
+
+/// W1.5-CSIMP-B (c): a previously admitted registration is rechecked on every input change —
+/// mutating the proof to `sorryAx` after a green build must fail the warm rebuild; the stale
+/// green posture/observation is never reused.
+#[test]
+fn g1_csimp_b_warm_rebuild_rechecks_mutated_registration() {
+    let (_tmp, proj, cache) = csimp_b_fixture(
+        "csimp_b_stale",
+        "lean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        None,
+        "\
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := rfl
+def usesSlow : Nat := slowA 3
+",
+    );
+    let first = csimp_b_build(&cache, &proj);
+    assert!(
+        first.status.success(),
+        "first (valid) build must be green:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    fs::write(
+        proj.join("Root.lean"),
+        "\
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := by sorry
+def usesSlow : Nat := slowA 3
+",
+    )
+    .unwrap();
+    let second = csimp_b_build(&cache, &proj);
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&second.stdout), String::from_utf8_lossy(&second.stderr));
+    assert!(
+        !second.status.success(),
+        "warm rebuild must recheck the mutated registration (no stale reuse):\n{combined}"
+    );
+    assert!(
+        combined.contains("sorry"),
+        "rejection must name the mutated proof's sorryAx closure:\n{combined}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1.5-CSIMP-D — `PendingSemantic` preflight, the `--allow-csimp <GLOB>` trusted
+// interactive override, and the explicit local-unaudited vs fail-closed audited
+// contract for project-owned `@[csimp]` rules.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g1_csimp_d_pending_semantic_routing_and_allow_csimp_cli_contract() {
+    let tmp = TempDir::new("csimp_d");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+
+    // Part 1 — flag validation and mode routing fail closed at startup, before any project
+    // IO: empty and comma-bearing globs are malformed, and untrusted runs plus
+    // `pr-verify`/`ci-verify` take their csimp policy from the pinned revision config only.
+    let expect_flag_rejection = |args: &[&str], label: &str| {
+        let out = run_turbo(&cache, args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("--allow-csimp"),
+            "{label} must fail closed with an actionable `--allow-csimp` error:\n{stderr}"
+        );
+    };
+    expect_flag_rejection(&["check", "Absent.lean", "--allow-csimp", ""], "empty glob");
+    expect_flag_rejection(&["check", "Absent.lean", "--allow-csimp", "a,b"], "comma glob");
+    expect_flag_rejection(&["check", "Absent.lean", "--untrusted", "--allow-csimp", "A.*"], "untrusted check override");
+    expect_flag_rejection(&["check", "Absent.lean", "--mode", "untrusted", "--allow-csimp", "A.*"], "--mode untrusted check override");
+    expect_flag_rejection(&["build", "--trust-domain", "untrusted:agent", "--allow-csimp", "A.*"], "untrusted build override");
+    expect_flag_rejection(&["pr-verify", "--base", "HEAD", "--allow-csimp", "A.*"], "pr-verify override");
+    expect_flag_rejection(&["ci-verify", "--base", "HEAD", "--allow-csimp", "A.*"], "ci-verify override");
+
+    // Part 2 — a plain project-owned `@[csimp]` rule with no configured allowlist stays
+    // `PendingSemantic`: the default fast-local build compiles it unaudited under
+    // `local_unaudited` (no early preflight error, no verified seed), while the non-audit
+    // `check` route still refuses it fail-closed until it is allowlisted.
+    let proj = tmp.0.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("lean-toolchain"),
+        format!("{}\n", repo_toolchain()),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"csimdd\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("Root.lean"),
+        "\
+def slowD (n : Nat) : Nat := n + 1
+def fastD (n : Nat) : Nat := n.succ
+@[csimp] theorem slowD_eq_fastD : @slowD = @fastD := rfl
+theorem proofUser : slowD 3 = 4 := rfl
+",
+    )
+    .unwrap();
+    let proj_arg = proj.to_str().unwrap();
+
+    let local = run_turbo(&cache, &["build", "--json", "--project-dir", proj_arg], &[]);
+    let local_json = parse_last_json(&local, "csimp-d fast-local build");
+    assert_eq!(local_json["audited"].as_bool(), Some(false));
+    assert_eq!(local_json["audit_mode"].as_str(), Some("fast_local"));
+    assert_eq!(local_json["trust_domain"].as_str(), Some("local_unaudited"));
+    assert_eq!(local_json["shards_seeded"].as_u64(), Some(0));
+
+    // W1.5-CSIMP-B semantic admission (in main): the audited build verifies the clean
+    // universal-equality `@[csimp]` rule in-kernel with ZERO `[csimp] allow` config, zero
+    // `TURBO_LEAN_ALLOWED_CSIMP`, and zero `--allow-csimp`.
+    let audit_ok = run_turbo(&cache, &["build", "--audit", "--json", "--project-dir", proj_arg], &[]);
+    let audit_json = parse_last_json(&audit_ok, "csimp-d zero-config audited build");
+    assert_eq!(audit_json["audited"].as_bool(), Some(true), "{audit_json}");
+    assert_eq!(audit_json["audit_mode"].as_str(), Some("kernel_replay"));
+    assert_eq!(audit_json["trust_domain"].as_str(), Some("trusted"));
+    assert!(
+        audit_json["transitive_csimp_posture_digest"].as_str().map(is_hex64).unwrap_or(false),
+        "zero-config audited build must record the transitive csimp posture digest: {audit_json}"
+    );
+
+    // W1.5-CSIMP-C unstubbed declaration shard route: zero-config `check --decl` also verifies
+    // the clean universal-equality `@[csimp]` closure without manual allowlist waivers.
+    let check_ok = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser"],
+        &[],
+    );
+    let check_stdout = String::from_utf8_lossy(&check_ok.stdout);
+    let check_stderr = String::from_utf8_lossy(&check_ok.stderr);
+    assert!(
+        check_ok.status.success() && check_stdout.contains("VERIFIED `proofUser`"),
+        "zero-config check --decl must verify clean universal-equality csimp closure:\nstdout={check_stdout}\nstderr={check_stderr}"
+    );
+
+    // Part 3 — trusted interactive overrides: `--allow-csimp` merges onto the configured
+    // base and reaches the kernel gate, and an explicit `TURBO_LEAN_ALLOWED_CSIMP` governs
+    // in its place (the zero-config audited admission above already covers `--audit`).
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"Cfg.*\"]\n").unwrap();
+    let via_cli = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser", "--allow-csimp", "slowD_eq_fastD"],
+        &[],
+    );
+    let cli_stdout = String::from_utf8_lossy(&via_cli.stdout);
+    assert!(
+        via_cli.status.success() && cli_stdout.contains("VERIFIED `proofUser`"),
+        "`--allow-csimp` must merge onto the config base and reach the kernel gate:\n{cli_stdout}"
+    );
+
+    let via_env = run_turbo(
+        &cache,
+        &["check", "Root.lean", "--project-dir", proj_arg, "--decl", "proofUser"],
+        &[("TURBO_LEAN_ALLOWED_CSIMP", "slowD_eq_fastD")],
+    );
+    let env_stdout = String::from_utf8_lossy(&via_env.stdout);
+    assert!(
+        via_env.status.success() && env_stdout.contains("VERIFIED `proofUser`"),
+        "explicit ambient env must govern over the config base and reach the kernel gate:\n{env_stdout}"
+    );
+
+    // Part 4 — fail-closed negative fixture: an INVALID (cross-module, non-universal) `@[csimp]`
+    // replacement is refused by the audited build even when `--allow-csimp` matches its name —
+    // a matching allowlist pattern records requested intent, never authorization for an
+    // unverified edge.
+    let (neg_tmp, neg, neg_cache) = csimp_b_fixture(
+        "csimp_d_neg",
+        "lean_lib Dep\nlean_lib Root\n",
+        "[csimp]\nallow = [\"*\"]\n",
+        Some("def slowD (n : Nat) : Nat := n + 1\ndef fastD (n : Nat) : Nat := n.succ\n"),
+        "import Dep\n\n@[csimp] theorem dep_eq : @slowD = @fastD := rfl\ndef usesDep : Nat := slowD 3\n",
+    );
+    let neg_out = run_turbo(
+        &neg_cache,
+        &["build", "--audit", "--json", "--project-dir", neg.to_str().unwrap(), "Root", "--allow-csimp", "dep_eq"],
+        &[],
+    );
+    let neg_stderr = String::from_utf8_lossy(&neg_out.stderr);
+    assert!(
+        !neg_out.status.success()
+            && neg_stderr.contains("csimp replacement")
+            && neg_stderr.contains("forbidden"),
+        "audited build must refuse an invalid `@[csimp]` replacement even with a matching \
+         `--allow-csimp`:\n{neg_stderr}"
+    );
+}
+/// W1.5-CSIMP-C — the `check --decl` declaration-shard route never stubs a required `@[csimp]`
+/// closure and never accepts a sorry in one. A clean required closure (the replacement and its
+/// transitive proof helper, kept verbatim) verifies policy-deferred while an unrelated WIP
+/// sibling stays isolated from it; a sorry in the replacement's own proof, or in a transitive
+/// helper of it, or behind a standalone post-target `attribute [csimp]`, is refused even under
+/// `--allow-sorry`.
+#[test]
+fn g1_csimp_c_decl_route_keeps_required_closure_and_refuses_sorry_even_with_allow_sorry() {
+    let tmp = TempDir::new("csimp_c_decl");
+    let proj = tmp.0.join("proj");
+    let cache = tmp.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let toolchain = repo_toolchain();
+    fs::write(proj.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(
+        proj.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage csimpcdecl\n\nlean_lib Root\n",
+    )
+    .unwrap();
+    fs::write(proj.join("turbo-lean.toml"), "[csimp]\nallow = [\"*\"]\n").unwrap();
+    fs::write(proj.join("Root.lean"), "theorem baseline : True := by trivial\n").unwrap();
+    git_run(&proj, &["init"]);
+    git_run(&proj, &["add", "."]);
+    git_run(
+        &proj,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
+
+    let prefix = "\
+theorem baseline : True := by trivial
+def slowA (n : Nat) : Nat := n
+def fastA (n : Nat) : Nat := n
+";
+    let check_decl = |source: &str, allow_sorry: bool| -> Output {
+        fs::write(proj.join("Root.lean"), source).unwrap();
+        let file = proj.join("Root.lean");
+        let mut args = vec![
+            "check",
+            file.to_str().unwrap(),
+            "--decl",
+            "usesSlow",
+            "--no-daemon",
+            "--no-telemetry",
+            "--json",
+            "--project-dir",
+            proj.to_str().unwrap(),
+        ];
+        if allow_sorry {
+            args.push("--allow-sorry");
+        }
+        run_turbo(&cache, &args, &[("TURBO_LEAN_ALLOWED_CSIMP", "*")])
+    };
+    let stderr_of = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // A clean required closure verifies through the declaration route, with an unrelated WIP
+    // sibling staying isolated from it.
+    let green = check_decl(
+        &format!(
+            "{prefix}theorem wip : False := sorry\ntheorem helper : @slowA = @fastA := rfl\n@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\n"
+        ),
+        false,
+    );
+    let green_json = parse_last_json(&green, "clean csimp closure decl check");
+    assert_eq!(green_json["status"], "theorem_verified", "{green_json}");
+
+    // A sorry in a transitive proof helper of a required replacement is refused even under
+    // `--allow-sorry`.
+    let helper_sorry = check_decl(
+        &format!(
+            "{prefix}theorem helper : @slowA = @fastA := sorry\n@[csimp] theorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\n"
+        ),
+        true,
+    );
+    assert!(
+        !helper_sorry.status.success(),
+        "sorried required csimp helper accepted under --allow-sorry:\n{}",
+        stderr_of(&helper_sorry)
+    );
+    assert!(
+        stderr_of(&helper_sorry).contains("csimp closure"),
+        "{}",
+        stderr_of(&helper_sorry)
+    );
+
+    // The same holds behind a standalone post-target `attribute [csimp]` (which widens the
+    // render to the original full source).
+    let standalone = check_decl(
+        &format!(
+            "{prefix}theorem slowA_eq_fastA : @slowA = @fastA := sorry\ntheorem usesSlow : slowA 3 = 3 := rfl\nattribute [csimp] slowA_eq_fastA\n"
+        ),
+        true,
+    );
+    assert!(
+        !standalone.status.success(),
+        "sorried standalone post-target csimp accepted under --allow-sorry:\n{}",
+        stderr_of(&standalone)
+    );
+    assert!(
+        stderr_of(&standalone).contains("csimp closure"),
+        "{}",
+        stderr_of(&standalone)
+    );
+
+    // A namespace-shadowed proof helper plus an `open ... in attribute [scoped csimp]`
+    // registration spelling: every same-last-component candidate is walked, so the closure still
+    // verifies when clean and a sorried helper behind the shadowing namesake is still refused
+    // even under `--allow-sorry`.
+    let shadowed = |proof: &str| {
+        check_decl(&format!("{prefix}namespace Shadow\ndef helper : Nat := 0\nend Shadow\ntheorem helper : @slowA = @fastA := {proof}\ntheorem slowA_eq_fastA : @slowA = @fastA := helper\ntheorem usesSlow : slowA 3 = 3 := rfl\nnamespace Reg\nopen Nat in attribute [scoped csimp] slowA_eq_fastA\nend Reg\n"), proof == "sorry")
+    };
+    let green = shadowed("rfl");
+    assert_eq!(
+        parse_last_json(&green, "shadowed scoped csimp decl check")["status"], "theorem_verified",
+        "{green:?}"
+    );
+    let sorried = shadowed("sorry");
+    assert!(!sorried.status.success() && stderr_of(&sorried).contains("csimp closure"),
+        "sorried namespace-shadowed helper under --allow-sorry:\n{}", stderr_of(&sorried));
 }

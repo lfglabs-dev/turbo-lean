@@ -9,6 +9,8 @@
 import Lean.Elab.Frontend
 import Lean.Elab.Command
 import Lean.Elab.App
+import Lean.Setup
+import Lean.Server.References
 import Lean.Elab.PreDefinition.Structural.Main
 import Lean.Elab.PreDefinition.WF.Main
 import Lean.Elab.PreDefinition.PartialFixpoint.Main
@@ -141,6 +143,27 @@ local elab "#emit_zygote_toolchain_shims" : command => do
       | _ => none)
     else
     `(command| def originatingMessage? (_ : MessageData) : Option MessageData := none))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.runModuleLintersAsync then
+    `(command| def buildModuleElabCmd (cmd : Syntax) (prevCmds : Array Syntax) (isTerm : Bool) : Command.CommandElabM Unit := do
+      Command.elabCommandTopLevel cmd
+      if isTerm && !prevCmds.isEmpty then Command.runModuleLintersAsync prevCmds)
+    else if env.contains `Lean.Elab.Command.runModuleLinters then
+    `(command| def buildModuleElabCmd (cmd : Syntax) (prevCmds : Array Syntax) (_isTerm : Bool) : Command.CommandElabM Unit :=
+      Command.elabCommandTopLevel cmd prevCmds)
+    else
+    `(command| def buildModuleElabCmd (cmd : Syntax) (_prevCmds : Array Syntax) (_isTerm : Bool) : Command.CommandElabM Unit :=
+      Command.elabCommandTopLevel cmd))
+  Command.elabCommand (← if env.contains `Lean.Elab.Command.State.codeQualityEntryTasks then
+    `(command| def buildModuleRecordLints (fileMap : FileMap) (st : Command.State)
+        (lints : Array (Option Syntax × MessageLog)) : BaseIO Environment := do
+      let mut fenv := st.env
+      for task in st.codeQualityEntryTasks do
+        fenv := Lean.Linter.codeQualityLogExt.modifyState fenv (fun entries => entries ++ task.get)
+      Linter.recordLints fileMap fenv lints)
+    else
+    `(command| def buildModuleRecordLints (_fileMap : FileMap) (st : Command.State)
+        (_lints : Array (Option Syntax × MessageLog)) : BaseIO Environment :=
+      Linter.recordLints st.env st.messages))
 
 #emit_zygote_toolchain_shims
 
@@ -790,7 +813,8 @@ def runCommandsFromState
     (requiredTargets : Option (List String) := none)
     (fastMap : List (String × String) := [])
     (includeStubsInDeclTypes : Bool := false)
-    (allowSorry : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × Command.State) := do
+    (allowSorry : Bool := false)
+    (sessionMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × Command.State) := do
   let t0 ← IO.monoNanosNow
   let hb0 ← IO.getNumHeartbeats
   -- `warningAsError` is never rewritten: a stubbed prefix only drops its stub diagnostics (below),
@@ -844,7 +868,7 @@ def runCommandsFromState
       allowStub && (if finalRun then
         if includeStubsInDeclTypes then (s.commandState.env.find? n).any isExplicitSorryStub else exempt.contains n
       else (s.commandState.env.find? n).any isExplicitSorryStub)
-    let (_, kernelErrs, newSorryDecls) ← auditNewKernelDecls baseState.env s.commandState.env stubExempt allowSorry
+    let (_, kernelErrs, newSorryDecls) ← auditNewKernelDecls baseState.env s.commandState.env stubExempt allowSorry sessionMemoRef?
     errs := errs ++ kernelErrs
     sorryDecls := newSorryDecls
     if finalRun && allowStub && !includeStubsInDeclTypes && !stubViolations.isEmpty then
@@ -1045,7 +1069,8 @@ def checkShardWithEnvAndAudit
     (fastMap : List (String × String) := [])
     (includeStubsInDeclTypes : Bool := false)
     (allowSorry : Bool := false)
-    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
+    (emitOutlineOlean : Bool := false)
+    (sessionMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
   -- Eval mode elaborates with the options `Lean.Elab.runFrontend` forces on the command
   -- line (snapshot reporting and asynchronous elaboration); check mode keeps `{}`.
   let initOpts : Options := if evalMode then
@@ -1063,7 +1088,7 @@ def checkShardWithEnvAndAudit
   let (ok, elapsedUs, heartbeats, proofTermNodes, errs, allMessages, capturedStdout, usedConstants, declTypes, sorryDecls, finalSt) ←
     runCommandsFromState baseState bodyCode fileName (allowStub || emitOutlineOlean) evalMode stubTargets stubs
       (requiredTargets := requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := includeStubsInDeclTypes)
-      (allowSorry := allowSorry)
+      (allowSorry := allowSorry) (sessionMemoRef? := sessionMemoRef?)
   let mut finalOk := ok
   let mut finalErrs := errs
   if finalOk then
@@ -1912,6 +1937,7 @@ def csimpReplacementPair? (env : Environment) (ci : ConstantInfo) : Option (Name
       none
   | _ => none
 
+
 def compilerAuditCodeViolations (env : Environment) : List String := Id.run do
   let mut out := []
   for i in [:env.header.moduleNames.size] do
@@ -2175,6 +2201,214 @@ def isPinnedFfiOpaque (env : Environment) (ffiAllow : Array (Name × Name × Str
             ffiAllow.contains (m, Lean.privateToUserName cinfo.name, sym)
   | _ => false
 
+/-- Bound effective policy for the CSIMP-A semantic decision: the authorized project ownership
+    boundary (canonical compiled module names resolved from build-graph module indices — never
+    namespaces, CLI targets or the worker batch), the separately pinned sysroot modules, the
+    effective allowed-axiom predicate, and the pinned-FFI opaque allowances. -/
+structure CsimpEffectivePolicy where
+  authorizedMods : Std.HashSet Name
+  sysrootMods : Std.HashSet Name
+  allowedAxiom : Name → Bool
+  ffiAllow : Array (Name × Name × String)
+
+/-- Structured semantic evidence for one candidate `@[csimp]` edge (W1.5-CSIMP-A). Every
+    conjunct of the eventual `Admit(e)` rule is recorded independently — a name match never
+    short-circuits any other conjunct — alongside concrete rejection reasons. CSIMP-A extracts
+    this evidence only: `csimpAllowed` and every existing admission decision stay unchanged
+    (enforcement activates in CSIMP-B). -/
+structure CsimpEvidence where
+  entry : CsimpObservedEntry
+  snapshotComplete : Bool
+  ownershipAuthorized : Bool
+  replayedExactEq : Bool
+  axiomClosureAllowed : Bool
+  orientedPairExact : Bool
+  verifiedChain : Bool
+  executablePolicyOk : Bool
+  reasons : Array String
+
+/-- `Admit(e)` conjunction over the extracted semantic evidence (inactive until CSIMP-B). -/
+def CsimpEvidence.complete (e : CsimpEvidence) : Bool :=
+  e.snapshotComplete && e.ownershipAuthorized && e.replayedExactEq && e.axiomClosureAllowed &&
+    e.orientedPairExact && e.verifiedChain && e.executablePolicyOk
+
+/-- Build the structured semantic evidence for one candidate `@[csimp]` edge over the bound
+    snapshot (W1.5-CSIMP-A):
+    * real `.thmInfo` with a complete body and exact oriented `csimpReplacementPair?`
+      (universes and endpoint types included);
+    * transitive axiom closure via `collectDeclAxiomsIO` intersected with the effective
+      allowed-axiom policy (rejects `sorryAx`, `native_decide`, trust primitives, placeholder
+      stubs, skipped replay and unresolved constants);
+    * replacement-chain DFS over every possible active global/scoped edge (not just the first
+      destination), rejecting cycles via the active DFS stack while allowing shared DAG nodes
+      and ordinary recursion;
+    * ownership boundary: registering module, theorem and both endpoints in one authorized
+      owner module (the registering module must BE the theorem's owner).
+    `replay n` answers (memoized by the caller) whether `n`'s non-sysroot owning closure
+    kernel-replayed exactly against the pinned imports — for duplicate-registration extras the
+    argument is the duplicate module's name; skipped replay rejects, fail-closed. -/
+def csimpEvidenceFor (env : Environment) (snapshot : CsimpSnapshot) (policy : CsimpEffectivePolicy)
+    (dupExtras : Std.HashMap Name (Array (ModuleIdx × Array Name)))
+    (axMemo : IO.Ref ImportedAxiomMemo) (replay : Name → IO Bool)
+    (entry : CsimpObservedEntry) : IO CsimpEvidence := do
+  let ownerMod (n : Name) : Option Name :=
+    (env.getModuleIdxFor? n).map fun i => env.header.moduleNames[i.toNat]?.getD .anonymous
+  let tv? : Option TheoremVal :=
+    match env.find? entry.thmName with | some (.thmInfo tv) => some tv | _ => none
+  let pairExact := match tv? with
+    | some tv => csimpReplacementPair? env (.thmInfo tv) == some (entry.fromDecl, entry.toDecl)
+    | none => false
+  let mut reasons : Array String := #[]
+  let snapshotComplete := snapshot.originConflicts.isEmpty && entry.ownerMod != .anonymous
+  unless tv?.isSome do reasons := reasons.push s!"`{entry.thmName}` lacks a complete `.thmInfo` body"
+  unless pairExact do
+    reasons := reasons.push s!"`{entry.thmName}` is not exactly `@{entry.fromDecl} = @{entry.toDecl}`"
+  -- `entry.ownerMod` is already a module `Name` — authorized directly; `ownerMod` only for decls.
+  -- W1.5-CSIMP-B: same-owner boundary — the REGISTRATION, the equivalence theorem and BOTH
+  -- endpoints must live in ONE authorized (non-sysroot) module, so a downstream `Root` cannot
+  -- re-register (`attribute [csimp]`) an imported owner-module theorem to override another
+  -- module's declarations (rejected even under a `*` name pattern); retroactivations of an
+  -- owner-module theorem stay admitted, and sysroot edges keep the legacy `verifiedCSimp` route.
+  let ownOk := match ownerMod entry.thmName with
+    | some tm =>
+      tm == entry.ownerMod && policy.authorizedMods.contains tm &&
+        [entry.fromDecl, entry.toDecl].all fun n => (ownerMod n) == some tm
+    | none => false
+  unless ownOk do reasons := reasons.push s!"ownership boundary violated for `{entry.fromDecl}`"
+  -- Replacement-chain DFS with enter/exit frames: gray = on the active DFS stack (a
+  -- replacement back-edge to a gray node is a cycle), black = completed shared DAG node.
+  let mut gray : Std.HashSet Name := {}
+  let mut black : Std.HashSet Name := {}
+  let mut chainOk := true
+  let mut axiomOk := true
+  let mut policyOk := true
+  let mut replayOk := true
+  -- frames: (0, n) exit · (1, n) enter via closure edge · (2, n) enter via replacement edge
+  let mut work : Array (Nat × Name) := #[(1, entry.thmName), (1, entry.toDecl), (1, entry.fromDecl)]
+  while !work.isEmpty do
+    let (tag, n) := work.back!
+    work := work.pop
+    if tag == 0 then
+      gray := gray.erase n
+      black := black.insert n
+    else if black.contains n then
+      continue
+    else if gray.contains n then
+      if tag == 2 then
+        chainOk := false
+        reasons := reasons.push s!"replacement cycle through `{n}` on the active DFS stack"
+    else
+      gray := gray.insert n
+      work := work.push (0, n)
+      match env.find? n with
+      | none => chainOk := false; reasons := reasons.push s!"unresolved constant `{n}`"
+      | some ci =>
+        unless (← collectDeclAxiomsIO {} env n (fun _ => false) none (some axMemo)).all policy.allowedAxiom do
+          axiomOk := false
+          reasons := reasons.push s!"forbidden axiom in closure of `{n}`"
+        if ci.isUnsafe then policyOk := false
+        if isExplicitSorryStub ci then chainOk := false
+        -- Pinned-sysroot closure is toolchain-trusted: the extern/`implemented_by` policy checks
+        -- share `verifiedCSimp`'s core-Init exemption, while replay stays on for every
+        -- non-sysroot owner (W1.5-CSIMP-B).
+        if let some om := ownerMod n then
+          unless policy.sysrootMods.contains om do
+            if let some idx := env.getModuleIdxFor? n then
+              if Lean.isExtern env n && !(isPinnedFfiOpaque env policy.ffiAllow idx ci) then policyOk := false
+              if (Lean.Compiler.getImplementedBy? env n).any (fun tgt => !isDerivedCtorIdxImplPair env n tgt) then
+                policyOk := false
+            unless ← replay n do
+              replayOk := false
+              reasons := reasons.push s!"skipped/failed kernel replay of `{n}`"
+        if let some extras := dupExtras[n]? then
+          -- Trusted only after the duplicate module's non-sysroot closure replays (`verifiedCSimp`).
+          for (rIdx, rUsed) in extras do
+            match env.header.moduleNames[rIdx.toNat]? with
+            | none => chainOk := false; reasons := reasons.push s!"unresolved duplicate module at index {rIdx}"
+            | some rMod =>
+              unless ← replay rMod do
+                replayOk := false
+                reasons := reasons.push s!"skipped/failed kernel replay of duplicate module `{rMod}`"
+              for u in rUsed do
+                unless black.contains u || gray.contains u do work := work.push (1, u)
+        if (Lean.Compiler.isUnsafeRecName? n).isNone then
+          let twin := Lean.Compiler.mkUnsafeRecName n
+          if (env.find? twin).isSome then work := work.push (1, twin)
+        for u in ci.getUsedConstantsAsSet.toArray do
+          unless black.contains u do work := work.push (1, u)
+        -- Constructor closure: `verifiedCSimp` walks `iv.ctors` too (compiled case-splits).
+        if let .inductInfo iv := ci then
+          for ctor in iv.ctors do
+            unless black.contains ctor do work := work.push (1, ctor)
+        if let some nexts := snapshot.byFrom[n]? then
+          if 1 < (nexts.map (·.toDecl)).toList.eraseDups.length then
+            chainOk := false
+            reasons := reasons.push s!"ambiguous competing replacements for `{n}`"
+          for ne in nexts do
+            match env.find? ne.thmName with
+            | some nci =>
+              if !nci.isTheorem || csimpReplacementPair? env nci != some (ne.fromDecl, ne.toDecl) then
+                chainOk := false
+                reasons := reasons.push s!"mismatched replacement triple `{ne.thmName}`"
+              -- Replacement edge is strictly `fromDecl -> toDecl`; the equivalence theorem is
+              -- closure (tag 1), so cited `@[csimp]` theorems are never false-positive cycles.
+              work := work.push (1, ne.thmName); work := work.push (2, ne.toDecl)
+            | none => chainOk := false; reasons := reasons.push s!"missing csimp theorem `{ne.thmName}`"
+  return {
+    entry := entry
+    snapshotComplete := snapshotComplete
+    ownershipAuthorized := ownOk
+    replayedExactEq := replayOk
+    axiomClosureAllowed := axiomOk
+    orientedPairExact := tv?.isSome && pairExact
+    verifiedChain := chainOk
+    executablePolicyOk := policyOk
+    reasons := reasons
+  }
+
+/-- Evaluate the semantic evidence for every observed registration in the bound snapshot
+    (W1.5-CSIMP-A). Only completed results are memoized, keyed by the full registration
+    `(owner, scope, theorem, from, to)` key under this policy — never the bare pretty name. -/
+def csimpEvidenceAll (env : Environment) (snapshot : CsimpSnapshot) (policy : CsimpEffectivePolicy)
+    (replay : Name → IO Bool) : IO (Array CsimpEvidence) := do
+  let dupExtras := csimpDupThmExtras env
+  let axMemo ← IO.mkRef ({} : ImportedAxiomMemo)
+  let memo ← IO.mkRef ({} : Std.HashMap (Name × Option Name × Name × Name × Name) CsimpEvidence)
+  snapshot.entries.mapM fun entry => do
+    if let some ev := (← memo.get)[csimpEntryKey entry]? then return ev
+    let ev ← csimpEvidenceFor env snapshot policy dupExtras axMemo replay entry
+    memo.modify (·.insert (csimpEntryKey entry) ev)
+    return ev
+
+/-- Candidate csimp roots for the augmented ProvedRuns closure (W1.5-CSIMP-A): every
+    fully-evidenced registration contributes its replacement endpoint and equivalence-proof
+    theorem as injective proved-runs node ids. CSIMP-A reports candidates; admission
+    activates in CSIMP-B. -/
+def csimpEvidenceAugmentedRoots (evidences : Array CsimpEvidence) : CsimpAugmentedRoots :=
+  let complete := evidences.toList.filter CsimpEvidence.complete
+  { endpoints := complete.map fun ev => provedRunsNodeId ev.entry.toDecl
+    proofs := complete.map fun ev => provedRunsNodeId ev.entry.thmName }
+
+/-- Canonical worker-reply binding digest (W1.5-CSIMP-B): BLAKE3 over the version tag, the
+    audited-module set and every observed registration token (`module|token` from `module_csimp`,
+    `thm|from|to` from `csimp_entries`). Modules and tokens are sorted and de-duplicated, so the
+    digest is permutation-invariant; the host recomputes it from the reply's own fields and
+    compares it with the reply's `csimp_admission`, so a reply truncated, reordered, spliced from
+    another request or stale against its registration set fails the binding check. -/
+def csimpAdmissionDigest (mods : List String)
+    (moduleCSimp : List (String × List String))
+    (entries : List (String × String × String)) : String :=
+  let modArr := (mods.toArray.qsort (· < ·)).toList.eraseDups
+  -- NB: the `flatMap` must close before `++`: with the append inside the lambda, an EMPTY
+  -- `module_csimp` drops every `csimp_entries` token (the tokens would only be appended to
+  -- per-module lists) and non-empty ones splice them under a foreign module prefix.
+  let entryToks := entries.map fun (t, f, r) => s!"{t}|{f}|{r}"
+  let modToks := moduleCSimp.flatMap fun (m, ts) => ts.map (fun t => s!"{m}|{t}")
+  let toks := ((modToks ++ entryToks).toArray.qsort (· < ·)).toList.eraseDups
+  TurboLean.Blake3.blake3Bytes
+    ("turbo-lean-csimp-admission-v2\n" ++ String.intercalate "\n" modArr ++
+      "\n\x00" ++ String.intercalate "\n" toks ++ "\n").toUTF8
+
 /-- Validated prefix stubs of a compiled shard module (`consts`): the host names each stub by its
     source name (`stubOk`, once per stub; matched by unescaped name-component suffix, `resolveStubNames`).
     An entry named `k` times must match at most `k` module theorems, whatever their values (more, e.g. one
@@ -2389,16 +2623,79 @@ def evalKernelReplayChildOutput (child : IO.Process.Output) : Except String Unit
     else
       .ok ()
 
+/-- Tag prefix of the well-formed sharded-audit negative verdict (all shards completed and
+    validated their frames, at least one rejected the batch): distinct from an infrastructure
+    failure, which never produces a verdict. -/
+private def auditRejectedTag : String := "audit_rejected"
+
+/-- W1 PR-C2 sharded dispatch: spawn every bucket from the same quiescent parent via CoW fork.
+    Child `i` runs `visit i` and writes the short private pipe frame `id:visited:ok` (fresh
+    child-local state, no parent-protocol writes, no child reuse). The parent requires each
+    frame to be complete with the unique expected id, the exact expected visited count, a
+    positive reaped PID and a zero wait status; returns the validated shard count. Any invalid
+    frame, crash or fork error kills and reaps every unfinished sibling — an already-reaped
+    shard is never SIGKILLed, re-closed or reaped again, because its PID is reusable and its
+    pipe read end is closed — and throws (no verdict); a failed fork closes both fresh pipe
+    ends. A complete `ok=false` frame throws tagged `audit_rejected`. Never synthesizes shard
+    counts: the result counts only frames that validated. -/
+private def forkAudit (counts : Array Nat) (visit : Nat → IO (Nat × Bool)) : IO Nat := do
+  let mut children : Array (UInt32 × UInt32 × Nat) := #[]
+  let mut rejected? : Option Nat := none
+  try
+    for i in [:counts.size] do
+      let (rFd, wFd) ← TurboLean.ZygoteFork.posixPipe
+      let openReads := children.map (fun (_, fd, _) => fd)
+      let pid ← try
+        TurboLean.ZygoteFork.spawnQuiescedForkChild 1 do
+          TurboLean.ZygoteFork.posixClose rFd
+          for fd in openReads do TurboLean.ZygoteFork.posixClose fd
+          let (visited, ok) ← visit i
+          let wrote ← TurboLean.ZygoteFork.posixWriteAll wFd s!"{i}:{visited}:{if ok then 1 else 0}".toUTF8
+          TurboLean.ZygoteFork.posixClose wFd
+          pure (if wrote then 0 else 2)
+      catch e =>
+        TurboLean.ZygoteFork.posixClose rFd
+        TurboLean.ZygoteFork.posixClose wFd
+        throw e
+      TurboLean.ZygoteFork.posixClose wFd
+      children := children.push (pid, rFd, i)
+    let mut validated : Nat := 0
+    for (pid, rFd, i) in children do
+      let payload ← TurboLean.ZygoteFork.posixReadAll rFd 4096
+      TurboLean.ZygoteFork.posixClose rFd
+      let (reaped, rawSt) ← TurboLean.ZygoteFork.posixWaitPid pid
+      -- Reaped shards leave the cleanup set: never SIGKILL/close/reap them again.
+      children := children.erase (pid, rFd, i)
+      let frameOk : Option Bool := do
+        let frame ← (String.fromUTF8? payload).map (·.trimAscii.toString)
+        let [idS, cntS, okS] := frame.splitOn ":" | none
+        guard (reaped == pid && reaped > 0 && TurboLean.ZygoteFork.waitStatusExitedZero rawSt
+          && idS == toString i && cntS == toString counts[i]! && (okS == "1" || okS == "0"))
+        some (okS == "1")
+      let some shardOk := frameOk |
+        throw <| IO.userError s!"audit-fork shard {i} returned an invalid frame, count or exit"
+      validated := validated + 1
+      if !shardOk && rejected?.isNone then rejected? := some i
+    if let some i := rejected? then
+      throw <| IO.userError s!"{auditRejectedTag}: shard {i} rejected the audited batch"
+    return validated
+  catch e =>
+    for (pid, rFd, _) in children do
+      TurboLean.ZygoteFork.posixKillSigkill pid
+      TurboLean.ZygoteFork.posixClose rFd
+      discard <| TurboLean.ZygoteFork.posixWaitPid pid
+    throw e
+
 def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Name))
     (ffiAllow : Array (Name × Name × String) := #[])
     (patterns : List String := []) (csimpPatterns : List String := [])
     (stubs : Std.HashSet Name := {})
     (unsafePatterns : List String := []) (implByPatterns : List String := [])
     (skipChildReplay : Bool := false)
-    (allowSorry : Bool := false) (isImportAudit : Bool := false) :
-    IO (List String × List String × List (String × String × String)) := do
+    (allowSorry : Bool := false) (isImportAudit : Bool := false) (auditForks : Nat := 0) :
+    IO (List String × List String × List (String × String × String) × String) := do
   let codeViolations := compilerAuditCodeViolations env
-  unless codeViolations.isEmpty do return (codeViolations, [], [])
+  unless codeViolations.isEmpty do return (codeViolations, [], [], "")
   let sorryAxName := Name.mkSimple ("sor" ++ "ryAx")
   let app := (← IO.appPath).toString
   let nameMatchesPolicy := fun (pats : List String) (name : Name) =>
@@ -2512,12 +2809,14 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     for entry in entries.toArray do
       allCSimpEntries := allCSimpEntries.push (none, entry)
   let mut csimpByFrom : Std.HashMap Name (Array Lean.Compiler.CSimp.Entry) := {}
-  if isImportAudit then
-    for (_, entry) in allCSimpEntries do
-      csimpByFrom := csimpByFrom.insert entry.fromDeclName ((csimpByFrom[entry.fromDeclName]?.getD #[]).push entry)
+  -- Built unconditionally (W1.5-CSIMP-B): project audits admit through the same
+  -- replacement-chain walk, so `verifiedCSimp` follows registered edges there too.
+  for (_, entry) in allCSimpEntries do
+    csimpByFrom := csimpByFrom.insert entry.fromDeclName ((csimpByFrom[entry.fromDeclName]?.getD #[]).push entry)
   let verifiedCache ← IO.mkRef ({} : Std.HashMap Name Bool)
   let verifiedCSimp (name : Name) : IO Bool := do
-    if skipChildReplay then return false
+    -- No `skipChildReplay` early exit: a fast batch that skipped child replay reruns the
+    -- kernel replay on demand (`replayNonSysrootClosure`) before deciding (W1.5-CSIMP-B).
     if let some ok := (← verifiedCache.get)[name]? then return ok
     let check : IO Bool := do
       let some (.thmInfo tv) := env.find? name | return false
@@ -2587,9 +2886,70 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     let ok ← check
     verifiedCache.modify (·.insert name ok)
     return ok
+  -- W1.5-CSIMP-B: enforce the W1.5-CSIMP-A semantic admission at `checkCSimpEntry`. A name
+  -- match never short-circuits any conjunct: every observed registration of `name` must carry
+  -- complete `Admit(e)` evidence (snapshot, ownership, replayed exact equality, allowed axioms,
+  -- exact oriented pair, verified chain, executable policy), composed with `verifiedCSimp`'s
+  -- independent kernel-replay walk. Toolchain-pinned (sysroot) registrations keep their
+  -- existing replay-based admission contract.
+  let csimpSnapshotRef ← IO.mkRef (none : Option CsimpSnapshot)
+  let getCsimpSnapshot : IO CsimpSnapshot := do
+    if let some s ← csimpSnapshotRef.get then return s
+    let s := collectCsimpSnapshot env
+    csimpSnapshotRef.set (some s)
+    return s
+  let csimpPolicyRef ← IO.mkRef (none : Option CsimpEffectivePolicy)
+  let getCsimpPolicy : IO CsimpEffectivePolicy := do
+    if let some p ← csimpPolicyRef.get then return p
+    let mut authorized : Std.HashSet Name := {}
+    let mut sysroot : Std.HashSet Name := {}
+    for m in env.header.moduleNames do
+      if ← isSysrootMod m then sysroot := sysroot.insert m else authorized := authorized.insert m
+    let p : CsimpEffectivePolicy :=
+      { authorizedMods := authorized, sysrootMods := sysroot, allowedAxiom := isAllowedStandardAxiom, ffiAllow := ffiAllow }
+    csimpPolicyRef.set (some p)
+    return p
+  let csimpEvidenceMemo ←
+    IO.mkRef ({} : Std.HashMap (Name × Option Name × Name × Name × Name) CsimpEvidence)
+  -- `csimpEvidenceFor`'s `replay` answers for a DECL name (or, for duplicate-registration
+  -- extras, a module name): resolve decls to their owning module's non-sysroot closure first.
+  let csimpReplay (n : Name) : IO Bool := do
+    match (env.getModuleIdxFor? n).map fun i => env.header.moduleNames[i.toNat]?.getD .anonymous with
+    | some owner => replayNonSysrootClosure owner
+    | none => replayNonSysrootClosure n
+  let csimpAdmitEntry (e : CsimpObservedEntry) : IO (Bool × Array String) := do
+    let snapshot ← getCsimpSnapshot
+    let policy ← getCsimpPolicy
+    let key := csimpEntryKey e
+    if let some ev := (← csimpEvidenceMemo.get)[key]? then return (ev.complete, ev.reasons)
+    let ev ← match (snapshot.entries.filter fun v => csimpEntryKey v == key)[0]? with
+      | none =>
+        pure { entry := e, snapshotComplete := false, ownershipAuthorized := false,
+               replayedExactEq := false, axiomClosureAllowed := false, orientedPairExact := false,
+               verifiedChain := false, executablePolicyOk := false,
+               reasons := #[s!"registration absent from the bound snapshot"] }
+      | some v =>
+        csimpEvidenceFor env snapshot policy (← getDupThmExtras) csimpImportedAxiomMemoRef
+          csimpReplay v
+    csimpEvidenceMemo.modify (·.insert key ev)
+    return (ev.complete, ev.reasons)
   let csimpAllowed (name : Name) : IO Bool := do
-    if nameMatchesPolicy csimpPatterns name then return true
-    if isImportAudit then verifiedCSimp name else pure false
+    let views := (← getCsimpSnapshot).entries.filter fun v => v.thmName == name
+    if views.isEmpty then
+      -- No active registration for `name`: keep the legacy posture (import audits re-verify
+      -- candidate-shaped theorems; unregistered names admit no registration).
+      return isImportAudit && (← verifiedCSimp name)
+    let mut ok := true
+    for v in views do
+      if (← getCsimpPolicy).sysrootMods.contains v.ownerMod then
+        unless ← verifiedCSimp name do ok := false
+      else
+        let (admitted, reasons) ← csimpAdmitEntry v
+        unless admitted do
+          ok := false
+          unless reasons.isEmpty do
+            IO.eprintln ("[TurboLean.KernelGate] csimp admission refused `" ++ name.toString ++ "`: " ++ String.intercalate "; " reasons.toList)
+    return ok && (← verifiedCSimp name)
   let unsfTag := "un" ++ "safe"
   let mut violations : Array String := #[]
   let mut sorryDecls : Array String := #[]
@@ -2756,103 +3116,181 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         acc := acc.push (mIdx, (entry.thmName, entry.fromDeclName, entry.toDeclName))
     allUnallowedScopedRef.set (some acc)
     return acc
-  for (rawStr, nm) in targets do
-    match env.getModuleIdx? nm with
-    | none =>
-      violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` missing from imported environment"
-    | some modIdx =>
-      targetIdxs := targetIdxs.insert modIdx rawStr
-      if h : modIdx.toNat < env.header.moduleData.size then
-        let mdata := env.header.moduleData[modIdx.toNat]
-        let mut csimpCandidates : Array (Name × Name × Name) := #[]
-        for cinfo in mdata.constants do
-          let declName := cinfo.name
-          -- #834: an exempt (allowlisted or compiler-derived) `unsafe` constant, inductive or not, is
-          -- runtime-only code the kernel forbids every safe constant to reference, so neither its
-          -- nesting nor its axioms (`lcProof`) can reach a theorem. Bridges from safe constants
-          -- (`implemented_by`/`extern`/`csimp`) are still checked on the safe side below.
-          let unsafeExempt := cinfo.isUnsafe && (!auditHelper declName ||
-            isDerivedCtorIdxImplDecl env declName || isWhitelistedInitExecUnsafe env modIdx cinfo ||
-            (safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name) ||
-            unsafeAllowed declName)
-          match cinfo with
-          | .axiomInfo _ =>
-            if !isAllowedAxiom patterns declName then
-              violations := violations.push s!"[TurboLean.KernelGate] custom axiom `{declName}` in `{rawStr}` is forbidden"
-          | .inductInfo iVal =>
-            if iVal.isUnsafe && !unsafeExempt then
-              violations := violations.push s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden{kernelPolicyHint unsfTag declName}"
-            if iVal.isNested && !unsafeExempt && !nestedInductiveAllowed env iVal then
-              violations := violations.push s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"
-          | _ => pure ()
-          if let some (lhs, rhs) := csimpCandidatePair? cinfo then
-            let isStrict := (csimpReplacementPair? env cinfo).isSome
-            if !cinfo.isTheorem || !isStrict || !(← csimpAllowed declName) then
-              csimpCandidates := csimpCandidates.push (declName, lhs, rhs)
-          -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
-          -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
-          -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
-          if cinfo.isUnsafe && !unsafeExempt then
-            let hint := if (Lean.Compiler.isUnsafeRecName? declName).isNone then kernelPolicyHint unsfTag declName else ""
-            violations := violations.push s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"
-          if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
-             !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry (if stubs.isEmpty then some importedAxiomMemoRef else none)) then
-            violations := violations.push s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"
-          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
-          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
-          -- `ctorIdx` still violates.
-          if (Lean.isExtern env declName ||
-              (Lean.Compiler.getImplementedBy? env declName).any
-                (fun tgt => !isDerivedCtorIdxImplPair env declName tgt)) &&
-             !isWhitelistedInitExecBridge env modIdx declName &&
-             !((safeUnsafeCallWrapperBridgeParent? env modIdx declName).any (fun pc => unsafeAllowed pc.name)) &&
-             !isPinnedFfiOpaque env ffiAllow modIdx cinfo &&
-             !implByAllowed declName then
-            let hint := if !Lean.isExtern env declName && (Lean.Compiler.getImplementedBy? env declName).isSome then kernelPolicyHint "implemented_by" declName else ""
-            violations := violations.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{declName}` in `{rawStr}` is forbidden{hint}"
-          let cinfoAxs : Array Name := Id.run do
-            if unsafeExempt then return #[]
-            let mut acc := axMap[declName]?.getD #[]
-            match cinfo with
-            | .thmInfo tv =>
-              if !stubs.contains declName then
-                for u in tv.type.getUsedConstants ++ tv.value.getUsedConstants do
-                  if let some ciU := env.find? u then
-                    if ciU matches .axiomInfo _ && !isAllowedAxiom patterns u && !acc.contains u then
-                      acc := acc.push u
-                  for ax in axMap[u]?.getD #[] do
-                    if !acc.contains ax then
-                      acc := acc.push ax
-            | _ => pure ()
-            return acc
-          for ax in cinfoAxs do
-            if allowSorry && ax == sorryAxName && !stubs.contains declName then
-              let userNm := canonicalName (Lean.privateToUserName declName)
-              if !userNm.isEmpty && !((userNm.splitOn "._").length > 1) && !((userNm.splitOn "_proof_").length > 1) && !(seenSorry[userNm]?.getD false) then
-                seenSorry := seenSorry.insert userNm true
-                sorryDecls := sorryDecls.push userNm
-              else if sorryDecls.isEmpty && !userNm.isEmpty && !(seenSorry[userNm]?.getD false) then
-                seenSorry := seenSorry.insert userNm true
-                sorryDecls := sorryDecls.push userNm
-            else if !(allowSorry && ax == sorryAxName) then
-              violations := violations.push s!"[TurboLean.KernelGate] declaration `{declName}` in `{rawStr}` transitively depends on disallowed axiom `{ax}`"
-        let importedScopedCands := (← getAllUnallowedScoped).filterMap fun (idx, c) => if idx != modIdx then some c else none
-        violations := violations ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands).toArray
-        for extraName in mdata.extraConstNames do
-          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
-          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
-          -- `ctorIdx` still violates.
-          if (Lean.isExtern env extraName ||
-              (Lean.Compiler.getImplementedBy? env extraName).any
-                (fun tgt => !isDerivedCtorIdxImplPair env extraName tgt)) &&
-             !isWhitelistedInitExecBridge env modIdx extraName &&
-             !((safeUnsafeCallWrapperBridgeParent? env modIdx extraName).any (fun pc => unsafeAllowed pc.name)) &&
-             !((env.find? extraName).any (isPinnedFfiOpaque env ffiAllow modIdx)) &&
-             !implByAllowed extraName then
-            let hint := if !Lean.isExtern env extraName && (Lean.Compiler.getImplementedBy? env extraName).isSome then kernelPolicyHint "implemented_by" extraName else ""
-            violations := violations.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on auxiliary `{extraName}` in `{rawStr}` is forbidden{hint}"
-      else
-        violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` index out of bounds"
+  -- One shared local visitor over `(module ordinal, constant ordinal)`; the stock pass visits
+  -- in order, the sharded pass visits one hash bucket per fork child. Returns this constant's
+  -- violations and sorry bookkeeping; `@[csimp]` candidate collection stays in `parentSideChecks`.
+  let visitTargetConst (rawStr : String) (modIdx : ModuleIdx) (cinfo : ConstantInfo)
+      (seenSorry : Std.HashMap String Bool) (sorryDecls : Array String) :
+      IO (Array String × Array String × Std.HashMap String Bool) := do
+    let mut vs : Array String := #[]
+    let mut sds := sorryDecls
+    let mut seen := seenSorry
+    let declName := cinfo.name
+    -- #834: an exempt (allowlisted or compiler-derived) `unsafe` constant, inductive or not, is
+    -- runtime-only code the kernel forbids every safe constant to reference, so neither its
+    -- nesting nor its axioms (`lcProof`) can reach a theorem. Bridges from safe constants
+    -- (`implemented_by`/`extern`/`csimp`) are still checked on the safe side below.
+    let unsafeExempt := cinfo.isUnsafe && (!auditHelper declName ||
+      isDerivedCtorIdxImplDecl env declName || isWhitelistedInitExecUnsafe env modIdx cinfo ||
+      (safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name) ||
+      unsafeAllowed declName)
+    match cinfo with
+    | .axiomInfo _ =>
+      if !isAllowedAxiom patterns declName then
+        vs := vs.push s!"[TurboLean.KernelGate] custom axiom `{declName}` in `{rawStr}` is forbidden"
+    | .inductInfo iVal =>
+      if iVal.isUnsafe && !unsafeExempt then
+        vs := vs.push s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden{kernelPolicyHint unsfTag declName}"
+      if iVal.isNested && !unsafeExempt && !nestedInductiveAllowed env iVal then
+        vs := vs.push s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"
+    | _ => pure ()
+    -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
+    -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
+    -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
+    if cinfo.isUnsafe && !unsafeExempt then
+      let hint := if (Lean.Compiler.isUnsafeRecName? declName).isNone then kernelPolicyHint unsfTag declName else ""
+      vs := vs.push s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"
+    if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
+       !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry (if stubs.isEmpty then some importedAxiomMemoRef else none)) then
+      vs := vs.push s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"
+    -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+    -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+    -- `ctorIdx` still violates.
+    if (Lean.isExtern env declName ||
+        (Lean.Compiler.getImplementedBy? env declName).any
+          (fun tgt => !isDerivedCtorIdxImplPair env declName tgt)) &&
+       !isWhitelistedInitExecBridge env modIdx declName &&
+       !((safeUnsafeCallWrapperBridgeParent? env modIdx declName).any (fun pc => unsafeAllowed pc.name)) &&
+       !isPinnedFfiOpaque env ffiAllow modIdx cinfo &&
+       !implByAllowed declName then
+      let hint := if !Lean.isExtern env declName && (Lean.Compiler.getImplementedBy? env declName).isSome then kernelPolicyHint "implemented_by" declName else ""
+      vs := vs.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{declName}` in `{rawStr}` is forbidden{hint}"
+    let cinfoAxs : Array Name := Id.run do
+      if unsafeExempt then return #[]
+      let mut acc := axMap[declName]?.getD #[]
+      match cinfo with
+      | .thmInfo tv =>
+        if !stubs.contains declName then
+          for u in tv.type.getUsedConstants ++ tv.value.getUsedConstants do
+            if let some ciU := env.find? u then
+              if ciU matches .axiomInfo _ && !isAllowedAxiom patterns u && !acc.contains u then
+                acc := acc.push u
+            for ax in axMap[u]?.getD #[] do
+              if !acc.contains ax then
+                acc := acc.push ax
+      | _ => pure ()
+      return acc
+    for ax in cinfoAxs do
+      if allowSorry && ax == sorryAxName && !stubs.contains declName then
+        let userNm := canonicalName (Lean.privateToUserName declName)
+        if !userNm.isEmpty && !((userNm.splitOn "._").length > 1) && !((userNm.splitOn "_proof_").length > 1) && !(seen[userNm]?.getD false) then
+          seen := seen.insert userNm true
+          sds := sds.push userNm
+        else if sds.isEmpty && !userNm.isEmpty && !(seen[userNm]?.getD false) then
+          seen := seen.insert userNm true
+          sds := sds.push userNm
+      else if !(allowSorry && ax == sorryAxName) then
+        vs := vs.push s!"[TurboLean.KernelGate] declaration `{declName}` in `{rawStr}` transitively depends on disallowed axiom `{ax}`"
+    return (vs, sds, seen)
+  -- Parent-side candidate collection only (cheap `@[csimp]` detection): the parent retains the
+  -- candidate collection, local-CSimp and auxiliary checks in both dispatch modes.
+  let csimpCand? (cinfo : ConstantInfo) : IO (Option (Name × Name × Name)) := do
+    if let some (lhs, rhs) := csimpCandidatePair? cinfo then
+      let isStrict := (csimpReplacementPair? env cinfo).isSome
+      if !cinfo.isTheorem || !isStrict || !(← csimpAllowed cinfo.name) then
+        return some (cinfo.name, lhs, rhs)
+    return none
+  let parentSideChecks (rawStr : String) (modIdx : ModuleIdx) (mdata : ModuleData) :
+      IO (Array String) := do
+    let mut vs : Array String := #[]
+    let mut csimpCandidates : Array (Name × Name × Name) := #[]
+    for cinfo in mdata.constants do
+      if let some cand ← csimpCand? cinfo then
+        csimpCandidates := csimpCandidates.push cand
+    let importedScopedCands := (← getAllUnallowedScoped).filterMap fun (idx, c) => if idx != modIdx then some c else none
+    vs := vs ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands).toArray
+    for extraName in mdata.extraConstNames do
+      -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+      -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+      -- `ctorIdx` still violates.
+      if (Lean.isExtern env extraName ||
+          (Lean.Compiler.getImplementedBy? env extraName).any
+            (fun tgt => !isDerivedCtorIdxImplPair env extraName tgt)) &&
+         !isWhitelistedInitExecBridge env modIdx extraName &&
+         !((safeUnsafeCallWrapperBridgeParent? env modIdx extraName).any (fun pc => unsafeAllowed pc.name)) &&
+         !((env.find? extraName).any (isPinnedFfiOpaque env ffiAllow modIdx)) &&
+         !implByAllowed extraName then
+        let hint := if !Lean.isExtern env extraName && (Lean.Compiler.getImplementedBy? env extraName).isSome then kernelPolicyHint "implemented_by" extraName else ""
+        vs := vs.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on auxiliary `{extraName}` in `{rawStr}` is forbidden{hint}"
+    return vs
+  -- W1 PR-C2: one shared import, policy preparation and axiom analysis; the per-constant
+  -- re-checks are hash-bucketed over `(module ordinal, constant ordinal)` — every constant
+  -- occurrence (private, generated and repeated names included) lands in exactly one bucket.
+  -- Transitive edges and replay are never filtered by hash. `none` = stock path.
+  let buckets? : Option (Array (Array (ModuleIdx × Nat))) := Id.run do
+    if auditForks < 2 || !patterns.isEmpty then return none
+    let mut buckets : Array (Array (ModuleIdx × Nat)) := Array.replicate auditForks #[]
+    for (_, nm) in targets do
+      match env.getModuleIdx? nm with
+      | none => return none
+      | some modIdx =>
+        if h : modIdx.toNat < env.header.moduleData.size then
+          for cOrd in [:env.header.moduleData[modIdx.toNat]!.constants.size] do
+            let b := (hash env.header.moduleData[modIdx.toNat]!.constants[cOrd]!.name).toNat % auditForks
+            buckets := buckets.set! b (buckets[b]!.push (modIdx, cOrd))
+        else return none
+    return some buckets
+  let mut fanoutJson := ""
+  match buckets? with
+  | some buckets =>
+    for (rawStr, nm) in targets do
+      if let some modIdx := env.getModuleIdx? nm then
+        targetIdxs := targetIdxs.insert modIdx rawStr
+    let counts : Array Nat := buckets.map (·.size)
+    let visit : Nat → IO (Nat × Bool) := fun shard => do
+      let mut n : Nat := 0
+      let mut ok := true
+      for (modIdx, cOrd) in buckets[shard]! do
+        let some mdata := env.header.moduleData[modIdx.toNat]? | continue
+        let some cinfo := mdata.constants[cOrd]? | continue
+        let (vs, _, _) ← visitTargetConst (targetIdxs[modIdx]?.getD "") modIdx cinfo {} #[]
+        if !vs.isEmpty then ok := false
+        n := n + 1
+      return (n, ok)
+    let mut fastRejected := false
+    try
+      let validated ← forkAudit counts visit
+      fanoutJson := s!",\"audit_forks\":{auditForks},\"shards_completed\":{validated}"
+    catch e =>
+      if !((toString e).startsWith auditRejectedTag) then throw e
+      fastRejected := true
+      -- A rejection is only thrown after every dispatched shard's frame validated.
+      fanoutJson := s!",\"audit_forks\":{auditForks},\"shards_completed\":{counts.size}"
+      violations := violations.push s!"[TurboLean.KernelGate] sharded audit rejected the batch: {toString e}"
+    unless fastRejected do
+      for (rawStr, nm) in targets do
+        match env.getModuleIdx? nm with
+        | some modIdx =>
+          if h : modIdx.toNat < env.header.moduleData.size then
+            violations := violations ++ (← parentSideChecks rawStr modIdx env.header.moduleData[modIdx.toNat])
+        | none => pure ()
+  | none =>
+    for (rawStr, nm) in targets do
+      match env.getModuleIdx? nm with
+      | none =>
+        violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` missing from imported environment"
+      | some modIdx =>
+        targetIdxs := targetIdxs.insert modIdx rawStr
+        if h : modIdx.toNat < env.header.moduleData.size then
+          let mdata := env.header.moduleData[modIdx.toNat]
+          for cinfo in mdata.constants do
+            let (vs, sds, sn) ← visitTargetConst rawStr modIdx cinfo seenSorry sorryDecls
+            violations := violations ++ vs
+            sorryDecls := sds
+            seenSorry := sn
+          violations := violations ++ (← parentSideChecks rawStr modIdx mdata)
+        else
+          violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` index out of bounds"
   if isImportAudit then
     let allUnallowedScoped ← getAllUnallowedScoped
     for i in [:env.header.moduleData.size] do
@@ -2910,7 +3348,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
       seenCSimp := seenCSimp.insert key
       activeCSimpEntries := activeCSimpEntries.push (entry.thmName.toString, entry.fromDeclName.toString, entry.toDeclName.toString)
       violations := violations ++ (← checkCSimpEntry entry ownerModIdx?).toArray
-  return (violations.toList, sorryDecls.toList, activeCSimpEntries.toList)
+  return (violations.toList, sorryDecls.toList, activeCSimpEntries.toList, fanoutJson)
 
 def jsonStrListMap (entries : List (String × List String)) : String :=
   String.intercalate "," (entries.map fun (k, vs) =>
@@ -3007,14 +3445,14 @@ def dumpModuleCSimpJson (modNames : List String) : IO (Bool × String) := do
         return (false, s!"\{\"ok\":false,\"error\":\"invalid module name `{jsonEscape raw}`\"}")
       parsed := parsed.push (trimmed, nm)
   if parsed.isEmpty then
-    return (true, "{\"ok\":true,\"modules\":[],\"non_sysroot_modules\":[],\"module_csimp\":{},\"module_imports\":{}}")
+    return (true, s!"\{\"ok\":true,\"modules\":[],\"non_sysroot_modules\":[],\"module_csimp\":\{},\"module_imports\":\{},\"csimp_admission\":\"{csimpAdmissionDigest [] [] []}\"}")
   let imports : Array Import := parsed.map fun (_, nm) =>
     ({ module := nm, importAll := true } : Import)
   try
     let env ← Lean.importModules imports {} 0 #[] true false .private
     let (moduleCSimp, moduleImports, nonSysrootMods) ← collectEnvModuleCSimp env
     let reqList := parsed.toList.map (·.1)
-    return (true, s!"\{\"ok\":true,\"modules\":[{jsonStrList reqList}],\"non_sysroot_modules\":[{jsonStrList nonSysrootMods}],\"module_csimp\":\{{jsonStrListMap moduleCSimp}},\"module_imports\":\{{jsonStrListMap moduleImports}}}")
+    return (true, s!"\{\"ok\":true,\"modules\":[{jsonStrList reqList}],\"non_sysroot_modules\":[{jsonStrList nonSysrootMods}],\"module_csimp\":\{{jsonStrListMap moduleCSimp}},\"module_imports\":\{{jsonStrListMap moduleImports}},\"csimp_admission\":\"{csimpAdmissionDigest reqList moduleCSimp []}\"}")
   catch e =>
     return (false, s!"\{\"ok\":false,\"error\":\"{jsonEscape (toString e)}\"}")
 
@@ -3068,7 +3506,7 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
         if rawNm != userNm && !(seen[rawNm]?.getD false) then
           seen := seen.insert rawNm true
           declTypes := declTypes ++ [(rawNm, h)]
-    let (impViolations, impSorryDecls, impCSimpEntries) ← auditImportedModulesInEnv env #[target] ffiAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
+    let (impViolations, impSorryDecls, impCSimpEntries, _) ← auditImportedModulesInEnv env #[target] ffiAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
     let (modCSimp, _, _) ← collectEnvModuleCSimp env false
     return (stubViolations ++ fastViolations ++ impViolations, decls, declTypes, impSorryDecls, impCSimpEntries, modCSimp)
   catch e =>
@@ -3137,6 +3575,9 @@ def evalAuditSubSliceChildOutput (modFlags : Array String) (allowSorry : Bool)
           pure acc.reverse
         | some _ =>
           return .error "malformed `module_csimp` field in sub-batch reply (expected JSON object)"
+      -- W1.5-CSIMP-B: every sub-slice child reply binds itself (fail closed) before merging.
+      unless rootKvs.toList.lookup "csimp_admission" == some (Json.str (csimpAdmissionDigest modFlags.toList subModCSimp subCSimp)) do
+        return .error "reply omitted or mismatched its `csimp_admission` binding digest"
       return .ok (subCSimp, subModCSimp)
     match parsedOk with
     | .ok (subCSimp, subModCSimp) => return ([], subCSimp, subModCSimp)
@@ -3150,9 +3591,10 @@ def evalAuditSubSliceChildOutput (modFlags : Array String) (allowSorry : Bool)
 
 def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name × Name × String) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
-    (isImportAudit : Bool := false) : IO (List String × List (String × String × String) × List (String × List String)) := do
+    (isImportAudit : Bool := false) (auditForks : Nat := 0) :
+    IO (List String × List (String × String × String) × List (String × List String) × String) := do
   if slice.isEmpty then
-    return ([], [], [])
+    return ([], [], [], "")
   let patterns ← readAllowedAxiomPatterns
   let csimpPatterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_CSIMP").getD "").splitOn ",").filterMap fun p =>
     let t := p.trimAscii.toString
@@ -3167,7 +3609,10 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     ({ module := nm, importAll := true } : Import)
   let batchRes ← try
     let tImport ← auditTicks
-    let env ← Lean.importModules imports {} 0 #[] true false .private
+    -- Audit import options in both arms (sharded and stock): `warn.sorry=true`,
+    -- `debug.skipKernelTC=false`, trust level 0; no source-option override.
+    let opts ← applyEncodedLeanArgs {} ""
+    let env ← Lean.importModules imports opts 0 #[] true false .private
     auditSample "policy-import" slice.size tImport
     pure (Except.ok env)
   catch e =>
@@ -3175,18 +3620,21 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
   match batchRes with
   | .ok env =>
     let tPolicy ← auditTicks
-    let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
+    let (vs, sorryDecls, csimpEntries, fanoutJson) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit auditForks
     let (modCSimp, _, _) ← collectEnvModuleCSimp env false
     auditSample "policy" slice.size tPolicy
     let vs := if !allowSorry && !sorryDecls.isEmpty then
       vs ++ [s!"[TurboLean.KernelGate] disallowed sorry declarations: {sorryDecls}"]
     else
       vs
-    return (vs, csimpEntries, modCSimp)
+    return (vs, csimpEntries, modCSimp, fanoutJson)
   | .error errMsg =>
+    if auditForks >= 2 then
+      -- A fast sharded import failure exits before the stock in-process bisection.
+      throw <| IO.userError s!"[TurboLean.KernelGate] sharded audit failed to import: {errMsg}"
     if slice.size == 1 then
       let (rawStr, _) := slice[0]!
-      return ([s!"[TurboLean.KernelGate] failed to import `{rawStr}` for audit: {errMsg}"], [], [])
+      return ([s!"[TurboLean.KernelGate] failed to import `{rawStr}` for audit: {errMsg}"], [], [], "")
     -- Compacted `.olean` import regions are never unmapped within a single OS process; bisecting
     -- `Lean.importModules` in-process would accumulate mappings across retries and exhaust the
     -- untrusted 8 GiB `RLIMIT_DATA` cap. Spawn fresh OS child processes for each half instead.
@@ -3206,11 +3654,12 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     let mid := slice.size / 2
     let (v1, c1, m1) ← runSubSlice (slice.extract 0 mid)
     let (v2, c2, m2) ← runSubSlice (slice.extract mid slice.size)
-    return (v1 ++ v2, c1 ++ c2, mergeModuleCSimpMaps m1 m2)
+    return (v1 ++ v2, c1 ++ c2, mergeModuleCSimpMaps m1 m2, "")
 
 def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Name × String) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
-    (isImportAudit : Bool := false) : IO (Bool × List String × List (String × String × String) × List (String × List String)) := do
+    (isImportAudit : Bool := false) (auditForks : Nat := 0) :
+    IO (Bool × List String × List (String × String × String) × List (String × List String) × String) := do
   let mut parsed : Array (String × Name) := #[]
   let mut initViolations : List String := []
   for raw in modNames do
@@ -3222,10 +3671,22 @@ def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Nam
       else
         parsed := parsed.push (trimmed, nm)
   if parsed.isEmpty then
-    return (initViolations.isEmpty, initViolations, [], [])
-  let (sliceViolations, csimpEntries, modCSimp) ← auditModuleSlice parsed ffiAllow skipChildReplay allowSorry isImportAudit
+    return (initViolations.isEmpty, initViolations, [], [], "")
+  -- Sharded dispatch gate: skip-replay, strict standard axioms and no allow-sorry / import
+  -- audit; stubs, fast maps and `--shard` never reach this path (refused at the CLI).
+  let strictStd := ((← IO.getEnv "TURBO_LEAN_STRICT_STANDARD_AXIOMS").getD "") == "1"
+  let forkGate : List String :=
+    if auditForks == 0 then []
+    else if auditForks < 2 || auditForks > 3 then ["[TurboLean.KernelGate] `--audit-forks` must be 2 or 3"]
+    else if !skipChildReplay || allowSorry || isImportAudit then
+      ["[TurboLean.KernelGate] `--audit-forks` requires `--skip-child-replay` and forbids `--allow-sorry`/`--audit-imports`"]
+    else if !strictStd then ["[TurboLean.KernelGate] `--audit-forks` requires `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`"]
+    else []
+  if !forkGate.isEmpty then
+    return (false, initViolations ++ forkGate, [], [], "")
+  let (sliceViolations, csimpEntries, modCSimp, fanoutJson) ← auditModuleSlice parsed ffiAllow skipChildReplay allowSorry isImportAudit auditForks
   let allViolations := initViolations ++ sliceViolations
-  return (allViolations.isEmpty, allViolations, csimpEntries, modCSimp)
+  return (allViolations.isEmpty, allViolations, csimpEntries, modCSimp, fanoutJson)
 
 private def formatInlineAttr (i : Option Compiler.InlineAttributeKind) : String :=
   match i with
@@ -3515,11 +3976,35 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
       nsExtOpt := some pExt
     else if pNameStr == "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt" then
       axExtOpt := some pExt
+  -- Lean 4.37 preprocesses global [instance] and [simp] entries for import.
+  -- The summary extension is type-erased and is not exposed by a typed accessor.
+  -- Require the registered builtin, its corresponding typed globals and exactly
+  -- one summary. Bind the entire exported artifact below rather than casting
+  -- untrusted extension payloads or assuming the acceleration data is redundant.
+  let registered ← persistentEnvExtensionsRef.get
+  let instSummary := `Lean.Meta.instanceExtension.moduleSummary
+  let simpSummary := `Lean.Meta.simpExtension.moduleSummary
+  let mut seenInstSummary := false
+  let mut seenSimpSummary := false
   let mut privExtCounts : Array String := #[]
   for (extName, arr) in md.entries do
     if arr.size > 0 then
       let extStr := canonicalName extName
-      if !isWhitelistedPublicSigExtName extStr then
+      if extName == instSummary || extName == simpSummary then
+        let isInst := extName == instSummary
+        let seen := if isInst then seenInstSummary else seenSimpSummary
+        let hasGlobal := if isInst then
+            (Meta.instanceExtension.ext.getModuleEntries env idx).any fun
+              | .global _ => true
+              | _ => false
+          else
+            (Meta.simpExtension.ext.getModuleEntries env idx).any fun
+              | .global _ => true
+              | _ => false
+        if seen || arr.size != 1 || !hasGlobal || !(registered.any (·.name == extName)) then
+          hasOpaqueExt := true
+        if isInst then seenInstSummary := true else seenSimpSummary := true
+      else if !isWhitelistedPublicSigExtName extStr then
         hasOpaqueExt := true
       if extStr == "_private.Lean.Structure.0.Lean.structureExt"
         || extStr == "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt"
@@ -3810,6 +4295,9 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
     let allAxStr := String.intercalate "," (allAxioms.qsort (· < ·)).toList
     sigPieces := sigPieces.push s!"c:{cname}|{kind}|{stmtHash}|{bodyHash}|red={red}|inl={inl}|ext=[{extDataStr}]|exp={expNameStr}|impl={implBy}|spec={specFlags}|flags={protFlag},{noConfFlag},{auxRecFlag},{sparseCasesFlag},{recCoreFlag},{noncompFlag},{matchPatFlag},{elabElimFlag},{defeqFlag},{bwdDefeqFlag},{compBlFlag}|orig={origKindStr}|proj={projStr}|struct={structStr}|depr={deprStr}|lcnfty={lcnfTypeInfoStr}|alias=[{aliasStr}]|axioms=[{allAxStr}]"
     declJsons := declJsons.push s!"\{\"name\":\"{jsonEscape cname}\",\"kind\":\"{jsonEscape kind}\",\"type_hash\":\"{jsonEscape stmtHash}\",\"body_hash\":\"{jsonEscape bodyHash}\",\"reducibility\":\"{jsonEscape red}\",\"inline\":\"{jsonEscape inl}\"}"
+  if seenInstSummary || seenSimpSummary then
+    let exportedHash := TurboLean.Blake3.blake3Bytes (← IO.FS.readBinFile oleanPath)
+    sigPieces := sigPieces.push s!"builtin-summary-v1:instance={seenInstSummary}:simp={seenSimpSummary}:olean={exportedHash}"
   let pubDigest := TurboLean.Blake3.blake3Bytes (String.intercalate "\n" sigPieces.toList).toUTF8
   return s!"\{\"ok\":true,\"module\":\"{jsonEscape (canonicalName nm)}\",\"is_module\":{isMod},\"has_opaque_ext\":{hasOpaqueExt},\"public_sig_digest\":\"{pubDigest}\",\"exported_imports\":[{jsonStrList expImports.toList}],\"simp_entries\":[{jsonStrList simpEntries.toList}],\"csimp_entries\":[{jsonStrList csimpEntries.toList}],\"instance_entries\":[{jsonStrList instEntries.toList}],\"decls\":[{String.intercalate "," declJsons.toList}]}"
 
@@ -3992,6 +4480,154 @@ def diagnoseShardHotspots
   let hbEnd ← IO.getNumHeartbeats
   return ((tEnd - tStart) / 1000, hbEnd - hbStart, allMsgs, allErrs, suffix)
 
+-- ## W2-BUILD-ZYGOTE: exact-header quiescent CoW build worker
+--
+-- A build-zygote parent (`--build-module <bootPath>`) imports one exact header's dependency cone
+-- once (quiesced: stock level derivation via `Elab.processHeaderCore`, task manager finalized
+-- once pre-fork), then serves request lines on stdin by CoW-forking one elaboration child per
+-- module — the quiesced parent only `fork()`s and answers `{"spawned":true,"pid":…}` (sub-ms), so
+-- every compile worker forks and elaborates in parallel. Children replicate the stock
+-- `lean <src> --json -o/-i --setup` pipeline against the inherited environment (per-command
+-- isolated streams, `lean --json` diagnostics, module linters, `recordLints`, code-quality merge,
+-- tmp+rename `.olean` companions, stock `.ilean` emission) and reply `{ok, stdout_json, stderr,
+-- err}` atomically (tmp+rename) to a private reply path. Every refusal or crash is fail-closed:
+-- the host re-runs the module with stock `lean`, so only the fully-successful child path ever
+-- emits artifacts.
+
+partial def buildModuleProcessCommands (header : HeaderSyntax) (hdrMsgs : MessageLog) (hdrImports : Array Import)
+    (modName : String) (opts : Options) :
+    Lean.Elab.Frontend.FrontendM (Array (Option Syntax × MessageLog) × Array Lean.Elab.InfoTree × Bool) := do
+  let inputCtx := (← read).inputCtx; let fileMap := inputCtx.fileMap
+  let mut lints : Array (Option Syntax × MessageLog) := #[]; let mut infoTrees : Array Lean.Elab.InfoTree := #[]
+  -- stock `processHeaderCore` tail: deprecation + portability checks, reported before all commands
+  let s0 ← get; let mut hdrLog := hdrMsgs
+  hdrLog := checkDeprecatedImports s0.commandState.env hdrImports opts inputCtx (HeaderSyntax.startPos header) hdrLog (some header) (some header)
+  hdrLog := checkModuleNamePortability (parseModuleName modName) inputCtx (HeaderSyntax.startPos header) hdrLog
+  let mut hasError : Bool := hdrLog.hasErrors
+  let mut allMsgs : MessageLog := hdrLog
+  lints := lints.push (none, hdrLog)
+  for msg in hdrLog.toList do
+    unless msg.isSilent do IO.println (← msg.toJson).compress
+  -- stock batch parity: `runFrontend` defaults `internal.cmdlineSnapshots` to true, and the
+  -- language runner then reports non-terminal commands with minimal snapshots (`stx? := none`),
+  -- so `recordLints` records their lint entries with `position? = none` (only terminal commands
+  -- keep their declaration range)
+  let mut done := false; let minimalSnapshots := Lean.internal.cmdlineSnapshots.get (Lean.internal.cmdlineSnapshots.setIfNotSet opts true)
+  while !done do
+    Frontend.updateCmdPos
+    let st ← get; let beginPos := st.cmdPos; let prevCmds := st.commands
+    let scope := st.commandState.scopes.head!
+    let scopeOpts := scope.opts
+    let pmctx := { env := st.commandState.env, options := scopeOpts, currNamespace := scope.currNamespace, openDecls := scope.openDecls }
+    -- Parse into a fresh log BEFORE elaboration: `elabCommandTopLevel` resets
+    -- `commandState.messages := {}` per command (on 4.31..4.37), which would otherwise wipe
+    -- both parse errors and non-final command elaboration errors before the final check.
+    let (cmd, ps, parseMsgs) := Parser.parseCommand inputCtx pmctx st.parserState {}
+    done := Parser.isTerminalCommand cmd
+    modify fun s => { s with commands := s.commands.push cmd, parserState := ps }
+    Frontend.setMessages {}
+    let (captured, _) ← IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scopeOpts) do
+      Frontend.runCommandElabM (buildModuleElabCmd cmd prevCmds done)
+    unless captured.isEmpty do
+      modify fun s => { s with commandState := { s.commandState with
+        messages := s.commandState.messages.add { fileName := inputCtx.fileName, severity := MessageSeverity.information, pos := fileMap.toPosition beginPos, data := captured } } }
+    let stFin ← get
+    -- Collect and clear async `snapshotTasks` diagnostics at EVERY command boundary so scoped
+    -- `set_option Elab.async true` errors (or async `warningAsError` linters) cannot escape or
+    -- be cleared by a later `#guard_msgs` command.
+    let asyncMsgs := stFin.commandState.snapshotTasks.foldl
+      (fun acc t => acc ++ t.get.getAll.foldl (fun a snap => a ++ snap.diagnostics.msgLog) .empty) .empty
+    if !stFin.commandState.snapshotTasks.isEmpty then
+      modify fun s => { s with commandState := { s.commandState with snapshotTasks := #[] } }
+    let cmdMsgs := parseMsgs.toList ++ stFin.commandState.messages.toList ++ asyncMsgs.toList
+    if parseMsgs.hasErrors || stFin.commandState.messages.hasErrors || asyncMsgs.hasErrors then hasError := true
+    for msg in cmdMsgs do
+      allMsgs := allMsgs.add msg
+      unless msg.isSilent do IO.println (← msg.toJson).compress
+    lints := lints.push ((if minimalSnapshots && !done then none else some cmd), cmdMsgs.foldl (fun l m => l.add m) {})
+    -- stock ilean parity: the language runner reports each command's tree from
+    -- `infoState.substituteLazy` (`trees[0]`, `elabCommandTopLevel` resets the state per command)
+    let infoSt := stFin.commandState.infoState.substituteLazy.get; if let some t := infoSt.trees[0]? then infoTrees := infoTrees.push t
+  Frontend.setMessages allMsgs
+  return (lints, infoTrees, hasError)
+
+/-- Build-zygote parent: import the boot header's dependency cone once, permanently quiesce
+    (`finalizeTaskManager` + `SIGCHLD=SIG_IGN`), then serve one CoW-forked elaboration child per
+    request line with a sub-ms `{"spawned":true,"pid":…}` handshake and atomic per-module reply. -/
+def buildModuleParentMain (bootPath : String) : IO UInt32 := do
+  let replyLine (ok : Bool) (stdoutJson : String) (err : Option String) : String :=
+    let errPart := match err with | some e => s!"\"{jsonEscape e}\"" | none => "null"
+    "{\"ok\":" ++ toString ok ++ ",\"stdout_json\":\"" ++ jsonEscape stdoutJson ++ "\",\"stderr\":\"\",\"err\":" ++ errPart ++ "}"
+  let stdout ← IO.getStdout; let rawBoot ← IO.FS.readFile bootPath
+  let bootParsed : Except String (Array Import × Bool × String × String) := do
+    let j ← Json.parse rawBoot
+    pure (← j.getObjValAs? (Array Import) "imports", ← j.getObjValAs? Bool "isModule", ← j.getObjValAs? String "setupPath", ← j.getObjValAs? String "encodedArgs")
+  let (bootImports, bootIsModule, bootSetupPath, bootEncodedArgs) ← match bootParsed with
+    | .ok v => pure v | .error msg => throw <| IO.userError s!"failed to load build-module boot from {bootPath}: {msg}"
+  -- stock option order: command-line args parsed first, setup options win, import runs on the merge
+  let setup ← Lean.ModuleSetup.load bootSetupPath
+  let preOpts ← applyEncodedLeanArgs {} bootEncodedArgs
+  let opts := preOpts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
+  try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
+  let (env, hdrMsgs) ← Elab.processHeaderCore 0 bootImports bootIsModule opts {} (Parser.mkInputContext "" "<build-zygote>") (leakEnv := true) (mainModule := Name.anonymous) (package? := setup.package?) (arts := setup.importArts)
+  if hdrMsgs.hasErrors then
+    let why ← String.intercalate "; " <$> hdrMsgs.toList.mapM fun m => m.data.toString; stdout.putStrLn (replyLine false "" (some s!"build-module import failed: {why}")); stdout.flush
+    return 1
+  -- Permanently quiesced serve loop (F1): `finalizeTaskManager` runs once before the first fork.
+  TurboLean.ZygoteFork.finalizeTaskManager; TurboLean.ZygoteFork.setSigchldDisposition 1
+  while true do
+    let line ← (← IO.getStdin).getLine
+    if line.isEmpty then return 0
+    let reqParsed : Except String (String × String × String × String × String × Nat) := do
+      let j ← Json.parse line.trimAscii.toString
+      pure (← j.getObjValAs? String "modName", ← j.getObjValAs? String "srcPath", ← j.getObjValAs? String "oleanPath", ← j.getObjValAs? String "ileanPath", ← j.getObjValAs? String "replyPath", ← j.getObjValAs? Nat "threads")
+    match reqParsed with
+    | .error _ => do stdout.putStrLn (replyLine false "" (some "malformed request line")); stdout.flush; return 1
+    | .ok (modName, srcPath, oleanPathStr, ileanPathStr, replyPath, threads) =>
+      let workers : UInt32 := if threads == 0 then 1 else threads.toUInt32
+      let pid ← TurboLean.ZygoteFork.posixForkRaw
+      if pid == 0 then
+        TurboLean.ZygoteFork.setSigchldDisposition 0; TurboLean.ZygoteFork.initTaskManagerUsing workers
+        let code ← try
+          let reply ← try
+            let inputCtx := Parser.mkInputContext (← IO.FS.readFile (System.FilePath.mk srcPath)) srcPath
+            let (header, parserState, hdrMsgs) ← Parser.parseHeader inputCtx
+            let hdrImports := Elab.headerToImports header; let effIsModule := setup.isModule || HeaderSyntax.isModule header
+            if hdrMsgs.hasErrors || effIsModule != bootIsModule || hdrImports.size != bootImports.size
+                || !(hdrImports.zip bootImports).all (fun (a, b) => a == b) then throw <| IO.userError s!"build-module exact-header mismatch in {srcPath}"
+            let childEnv := env.setMainModule (parseModuleName modName) |>.setModulePackage setup.package?
+            let childOpts := opts.setBool `Elab.async false; let cmdState := Command.mkState childEnv {} childOpts
+            let (outStr, ok) ← IO.FS.withIsolatedStreams (isolateStderr := false) do
+              let ((lints, infoTrees, hasError), st) ← (buildModuleProcessCommands header hdrMsgs hdrImports modName childOpts { inputCtx }).run
+                { commandState := cmdState, parserState := parserState, cmdPos := parserState.pos }
+              if hasError || st.commandState.messages.hasErrors then return false
+              let lintEnv ← buildModuleRecordLints inputCtx.fileMap st.commandState lints
+              let oleanPath := System.FilePath.mk oleanPathStr; if let some parent := oleanPath.parent then IO.FS.createDirAll parent
+              let cpid ← IO.Process.getPID; let ts ← IO.monoNanosNow
+              let tmpBase := oleanPath.withExtension s!"zygote_tmp_{cpid}_{ts}.olean"
+              try
+                Lean.writeModule lintEnv tmpBase
+                if lintEnv.header.isModule then
+                  for (srcP, dstP) in [(System.FilePath.mk s!"{tmpBase}.server", System.FilePath.mk s!"{oleanPathStr}.server"),
+                    (System.FilePath.mk s!"{tmpBase}.private", System.FilePath.mk s!"{oleanPathStr}.private"),
+                    (tmpBase.withExtension "ir.sig", oleanPath.withExtension "ir.sig"), (tmpBase.withExtension "ir", oleanPath.withExtension "ir"), (tmpBase, oleanPath)] do
+                    if ← srcP.pathExists then IO.FS.rename srcP dstP
+                else IO.FS.rename tmpBase oleanPath
+              catch e =>
+                for p in [tmpBase, System.FilePath.mk s!"{tmpBase}.server", System.FilePath.mk s!"{tmpBase}.private", tmpBase.withExtension "ir", tmpBase.withExtension "ir.sig"] do try IO.FS.removeFile p catch _ => pure ()
+                throw e
+              let references := Lean.Server.findModuleRefs inputCtx.fileMap infoTrees (localVars := false)
+              let (moduleRefs, decls) ← references.toLspModuleRefs
+              let ilean : Lean.Server.Ilean := { module := parseModuleName modName, directImports := Lean.Server.collectImports header, references := moduleRefs, decls }
+              IO.FS.writeFile (System.FilePath.mk ileanPathStr) (Lean.Json.compress (Lean.toJson ilean)); pure true
+            pure (replyLine ok outStr none)
+          catch e => pure (replyLine false "" (some (toString e)))
+          IO.FS.writeFile (System.FilePath.mk s!"{replyPath}.tmp") reply; IO.FS.rename (System.FilePath.mk s!"{replyPath}.tmp") (System.FilePath.mk replyPath); pure 0
+        catch _ => pure 1
+        TurboLean.ZygoteFork.posixExitImmediate code; return 0
+      stdout.putStrLn s!"\{\"spawned\":true,\"pid\":{pid}}"; stdout.flush
+  pure 0
+
 end TurboLean.ZygoteWorker
 
 /-- Persistent stdin/stdout Zygote worker loop with `Command.State` prefix checkpointing,
@@ -4036,6 +4672,7 @@ def main (args : List String) : IO Unit := do
     let (fastMapArgs, rest) := rest.partition (·.startsWith "--fast-map=")
     let (allowSorryFlags, rest) := rest.partition (· == "--allow-sorry")
     let (skipReplayFlags, rest) := rest.partition (· == "--skip-child-replay")
+    let (forkArgs, rest) := rest.partition (·.startsWith "--audit-forks=")
     let (importAuditFlags, rest) := rest.partition (· == "--audit-imports")
     let isImportAudit := !importAuditFlags.isEmpty
     let (shardFlag, mods) := rest.partition (· == "--shard")
@@ -4056,25 +4693,37 @@ def main (args : List String) : IO Unit := do
         | _ => return none
       return some out.reverse
     let audited := mods.filter (!·.trimAscii.isEmpty)
+    -- One internal `--audit-forks=2|3`: exactly one flag, value 2 or 3, anything else is a
+    -- fail-closed violation.
+    let forkParse : Option Nat := match forkArgs with
+      | [a] => (a.drop 14).toString.trimAscii.toString.toNat? | _ => none
+    let forkViolations : List String :=
+      match forkArgs, forkParse with
+      | [], _ => [] | _, some 2 | _, some 3 => []
+      | _, _ => ["[TurboLean.KernelGate] malformed `--audit-forks` (expected exactly one of 2|3)"]
     -- `--shard` audits exactly one compiled shard module, exempting validated `--stub-ok=` prefix
     -- stubs and reporting its theorems; stubs are never exempt in whole-module audits.
-    let (ok, violations, decls, declTypes, sorryDecls, csimpEntries, moduleCSimp) ← match shardFlag.isEmpty, audited, fastMapOpt with
+    let (ok, violations, decls, declTypes, sorryDecls, csimpEntries, moduleCSimp, fanoutJson) ← match shardFlag.isEmpty, audited, fastMapOpt with
       | true, _, _ =>
-        if stubArgs.isEmpty && fastMapArgs.isEmpty then
-          let (ok, vs, cs, mcs) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit
-          pure (ok, vs, none, none, [], cs, mcs)
-        else pure (false, ["[TurboLean.KernelGate] --stub-ok / --fast-map requires --shard"], none, none, [], [], [])
+        if !forkViolations.isEmpty then
+          pure (false, forkViolations, none, none, [], [], [], "")
+        else if stubArgs.isEmpty && fastMapArgs.isEmpty then
+          let (ok, vs, cs, mcs, fj) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit (forkParse.getD 0)
+          pure (ok, vs, none, none, [], cs, mcs, fj)
+        else pure (false, ["[TurboLean.KernelGate] --stub-ok / --fast-map requires --shard"], none, none, [], [], [], "")
       | false, _, none =>
-        pure (false, ["[TurboLean.KernelGate] malformed --fast-map argument"], none, none, [], [], [])
+        pure (false, ["[TurboLean.KernelGate] malformed --fast-map argument"], none, none, [], [], [], "")
       | false, [m], some fmap =>
         if !skipReplayFlags.isEmpty then
-          pure (false, ["[TurboLean.KernelGate] --skip-child-replay forbidden with --shard"], none, none, [], [], [])
+          pure (false, ["[TurboLean.KernelGate] --skip-child-replay forbidden with --shard"], none, none, [], [], [], "")
+        else if !forkArgs.isEmpty then
+          pure (false, ["[TurboLean.KernelGate] --audit-forks forbidden with --shard"], none, none, [], [], [], "")
         else
           let nm := TurboLean.ZygoteWorker.parseModuleName m.trimAscii.toString
           let (vs, ds, dts, sds, cs, mcs) ← TurboLean.ZygoteWorker.auditShardModule (m.trimAscii.toString, nm) ffiAllow
             (stubArgs.toArray.map fun a => (a.drop 10).toString) fmap allowSorry
-          pure (vs.isEmpty && !nm.isAnonymous, vs, some ds, some dts, sds, cs, mcs)
-      | false, _, _ => pure (false, ["[TurboLean.KernelGate] --shard audits exactly one module"], none, none, [], [], [])
+          pure (vs.isEmpty && !nm.isAnonymous, vs, some ds, some dts, sds, cs, mcs, "")
+      | false, _, _ => pure (false, ["[TurboLean.KernelGate] --shard audits exactly one module"], none, none, [], [], [], "")
     let ok := ok && ffiAllow.size == ffiArgs.length
     let declsJson := match decls with
       | some ds => s!",\"decls\":[{TurboLean.ZygoteWorker.jsonStrList ds.toList}]"
@@ -4091,7 +4740,10 @@ def main (args : List String) : IO Unit := do
         s!",\"csimp_entries\":[{String.intercalate "," items}]"
     let moduleCSimpJson := if moduleCSimp.isEmpty then ""
       else s!",\"module_csimp\":\{{TurboLean.ZygoteWorker.jsonStrListMap moduleCSimp}}"
-    stdout.putStrLn s!"\{\"ok\":{ok},\"audited\":[{TurboLean.ZygoteWorker.jsonStrList audited}],\"violations\":[{TurboLean.ZygoteWorker.jsonStrList violations}]{declsJson}{declTypesJson}{sorryJson}{csimpJson}{moduleCSimpJson}}"
+    -- W1.5-CSIMP-B: the reply binds itself to the request and its full registration set, so the
+    -- host can reject missing, malformed, truncated or stale replies (fail closed).
+    let csimpAdmissionJson := s!",\"csimp_admission\":\"{TurboLean.ZygoteWorker.csimpAdmissionDigest audited moduleCSimp csimpEntries}\""
+    stdout.putStrLn s!"\{\"ok\":{ok},\"audited\":[{TurboLean.ZygoteWorker.jsonStrList audited}],\"violations\":[{TurboLean.ZygoteWorker.jsonStrList violations}]{declsJson}{declTypesJson}{sorryJson}{csimpJson}{moduleCSimpJson}{csimpAdmissionJson}{fanoutJson}}"
     stdout.flush
     if !ok then
       IO.Process.exit 1
@@ -4159,6 +4811,10 @@ def main (args : List String) : IO Unit := do
     | .ok =>
       IO.println "{\"ok\":true}"
     return
+  | ["--build-module", bootPath] =>
+    let code ← TurboLean.ZygoteWorker.buildModuleParentMain bootPath
+    IO.Process.exit code.toUInt8
+    return
   | _ => pure ()
   try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
   let stdin ← IO.getStdin
@@ -4170,6 +4826,7 @@ def main (args : List String) : IO Unit := do
   -- Envs are cached only under a host-supplied closure digest: the host re-reads the closure
   -- after each import and kills this worker unless the digest provably labels the bytes read.
   let mut envCache : Std.HashMap String (String × Lean.Environment) := {}
+  let mut sessionAxiomMemo : Option (String × IO.Ref TurboLean.ZygoteWorker.ImportedAxiomMemo) := none
   let mut envCacheOrder : Array String := #[]
   let mut stateCache : Std.HashMap String (String × Command.State × List String × String × Nat) := {}
   let mut stateCacheOrder : Array String := #[]
@@ -4192,6 +4849,9 @@ def main (args : List String) : IO Unit := do
     if trimmed.isEmpty then
       continue
     if trimmed.startsWith "fork_clone:" then
+      if trimmed == "fork_clone:" then
+        clones ← TurboLean.ZygoteFork.reapClones clones
+        stdout.putStrLn "reaped"; stdout.flush; continue
       if poisoned || envCache.isEmpty || !(← TurboLean.ZygoteFork.isForkEnabled) then
         stdout.putStrLn "unavailable"
       else
@@ -4451,6 +5111,23 @@ def main (args : List String) : IO Unit := do
           if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs 0 rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
         else
+          let sessMemoRef? ←
+            if !allowStub && !evalMode && !isProbeStub then
+              match hostKey? with
+              | some hk =>
+                match sessionAxiomMemo with
+                | some (k, ref) =>
+                  if k == hk then pure (some ref)
+                  else do
+                    let fresh ← IO.mkRef ({} : TurboLean.ZygoteWorker.ImportedAxiomMemo)
+                    sessionAxiomMemo := some (hk, fresh)
+                    pure (some fresh)
+                | none =>
+                  let fresh ← IO.mkRef ({} : TurboLean.ZygoteWorker.ImportedAxiomMemo)
+                  sessionAxiomMemo := some (hk, fresh)
+                  pure (some fresh)
+              | none => pure none
+            else pure none
           let forkShard ← TurboLean.ZygoteFork.isSingleShardForkEnabled
           let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss, targetAxioms?) ←
             if forkShard then
@@ -4460,7 +5137,7 @@ def main (args : List String) : IO Unit := do
             else
               TurboLean.ZygoteWorker.checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                 (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
-                (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
+                (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline) (sessionMemoRef? := sessMemoRef?)
           if !ok && errs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           let nmSuffix := (if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss) ++
             TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?

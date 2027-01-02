@@ -114,7 +114,7 @@ For full downstream onboarding—including complete GitHub Actions workflows for
 
 See **[`docs/ADOPTION.md#6-troubleshooting--escape-hatches`](docs/ADOPTION.md#6-troubleshooting--escape-hatches)** for exact copy-pasteable `turbo-lean.toml` snippets.
 
-**`pr-verify` policy notes** — Git dependency revision comparison (full Git pins, local path deps, `subDir` unsupported), statement-snapshot submodule/HEAD-overlay rules, the package-relative staging recipe (`TMPDIR` + `TURBO_LEAN_STAGING_DIR` inside `.lake/`, `TURBO_LEAN_NO_DAEMON=1`), and offline native Lake recipes via `TURBO_LEAN_TRUSTED_BASE_WORKTREE` are documented in **[`docs/ARCHITECTURE_AND_TCB.md#6-pr-verify-verification--policy-notes`](docs/ARCHITECTURE_AND_TCB.md#6-pr-verify-verification--policy-notes)**.
+**`pr-verify` policy notes** — Git dependency revision comparison (full Git pins, local path deps, Git package subdirectories), statement-snapshot submodule/HEAD-overlay rules, the package-relative staging recipe (`TMPDIR` + `TURBO_LEAN_STAGING_DIR` inside `.lake/`, `TURBO_LEAN_NO_DAEMON=1`), and offline native Lake recipes via `TURBO_LEAN_TRUSTED_BASE_WORKTREE` are documented in **[`docs/ARCHITECTURE_AND_TCB.md#6-pr-verify-verification--policy-notes`](docs/ARCHITECTURE_AND_TCB.md#6-pr-verify-verification--policy-notes)**.
 
 ---
 

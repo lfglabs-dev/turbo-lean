@@ -902,6 +902,22 @@ pub fn serve_cas_http_with_auth(
                     let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
                     drop(state);
                     crate::zygote::shutdown_local_daemon(&lifecycle);
+                    // Bounded writer drain on shutdown (`W1-EPOCH`): the open epoch writer was
+                    // already sealed or aborted when `store` dropped (pre-listening), so sweep
+                    // stale staging packs and exit non-zero on unaccounted writer packs left by
+                    // crashed writers. Never re-open the store root here: `shutdown_local_daemon`
+                    // may have removed the staging namespace containing it (a zygote daemon nests
+                    // its store under `TURBO_LEAN_STAGING_DIR`), and re-opening would resurrect an
+                    // empty store skeleton inside the namespace this shutdown must leave clean.
+                    let lingering = store_root_buf
+                        .as_deref()
+                        .filter(|root| root.is_dir())
+                        .map(|root| {
+                            let _ = crate::epoch_pack::sweep_stale_epoch_staging(root);
+                            crate::epoch_pack::lingering_epoch_staging(root)
+                        })
+                        .unwrap_or(0);
+                    if lingering > 0 { anyhow::bail!("turbo-lean: shutdown drain left {lingering} lingering epoch writer pack(s)"); }
                     break;
                 }
                 drop(state);
@@ -1850,6 +1866,19 @@ pub fn run_server_with_auth(
         api_token,
         allow_unauthenticated_local,
     )
+}
+
+/// Outcome of the bounded epoch-writer drain (`W1-EPOCH`); `lingering > 0` means abandoned
+/// writers survived — the server must exit non-zero instead of shutting down silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainReport { pub sealed: u64, pub aborted: u64, pub lingering: u64 }
+
+/// Bounded shutdown drain: seal + register open epoch packs within `deadline` (zero aborts),
+/// sweep stale staging packs, and report leftover work.
+pub fn drain_writers(store: &TurboStore, deadline: std::time::Duration) -> DrainReport {
+    let (sealed, aborted) = store.drain_open_epoch(deadline);
+    let _ = crate::epoch_pack::sweep_stale_epoch_staging(&store.root);
+    DrainReport { sealed, aborted, lingering: crate::epoch_pack::lingering_epoch_staging(&store.root) as u64 }
 }
 
 /// Availability uses the same strict resolver as execution; no unrelated-toolchain fallback.

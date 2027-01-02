@@ -283,7 +283,9 @@ pub fn compute_active_csimp_digest(
     entries: &[(String, String, String)],
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-active-csimp-v1\n");
+    // v2 (W1.5-CSIMP-B): name-only positive, empty and pre-enforcement observations are
+    // invalidated, so older receipts no longer verify against the active policy.
+    h.update(b"turbo-lean-active-csimp-v2\n");
     let mut field = |s: &str| {
         h.update(&(s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
@@ -1505,7 +1507,18 @@ fn check_expected_action_key(actual: &str, expected: &str) -> Result<()> {
         let mut fields = tag.split(':');
         let raw = fields.next()?;
         let engine = ResolvedKernelEngine::parse_resolved(raw).ok()?;
-        let (rev, digest, prefix) = (fields.next()?, fields.next()?, fields.next()?);
+        let (rev, digest) = (fields.next()?, fields.next()?);
+        // Historical ConLeche keys predate the policy tag. Recognize them
+        // without normalizing either key: the exact comparison below still
+        // rejects any mismatch, including across old and new policies.
+        let prefix = match fields.next()? {
+            crate::kernel::CON_LECHE_ROOT_POLICY
+                if matches!(engine, ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both) =>
+            {
+                fields.next()?
+            }
+            field => field,
+        };
         Some(
             !base.is_empty()
                 && !base.starts_with('-')
@@ -1836,7 +1849,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires Lean 4.36 and lake build TurboLean turbo-zygote"]
+    #[ignore = "requires the project toolchain and lake build TurboLean turbo-zygote"]
     fn imported_local_csimp_compiler_audit_regressions() {
         use std::process::Command;
 
@@ -1847,7 +1860,7 @@ mod tests {
             .unwrap();
         let dir = std::env::temp_dir().join(format!("turbo_csimp_audit_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain")).unwrap();
         let defs = "@[noinline, expose] def slow (n : Nat) : Nat := n + 1\n@[inline, expose] def fast (n : Nat) : Nat := n + 1\ntheorem replacement : slow = fast := rfl\n";
         let before = "@[noinline] def before (n : Nat) : Nat := slow n\n";
         let after = "attribute [local csimp] replacement\n@[noinline] def after (n : Nat) : Nat := slow n\n";
@@ -2250,6 +2263,25 @@ open Lean TurboLean.ZygoteWorker
             let tag = format!("{engine}:{}:{ci}", "a".repeat(40));
             let key = pr.replace("standard:none:none", &tag);
             assert!(check_expected_action_key(&key, &key).is_ok());
+            let policy = crate::kernel::CON_LECHE_ROOT_POLICY;
+            let with_policy = |k: &str, p: &str| k.replace(":0123456789abcdef", &format!(":{p}:0123456789abcdef"));
+            let tagged = with_policy(&key, policy);
+            if matches!(engine, "con-leche" | "both") {
+                assert!(check_expected_action_key(&tagged, &tagged).is_ok());
+                assert!(check_expected_action_key(&tagged, &key).is_err());
+                assert!(check_expected_action_key(&key, &tagged).is_err());
+            } else {
+                assert!(check_expected_action_key(&tagged, &tagged).is_err());
+            }
+            for bad in [
+                with_policy(pr, policy),
+                with_policy(&key, "independent-main-closures-v2"),
+                with_policy(&tagged, policy),
+                tagged.replace(":0123456789abcdef", ""),
+                format!("{tagged}:extra"),
+            ] {
+                assert!(check_expected_action_key(&bad, &bad).is_err(), "{bad:?}");
+            }
         }
         // Even a receipt carrying the same malformed string cannot satisfy a pin.
         for bad in [

@@ -13,6 +13,7 @@
 //! are already byte-identical there, and takes the module as an external `.olean`: no file a
 //! pull request controls is trusted for what it claims to be. A cone module is never compiled,
 //! nor taken from Lake's build directory with other bytes.
+use crate::zygote::OleanFileStatSig;
 use super::*;
 use std::io::Write;
 use std::sync::{Arc, RwLock};
@@ -401,30 +402,10 @@ fn read_index(root: &Path, key: &str) -> Option<DepConeIndex> {
     read_index_strict(&sr, root, key).ok().flatten()
 }
 
-/// `(len, mtime_ns, ino)` of a regular, non-symlink file.
-/// `(len, mtime_ns, ino, ctime_ns)` of a regular, non-symlink file. `ctime` cannot be set back
-/// by a writer, so an in-place rewrite always changes the signature.
-type FileSig = (u64, i128, u64, i128);
-
-fn file_sig(path: &Path) -> Option<FileSig> {
+/// Signature of a regular, non-symlink file. `ctime` cannot be set back by a writer.
+fn file_sig(path: &Path) -> Option<OleanFileStatSig> {
     let (_, m) = open_dep_cone_or_regular_nofollow(path).ok()?;
-    if !m.file_type().is_file() {
-        return None;
-    }
-    let mtime = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let (ino, ctime) = {
-        use std::os::unix::fs::MetadataExt;
-        (m.ino(), i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()))
-    };
-    #[cfg(not(unix))]
-    let (ino, ctime) = (0, 0);
-    Some((m.len(), mtime, ino, ctime))
+    m.file_type().is_file().then(|| OleanFileStatSig::from_meta(&m))
 }
 
 pub(crate) fn blake3_file(path: &Path) -> Result<String> {
@@ -434,24 +415,25 @@ pub(crate) fn blake3_file(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
-static VERIFIED_FILES: OnceLock<Mutex<HashMap<PathBuf, (FileSig, String)>>> =
-    OnceLock::new();
+static VERIFIED_FILES: OnceLock<Mutex<HashMap<PathBuf, (OleanFileStatSig, String)>>> = OnceLock::new();
 
-pub(crate) fn record_verified_file(path: &Path, blake3_hex: &str) {
-    if let Some(sig) = file_sig(path) {
-        let memo = VERIFIED_FILES.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut g) = memo.lock() {
-            g.insert(path.to_path_buf(), (sig, blake3_hex.to_string()));
-        }
-    }
+#[cfg(test)]
+#[test]
+fn verified_files_follow_same_size_edits_within_one_clock_tick() {
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let file = dir.0.join("X.olean");
+    let want = DepConeFile { blake3: blake3::hash(b"version 2").to_hex().to_string(), size: 9 };
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || file_matches(&file, &want), |c| c == b"version 2");
 }
 
-/// Whether `path` is a regular file holding exactly `want` (re-hashed whenever its stat changes).
+/// Whether `path` is a regular file holding exactly `want` (re-hashed whenever its stat changes or is
+/// too young to show a change).
 fn file_matches(path: &Path, want: &DepConeFile) -> bool {
+    let observed_ns = crate::zygote::wall_clock_ns();
     let Some(sig) = file_sig(path) else {
         return false;
     };
-    if sig.0 != want.size {
+    if sig.size != want.size {
         return false;
     }
     let memo = VERIFIED_FILES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -469,8 +451,10 @@ fn file_matches(path: &Path, want: &DepConeFile) -> bool {
         return false;
     }
     let ok = actual == want.blake3;
-    if let Ok(mut g) = memo.lock() {
-        g.insert(path.to_path_buf(), (sig, actual));
+    if super::olean_stat_sig_trusted_at(&sig, observed_ns) {
+        if let Ok(mut g) = memo.lock() {
+            g.insert(path.to_path_buf(), (sig, actual));
+        }
     }
     ok
 }
@@ -1109,7 +1093,6 @@ pub(crate) fn install_dep_cones(
                             anyhow::ensure!(file_matches(src, f), "Staged file of cone module `{}` changed", m.module);
                             let (mut sf, _) = crate::db::open_regular_nofollow(src)?;
                             crate::db::write_in_dir_fd_nofollow(&pfd, None, dest_leaf, 0o444, true, |df| std::io::copy(&mut sf, df).map(|_| ()))?;
-                            record_verified_file(&dest, &f.blake3);
                             report.files_written += 1;
                         }
                         entry.insert(suffix.to_string(), f.clone());
@@ -1338,7 +1321,7 @@ pub(crate) fn collect_dep_cone_publications(
             if fs::symlink_metadata(&p).is_err() {
                 continue;
             }
-            let Some((size, _, _, _)) = file_sig(&p) else {
+            let Some(OleanFileStatSig { size, .. }) = file_sig(&p) else {
                 anyhow::bail!("Dependency file {} is not a regular file", p.display());
             };
             files.push((
@@ -1576,7 +1559,6 @@ pub(crate) fn decode_dep_cone_pack_shard(
             );
             let staged = stage_dir.join(format!("{key_lc}_{shard_idx}_{m_idx}.{suffix}"));
             fs::write(&staged, raw)?;
-            record_verified_file(&staged, &b3);
             let f = DepConeFile { blake3: b3, size };
             anyhow::ensure!(
                 files.insert(suffix.to_string(), (f, staged)).is_none(),

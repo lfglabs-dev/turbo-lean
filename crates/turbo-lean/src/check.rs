@@ -6,7 +6,7 @@ mod diagnostics;
 mod directory;
 mod identity;
 mod remote;
-mod single_decl;
+pub(crate) mod single_decl;
 mod single_file;
 #[cfg(test)]
 mod tests;
@@ -226,31 +226,6 @@ pub(super) fn write_shm_cached_split(
     }
 }
 
-pub(super) fn cache_shm_stat_split_with_prefix(
-    store: &TurboStore,
-    canon_file: &Path,
-    src_b3: &str,
-    split: &splitter::SplitResult,
-    prefix_src: String,
-    dep_hashes: Vec<String>,
-) {
-    if let Ok(meta) = fs::metadata(canon_file) {
-        let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
-        let pk = canon_file.to_string_lossy();
-        let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
-        let st_path = shm_file_splits_dir(store).join(format!("st_{}.json", &st_hash[..24]));
-        write_shm_cached_split(
-            &st_path,
-            TurboStore::compute_file_split_key_from_src_hash(src_b3),
-            src_b3.to_string(),
-            split,
-            prefix_src,
-            false,
-            dep_hashes,
-        );
-    }
-}
-
 fn cache_shm_stat_split(
     store: &TurboStore,
     canon_file: &Path,
@@ -259,7 +234,12 @@ fn cache_shm_stat_split(
     dep_hashes: Vec<String>,
 ) {
     let src_b3 = blake3::hash(active_src.as_bytes()).to_hex().to_string();
-    cache_shm_stat_split_with_prefix(store, canon_file, &src_b3, split, String::new(), dep_hashes);
+    if let Some((ms, mn, sz)) = TurboStore::file_stat_key_of(canon_file, &src_b3) {
+        let st_hash = compute_single_stat_hash(&canon_file.to_string_lossy(), ms, mn, sz);
+        let st_path = shm_file_splits_dir(store).join(format!("st_{}.json", &st_hash[..24]));
+        let split_key = TurboStore::compute_file_split_key_from_src_hash(&src_b3);
+        write_shm_cached_split(&st_path, split_key, src_b3, split, String::new(), false, dep_hashes);
+    }
 }
 
 fn default_parallel_jobs(jobs: Option<usize>) -> usize {
@@ -669,7 +649,8 @@ pub(crate) fn run_check_command_inner(
                     let s = fs::read_to_string(&canon_resolved_initial)?;
                     Ok::<_, anyhow::Error>(splitter::audit_hygiene(&splitter::strip_lean_comments(&s)))
                 })?;
-            if !hygiene.is_clean_or_deferred_to_kernel_gate() {
+            let defer_csimp = |h: &splitter::HygieneReport| if decl.is_some() { h.is_clean_or_deferred_to_csimp_shard_route() } else { h.is_clean_or_deferred_to_kernel_gate() };
+            if !defer_csimp(&hygiene) {
                 let source = fs::read_to_string(&canon_resolved_initial)?;
                 let violations = if let Some(target) = decl.as_deref() {
                     let split = split_lean_source(&source, &[]);
@@ -688,11 +669,10 @@ pub(crate) fn run_check_command_inner(
                 let violations: Vec<_> = violations
                     .into_iter()
                     .filter(|v| {
-                        !splitter::HygieneReport {
+                        !defer_csimp(&splitter::HygieneReport {
                             flagged_items: vec![v.clone()],
                             ..Default::default()
-                        }
-                        .is_clean_or_deferred_to_kernel_gate()
+                        })
                     })
                     .collect();
                 anyhow::ensure!(
@@ -712,9 +692,7 @@ pub(crate) fn run_check_command_inner(
     }
     let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     let split_started = Instant::now();
-    let file_stat_tuple: Option<(i64, i64, i64)> = fs::metadata(&canon_resolved_initial)
-        .ok()
-        .map(|m| TurboStore::extract_file_stat_tuple(&m));
+    let file_stat_tuple = TurboStore::file_stat_key(&canon_resolved_initial);
 
     let splits_dir = shm_file_splits_dir(store);
     let st_paths_opt = file_stat_tuple.map(|(ms, mn, sz)| {
@@ -903,6 +881,12 @@ pub(crate) fn run_check_command_inner(
     phase_timer.record_span_since("split_and_hygiene", split_started);
 
     let decl_mode = decl.is_some();
+    // Fail closed: a speculative `--ephemeral` check must never fall back to the durable
+    // `check_single_file` path, which takes write locks / publishes CAS the ephemeral contract forbids.
+    anyhow::ensure!(
+        !(store.ephemeral && split.has_ambiguous_scope),
+        "`--ephemeral` requires an unambiguous single-declaration scope (cannot fall back to durable check_single_file)"
+    );
     let res_or_err: Result<serde_json::Value> = (|| {
         if let Some(target_decl) = decl.as_deref().filter(|_| !split.has_ambiguous_scope) {
             check_single_decl(
@@ -925,6 +909,7 @@ pub(crate) fn run_check_command_inner(
                 single_split_hits,
                 remote_http.as_deref(),
                 allow_sorry,
+                store.ephemeral,
             )
         } else {
             if emit_olean {

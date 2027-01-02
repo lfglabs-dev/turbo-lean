@@ -267,17 +267,10 @@ pub(crate) struct CachedHeadFileEntry {
     dep_hashes: Vec<String>,
 }
 
-pub(crate) fn file_stat_tuple(path: &Path) -> Option<(i64, i64, i64)> {
-    let m = fs::metadata(path).ok()?;
-    Some(TurboStore::extract_file_stat_tuple(&m))
-}
-
-pub(crate) fn stable_file_stat_for_head(path: &Path) -> Option<(i64, i64, i64)> {
-    let (m_sec, m_nsec, f_sz) = file_stat_tuple(path)?;
-    if m_sec <= 0 || f_sz <= 0 {
-        return None;
-    }
-    Some((m_sec, m_nsec, f_sz))
+/// Stat to record for `path` as holding the HEAD content `src`.
+fn head_file_stat(path: &Path, src: &str) -> Option<(i64, i64, i64)> {
+    TurboStore::file_stat_key_of(path, blake3::hash(src.as_bytes()).to_hex().as_str())
+        .filter(|&(m_sec, _, f_sz)| m_sec > 0 && f_sz > 0)
 }
 
 pub(crate) fn compute_suffix_fast_fingerprint(suffix: &[u8]) -> String {
@@ -809,8 +802,9 @@ pub(crate) fn join_proj_prefix(proj_prefix: &str, rel_path: &str) -> String {
     }
 }
 
-pub(crate) fn update_entry_stat_if_changed(entry: &mut CachedHeadFileEntry, path: &Path) -> bool {
-    if let Some((m_sec, m_nsec, s_sz)) = stable_file_stat_for_head(path) {
+/// `stat` is the `file_stat_key` from before the content was compared with `entry`.
+fn update_entry_stat_if_changed(entry: &mut CachedHeadFileEntry, stat: Option<(i64, i64, i64)>) -> bool {
+    if let Some((m_sec, m_nsec, s_sz)) = stat.filter(|&(m_sec, _, s_sz)| m_sec > 0 && s_sz > 0) {
         if entry.head_mtime_sec != m_sec
             || entry.head_mtime_nsec != m_nsec
             || entry.head_size_bytes != s_sz
@@ -990,7 +984,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 if stat_map.len() == lean_paths.len()
                     && lean_paths.iter().all(|p| {
                         let rel = rel_path_from_dir(p, canon_dir);
-                        match (stat_map.get(&rel), file_stat_tuple(p)) {
+                        match (stat_map.get(&rel), TurboStore::file_stat_key(p)) {
                             (Some(&(hs_sec, hs_nsec, hs_sz)), Some((m_sec, m_nsec, f_sz))) => {
                                 hs_sz > 0 && hs_sec == m_sec && hs_nsec == m_nsec && hs_sz == f_sz
                             }
@@ -1011,7 +1005,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 for p in lean_paths {
                     let rel = rel_path_from_dir(p, canon_dir);
                     if let Some(entry) = head_tree_map.get_mut(&rel) {
-                        if let Some((m_sec, m_nsec, f_sz)) = file_stat_tuple(p) {
+                        if let Some((m_sec, m_nsec, f_sz)) = TurboStore::file_stat_key(p) {
                             let stat_ok = entry.head_size_bytes > 0
                                 && entry.head_mtime_sec == m_sec
                                 && entry.head_mtime_nsec == m_nsec
@@ -1026,7 +1020,7 @@ pub(crate) fn warm_git_head_tree_cache(
                                 } else {
                                     false
                                 };
-                                if is_unchanged && update_entry_stat_if_changed(entry, p) {
+                                if is_unchanged && update_entry_stat_if_changed(entry, Some((m_sec, m_nsec, f_sz))) {
                                     updated = true;
                                 }
                             }
@@ -1109,7 +1103,7 @@ pub(crate) fn warm_git_head_tree_cache(
                                 )
                             };
                             let head_stat = if matches_worktree {
-                                stable_file_stat_for_head(p)
+                                head_file_stat(p, bs)
                             } else {
                                 None
                             };
@@ -2114,6 +2108,17 @@ fn find_pinned_git_dep_for_pkg<'a, V>(
     })
 }
 
+/// Whether every Lake input `dep` declares was read like Lake reads it. A recipe body the static
+/// reader cannot follow (`unsupported` with `output_dirs_known`) cannot declare or redirect an
+/// input, so it does not hide any. Callers must also prove `dep` is a pinned git dependency.
+fn dep_input_provenance_known(
+    dep: &crate::module_builder::PackageConfig,
+    is_untrusted: bool,
+) -> bool {
+    (dep.unsupported.is_none() || (dep.output_dirs_known && !is_untrusted))
+        && dep.inputs.iter().all(|i| i.unsupported.is_none())
+}
+
 fn strip_materialized_recipe_inputs(
     root_pkg_root: &Path,
     pkg: &crate::module_builder::PackageConfig,
@@ -2298,14 +2303,22 @@ fn lake_input_files_changed_since_base(
             }
         }
     };
-    let pinned_git_deps = if dep_pkgs.iter().any(|d| !d.inputs.is_empty()) {
+    let pinned_git_deps = if dep_pkgs
+        .iter()
+        .any(|d| !d.inputs.is_empty() || d.unsupported.is_some())
+    {
         pinned_manifest_git_dep_revs(&canon_repo_root, proj_prefix, &canon_proj_dir, base_ref)
     } else {
         std::collections::HashMap::new()
     };
 
     for (is_root, p) in all_pkgs {
-        if p.unsupported.is_some() || p.inputs.iter().any(|i| i.unsupported.is_some()) {
+        let recipe_only_unsupported = !is_root
+            && dep_input_provenance_known(p, false)
+            && find_pinned_git_dep_for_pkg(&pinned_git_deps, p).is_some();
+        if (p.unsupported.is_some() && !recipe_only_unsupported)
+            || p.inputs.iter().any(|i| i.unsupported.is_some())
+        {
             eprintln!(
                 "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:unsupported_inputs (pkg={})",
                 p.name
@@ -3018,9 +3031,7 @@ fn resolve_base_lake_inputs_tag_with_diag(
                 let dep_rev = mp.rev.as_deref().unwrap();
                 let (dep_git_dir, _) = cur_manifest_revs.get(&mp.name).unwrap();
                 if let Some(cur_dep) = find_cur_dep_for_manifest_name(cur_dep_pkgs, &mp.name) {
-                    if cur_dep.unsupported.is_some()
-                        || cur_dep.inputs.iter().any(|i| i.unsupported.is_some())
-                    {
+                    if !dep_input_provenance_known(cur_dep, is_untrusted) {
                         return unresolved(
                             "base-git-dep-unsupported-inputs",
                             &format!("dep={}", mp.name),
@@ -3061,14 +3072,15 @@ fn resolve_base_lake_inputs_tag_with_diag(
                             );
                         }
                         base_dep.pkg_root = canon_dep_pkg_root;
-                        if !base_dep.inputs.is_empty()
-                            && hash_package_inputs_from_git_tree(
-                                &canon_dep_git_root,
-                                dep_rev,
-                                &mut base_dep,
-                            )
-                            .is_none()
-                        {
+                        // `dep_input_provenance_known` already accepted an unreadable recipe body.
+                        let recipe_unsupported = base_dep.unsupported.take();
+                        let inputs_hashed = hash_package_inputs_from_git_tree(
+                            &canon_dep_git_root,
+                            dep_rev,
+                            &mut base_dep,
+                        );
+                        base_dep.unsupported = recipe_unsupported;
+                        if inputs_hashed.is_none() {
                             return unresolved(
                                 "base-git-dep-inputs-unresolvable",
                                 &format!("dep={}, rev={dep_rev}", mp.name),
@@ -3397,7 +3409,11 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                     &cfg.root_pkg,
                     &cfg.dep_pkgs,
                     base_ref,
-                )
+                ) || (is_untrusted
+                    && cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
+                    && std::iter::once(&cfg.root_pkg)
+                        .chain(&cfg.dep_pkgs)
+                        .any(|p| !p.inputs.is_empty()))
             });
     let lake_inputs_unresolved_cfg = !lake_inputs_tag_mismatch
         && !lake_input_files_changed
@@ -3508,7 +3524,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
 
                     let mut unchanged_map: std::collections::HashMap<String, CachedHeadFileEntry> =
                         std::collections::HashMap::with_capacity(lean_paths.len());
-                    let mut stat_missed: Vec<(PathBuf, String, CachedHeadFileEntry, i64)> =
+                    let mut stat_missed: Vec<(PathBuf, String, CachedHeadFileEntry, Option<(i64, i64, i64)>)> =
                         Vec::new();
                     let mut all_paths: Vec<String> = Vec::with_capacity(lean_paths.len());
                     let mut updated_stats = false;
@@ -3526,7 +3542,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                                 }
                             }
                             all_paths.push(rel_path.clone());
-                            let stat_tuple = file_stat_tuple(path);
+                            let stat_tuple = TurboStore::file_stat_key(path);
                             let stat_unchanged = if base_entry.head_size_bytes > 0 {
                                 if let Some((m_sec, m_nsec, f_sz)) = stat_tuple {
                                     m_sec == base_entry.head_mtime_sec
@@ -3541,8 +3557,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                             if stat_unchanged {
                                 unchanged_map.insert(rel_path, base_entry);
                             } else {
-                                let f_sz = stat_tuple.map(|(_, _, sz)| sz).unwrap_or(0);
-                                stat_missed.push((path.clone(), rel_path, base_entry, f_sz));
+                                stat_missed.push((path.clone(), rel_path, base_entry, stat_tuple));
                             }
                         }
                     }
@@ -3561,19 +3576,19 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         },
                     }
 
-                    let evaluate_stat_missed = |(path, rel_path, mut base_entry, f_sz): (
+                    let evaluate_stat_missed = |(path, rel_path, mut base_entry, stat): (
                         PathBuf,
                         String,
                         CachedHeadFileEntry,
-                        i64,
+                        Option<(i64, i64, i64)>,
                     )|
                      -> StatMissedOutcome {
                         if let Some(prefix_only) =
-                            try_read_prefix_if_suffix_matches(&path, f_sz, &base_entry)
+                            try_read_prefix_if_suffix_matches(&path, stat.map_or(0, |s| s.2), &base_entry)
                         {
                             if prefix_only == base_entry.prefix_src {
                                 let stat_updated =
-                                    update_entry_stat_if_changed(&mut base_entry, &path);
+                                    update_entry_stat_if_changed(&mut base_entry, stat);
                                 return StatMissedOutcome::Unchanged {
                                     rel_path,
                                     base_entry,
@@ -3593,7 +3608,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                         }
                         let mut cur_src = fs::read_to_string(&path).unwrap_or_default();
                         if is_unchanged_against_head_entry(&cur_src, &base_entry) {
-                            let stat_updated = update_entry_stat_if_changed(&mut base_entry, &path);
+                            let stat_updated = update_entry_stat_if_changed(&mut base_entry, stat);
                             StatMissedOutcome::Unchanged {
                                 rel_path,
                                 base_entry,
@@ -4007,7 +4022,7 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                     );
                     let sp = split_lean_source(bs, &dep_hashes);
                     let head_stat = if !changed_repo_paths.contains(&repo_rel) {
-                        stable_file_stat_for_head(p)
+                        head_file_stat(p, bs)
                     } else {
                         None
                     };
@@ -4810,6 +4825,19 @@ pub fn run_seed_shards_command(
     Ok(())
 }
 
+/// W1.5-CSIMP-D: `pr-verify`/`ci-verify` never honor ambient `--allow-csimp` or inherited
+/// `TURBO_LEAN_ALLOWED_CSIMP` overrides — their `[csimp] allow` policy comes from the pinned
+/// revision config only. The CLI already rejects the flag for these commands; this drops any
+/// inherited override that lacks `_FROM_CONFIG` provenance (the marker `main` attaches when it
+/// resolves the base policy from the pinned checkout config) so a daemon or MCP ancestor cannot
+/// authorize csimp admissions here.
+pub(crate) fn drop_ambient_csimp_override() {
+    if std::env::var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG").as_deref() != Ok("1") {
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP_FROM_CONFIG");
+    }
+}
+
 /// Execute `turbo-lean ci-verify`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_ci_verify_command(
@@ -4822,6 +4850,7 @@ pub fn run_ci_verify_command(
     seed_shards: bool,
     scope: Option<PathBuf>,
 ) -> Result<()> {
+    drop_ambient_csimp_override();
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();
@@ -5149,27 +5178,19 @@ pub fn run_ci_verify_command(
                 crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
                 return Ok(false);
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                prov,
-                &search_paths,
-                &root_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = ci_dag.nodes.values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| (n.module_name.clone(), n.src_path.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                &cfg, prov, &root_mods, &sources, &lp, None, "`.olean` module closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(false),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded,
-                    ..
-                } => {
-                    // Fail-closed auto fallback: NEVER record a con-leche key; downgrade provenance
-                    // and switch to the standard action key (standard Lean kernel already ran above).
-                    *prov = downgraded;
-                    *cur_action_key = std_action_key.to_string();
-                    Ok(true)
-                }
+                // A decline under Auto invalidates the ConLeche key for the whole action.
+                *prov = downgraded;
+                *cur_action_key = std_action_key.to_string();
+                return Ok(true);
             }
+            Ok(false)
         };
 
     let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
@@ -5638,6 +5659,9 @@ struct StatementPolicy {
     /// with CLI `--exclude` or HEAD config). Used by `statement_inputs_identical` to evaluate the
     /// F4-safe untracked base-excluded `.lean` exemption.
     base_config_excludes: Vec<String>,
+    /// The live (HEAD) `[project] exclude` patterns. Only ever intersected with
+    /// `base_config_excludes`, so a PR's own config can never widen an exemption.
+    head_config_excludes: Vec<String>,
     host_effects: Vec<String>,
     trust_pure_elab: Vec<String>,
     allow_macro_cmd: bool,
@@ -5653,13 +5677,23 @@ impl StatementPolicy {
             .unwrap_or_default();
         let cfg_excludes = crate::shm_cache::toml_string_array(&config, "project", "exclude")
             .unwrap_or_default();
-        let mut base_config_excludes: Vec<String> = cfg_excludes
-            .iter()
-            .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        base_config_excludes.sort();
-        base_config_excludes.dedup();
+        let normalized = |raw: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = raw
+                .iter()
+                .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        let base_config_excludes = normalized(&cfg_excludes);
+        let head_config_excludes = splitter::read_project_config(project, None)
+            .ok()
+            .flatten()
+            .and_then(|c| crate::shm_cache::toml_string_array(&c, "project", "exclude"))
+            .map(|v| normalized(&v))
+            .unwrap_or_default();
         Self {
             axioms: splitter::allowed_axioms_with_extra(
                 &crate::shm_cache::toml_string_array(&config, "axioms", "allow")
@@ -5677,6 +5711,7 @@ impl StatementPolicy {
             .unwrap_or_default(),
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
             base_config_excludes,
+            head_config_excludes,
             host_effects: crate::shm_cache::toml_string_array(&config, "host_effects", "trust")
                 .unwrap_or_default(),
             trust_pure_elab: crate::shm_cache::toml_string_array(
@@ -5700,6 +5735,22 @@ impl StatementPolicy {
             policy.allow_macro_cmd = false;
         }
         policy
+    }
+
+    /// Whether the project-relative `rel` is outside the verification scope of both `--base` and
+    /// HEAD: excluded by both configs, or by the operator's CLI `--exclude` when both configs
+    /// exclude the same paths (callers have already required an unchanged lakefile). A
+    /// `lakefile.lean` always stays in scope.
+    fn excludes_at_base_and_head(&self, project: &Path, rel: &str) -> bool {
+        let hit = |patterns: &[String]| {
+            patterns
+                .iter()
+                .any(|p| splitter::exclude_pattern_matches_rel_path(p, rel))
+        };
+        rel.rsplit('/').next() != Some("lakefile.lean")
+            && ((hit(&self.base_config_excludes) && hit(&self.head_config_excludes))
+                || (self.base_config_excludes == self.head_config_excludes
+                    && crate::module_builder::rel_path_excluded_by_cli_under(project, rel)))
     }
 
     fn normalized_host_effects(&self) -> Vec<String> {
@@ -6122,6 +6173,10 @@ fn materialize_statement_tree(
         }
         let mut dep_config = None;
         if let Some(spec) = dep_spec.filter(|spec| spec.dep.is_none()) {
+            let pkg = root.join(pkg_prefix);
+            ensure_statement_snapshot_path(root, &pkg)?;
+            anyhow::ensure!(pkg.is_dir(), "Missing Git package {}", pkg.display());
+            let root = pkg.as_path();
             let cfg_path = crate::module_builder::package_config_path(root, spec.config_file)?;
             dep_config = Some(
                 match cfg_path
@@ -6164,7 +6219,7 @@ fn materialize_statement_tree(
         // including link chains and `..` traversing another symlink.
         for (rel, target, link) in &links {
             if link.is_absolute() {
-                if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                     anyhow::bail!(
                         "Absolute symlink in statement snapshot: {}",
                         target.display()
@@ -6187,7 +6242,7 @@ fn materialize_statement_tree(
                     res => {
                         let _ = fs::remove_file(target);
                         removed = true;
-                        if dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
+                        if !pkg_prefix.as_os_str().is_empty() || dep.is_none_or(|d| dependency_symlink_touches_build(rel, d)) {
                             match res {
                                 Ok(_) => anyhow::bail!(
                                     "Symlink escapes statement snapshot: {}",
@@ -6898,18 +6953,18 @@ fn seed_base_statement_dependencies(
                 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
             "Base dependency {} requires a pinned Git commit", mp.name
         );
-        anyhow::ensure!(
-            *target
-                == base_project.join(&packages_dir).join(
-                    crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
-                ),
-            "Unsupported base Git dependency subDir for {}", mp.name
+        let checkout = base_project.join(&packages_dir).join(
+            crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
         );
-        anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
-        let rel = target.strip_prefix(base_project)?;
+        let prefix = target.strip_prefix(&checkout)?;
+        anyhow::ensure!(!prefix.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
+            "Invalid package directory for {}", mp.name);
+        ensure_statement_snapshot_path(base_project, &checkout)?;
+        anyhow::ensure!(!checkout.try_exists()?, "Pre-existing base Git dependency {}", mp.name);
+        let rel = checkout.strip_prefix(base_project)?;
         // Defer only identical, clean pins. All other Git inputs must be
         // materialized from the base revision, including in untrusted mode.
-        if !is_untrusted {
+        if !is_untrusted && prefix.as_os_str().is_empty() {
             let mut expected = mp.clone();
             expected.dir = head_project.join(rel);
             if head_cfg.manifest_packages.contains(&expected) {
@@ -6922,10 +6977,32 @@ fn seed_base_statement_dependencies(
                 }
             }
         }
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = checkout.parent() {
             fs::create_dir_all(parent)?;
         }
         let local_cand = head_project.join(rel);
+        // A manifest subDir names a Lake package, not the root of its Git tree.
+        // Clone the entire pin, including sibling inputs used by native recipes.
+        let clone_pin = |source: &Path| -> Result<()> {
+            let out = crate::trusted_tools::git_with(base_project, &[source])?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--local", "--quiet", "--no-hardlinks", "--no-checkout", "--template=", "--"])
+                .arg(source)
+                .arg(&checkout)
+                .current_dir("/")
+                .output()?;
+            anyhow::ensure!(out.status.success(), "Cannot seed base dependency {}: {}",
+                mp.name, String::from_utf8_lossy(&out.stderr));
+            materialize_statement_tree(
+                &checkout, rev, &checkout,
+                Some(StatementDependencySpec { dep: None, config_file: mp.config_file.as_deref() }),
+                prefix, None,
+            )?;
+            ensure_statement_snapshot_path(&checkout, target)?;
+            pin_and_index_materialized_git_tree(base_project, &checkout, rev)?;
+            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, rev);
+            Ok(())
+        };
         if fs::symlink_metadata(&local_cand)
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false)
@@ -6945,34 +7022,7 @@ fn seed_base_statement_dependencies(
                 .output()
                 .is_ok_and(|o| o.status.success());
             if has_rev_locally {
-                let out = crate::trusted_tools::git_with(base_project, &[&source])?
-                    .env("GIT_ALLOW_PROTOCOL", "file")
-                    .args(["clone", "--local"])
-                    .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                    .arg("--")
-                    .arg(&source)
-                    .arg(target)
-                    .current_dir("/")
-                    .output()?;
-                anyhow::ensure!(
-                    out.status.success(),
-                    "Cannot seed offline base statement dependency {}: {}",
-                    mp.name,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                materialize_statement_tree(
-                    target,
-                    clone_rev,
-                    target,
-                    Some(StatementDependencySpec {
-                        dep: None,
-                        config_file: mp.config_file.as_deref(),
-                    }),
-                    Path::new(""),
-                    None,
-                )?;
-                pin_and_index_materialized_git_tree(base_project, target, clone_rev)?;
-                crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, clone_rev);
+                clone_pin(&source)?;
                 continue;
             }
         }
@@ -7071,34 +7121,7 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&update_head.stderr)
             );
-            let clone_out = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
-                .env("GIT_ALLOW_PROTOCOL", "file")
-                .args(["clone", "--local"])
-                .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
-                .arg("--")
-                .arg(&scratch.0)
-                .arg(target)
-                .current_dir("/")
-                .output()?;
-            anyhow::ensure!(
-                clone_out.status.success(),
-                "Cannot clone offline base statement dependency {}: {}",
-                mp.name,
-                String::from_utf8_lossy(&clone_out.stderr)
-            );
-            materialize_statement_tree(
-                target,
-                fetched_rev,
-                target,
-                Some(StatementDependencySpec {
-                    dep: None,
-                    config_file: mp.config_file.as_deref(),
-                }),
-                Path::new(""),
-                None,
-            )?;
-            pin_and_index_materialized_git_tree(base_project, target, fetched_rev)?;
-            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, fetched_rev);
+            clone_pin(&scratch.0)?;
         }
     }
     if !is_untrusted {
@@ -9725,8 +9748,8 @@ fn source_declares_top_level_main(src: &str) -> bool {
     false
 }
 
-fn partition_statement_dump_batches(
-    modules: &BTreeMap<String, String>,
+fn partition_statement_dump_batches<V>(
+    modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
 ) -> Vec<Vec<String>> {
     let mut direct_main = std::collections::HashSet::<String>::new();
@@ -9800,6 +9823,87 @@ fn partition_statement_dump_batches(
         batches.push(vec![m]);
     }
     batches
+}
+
+/// Validate the whole plan before running a checker. A declined batch under
+/// Auto cannot hide a later rejection or turn a partial result into authority.
+fn verify_root_partition<T>(
+    roots: &[String],
+    batches: &[Vec<String>],
+    mut verify: impl FnMut(&[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut remaining: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
+    anyhow::ensure!(
+        !roots.is_empty() && remaining.len() == roots.len(),
+        "Empty or duplicate ConLeche root set"
+    );
+    for batch in batches {
+        anyhow::ensure!(!batch.is_empty(), "Empty ConLeche root batch");
+        for name in batch {
+            anyhow::ensure!(
+                remaining.remove(name.as_str()),
+                "Unexpected or repeated ConLeche root {name}"
+            );
+        }
+    }
+    anyhow::ensure!(remaining.is_empty(), "Missing ConLeche roots: {remaining:?}");
+    let mut downgrade = None;
+    for batch in batches {
+        let outcome = verify(batch)?;
+        if downgrade.is_none() {
+            downgrade = outcome;
+        }
+    }
+    Ok(downgrade)
+}
+
+/// Separate independent executables, never the imports within a root. Source
+/// analysis only chooses the grouping. Each run checks complete .olean closures
+/// against identical search paths, binary digest and original kernel policy.
+/// Never retry a rejected batch by splitting it.
+fn verify_con_leche_roots(
+    cfg: &crate::module_builder::ProjectConfig,
+    prov: &crate::kernel::KernelProvenance,
+    roots: &[String],
+    sources: &BTreeMap<String, PathBuf>,
+    live_path: &str,
+    bound: Option<&crate::zygote::ClosureSnapshot>,
+    context: &str,
+) -> Result<Option<crate::kernel::KernelProvenance>> {
+    let modules = roots.iter().cloned().map(|m| (m, ())).collect();
+    let batches = partition_statement_dump_batches(&modules, sources);
+    // Keep an existing head snapshot. CI's live search path needs one sealed
+    // snapshot of the entire root set before the first of several invocations.
+    let owned = if bound.is_none() && batches.len() > 1 {
+        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?)
+    } else {
+        None
+    };
+    let snapshot = bound.or(owned.as_ref());
+    let path = if let Some(snap) = snapshot {
+        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_partition")?.0
+    } else {
+        live_path.to_owned()
+    };
+    let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let result = verify_root_partition(roots, &batches, |batch| {
+        if let Some(snap) = snapshot {
+            crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?;
+        }
+        let label = format!("{context} {batch:?}");
+        match crate::kernel::verify_and_run_con_leche_olean(
+            prov, &paths, batch, &[], None, None, &label,
+        )? {
+            crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(None),
+            crate::kernel::ConLecheExecutionOutcome::FallbackToStandard { downgraded, .. } => {
+                Ok(Some(downgraded))
+            }
+        }
+    })?;
+    if let Some(snap) = snapshot {
+        crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
+    }
+    Ok(result)
 }
 
 fn built_kernel_statement_report_bound(
@@ -10420,27 +10524,17 @@ fn certify_head_statement_modules_and_replay(
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                kernel_prov,
-                &search_paths,
-                &all_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = statement_modules.iter()
+                .map(|(name, (source, _))| (name.clone(), source.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                cfg, kernel_prov, &all_mods, &sources, &search_path_str, snap_opt.as_ref(),
+                "head statement `.olean` closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(()),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded, ..
-                } => {
-                    // Under `auto`, standard Lean kernel audit/replay already verified the bound
-                    // closure snapshot before this helper ran; mutate caller provenance to
-                    // `Standard` (`shard_cache_digest() == None`) so downstream shard keys,
-                    // CAS publishing, and receipts never claim `con-leche` on a declined closure.
-                    *kernel_prov = downgraded;
-                    Ok(())
-                }
+                // Preserve the standard-only receipt and cache domain on Auto decline.
+                *kernel_prov = downgraded;
             }
+            Ok(())
         };
 
     if is_untrusted {
@@ -10882,6 +10976,85 @@ fn hash_deterministic_file_tree_with_policy(
     Ok(())
 }
 
+/// Whether a Git-tracked symlink `rel -> target` cannot make any `.lean` source of the same tree
+/// importable under a second path: its target resolves lexically to an entry of the tree with no
+/// `.lean` file, symlink, or submodule at or below it, and no symlink above it.
+fn tree_symlink_is_inert(rel: &str, target: &str, tree: &[(String, bool)]) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let mut segs: Vec<&str> = rel.split('/').collect();
+    segs.pop();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segs.pop().is_none() {
+                    return false;
+                }
+            }
+            s => segs.push(s),
+        }
+    }
+    let resolved = segs.join("/");
+    let within = |p: &str, dir: &str| {
+        p.strip_prefix(dir)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    if resolved.is_empty() || resolved.split('/').any(|s| s == ".lake") {
+        return false;
+    }
+    let mut exists = false;
+    for (path, opaque) in tree {
+        if within(path, &resolved) {
+            if *opaque || path.ends_with(".lean") {
+                return false;
+            }
+            exists = true;
+        } else if *opaque && within(&resolved, path) {
+            return false;
+        }
+    }
+    exists
+}
+
+/// Indices into `excluded` (`(tree path, source)`) that some in-scope source reaches through
+/// imports. An import reaches every excluded file whose path ends with the module's path, so a
+/// module is found under any source root. `Err` when an involved header cannot be parsed.
+fn excluded_sources_reached_by_imports(
+    excluded: &[(String, String)],
+    in_scope_imports: std::collections::HashSet<String>,
+) -> std::result::Result<std::collections::BTreeSet<usize>, String> {
+    let mut by_suffix: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, (rel, _)) in excluded.iter().enumerate() {
+        let stem = rel.strip_suffix(".lean").unwrap_or(rel);
+        by_suffix.entry(stem).or_default().push(i);
+        for (slash, _) in stem.match_indices('/') {
+            by_suffix.entry(&stem[slash + 1..]).or_default().push(i);
+        }
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    let mut work: Vec<String> = in_scope_imports.into_iter().collect();
+    while let Some(imp) = work.pop() {
+        let rel = crate::module_builder::module_name_to_rel_slash(&imp);
+        for &i in by_suffix.get(rel.as_str()).into_iter().flatten() {
+            if reached.insert(i) {
+                let header = crate::module_builder::parse_header_info(&excluded[i].1);
+                if header.header_error.is_some() {
+                    return Err(format!("header_error({})", excluded[i].0));
+                }
+                work.extend(header.imports);
+            }
+        }
+    }
+    Ok(reached)
+}
+
+/// Scan every tracked `.lean` source of a project tree for elaboration host effects. With `cfg`
+/// and `policy`, a source excluded at both `--base` and HEAD is skipped unless an in-scope source
+/// of the tree imports it, directly or transitively. If that import graph cannot be decided (an
+/// unparsable header, or a tracked symlink that could alias a source), nothing is skipped.
 fn git_tree_has_no_elab_host_effects_inner(
     repo: &Path,
     tree_oid: &str,
@@ -10900,7 +11073,15 @@ fn git_tree_has_no_elab_host_effects_inner(
     if !ls.status.success() {
         return Err("git_ls_tree_failed".to_string());
     }
+    let out_of_scope = |rel: &str| {
+        cfg.zip(policy)
+            .filter(|(c, _)| !c.is_untrusted)
+            .is_some_and(|(c, p)| p.excludes_at_base_and_head(&c.root_pkg.pkg_root, rel))
+    };
     let mut entries: Vec<(String, String)> = Vec::new();
+    // Tracked symlinks, and every tree path with whether it is a symlink or submodule.
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut tree: Vec<(String, bool)> = Vec::new();
     for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
             return Err("git_ls_tree_malformed_entry".to_string());
@@ -10908,7 +11089,9 @@ fn git_tree_has_no_elab_host_effects_inner(
         let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
             return Err("git_ls_tree_non_utf8_path".to_string());
         };
-        if !rel.ends_with(".lean")
+        let is_symlink = entry.starts_with(b"120000 ");
+        tree.push((rel.to_owned(), is_symlink || entry.starts_with(b"160000 ")));
+        if (!is_symlink && !rel.ends_with(".lean"))
             || rel.starts_with(".lake/build/")
             || rel.starts_with(".lake/packages/")
         {
@@ -10930,13 +11113,20 @@ fn git_tree_has_no_elab_host_effects_inner(
         if fields.next().is_some() {
             return Err("git_ls_tree_extra_header_field".to_string());
         }
-        if kind == "blob" {
+        if kind == "blob" && rel.ends_with(".lean") {
             entries.push((rel.to_owned(), oid.to_owned()));
+        }
+        if is_symlink {
+            symlinks.push((rel.to_owned(), oid.to_owned()));
         }
     }
     if entries.is_empty() {
         return Ok(());
     }
+    // Symlink targets are only needed to decide a skip; they are requested first.
+    let any_out_of_scope = entries.iter().any(|(rel, _)| out_of_scope(rel));
+    let n_links = if any_out_of_scope { symlinks.len() } else { 0 };
+    entries.splice(0..0, symlinks.into_iter().take(n_links));
     let mut git = crate::trusted_tools::git(repo).map_err(|e| format!("git_tool_err({e})"))?;
     let mut child = git
         .arg("-C")
@@ -10957,7 +11147,18 @@ fn git_tree_has_no_elab_host_effects_inner(
             return Err("git_cat_file_no_stdout".to_string());
         };
         let mut output = BufReader::new(stdout);
-        for (rel, oid) in &entries {
+        let scan = |rel: &str, src: &str| -> std::result::Result<(), String> {
+            let mod_name =
+                cfg.and_then(|c| resolve_lean_module_name_in_git_tree(c, Path::new(rel)));
+            match source_disallowed_for_elab_gate(src, mod_name.as_deref(), allow_csimp, policy) {
+                Some(kind) => Err(format!("{kind}(first_offending_file={rel})")),
+                None => Ok(()),
+            }
+        };
+        let mut may_skip = any_out_of_scope;
+        let mut excluded: Vec<(String, String)> = Vec::new();
+        let mut in_scope_imports = std::collections::HashSet::new();
+        for (i, (rel, oid)) in entries.iter().enumerate() {
             let mut header = String::new();
             output
                 .read_line(&mut header)
@@ -10981,12 +11182,29 @@ fn git_tree_has_no_elab_host_effects_inner(
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 return Err(format!("non_utf8_lean_blob(first_offending_file={rel})"));
             };
-            let mod_name =
-                cfg.and_then(|c| resolve_lean_module_name_in_git_tree(c, Path::new(rel)));
-            if let Some(kind) =
-                source_disallowed_for_elab_gate(src, mod_name.as_deref(), allow_csimp, policy)
-            {
-                return Err(format!("{kind}(first_offending_file={rel})"));
+            if i < n_links {
+                may_skip &= tree_symlink_is_inert(rel, src, &tree);
+                continue;
+            }
+            if may_skip && out_of_scope(rel) {
+                excluded.push((rel.clone(), src.to_owned()));
+                continue;
+            }
+            scan(rel, src)?;
+            if may_skip {
+                let header = crate::module_builder::parse_header_info(src);
+                may_skip = header.header_error.is_none();
+                in_scope_imports.extend(header.imports);
+            }
+        }
+        let reached = if may_skip {
+            excluded_sources_reached_by_imports(&excluded, in_scope_imports).ok()
+        } else {
+            None
+        };
+        for (i, (rel, src)) in excluded.iter().enumerate() {
+            if reached.as_ref().is_none_or(|r| r.contains(&i)) {
+                scan(rel, src)?;
             }
         }
         Ok(())
@@ -12383,7 +12601,9 @@ fn statement_inputs_identical_with_policy_and_diag(
         return (Some(false), Some("invalid_base_ref".to_string()));
     }
     if cur_cfg.root_pkg.unsupported.is_some()
-        || cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
+        || cur_cfg.dep_pkgs.iter().any(|d| {
+            d.unsupported.is_some() && !dep_input_provenance_known(d, cur_cfg.is_untrusted)
+        })
     {
         return (Some(false), Some("unsupported_pkg_config".to_string()));
     }
@@ -12400,6 +12620,16 @@ fn statement_inputs_identical_with_policy_and_diag(
         return (None, Some("project_outside_repo".to_string()));
     };
     let proj_prefix = proj_rel.to_string_lossy().replace('\\', "/");
+    if cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some()) {
+        let pinned = pinned_manifest_git_dep_revs(&canon_repo, &proj_prefix, &canon_project, base);
+        if cur_cfg
+            .dep_pkgs
+            .iter()
+            .any(|d| d.unsupported.is_some() && find_pinned_git_dep_for_pkg(&pinned, d).is_none())
+        {
+            return (Some(false), Some("unsupported_pkg_config".to_string()));
+        }
+    }
 
     // Guard (a): Lake inputs unchanged and workspace_lake_inputs_digest matches base.
     let Ok(base_pkg_cfg) = base_revision_package_config(store, &canon_repo, &canon_project, base)
@@ -14112,6 +14342,66 @@ fn pr_verify_file_worker_jobs(
     capped.min(files_len.max(1))
 }
 
+/// Workers for the declaration-identity probes. Each one elaborates a whole file, so the count
+/// follows `TURBO_LEAN_JOBS`, the CPUs and the free memory. Untrusted runs stay sequential.
+fn identity_probe_workers(is_untrusted: bool, files_len: usize) -> usize {
+    if is_untrusted {
+        1
+    } else {
+        crate::lake_build::standalone_recheck_worker_count(files_len)
+    }
+}
+
+/// Run `f` on every item with at most `workers` threads and return the results in item order.
+/// Any failure fails the whole call: no new item starts, and the error returned is the one a
+/// sequential run would have stopped at. Items are claimed in order, so every item before a
+/// failed one has run.
+fn try_map_in_order<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if workers <= 1 || items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let total = items.len();
+    let shm = crate::shm_cache::ThreadShmScope::capture();
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let mut done: Vec<(usize, Result<R>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers.min(total))
+            .map(|_| {
+                s.spawn(|| {
+                    let _shm = shm.enter();
+                    let mut out = Vec::new();
+                    while !failed.load(std::sync::atomic::Ordering::SeqCst) {
+                        let claimed = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((idx, item)) = claimed else { break };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("PR verification worker panicked")));
+                        if res.is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        out.push((idx, res));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| anyhow::anyhow!("PR verification worker panicked")))
+            .collect::<Result<Vec<_>>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
+    done.sort_by_key(|(idx, _)| *idx);
+    let results = done.into_iter().map(|(_, res)| res).collect::<Result<Vec<R>>>()?;
+    anyhow::ensure!(results.len() == total, "PR verification skipped {} of {total} files", total - results.len());
+    Ok(results)
+}
+
 /// Execute `turbo-lean pr-verify`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pr_verify_command(
@@ -14129,6 +14419,7 @@ pub fn run_pr_verify_command(
     max_cone_jobs: usize,
     nanoda_bin: Option<PathBuf>,
 ) -> Result<()> {
+    drop_ambient_csimp_override();
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();
@@ -14486,9 +14777,9 @@ pub fn run_pr_verify_command(
         None
     };
     let requires_original = |path: &str| current_splits.get(path).is_some_and(|sp| sp.has_ambiguous_scope);
-    let mut original_types = std::collections::HashMap::new();
-    let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
-    for (rel_path, mut file_shards) in shards_by_file {
+    let attest_workers = identity_probe_workers(is_untrusted, shards_by_file.len());
+    let attest_file = |(rel_path, mut file_shards): (String, Vec<(String, splitter::TheoremShard, bool)>)| -> Result<_> {
+        let mut original = None;
         let src = current_files
             .get(&rel_path)
             .context("Missing source for declaration identity confirmation")?;
@@ -14503,7 +14794,7 @@ pub fn run_pr_verify_command(
                 src, &mut inventory, &canon_dir, &abs_file, is_untrusted, false,
                 &verification_trust.extra_ro_olean_dirs, None,
             )?;
-            original_types.insert(rel_path.clone(), ids.iter().map(|id|
+            original = Some(ids.iter().map(|id|
                 (id.decl_name.clone(), id.kernel_type_hash.clone())).collect::<Vec<_>>());
             for ((_, sh, fast), resolved) in file_shards.iter_mut().zip(inventory) {
                 *sh = resolved;
@@ -14548,9 +14839,19 @@ pub fn run_pr_verify_command(
             };
             attested_file_shards.push((std_k, eff_k, shard, fast_ok, att.kernel_type_hash));
         }
-        attested_shards_by_file.push((rel_path, attested_file_shards));
+        Ok((rel_path, attested_file_shards, original))
+    };
+    let mut original_types = std::collections::HashMap::new();
+    let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
+    for (rel_path, file_shards, original) in
+        try_map_in_order(shards_by_file.into_iter().collect(), attest_workers, attest_file)?
+    {
+        if let Some(types) = original {
+            original_types.insert(rel_path.clone(), types);
+        }
+        attested_shards_by_file.push((rel_path, file_shards));
     }
-    let _ = (lake_recheck_ms, attest_t0);
+    let identity_probe_ms = attest_t0.elapsed().as_millis();
 
     let file_hygiene_strictly_clean = |rel_path: &str| -> bool {
         current_splits
@@ -15893,6 +16194,8 @@ pub fn run_pr_verify_command(
             "zero_native_decide": !splitter::native_decide_allowed(),
             "allowed_axioms": splitter::allowed_axioms(),
             "lake_recheck_ms": lake_recheck_ms,
+            "identity_probe_ms": identity_probe_ms,
+            "identity_probe_workers": attest_workers,
             "statement_digest_ms": statement_digest_ms,
             "statement_digest_kind": "constant-info+if-closure:v1",
             "lake_rechecked_modules": lake_rechecked_modules,
@@ -17483,10 +17786,14 @@ end Fixture
         ]);
         let auditor = crate::zygote::ensure_zygote_binary(&store, &cfg.lean_bin, &env)?;
         let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        // W1.5-CSIMP-B: a clean same-owner project `@[csimp]` registration is admitted
+        // SEMANTICALLY by the compiled auditor under every `TURBO_LEAN_ALLOWED_CSIMP`
+        // value — the legacy manual name pin (exact, wrong, or absent) no longer gates
+        // it; the axiom side below stays fail-closed.
         for (permission, expected) in [
             ("Fixture.fast_eq", true),
-            ("Fixture.other_eq", false),
-            ("", false),
+            ("Fixture.other_eq", true),
+            ("", true),
         ] {
             let out = Command::new(&auditor)
                 .current_dir(&dir)
@@ -17516,7 +17823,7 @@ end Fixture
                 );
             }
         }
-        println!("kernel policy compiled auditor: exact csimp permission admitted; wrong/absent permission rejected");
+        println!("kernel policy compiled auditor: clean same-owner project csimp semantically admitted under any name pin");
         let cli = std::env::current_exe()?
             .parent()
             .and_then(Path::parent)
@@ -17665,6 +17972,7 @@ end Fixture
             implemented_by: vec!["*".into()],
             excludes: Vec::new(),
             base_config_excludes: Vec::new(),
+            head_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
@@ -18458,7 +18766,7 @@ allow = [
 
         let canon_f1 = canon_dir.join("Demo/A.lean");
         fs::write(&canon_f1, format!("namespace Demo\n@[simp] def idNat (n : Nat) : Nat := n\ntheorem t_a (n : Nat) : idNat n = n := by\n  simp\n{}", large_suffix))?;
-        let f1_sz = file_stat_tuple(&canon_f1).unwrap().2;
+        let f1_sz = TurboStore::file_stat_key(&canon_f1).unwrap().2;
         let (pref_only, fast_sp, unchanged_hit, _) =
             try_fast_split_single_file_from_path(&store, &canon_dir, &canon_f1, f1_sz, tc)
                 .expect("fast prefix pread split should succeed");
@@ -18867,6 +19175,59 @@ allow = [
             classify()?.modified_files.is_empty(),
             "clean materialized git dependency must not mark root modules modified"
         );
+
+        // An unreadable recipe body (`unsupported` with `output_dirs_known`) hides no input of the
+        // pinned git dependency. Unknown output directories, an unreadable input, an unsupported
+        // root, a `path` dependency and `--mode untrusted` all stay fail-closed.
+        {
+            type Cfg = crate::module_builder::ProjectConfig;
+            let check = |edit: &dyn Fn(&mut Cfg), is_untrusted: bool| -> Result<(bool, bool, bool)> {
+                let mut cfg = cfg_pw.clone();
+                cfg.dep_pkgs[0].unsupported = Some("recipe body".to_string());
+                cfg.dep_pkgs[0].output_dirs_known = true;
+                edit(&mut cfg);
+                let changed = lake_input_files_changed_since_base(
+                    &canon_dir,
+                    "",
+                    &cfg.root_pkg,
+                    &cfg.dep_pkgs,
+                    "HEAD",
+                );
+                let tag = resolve_base_lake_inputs_tag(
+                    &store,
+                    &canon_dir,
+                    &canon_dir,
+                    "HEAD",
+                    Some(&cfg_pw.root_pkg),
+                    Some(&cfg),
+                    is_untrusted,
+                )?;
+                let policy = StatementPolicy::at(&canon_dir, "HEAD");
+                let (_, why) = statement_inputs_identical_with_policy_and_diag(
+                    &store, &canon_dir, &canon_dir, "HEAD", &cfg, &policy,
+                );
+                Ok((
+                    !changed,
+                    tag.is_some_and(|t| !t.starts_with("\u{0}lake-inputs-uncacheable:")),
+                    why.as_deref() != Some("unsupported_pkg_config"),
+                ))
+            };
+            assert_eq!(check(&|_| {}, false)?, (true, true, true));
+            assert!(!check(&|_| {}, true)?.1, "untrusted must not resolve");
+            let refused = (false, false, false);
+            assert_eq!(check(&|c| c.dep_pkgs[0].output_dirs_known = false, false)?, refused);
+            assert_eq!(
+                check(&|c| c.dep_pkgs[0].inputs[0].unsupported = Some("x".into()), false)?,
+                refused
+            );
+            let root = check(&|c| c.root_pkg.unsupported = Some("x".into()), false)?;
+            assert!(!root.0 && !root.2, "unsupported root must fail closed: {root:?}");
+            // Not named by the manifest as a pinned git package: same treatment as a `path` one.
+            let unpinned = |c: &mut Cfg| {
+                (c.dep_pkgs[0].name, c.dep_pkgs[0].base_name) = ("other".into(), "other".into());
+            };
+            assert_eq!(check(&unpinned, false)?, refused);
+        }
 
         // Dirtying a tracked file inside `.lake/packages/pw_dep/widget/src` without changing
         // `lake-manifest.json` must fail closed (`changed == true`, root modules re-verified).
@@ -25783,6 +26144,68 @@ end ParityNs
     }
 
     #[test]
+    fn try_map_in_order_keeps_order_and_the_first_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::time::Duration;
+        for workers in [1, 2, 7, 64] {
+            let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let got = try_map_in_order((0..40).collect(), workers, |i: u64| {
+                peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
+                // Later items finish first.
+                std::thread::sleep(Duration::from_millis(4 - i % 4));
+                live.fetch_sub(1, SeqCst);
+                Ok(i * 2)
+            })
+            .unwrap();
+            assert_eq!(got, (0..40).map(|i| i * 2).collect::<Vec<_>>());
+            assert!(peak.load(SeqCst) <= workers, "{workers} workers");
+
+            // Item 9 fails at once and item 5 later: a sequential run stops at 5.
+            let ran = AtomicUsize::new(0);
+            let err = try_map_in_order((0..1000).collect(), workers, |i: u64| {
+                ran.fetch_add(1, SeqCst);
+                match i {
+                    5 => {
+                        std::thread::sleep(Duration::from_millis(30));
+                        anyhow::bail!("item 5")
+                    }
+                    9 => anyhow::bail!("item 9"),
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        Ok(i)
+                    }
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "item 5", "{workers} workers");
+            assert!(ran.load(SeqCst) < 1000, "a failure must stop new work");
+        }
+        let err = try_map_in_order(vec![1, 2, 3], 2, |i: u32| {
+            assert!(i != 2, "boom");
+            Ok(i)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("panicked"), "{err}");
+    }
+
+    #[test]
+    fn try_map_in_order_workers_inherit_the_shm_bypass() {
+        let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
+        let seen = try_map_in_order(vec![(); 8], 4, |()| {
+            Ok(crate::shm_cache::is_untrusted_shm_bypass_active())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![true; 8]);
+    }
+
+    #[test]
+    fn untrusted_identity_probes_stay_sequential() {
+        assert_eq!(identity_probe_workers(true, 100), 1);
+        assert_eq!(identity_probe_workers(false, 1), 1);
+        assert!(identity_probe_workers(false, 100) >= 1);
+    }
+
+    #[test]
     fn test_untrusted_pr_worker_cap_and_timeout_bounds() {
         assert_eq!(pr_verify_file_worker_jobs(true, 4, 10), 2);
         assert_eq!(pr_verify_file_worker_jobs(true, 16, 10), 2);
@@ -26521,6 +26944,47 @@ end ParityNs
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn con_leche_partition_requires_an_exact_nonempty_cover_before_execution() {
+        let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let roots = names(&["A", "B"]);
+        for bad in [
+            vec![],
+            vec![names(&["A"])],
+            vec![names(&["A", "B"]), vec![]],
+            vec![names(&["A"]), names(&["B", "A"])],
+            vec![names(&["A", "C"])],
+        ] {
+            assert!(verify_root_partition::<()>(&roots, &bad, |_| panic!("invalid plan ran")).is_err());
+        }
+        for bad_roots in [vec![], names(&["A", "A"])] {
+            assert!(verify_root_partition::<()>(&bad_roots, &[], |_| panic!("invalid roots ran")).is_err());
+        }
+    }
+
+    #[test]
+    fn con_leche_partition_rejects_late_failure_even_after_auto_decline() -> Result<()> {
+        let roots = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        let batches: Vec<_> = roots.iter().map(|name| vec![name.clone()]).collect();
+        let mut calls = vec![];
+        let error = verify_root_partition(&roots, &batches, |batch| {
+            calls.push(batch[0].clone());
+            match batch[0].as_str() {
+                "A" => Ok(Some("declined")),
+                "B" => Ok(None),
+                _ => anyhow::bail!("conflict inside a root closure"),
+            }
+        }).unwrap_err();
+        assert!(error.to_string().contains("conflict inside a root closure"));
+        assert_eq!(calls, roots);
+        let fallback = verify_root_partition(&roots, &batches, |batch| {
+            Ok((batch[0] == "B").then_some("declined"))
+        })?;
+        assert_eq!(fallback, Some("declined"));
+        assert_eq!(verify_root_partition::<()>(&roots, &batches, |_| Ok(None))?, None);
+        Ok(())
     }
 
     #[test]
@@ -29061,6 +29525,11 @@ end ParityNs
                 "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
             )?;
             fs::write(plain_origin.join("PlainLib.lean"), "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n")?;
+            fs::create_dir(plain_origin.join("lean"))?;
+            for file in ["lakefile.toml", "PlainLib.lean"] {
+                fs::copy(plain_origin.join(file), plain_origin.join("lean").join(file))?;
+            }
+            std::os::unix::fs::symlink("lean", plain_origin.join("alias"))?;
             git_init_and_commit(&plain_origin, "plain_base")?;
             let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
 
@@ -29239,7 +29708,28 @@ end ParityNs
                 std::os::unix::fs::symlink(&pkgs_dir, link.path.join(".lake/packages"))?;
                 assert!(seed_base_statement_dependencies(&link.path, &canon_proj, &drifted_cfg, untrusted).is_err());
             }
-            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub")] {
+            for untrusted in [false, true] {
+                let snap = snapshot()?;
+                let file = snap.path.join("lake-manifest.json");
+                let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                data["packages"][1]["subDir"] = "lean".into();
+                fs::write(file, serde_json::to_vec(&data)?)?;
+                seed_base_statement_dependencies(&snap.path, &canon_proj, &drifted_cfg, untrusted)?;
+                let repo = snap.path.join(".lake/packages/plainlib");
+                assert_eq!(git_head_sha_for_test(&repo)?, plain_rev1);
+                assert!(repo.join("lean/PlainLib.lean").is_file());
+                assert!(repo.join("PlainLib.lean").is_file());
+                let mut cfg = drifted_cfg.clone();
+                let mp = cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap();
+                mp.dir = plain_in_pkgs.join("lean");
+                let pkg = cfg.dep_pkgs.iter_mut().find(|p| p.base_name == "plainlib").unwrap();
+                pkg.pkg_root = mp.dir.clone();
+                let path = pkg.pkg_root.clone();
+                assert!(crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+                cfg.manifest_packages.iter_mut().find(|mp| mp.name == "plainlib").unwrap().rev = Some(plain_rev1.clone());
+                assert!(!crate::module_builder::pkg_root_is_clean_git_pinned_dep(&cfg, &path));
+            }
+            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub"), ("subDir", "alias"), ("subDir", ".git")] {
                 let bad = snapshot()?;
                 let file = bad.path.join("lake-manifest.json");
                 let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
@@ -29857,6 +30347,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 implemented_by: Vec::new(),
                 excludes: Vec::new(),
                 base_config_excludes: Vec::new(),
+                head_config_excludes: Vec::new(),
                 host_effects: Vec::new(),
                 trust_pure_elab: vec!["Verity.Macro.*".into()],
                 allow_macro_cmd: false,
@@ -30439,6 +30930,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             implemented_by: Vec::new(),
             excludes: Vec::new(),
             base_config_excludes: Vec::new(),
+            head_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
@@ -31152,6 +31644,112 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             sibling.libs[0].target_needs = vec!["someTarget".to_string()];
             sibling.libs[0].unsupported = None;
             assert_eq!(pkg_unscanned_reach(&sibling), None);
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn git_tree_scan_skips_only_unimported_files_excluded_at_base_and_head() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tl_tree_excl_{}", pack::next_tmp_id()));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("scripts/fixtures/data"))?;
+        let put = |rel: &str, src: &str| fs::write(proj.join(rel), src);
+        put("lean-toolchain", "leanprover/lean4:v4.36.0\n")?;
+        put(
+            "lakefile.toml",
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        let excluded_cfg = "[project]\nexclude = [\"scripts/fixtures\"]\n";
+        put("turbo-lean.toml", excluded_cfg)?;
+        put("App.lean", "theorem ok : True := trivial\n")?;
+        let bad = "scripts/fixtures/Bad.lean";
+        put(bad, "import Lean\n#eval IO.println \"fixture\"\n")?;
+        put("scripts/fixtures/Mid.lean", "import fixtures.Bad\n")?;
+        put("scripts/fixtures/data/a.txt", "data\n")?;
+        git_init_and_commit(&proj, "base")?;
+        let run = || -> Result<()> {
+            let proj = proj.canonicalize()?;
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let scan = |cfg: &crate::module_builder::ProjectConfig, policy: &StatementPolicy| {
+                git_tree_has_no_elab_host_effects_inner(
+                    &proj,
+                    "HEAD^{tree}",
+                    false,
+                    Some(cfg),
+                    Some(policy),
+                )
+            };
+            let refused = |res: std::result::Result<(), String>, why: &str| {
+                let err = res.expect_err(why);
+                assert!(err.contains(bad), "{why}: {err}");
+            };
+            let policy = StatementPolicy::at(&proj, "HEAD");
+            assert_eq!(policy.head_config_excludes, ["scripts/fixtures"]);
+            assert_eq!(scan(&cfg, &policy), Ok(()), "unimported excluded fixture");
+            refused(
+                git_tree_has_no_elab_host_effects_inner(
+                    &proj,
+                    "HEAD^{tree}",
+                    false,
+                    Some(&cfg),
+                    None,
+                ),
+                "no policy, no exemption",
+            );
+            cfg.is_untrusted = true;
+            refused(scan(&cfg, &policy), "untrusted mode never skips");
+            cfg.is_untrusted = false;
+
+            // One side alone never exempts a file, whichever side it is.
+            put("turbo-lean.toml", "[project]\nexclude = []\n")?;
+            let base_only = StatementPolicy::at(&proj, "HEAD");
+            refused(scan(&cfg, &base_only), "excluded at base only");
+            let head_only = StatementPolicy {
+                base_config_excludes: Vec::new(),
+                head_config_excludes: policy.head_config_excludes.clone(),
+                ..policy.clone()
+            };
+            refused(scan(&cfg, &head_only), "excluded at HEAD only");
+            // A CLI exclude counts only while both configs exclude the same paths.
+            let neither = StatementPolicy {
+                head_config_excludes: Vec::new(),
+                ..head_only.clone()
+            };
+            let saved = std::env::var(splitter::CLI_EXCLUDE_ENV).ok();
+            std::env::set_var(splitter::CLI_EXCLUDE_ENV, "scripts/fixtures");
+            let (cli_same, cli_drift) = (scan(&cfg, &neither), scan(&cfg, &head_only));
+            match saved {
+                Some(v) => std::env::set_var(splitter::CLI_EXCLUDE_ENV, v),
+                None => std::env::remove_var(splitter::CLI_EXCLUDE_ENV),
+            }
+            assert_eq!(cli_same, Ok(()), "CLI exclude with unchanged config");
+            refused(cli_drift, "CLI exclude with a changed config");
+            put("turbo-lean.toml", excluded_cfg)?;
+
+            // A symlink to plain data is inert; one that can alias a source disables skipping.
+            #[cfg(unix)]
+            {
+                let link = proj.join("scripts/fixtures/link");
+                std::os::unix::fs::symlink("data", &link)?;
+                git_commit_all(&proj, "data symlink")?;
+                assert_eq!(scan(&cfg, &policy), Ok(()), "symlink to non-Lean data");
+                fs::remove_file(&link)?;
+                std::os::unix::fs::symlink("scripts/fixtures", proj.join("Alias"))?;
+                git_commit_all(&proj, "aliasing symlink")?;
+                refused(scan(&cfg, &policy), "symlink aliasing an excluded source");
+                fs::remove_file(proj.join("Alias"))?;
+            }
+
+            // Reached from an in-scope module through another excluded module.
+            put("App.lean", "import fixtures.Mid\ntheorem ok : True := trivial\n")?;
+            git_commit_all(&proj, "import the fixture")?;
+            refused(scan(&cfg, &policy), "transitively imported excluded file");
             Ok(())
         };
         let res = run();

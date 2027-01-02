@@ -36,6 +36,12 @@ install_elan() {
 gate() {
   local bin=$1 os=$2 max=${GLIBC_MAX:-2.34} bad v
   [[ "$os" == linux ]] || return 0
+  local loader
+  loader=$(LC_ALL=C readelf -lW "$bin" | sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p')
+  case "$loader" in
+    /lib64/ld-linux-x86-64.so.2|/lib/ld-linux-aarch64.so.1) ;;
+    *) echo "unexpected Linux ELF interpreter: ${loader:-missing}" >&2; return 1 ;;
+  esac
   bad=$(nm -D --defined-only "$bin" | awk '$NF ~ /^pidfd_(spawnp|getpid)(@|$)/ { print $NF }')
   [[ -z "$bad" ]] || { echo "unexpected dynamic export: $bad" >&2; return 1; }
   bad=$(objdump -p "$bin" | awk '
