@@ -540,6 +540,7 @@ fn synth_uint_corners(
     sample_idx: u64,
     depth: usize,
     r: u64,
+    random_word: u64,
 ) -> SynthVal {
     let w = bits.clamp(1, 64);
     let max_v = mask_bits(u64::MAX, w);
@@ -564,7 +565,7 @@ fn synth_uint_corners(
         match r % 4 {
             0 => corners[(r as usize / 4) % corners.len()],
             1 => ((r >> 8) % 64) & max_v,
-            _ => r.rotate_right(8) & max_v,
+            _ => random_word & max_v,
         }
     };
     SynthVal::UInt { bits: w, val, is_bitvec, is_usize }
@@ -609,11 +610,11 @@ fn synthesize_value_rng(
             }
         }
         SynthType::Bool => SynthVal::Bool((r & 1) != 0),
-        SynthType::UInt8 => synth_uint_corners(8, false, false, sample_idx, depth, r),
-        SynthType::UInt16 => synth_uint_corners(16, false, false, sample_idx, depth, r),
-        SynthType::UInt32 => synth_uint_corners(32, false, false, sample_idx, depth, r),
+        SynthType::UInt8 => synth_uint_corners(8, false, false, sample_idx, depth, r, rng.next_u64()),
+        SynthType::UInt16 => synth_uint_corners(16, false, false, sample_idx, depth, r, rng.next_u64()),
+        SynthType::UInt32 => synth_uint_corners(32, false, false, sample_idx, depth, r, rng.next_u64()),
         SynthType::UInt64 | SynthType::USize => {
-            synth_uint_corners(64, false, matches!(ty, SynthType::USize), sample_idx, depth, r)
+            synth_uint_corners(64, false, matches!(ty, SynthType::USize), sample_idx, depth, r, rng.next_u64())
         }
         SynthType::Fin(n) => {
             let m = (*n).max(1);
@@ -627,7 +628,7 @@ fn synthesize_value_rng(
             };
             SynthVal::Fin { modulus: m, val }
         }
-        SynthType::BitVec(w) => synth_uint_corners((*w).clamp(1, 64), true, false, sample_idx, depth, r),
+        SynthType::BitVec(w) => synth_uint_corners((*w).clamp(1, 64), true, false, sample_idx, depth, r, rng.next_u64()),
         SynthType::Word256 => {
             let val = match r % 4 {
                 0 => [
@@ -3798,6 +3799,7 @@ fn synthesize_non_vacuous_hypothesis(
         .collect();
 
     let mut cands: Vec<String> = Vec::new();
+    let mut exclusions = Vec::new();
     for ((nm, _, sty), val) in prepared.params.iter().zip(cur_vals.iter()) {
         match (sty, val) {
             (SynthType::Nat, SynthVal::Nat(n)) => {
@@ -3809,7 +3811,7 @@ fn synthesize_non_vacuous_hypothesis(
                 if *n == 0 {
                     cands.push(format!("{nm} > 0"));
                 }
-                cands.push(format!("{nm} != {n}"));
+                exclusions.push(format!("{nm} != {n}"));
             }
             (SynthType::BitVec(w), SynthVal::UInt { val: v, .. }) => {
                 let bits = (*w).clamp(1, 64);
@@ -3825,17 +3827,25 @@ fn synthesize_non_vacuous_hypothesis(
                 if bits >= 2 && *v >= half && half < hi {
                     cands.push(format!("{nm} < {half}#{bits}"));
                 }
-                cands.push(exclusion);
+                exclusions.push(exclusion);
             }
             (
                 SynthType::UInt8 | SynthType::UInt16 | SynthType::UInt32 | SynthType::UInt64 | SynthType::USize,
                 SynthVal::UInt { bits, val: v, .. },
             ) => {
                 let hi = 1u64 << ((*bits).clamp(1, 64) - 1);
-                cands.push(format!("{nm} != {v}"));
+                let exclusion = format!("{nm} != {v}");
+                if *bits == 8 && prepared.params.len() == 1 {
+                    cands.push(exclusion.clone());
+                }
                 if *v >= hi {
                     cands.push(format!("{nm} < {hi}"));
                 }
+                let half = 1u64 << ((*bits).clamp(1, 64) / 2);
+                if *v >= half && half < hi {
+                    cands.push(format!("{nm} < {half}"));
+                }
+                exclusions.push(exclusion);
             }
             _ => {}
         }
@@ -3848,6 +3858,7 @@ fn synthesize_non_vacuous_hypothesis(
         }
     }
 
+    cands.extend(exclusions);
     let mut seen: HashSet<String> = HashSet::new();
     let small_bv = match prepared.params.as_slice() {
         [(_, _, SynthType::BitVec(w))] if (1..=8).contains(w) => Some((*w, true)),
@@ -3930,8 +3941,10 @@ mod tests {
         assert_eq!(eval_bitvec_method(8, 255, "slt", &[bv(0)]), Some(SynthVal::Bool(true)));
         assert_eq!(eval_bitvec_method(8, 255, "sle", &[bv(255)]), Some(SynthVal::Bool(true)));
         assert_eq!(eval_bitvec_method(8, 128, "sshiftRight", &[SynthVal::Nat(8)]), Some(bv(255)));
-        let sample = synth_uint_corners(64, true, false, 44, 0, 0x82);
-        assert!(matches!(sample, SynthVal::UInt { val, .. } if val >> 56 == 0x82));
+        for word in [100, 1 << 57, 0x8200_0000_0000_0000, u64::MAX] {
+            let sample = synth_uint_corners(64, true, false, 44, 0, 2, word);
+            assert!(matches!(sample, SynthVal::UInt { val, .. } if val == word));
+        }
     }
 
     #[test]
