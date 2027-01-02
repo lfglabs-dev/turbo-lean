@@ -4989,10 +4989,10 @@ pub(super) fn scan_lean_number(s: &str) -> Option<usize> {
     Some(i)
 }
 /// Words no lakefile may contain: metaprogramming, elaboration-time IO and `buildType`.
-pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
+pub(super) const FORBIDDEN_IDENTS: [&str; 40] = [
     "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
     "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
-    "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
+    "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
     "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
     "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
 ];
@@ -6480,6 +6480,43 @@ pub(super) fn process_top_level_lake_decl(
         if !scope.apply_open_cmd(rest) { reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported lakefile open `{trimmed}` in {} at line {line_no}", lean_path.display()))?; }
         *current_block = DeclBlock::None; return Ok(());
     }
+    if let Some(rest) = trimmed.strip_prefix("set_option ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        let valid_opt = if toks.len() == 2 && toks[1] != "in" {
+            let (raw_k, raw_v) = (toks[0], toks[1]);
+            LeanName::from_str_to_name(raw_k).ok().and_then(|name| {
+                let val = if raw_v == "true" {
+                    Some(LeanOptionValue::Bool(true))
+                } else if raw_v == "false" {
+                    Some(LeanOptionValue::Bool(false))
+                } else if is_canonical_nat(raw_v) {
+                    raw_v.parse::<u64>().ok().map(LeanOptionValue::Nat)
+                } else if raw_v.starts_with('"') && raw_v.ends_with('"') && raw_v.len() >= 2 {
+                    plain_string_literal(raw_v).ok().map(LeanOptionValue::Str)
+                } else {
+                    None
+                }?;
+                let rem = match name.0.as_slice() {
+                    [LeanNamePart::Str(w), rest @ ..] if w == "weak" && !rest.is_empty() => rest,
+                    other => other,
+                };
+                let passive_lakefile_opt = matches!(
+                    rem,
+                    [LeanNamePart::Str(d), LeanNamePart::Str(v), ..] if d == "doc" && v == "verso"
+                ) || matches!(
+                    rem,
+                    [LeanNamePart::Str(l), _, ..] if l == "linter"
+                );
+                (passive_lakefile_opt && is_allowed_lean_option(&name, &val)).then_some(())
+            }).is_some()
+        } else {
+            false
+        };
+        if !valid_opt {
+            reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported top-level `set_option` `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+        }
+        *current_block = DeclBlock::None; return Ok(());
+    }
     if scope.on_scope_cmd(trimmed).is_some() {
         reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported top-level declaration `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
         *current_block = DeclBlock::None; return Ok(());
@@ -7645,9 +7682,9 @@ pub(super) fn is_allowed_lean_option(key: &LeanName, value: &LeanOptionValue) ->
             return false;
         }
     }
-    let rem = match key.0.as_slice() {
-        [LeanNamePart::Str(w), rest @ ..] if w == "weak" && !rest.is_empty() => rest,
-        other => other,
+    let (had_weak, rem) = match key.0.as_slice() {
+        [LeanNamePart::Str(w), rest @ ..] if w == "weak" && !rest.is_empty() => (true, rest),
+        other => (false, other),
     };
     let str_parts: Option<Vec<&str>> = rem
         .iter()
@@ -7662,7 +7699,10 @@ pub(super) fn is_allowed_lean_option(key: &LeanName, value: &LeanOptionValue) ->
             ["debug", "skipKernelTC"] => return matches!(value, LeanOptionValue::Bool(false)),
             // Selects the docstring format (Verso vs Markdown): elaboration of docstrings only,
             // never what the kernel checks or the `sorry` warning (teorth/analysis, Lean templates).
-            ["doc", "verso"] => return matches!(value, LeanOptionValue::Bool(_)),
+            ["doc", "verso"] | ["pp", "proofs", "withType"] | ["says", "verify"] => {
+                return matches!(value, LeanOptionValue::Bool(_))
+            }
+            [_, "trust"] if had_weak => return matches!(value, LeanOptionValue::Bool(_)),
             // Not `pp.*` in general: `pp.all`, `pp.raw`, `pp.maxSteps`, ... change how the
             // `declaration uses 'sorry'` warning prints.
             ["pp", "unicode", "fun"]
@@ -7678,6 +7718,13 @@ pub(super) fn is_allowed_lean_option(key: &LeanName, value: &LeanOptionValue) ->
             | ["exponentiation", "threshold"] => return true,
             _ => {}
         }
+    }
+    if matches!(
+        rem,
+        [LeanNamePart::Str(d), LeanNamePart::Str(v), _, ..]
+            if d.as_str() == "doc" && v.as_str() == "verso"
+    ) {
+        return true;
     }
     matches!(
         rem,
@@ -8631,6 +8678,10 @@ fn project_config_env_fingerprint() -> [u8; 32] {
         "TURBO_LEAN_ALLOW_UNTRUSTED_LAKE_CONFIG",
         "TURBO_LEAN_HOME",
         "TURBO_LEAN_CACHE_DIR",
+        crate::splitter::EXCLUDE_ENV,
+        crate::splitter::CLI_EXCLUDE_ENV,
+        crate::splitter::EXCLUDE_ROOT_ENV,
+        "TURBO_LEAN_PIN_FREE",
     ] {
         h.update(var.as_bytes());
         h.update(&[0u8]);
@@ -8783,27 +8834,47 @@ impl SourceImports {
     /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
     /// could not read everything, is never memoized.
     pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
+        type MemoKey = (Vec<PathBuf>, Vec<String>, Option<PathBuf>);
+        type Memo = HashMap<MemoKey, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
         static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
         let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
         let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
+        let active_excl = crate::splitter::active_exclude_patterns();
+        let excl_root = if active_excl.is_empty() { None } else { std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV).map(PathBuf::from).and_then(|p| fs::canonicalize(&p).ok()) };
+        let memo_key: MemoKey = (roots.clone(), active_excl.clone(), excl_root.clone());
         let memo = MEMO.get_or_init(Default::default);
-        if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
+        if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&memo_key).cloned()) {
             if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
         }
         #[cfg(test)]
         SOURCE_IMPORT_WALKS.with(|c| c.set(c.get() + 1));
         let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
         let started = crate::zygote::wall_clock_ns();
+        let rel_no_symlinks = |base: &Path, full: &Path| -> Option<String> {
+            let mut cur = base.to_path_buf();
+            let mut parts = Vec::new();
+            for comp in full.strip_prefix(base).ok()?.components() {
+                let std::path::Component::Normal(seg) = comp else { return None };
+                cur.push(seg);
+                if fs::symlink_metadata(&cur).ok()?.file_type().is_symlink() { return None; }
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            (!parts.is_empty()).then(|| parts.join("/"))
+        };
         for root in &roots {
+            let apply_excl = excl_root.as_ref().is_some_and(|er| fs::canonicalize(root).ok().as_ref() == Some(er));
             let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
-            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
+            ok &= walk_lean_names_watched(root, &mut |f, _| {
+                let excluded = apply_excl && rel_no_symlinks(root, f).is_some_and(|rs| active_excl.iter().any(|p| crate::splitter::exclude_pattern_matches_rel_path(p, &rs)));
+                if !excluded { ok &= out.add_file(f); }
+                if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); }
+            }, &mut Some(&mut dirs));
             out.read_all &= ok;
             watched.extend(dirs.into_iter().chain(files));
         }
         let watch: Option<Vec<_>> = watched.into_iter().map(|p| sig(&p).map(|s| (p, s))).collect();
         if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| crate::module_builder::olean_stat_sig_trusted_at(s, started))) {
-            if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
+            if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(memo_key, (watch, out.clone())); }
         }
         out
     }
@@ -9144,6 +9215,80 @@ pub(crate) fn lakefile_lean_keeps_default_output_dirs(path: &Path) -> bool {
     packages == 1 && depth == 0
 }
 
+fn lakefile_lean_left_out_default_dirs_fallback(path: &Path) -> bool {
+    const DISALLOWED_CMDS: [&str; 22] = ["macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl", "infixr", "prefix", "postfix", "attribute", "run_cmd", "run_elab", "run_meta", "initialize", "builtin_initialize", "local", "scoped", "extern_lib", "PackageConfig"];
+    const ATTRS: [&str; 12] = ["default_target", "test_driver", "lint_driver", "noinline", "inline", "always_inline", "specialize", "reducible", "irreducible", "instance", "simp", "deprecated"];
+    const OUTPUT_FIELDS: [&str; 5] = ["buildDir", "leanLibDir", "nativeLibDir", "binDir", "irDir"];
+    const READ_FIELDS: [&str; 9] = ["srcDir", "packagesDir", "moreLeanArgs", "weakLeanArgs", "leanOptions", "precompileModules", "platformIndependent", "defaultTargets", "name"];
+    let Ok(raw) = fs::read_to_string(path) else { return false };
+    let code = splitter::strip_string_literals(&splitter::strip_lean_comments(&raw)).into_owned();
+    let lines: Vec<&str> = code.split('\n').collect();
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '#');
+    let words = |line: &str| -> Vec<(usize, String)> {
+        let (mut out, mut start) = (Vec::new(), None);
+        for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (is_id(c), start) { (true, None) => start = Some(k), (false, Some(s)) => { out.push((s, line[s..k].to_string())); start = None; } _ => {} }
+        }
+        out
+    };
+    let (mut has_col0_meta_if, mut col0_packages, mut branch_packages, mut pkg_name, mut depth) = (false, 0usize, 0usize, None::<String>, 0i64);
+    for (n, line) in lines.iter().enumerate() {
+        if line.starts_with("meta if ") { has_col0_meta_if = true; }
+        for (at, w) in words(line) {
+            let receiver: String = line[..at].strip_suffix('.').map(|r| r.chars().rev().take_while(|c| is_id(*c)).collect::<Vec<_>>().into_iter().rev().collect()).unwrap_or_default();
+            let projection = !receiver.is_empty() && receiver != "_root_" && receiver.starts_with(|c: char| c.is_lowercase())
+                && !matches!(w.as_str(), "package" | "initialize" | "builtin_initialize" | "run_cmd" | "run_elab" | "run_meta" | "extern_lib" | "PackageConfig");
+            if DISALLOWED_CMDS.contains(&w.as_str()) && !projection { return false; }
+            if w == "package" && !projection {
+                if !line[..at].chars().all(char::is_whitespace) { return false; }
+                let pkg_indent = line[..at].chars().count();
+                if pkg_indent == 0 {
+                    col0_packages += 1;
+                    if col0_packages > 1 || branch_packages > 0 { return false; }
+                } else {
+                    if !has_col0_meta_if || col0_packages > 0 { return false; }
+                    branch_packages += 1;
+                }
+                let rest = &line[at + "package".len()..];
+                let rw = words(rest);
+                let bare = rw.len() == 1 && rest.trim().trim_matches(['«', '»']) == rw[0].1;
+                let with_where = rw.len() == 2 && rw[1].1 == "where" && rest.trim_end().ends_with("where");
+                if !(bare || with_where) || rest.contains(['{', ':', '(']) { return false; }
+                if pkg_name.as_deref().is_some_and(|prev| prev != rw[0].1) { return false; }
+                if pkg_name.is_none() { pkg_name = Some(rw[0].1.clone()); }
+                if bare && lines[n + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.chars().take_while(|c| c.is_whitespace()).count() > pkg_indent) { return false; }
+                if with_where {
+                    let Some(fields) = lakefile_block_fields_at(&lines[n + 1..], pkg_indent) else { return false };
+                    for (key, val) in fields {
+                        if OUTPUT_FIELDS.contains(&key.as_str()) { return false; }
+                        if !READ_FIELDS.contains(&key.as_str()) && matches!(classify_lake_field(LakeScope::Package, &key, val.as_deref().unwrap_or("")), LakeField::Unknown) { return false; }
+                    }
+                }
+            }
+        }
+        if let Some(m) = line.strip_prefix("import ") {
+            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return false; }
+        } else if words(line).iter().any(|(_, w)| w == "import") {
+            return false;
+        }
+        let mut rest = *line;
+        while let Some(i) = rest.find("@[") {
+            let Some(j) = rest[i..].find(']') else { return false };
+            for item in rest[i + 2..i + j].split(',') {
+                let Some(name) = item.split_whitespace().next() else { return false };
+                if !ATTRS.contains(&name) { return false; }
+            }
+            rest = &rest[i + j + 1..];
+        }
+        let column0 = line.starts_with(|c: char| !c.is_whitespace());
+        for c in line.chars() {
+            match c { '(' | '[' | '{' | '⟨' => depth += 1, ')' | ']' | '}' | '⟩' => depth -= 1, ';' if depth == 0 && column0 => return false, _ => {} }
+            if depth < 0 { return false; }
+        }
+    }
+    ((col0_packages == 1 && branch_packages == 0) || (col0_packages == 0 && branch_packages >= 1)) && pkg_name.is_some() && depth == 0
+}
+
 /// H-B10b: the output directories (build root first) of a manifest package that configuration
 /// resolution left out, when they are known the way Lake reads them: a `lakefile.toml` the
 /// dependency-mode reader parses with its output directories known, or a `lakefile.lean` that
@@ -9156,8 +9301,19 @@ pub(crate) fn left_out_package_output_dirs(root: &Path, config_file: Option<&str
         let pkg = parse_lakefile_toml(root, &path, false).ok()?;
         return pkg.output_dirs_known.then(|| dirs(pkg.build_root(), [&pkg.lean_lib_dir, &pkg.native_lib_dir, &pkg.bin_dir, &pkg.ir_dir]));
     }
-    lakefile_lean_keeps_default_output_dirs(&path)
-        .then(|| dirs(root.join(".lake/build"), [Path::new("lib/lean"), Path::new("lib"), Path::new("bin"), Path::new("ir")]))
+    if !lakefile_lean_keeps_default_output_dirs(&path)
+        && !lakefile_lean_left_out_default_dirs_fallback(&path)
+    {
+        return None;
+    }
+    let out = dirs(root.join(".lake/build"), [Path::new("lib/lean"), Path::new("lib"), Path::new("bin"), Path::new("ir")]);
+    for p in std::iter::once(root.join(".lake")).chain(out.iter().cloned()) {
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// The fields of a `where` declaration body (comment- and string-stripped lines after its header,
@@ -9166,9 +9322,14 @@ pub(crate) fn left_out_package_output_dirs(root: &Path, config_file: Option<&str
 /// top-level line is positively a `key := ...` field with an identifier key and brackets balance:
 /// a split `roots\n  := ...`, a bare continuation or a stray statement is never "absent".
 pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option<String>)>> {
+    lakefile_block_fields_at(body, 0)
+}
+
+fn lakefile_block_fields_at(body: &[&str], min_indent: usize) -> Option<Vec<(String, Option<String>)>> {
+    let lead_ws = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
     let delta = |l: &str| l.chars().map(|c| match c { '(' | '[' | '{' | '⟨' => 1i64, ')' | ']' | '}' | '⟩' => -1, _ => 0 }).sum::<i64>();
     let (mut fields, mut depth): (Vec<(String, Option<String>)>, i64) = (Vec::new(), 0);
-    for line in body.iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()) {
+    for line in body.iter().take_while(|l| l.trim().is_empty() || lead_ws(l) > min_indent) {
         let t = line.trim();
         if t.is_empty() { continue; }
         if depth == 0 {
@@ -9332,7 +9493,11 @@ fn resolve_project_config_impl(
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
             let mut dep_cfg = match resolve_package_config_file(&dep_dir, false, config_file) {
                 Ok(c) => c,
-                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
+                Err(e)
+                    if (!is_untrusted
+                        || (std::env::var_os("TURBO_LEAN_PIN_FREE").is_some_and(|v| matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                            && left_out_package_output_dirs(&dep_dir, config_file).is_some()))
+                        && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
                 Err(e) => return Err(e),
             };
             if let Some(mn) = manifest_name {
@@ -12509,7 +12674,7 @@ fn capture_persistent_dag_key(cfg: &ProjectConfig, targets: &[String]) -> Option
     for ax in crate::splitter::allowed_axioms() { update_hasher_lp(&mut h, ax.as_bytes()); }
     for pat in crate::splitter::active_pure_elab_trust_patterns() { update_hasher_lp(&mut h, pat.as_bytes()); }
     update_hasher_lp(&mut h, crate::splitter::current_policy_identity().as_bytes());
-    for env_k in ["TURBO_LEAN_TRUSTED_HOST_EFFECTS", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_SKIP_LAKE_CHECK", "TURBO_LEAN_NATIVE_LINK", "TURBO_LEAN_NO_DEP_CONES", "TURBO_LEAN_PACK_TRUSTED_PUBKEY", "TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] {
+    for env_k in ["TURBO_LEAN_TRUSTED_HOST_EFFECTS", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_SKIP_LAKE_CHECK", "TURBO_LEAN_NATIVE_LINK", "TURBO_LEAN_NO_DEP_CONES", "TURBO_LEAN_PACK_TRUSTED_PUBKEY", "TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", crate::splitter::EXCLUDE_ENV, crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV, "TURBO_LEAN_PIN_FREE"] {
         update_hasher_lp(&mut h, env_k.as_bytes()); update_hasher_lp(&mut h, std::env::var(env_k).unwrap_or_default().as_bytes());
     }
     for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
@@ -16747,5 +16912,118 @@ mod tests {
         assert_eq!((probes, hits), (1, 0));
         assert!(parsers > 0);
         Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_source_imports_exclude_and_subverso_fallback_and_set_option() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_ex = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+        let dir = std::env::temp_dir().join(format!(
+            "tl-pastalean-dag-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let res = (|| -> Result<()> {
+            fs::create_dir_all(dir.join("docs/Docs"))?;
+            fs::create_dir_all(dir.join("subverso"))?;
+            fs::write(dir.join("Main.lean"), "import Init\n")?;
+            fs::write(dir.join("docs/Docs/Main.lean"), "import VersoManual\n")?;
+
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "docs");
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &dir);
+            let si_excl = SourceImports::of_packages([dir.as_path()]);
+            assert!(!si_excl.rels.contains("VersoManual"));
+
+            // Symlinked .lean inside excluded dir must NOT be skipped (fail-closed).
+            std::os::unix::fs::symlink(
+                dir.join("docs/Docs/Main.lean"),
+                dir.join("docs/Docs/Linked.lean"),
+            )?;
+            let si_link = SourceImports::of_packages([dir.as_path()]);
+            assert!(si_link.rels.contains("VersoManual"));
+
+            // Clearing EXCLUDE_ENV invalidates the memo key and reads VersoManual.
+            fs::remove_file(dir.join("docs/Docs/Linked.lean"))?;
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            let si_all = SourceImports::of_packages([dir.as_path()]);
+            assert!(si_all.rels.contains("VersoManual"));
+
+            // Left-out #eval / meta-if lakefile (real subverso-style) passes fallback while strict reader still refuses.
+            let subverso = dir.join("subverso");
+            fs::write(
+                subverso.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n#eval IO.println 1\nmeta if leanOptionsExists then\n  package «subverso» where\n    precompileModules := false\nelse\n  package «subverso» where\n    precompileModules := false\nmodule_facet highlighted mod : FilePath := do\n  let buildDir := mod.pkg.buildDir\n  pure buildDir\n",
+            )?;
+            assert!(!lakefile_lean_keeps_default_output_dirs(&subverso.join("lakefile.lean")));
+            assert!(left_out_package_output_dirs(&subverso, Some("lakefile.lean")).is_some());
+
+            // Output dir field in #eval lakefile fails closed.
+            let bad = dir.join("subverso_bad");
+            fs::create_dir_all(&bad)?;
+            fs::write(
+                bad.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage subverso where\n  buildDir := \".evil\"\n#eval 1\n",
+            )?;
+            assert!(left_out_package_output_dirs(&bad, Some("lakefile.lean")).is_none());
+
+            // Output dir field inside a meta-if package branch fails closed.
+            fs::write(
+                bad.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n#eval 1\nmeta if true then\n  package «subverso» where\n    buildDir := \".evil\"\nelse\n  package «subverso» where\n    precompileModules := false\n",
+            )?;
+            assert!(left_out_package_output_dirs(&bad, Some("lakefile.lean")).is_none());
+
+            // Mismatched package names across meta-if branches fail closed.
+            fs::write(
+                bad.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n#eval 1\nmeta if true then\n  package «subverso» where\n    precompileModules := false\nelse\n  package «other» where\n    precompileModules := false\n",
+            )?;
+            assert!(left_out_package_output_dirs(&bad, Some("lakefile.lean")).is_none());
+
+            // Symlinked .lake/build fails closed even when lakefile itself passes.
+            let sym = dir.join("subverso_sym");
+            fs::create_dir_all(sym.join(".lake"))?;
+            fs::write(
+                sym.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage subverso\n#eval 1\n",
+            )?;
+            std::os::unix::fs::symlink(dir.join("docs"), sym.join(".lake/build"))?;
+            assert!(left_out_package_output_dirs(&sym, Some("lakefile.lean")).is_none());
+
+            // Top-level set_option doc.verso true passes; debug.skipKernelTC true fails closed.
+            let opt_ok = dir.join("opt_ok");
+            fs::create_dir_all(&opt_ok)?;
+            fs::write(
+                opt_ok.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\nset_option doc.verso true\npackage p\n",
+            )?;
+            assert!(resolve_package_config(&opt_ok, true).is_ok());
+            fs::write(
+                opt_ok.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\nset_option debug.skipKernelTC true\npackage p\n",
+            )?;
+            assert!(resolve_package_config(&opt_ok, true).is_err());
+            fs::write(
+                opt_ok.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\nset_option autoImplicit false\npackage p\n",
+            )?;
+            assert!(resolve_package_config(&opt_ok, true).is_err());
+
+            Ok(())
+        })();
+        match prev_ex {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }

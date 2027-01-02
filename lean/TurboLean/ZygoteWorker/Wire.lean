@@ -251,13 +251,19 @@ def withToolchainSatSolver (opts : Options) : IO Options := do
   let s ← satSolverRef.get
   return if s.isEmpty || opts.contains `sat.solver then opts else opts.set `sat.solver s
 
-/-- Mirror of `is_allowed_lean_option` in `crates/turbo-lean/src/module_builder.rs`; keep the two
-    in sync. `key` has every leading `weak.` already stripped. -/
-def isAllowedLeanOption (key value : String) : Bool :=
+/-- Mirror of `is_allowed_lean_option` in `crates/turbo-lean/src/module_builder/dag.rs`; keep the two
+    in sync. `key` has its leading `weak.` stripped (`weak.weak.*` is rejected at the call site),
+    and `hadWeak` records whether that single `weak.` prefix was present. -/
+def isAllowedLeanOption (key value : String) (hadWeak : Bool := false) : Bool :=
   let warnStubKey := "warn." ++ ("sor" ++ "ry")
   if key == warnStubKey then value == "true"
   else if key == "debug.skipKernelTC" then value == "false"
+  else if key == "doc.verso" || key == "pp.proofs.withType" || key == "says.verify" then
+    value == "true" || value == "false"
+  else if hadWeak && key.endsWith ".trust" && (key.splitOn ".").length == 2 then
+    value == "true" || value == "false"
   else
+    key.startsWith "doc.verso." ||
     ["pp.unicode.fun", "pp.mvars.anonymous", "autoImplicit", "relaxedAutoImplicit", "maxHeartbeats",
       "maxRecDepth", "maxSynthPendingDepth", "synthInstance.maxHeartbeats", "synthInstance.maxSize",
       "warningAsError", "exponentiation.threshold"].contains key ||
@@ -291,7 +297,7 @@ def applyEncodedLeanArgs (baseOpts : Options) (encodedArgs : String) : IO Option
     if !(kv.toString.contains '=') || k.isEmpty || v.isEmpty || v.any (fun (c : Char) => c.toNat < 32 || c.toNat == 127)
         || !k.all (fun (c : Char) => c.isAlphanum || c == '.' || c == '_' || c == '-') then
       throw (bad "malformed")
-    if !isAllowedLeanOption (stripWeakPrefixes k) v then
+    if k.startsWith "weak.weak." || !isAllowedLeanOption (stripWeakPrefixes k) v (k.startsWith "weak.") then
       throw (bad "not on the allowlist (module_builder.rs is_allowed_lean_option)")
     let rawName := k.toName
     let isWeak := rawName.getRoot == `weak
