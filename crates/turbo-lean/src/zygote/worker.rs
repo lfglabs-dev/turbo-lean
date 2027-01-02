@@ -2559,6 +2559,8 @@ pub struct ZygoteWorkerProcess {
     pub(super) warm_imports: std::collections::HashMap<String, String>,
     pub request_count: usize,
     pub(super) cold_import_us: Option<u64>,
+    // Consumed by the next request before writing to a failed worker.
+    pub(super) admission_failure: Option<Box<super::dispatch::WorkerReqOutcome>>,
     pub(super) is_master: bool,
     pub(super) sandboxed: bool,
     pub(super) leader_reaped: bool,
@@ -2763,7 +2765,7 @@ impl ZygoteWorkerProcess {
             stdout: BufReader::new(std::fs::File::from(OwnedFd::from(stream))),
             stderr_tail, stderr_scan, pinned_snapshot_dir: self.pinned_snapshot_dir,
             spawn_lean_path: self.spawn_lean_path.clone(), warm_prefixes: self.warm_prefixes.clone(),
-            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, sandboxed: false, is_master: false, leader_reaped: false, _master: None,
+            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, admission_failure: None, sandboxed: false, is_master: false, leader_reaped: false, _master: None,
             start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read: None, admission, ambiguous_clone_guards: Vec::new(),
             rlimit_mb: self.rlimit_mb,
         })

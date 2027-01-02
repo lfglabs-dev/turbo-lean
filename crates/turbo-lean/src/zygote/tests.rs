@@ -7774,7 +7774,7 @@ for raw in sys.stdin:
                 warm_prefix_tree: Vec::new(),
                 warm_imports: std::collections::HashMap::new(),
                 request_count: 1,
-                cold_import_us: None,
+                cold_import_us: None, admission_failure: None,
                 sandboxed: false, is_master: false, leader_reaped: true, _master: None, start_ticks: None, proc_pidfd: None, #[cfg(unix)] tree_pipe_read: None, admission: super::worker::ZygoteAdmissionGuard::untracked_for_test(), ambiguous_clone_guards: Vec::new(), rlimit_mb: None,
             }
         };
@@ -13324,7 +13324,7 @@ fn stat_keyed_digests_follow_same_size_edits_within_one_clock_tick() {
             unsafe { cmd.pre_exec(move || { if libc::setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); } let fl = libc::fcntl(wfd, libc::F_GETFD); if fl < 0 || libc::fcntl(wfd, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 { return Err(std::io::Error::last_os_error()); } Ok(()) }); }
             let (mut adm, mut child) = (super::worker::ZygoteAdmissionGuard::reserve(1, 140, false, false).expect("pgrp adm"), cmd.spawn()?); drop(wr);
             let (stdin, stdout, start_ticks, proc_pidfd) = ZygoteWorkerProcess::settle_spawned_child(&mut child, &mut adm, Some(&rd))?;
-            Ok((ZygoteWorkerProcess { child: Some(child), clone_pid: None, _owner: std::sync::mpsc::channel().0, stdin, stdout: BufReader::new(stdout), stderr_tail: Default::default(), stderr_scan: Default::default(), pinned_snapshot_dir: None, spawn_lean_path: String::new(), warm_prefixes: Default::default(), warm_prefix_tree: Vec::new(), warm_imports: Default::default(), request_count: 0, cold_import_us: None, is_master, sandboxed: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, tree_pipe_read: Some(rd.clone()), admission: adm, ambiguous_clone_guards: Vec::new(), rlimit_mb: None }, rd))
+            Ok((ZygoteWorkerProcess { child: Some(child), clone_pid: None, _owner: std::sync::mpsc::channel().0, stdin, stdout: BufReader::new(stdout), stderr_tail: Default::default(), stderr_scan: Default::default(), pinned_snapshot_dir: None, spawn_lean_path: String::new(), warm_prefixes: Default::default(), warm_prefix_tree: Vec::new(), warm_imports: Default::default(), request_count: 0, cold_import_us: None, admission_failure: None, is_master, sandboxed: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, tree_pipe_read: Some(rd.clone()), admission: adm, ambiguous_clone_guards: Vec::new(), rlimit_mb: None }, rd))
         };
         let ((mw, mrd), t_drop) = (spawn_pgrp_worker("sleep 30 & read _line; exit 0", true)?, std::time::Instant::now()); drop(mw); assert!(t_drop.elapsed() < std::time::Duration::from_millis(1500) && super::worker::pipe_eof_reached(&mrd, 500) && (led_snap().0, led_snap().1) == (0, 0));
         let (mut cw, crd) = spawn_pgrp_worker("sleep 30 & exit 134", false)?; assert!(cw.proc_pidfd.as_ref().unwrap().wait_exited(3000) && !super::worker::pipe_eof_reached(&crd, 0));

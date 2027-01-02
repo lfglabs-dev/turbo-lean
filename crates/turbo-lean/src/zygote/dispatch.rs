@@ -9,6 +9,18 @@ use std::process::Command;
 
 use super::*;
 
+#[allow(clippy::large_enum_variant)]
+pub(super) enum WorkerReqOutcome {
+    Reply(ZygoteEvalReply),
+    TimedOut {
+        elapsed_us: u64,
+        peak_rss_mb: u64,
+        stderr_tail: String,
+        last_request: String,
+    },
+    Crashed(WorkerCrashDiagnostics),
+}
+
 // Even an unused worker may have imported a closure during admission.
 // Only a successful queue reply consumes cold timing and confirms the import.
 fn queue_worker_reusable(fate: QueueWorkerFate, binding: ClosureBinding, uncacheable: bool) -> bool {
@@ -1475,7 +1487,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             warm_prefix_tree: Vec::new(),
             warm_imports: std::collections::HashMap::new(),
             request_count: 0,
-            cold_import_us: None,
+            cold_import_us: None, admission_failure: None,
             sandboxed: sandbox.is_some(),
             is_master: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read, admission, ambiguous_clone_guards: Vec::new(), rlimit_mb: applied_rlimit_mb,
         })
@@ -1515,18 +1527,6 @@ pub(super) fn eval_with_zygote_pool_attempt(
         .max(budget_pool_width)
         .min(max_global_idle);
 
-    #[allow(clippy::large_enum_variant)]
-    enum WorkerReqOutcome {
-        Reply(ZygoteEvalReply),
-        TimedOut {
-            elapsed_us: u64,
-            peak_rss_mb: u64,
-            stderr_tail: String,
-            last_request: String,
-        },
-        Crashed(WorkerCrashDiagnostics),
-    }
-
     let worker_timeout = |worker: &ZygoteChild, req_id: &str| WorkerReqOutcome::TimedOut {
         elapsed_us: request_started.elapsed().as_micros() as u64,
         peak_rss_mb: measure_process_rss_mb(worker.pid()),
@@ -1556,6 +1556,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
         |worker: &mut ZygoteChild, req_line: &str, req_id: &str| -> WorkerReqOutcome {
             if std::time::Instant::now() >= deadline {
                 return worker_timeout(worker, req_id);
+            }
+            if let Some(failure) = worker.admission_failure.take() {
+                return *failure;
             }
             let pid = worker.pid();
             if worker.clone_pid.is_some() { run_digest_test_hook("cloned_worker_request"); }
@@ -1668,14 +1671,26 @@ pub(super) fn eval_with_zygote_pool_attempt(
         // Ephemeral sandbox workers accept exactly one audit request.
         if sandbox.is_none() && closure.binding() == ClosureBinding::Bound {
             let warm = attach_host_closure_digest(&format!("{}\t\tstrict\n", imports_csv), host_closure_digest);
-            let rep = match run_worker_req(&mut w, &warm, "warm plain worker") {
+            let mut rep = match run_worker_req(&mut w, &warm, "warm plain worker") {
                 WorkerReqOutcome::Reply(rep) => rep,
                 WorkerReqOutcome::TimedOut { .. } => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
-                WorkerReqOutcome::Crashed(diag) => anyhow::bail!("Zygote import admission failed: {}", diag.message),
+                failure @ WorkerReqOutcome::Crashed(_) => {
+                    // Preserve diagnostics and the shared single-retry budget.
+                    w.admission_failure = Some(Box::new(failure));
+                    return Ok(w);
+                }
             };
             let pss = measure_process_pss_or_rss_mb(w.pid()).max(1);
             anyhow::ensure!(w.admission.reconcile_pss_mb(pss, true, true), "Warmed Zygote worker PSS ({pss} MiB) exceeds total Zygote RSS budget");
-            if rep.ok && rep.import_ok { w.cold_import_us = Some(rep.import_us); }
+            if !rep.ok || reply_disqualifies_worker(&rep) {
+                // A failed warm-up invalidates the whole closure, even when the
+                // child sent a successful reply before stderr reported a panic.
+                rep.ok = false;
+                rep.import_ok = false;
+                w.admission_failure = Some(Box::new(WorkerReqOutcome::Reply(rep)));
+            } else {
+                w.cold_import_us = Some(rep.import_us);
+            }
         }
         Ok(w)
     };
@@ -1715,7 +1730,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                                 return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
                             }
                             if let WorkerReqOutcome::Reply(rep) = outcome {
-                                if rep.ok && rep.import_ok && closure.binding() == ClosureBinding::Bound {
+                                if rep.ok && !reply_disqualifies_worker(&rep) && closure.binding() == ClosureBinding::Bound {
                                     master.warm_imports.insert(imports_csv.clone(), closure_pool_digest.clone()); master.cold_import_us = Some(rep.import_us);
                                     let (rss, pss, mut c_guard_opt) = (measure_process_rss_mb(master.pid()), measure_process_pss_or_rss_mb(master.pid()).max(1), Some(c_guard));
                                     if !master.admission.reconcile_pss_mb(pss, true, true) {
@@ -5379,7 +5394,7 @@ fn spawn_cow_zygote_worker(
         warm_prefix_tree: Vec::new(),
         warm_imports: std::collections::HashMap::new(),
         request_count: 0,
-        cold_import_us: None,
+        cold_import_us: None, admission_failure: None,
         sandboxed: false, is_master: false, leader_reaped: false, _master: None, start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read, admission, ambiguous_clone_guards: Vec::new(), rlimit_mb: None,
     })
 }
