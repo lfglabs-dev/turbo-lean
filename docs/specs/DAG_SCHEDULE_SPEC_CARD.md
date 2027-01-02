@@ -1,6 +1,6 @@
 # TL-04 — DAG schedule admission
 
-Repository: `Th0rgal/turbo-lean`. Integration base (`sync_commit`):
+Repository: `lfglabs-dev/turbo-lean`. Integration base (`sync_commit`):
 `a12eab728b13933fe64d055145c47074330ed6ba`. Covered files in this change:
 `lean/TurboLean/Contracts/DagSchedule.lean`, `crates/turbo-lean/src/dag_scheduler.rs`
 and `crates/turbo-lean/src/module_builder/publish.rs`.

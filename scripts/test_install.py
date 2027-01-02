@@ -25,10 +25,11 @@ class InstallTest(unittest.TestCase):
         fake.chmod(0o755)
         self.stub("readelf", "echo '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]'")
         self.stub("nm", "exit 0")
-        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = Th0rgal/turbo-lean')
+        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = lfglabs-dev/turbo-lean')
         self.stub("objdump", self.objdump(("0x00", "GLIBC_2.34")))
-        self.stub("curl", 'while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
-                          'cp "$DL/$(basename "$1")" "$out"')
+        self.stub("curl", 'url=""; while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out=$2; shift 2; else url=$1; shift; fi; done\n'
+                          'case "$url" in "https://github.com/${EXPECT_REPO:-lfglabs-dev/turbo-lean}/releases/download/"*) ;; *) echo "unexpected download url: $url" >&2; exit 22 ;; esac\n'
+                          'cp "$DL/$(basename "$url")" "$out"')
         self.stub("sysctl", 'echo "${PROC_TRANSLATED:-0}"')
         self.stub("uname", 'if [ "$1" = -s ]; then echo "${UNAME_S:-Linux}"; else echo "${UNAME_M:-x86_64}"; fi')
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
@@ -120,7 +121,7 @@ esac''')
         for system, machine in (("Darwin", "x86_64"), ("FreeBSD", "amd64"), ("Linux", "riscv64")):
             proc = self.install(UNAME_S=system, UNAME_M=machine)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("cargo install --locked --git https://github.com/Th0rgal/turbo-lean turbo-lean", proc.stderr)
+            self.assertIn("cargo install --locked --git https://github.com/lfglabs-dev/turbo-lean turbo-lean", proc.stderr)
             self.assertFalse(self.dest.exists())
 
     def test_apple_silicon_installs_the_darwin_asset_and_intel_macs_build_from_source(self):
@@ -205,7 +206,7 @@ esac''')
 
     def test_package_runs_the_gate(self):
         self.stub("nm", "exit 0")
-        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = Th0rgal/turbo-lean')
+        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = lfglabs-dev/turbo-lean')
         self.stub("objdump", self.objdump(("0x00", "GLIBC_2.39")))
         proc = subprocess.run(["bash", ROOT / "scripts/release_binary.sh", "package", self.root / "turbo-lean", "x86_64", "linux", self.root / "o"],
                               env=self.env, capture_output=True, text=True)
@@ -216,6 +217,34 @@ esac''')
         digest = hashlib.sha256((self.dl / f"{NAME}.tar.gz").read_bytes()).hexdigest()
         self.assertEqual((self.dl / f"{NAME}.tar.gz.sha256").read_text().split()[0], digest)
         self.assertEqual((self.dl / f"{NAME}.commit").read_text().strip(), "a" * 40)
+
+    def test_canonical_repo_identity_and_attestation_repo_override(self):
+        for rel in (
+            "install.sh",
+            "Cargo.toml",
+            "README.md",
+            "CONTRIBUTING.md",
+            "docs/ADOPTION.md",
+            "docs/AGENT_ONBOARDING.md",
+            "docs/specs/DAG_SCHEDULE_SPEC_CARD.md",
+        ):
+            text = (ROOT / rel).read_text()
+            self.assertNotIn("Th0rgal/turbo-lean", text, f"{rel} retains stale repo slug")
+            self.assertIn("lfglabs-dev/turbo-lean", text, f"{rel} missing canonical repo slug")
+        # Stale repo attestation fails strict mode when install.sh defaults to lfglabs-dev/turbo-lean.
+        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = Th0rgal/turbo-lean')
+        proc = self.install(TURBO_LEAN_REQUIRE_ATTESTATION="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(os.listdir(self.dest), [])
+        # Explicit TURBO_LEAN_REPO override propagates to both download URL and gh attestation verify --repo.
+        self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = custom-org/turbo-lean')
+        # Mismatched download URL fails if EXPECT_REPO does not match TURBO_LEAN_REPO.
+        bad_dl = self.install(TURBO_LEAN_REPO="custom-org/turbo-lean", EXPECT_REPO="lfglabs-dev/turbo-lean", TURBO_LEAN_REQUIRE_ATTESTATION="1")
+        self.assertNotEqual(bad_dl.returncode, 0)
+        self.assertEqual(os.listdir(self.dest), [])
+        proc = self.install(TURBO_LEAN_REPO="custom-org/turbo-lean", EXPECT_REPO="custom-org/turbo-lean", TURBO_LEAN_REQUIRE_ATTESTATION="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Verified build provenance for custom-org/turbo-lean", proc.stdout)
 
 
 if __name__ == "__main__":

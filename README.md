@@ -53,7 +53,7 @@ Measured at `456d55e0` on a clean 4 vCPU AMD Ryzen 9 9950X VM (`leanprover-commu
 Install the prebuilt binary (Linux x86-64/arm64, Apple Silicon macOS), then register the MCP server and check the host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/lfglabs-dev/turbo-lean/main/install.sh | sh
 # Require signed build provenance (`gh attestation verify`) from a reviewed checkout:
 #   TURBO_LEAN_REQUIRE_ATTESTATION=1 sh ./install.sh
 turbo-lean setup     # register the `turbo-lean mcp` server with detected coding agents
@@ -61,7 +61,7 @@ turbo-lean setup     # register the `turbo-lean mcp` server with detected coding
 turbo-lean doctor    # check toolchain, git >= 2.46, bwrap, MCP handshake and registration
 ```
 
-From source: `cargo install --git https://github.com/Th0rgal/turbo-lean --locked turbo-lean`. In CI, use the composite GitHub Action [`action.yml`](action.yml). Coding agents should follow **[`docs/AGENT_ONBOARDING.md`](docs/AGENT_ONBOARDING.md)**.
+From source: `cargo install --git https://github.com/lfglabs-dev/turbo-lean --locked turbo-lean`. In CI, use the composite GitHub Action [`action.yml`](action.yml). Coding agents should follow **[`docs/AGENT_ONBOARDING.md`](docs/AGENT_ONBOARDING.md)**.
 
 Add a minimal `turbo-lean.toml` to your Lean 4 repository root:
 
@@ -84,7 +84,7 @@ turbo-lean build --audit                           # full independent kernel rep
 For full downstream onboarding—including complete GitHub Actions workflows for `pr-verify`, `ci-verify`, and `cache push`—see **[`docs/ADOPTION.md`](docs/ADOPTION.md)**:
 
 ```yaml
-- uses: Th0rgal/turbo-lean@main
+- uses: lfglabs-dev/turbo-lean@main
   with:
     command: "pr-verify"          # or "ci-verify" / "cache-pull" / "cache-push"
     mode: "untrusted"             # "trusted" on main pushes
