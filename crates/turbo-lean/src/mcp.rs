@@ -1729,6 +1729,10 @@ fn strip_config_derived_child_env(cmd: &mut Command) {
             crate::kernel::KERNEL_ENGINE_ENV,
             crate::kernel::KERNEL_ENGINE_FROM_CONFIG_ENV,
         ),
+        (
+            crate::kernel::PIN_FREE_ENV,
+            crate::kernel::PIN_FREE_FROM_CONFIG_ENV,
+        ),
     ] {
         if std::env::var(cfg_k).as_deref() == Ok("1") {
             cmd.env_remove(val_k).env_remove(cfg_k);
@@ -1975,6 +1979,24 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
             return Ok(true);
         }
     } else if std::env::var_os(crate::kernel::KERNEL_ENGINE_ENV).is_none() && cfg_kernel.is_some() {
+        return Ok(true);
+    }
+
+    let cfg_pin_free = crate::shm_cache::toml_value(&config, "kernel", "pin_free")
+        .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        });
+    let pin_free_from_cfg =
+        std::env::var(crate::kernel::PIN_FREE_FROM_CONFIG_ENV).as_deref() == Ok("1");
+    if pin_free_from_cfg {
+        if cfg_pin_free != crate::kernel::pin_free_enabled() {
+            return Ok(true);
+        }
+    } else if std::env::var_os(crate::kernel::PIN_FREE_ENV).is_none() && cfg_pin_free {
         return Ok(true);
     }
 

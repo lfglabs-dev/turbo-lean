@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 pub const KERNEL_ENGINE_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE";
 pub const KERNEL_ENGINE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE_FROM_CONFIG";
+pub const PIN_FREE_ENV: &str = "TURBO_LEAN_PIN_FREE";
+pub const PIN_FREE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_PIN_FREE_FROM_CONFIG";
 pub const CON_LECHE_BIN_ENV: &str = "TURBO_CON_LECHE_BIN";
 pub const CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV: &str = "TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256";
 pub const CON_LECHE_ALLOWLIST_SHA256_ENV: &str = "TURBO_CON_LECHE_ALLOWLIST_SHA256";
@@ -211,6 +213,8 @@ pub struct KernelProvenance {
     pub alien_bin_path: Option<PathBuf>,
     #[serde(skip)]
     pub export: Option<ExportProvenance>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin_free: bool,
 }
 
 impl KernelProvenance {
@@ -248,6 +252,13 @@ impl KernelProvenance {
             } else {
                 obj.remove("fallback_reason");
             }
+            if self.pin_free {
+                obj.insert("pin_free".to_string(), serde_json::json!(true));
+                obj.insert("kernel_pinned".to_string(), serde_json::json!(false));
+            } else {
+                obj.remove("pin_free");
+                obj.remove("kernel_pinned");
+            }
         }
     }
 
@@ -283,6 +294,11 @@ impl KernelProvenance {
             h.update(&(CON_LECHE_ROOT_POLICY.len() as u64).to_le_bytes());
             h.update(CON_LECHE_ROOT_POLICY.as_bytes());
         }
+        if self.pin_free {
+            let pf = b"pin-free";
+            h.update(&(pf.len() as u64).to_le_bytes());
+            h.update(pf);
+        }
         Some(h.finalize().to_hex().to_string())
     }
 
@@ -297,6 +313,9 @@ impl KernelProvenance {
         if matches!(self.kernel_engine, ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both) {
             tag.push(':');
             tag.push_str(CON_LECHE_ROOT_POLICY);
+        }
+        if self.pin_free {
+            tag.push_str(":pin-free");
         }
         tag
     }
@@ -315,6 +334,7 @@ impl KernelProvenance {
             fallback_reason: Some(reason),
             con_leche_bin_path: None,
             alien_bin_path: None, export: None,
+            pin_free: self.pin_free,
         }
     }
 }
@@ -716,6 +736,10 @@ pub fn probe_con_leche_support(_lean_toolchain: &str) -> Option<String> {
     None
 }
 
+pub fn pin_free_enabled() -> bool {
+    env_flag_enabled(std::env::var_os(PIN_FREE_ENV).as_deref())
+}
+
 fn probe_con_leche_details_with_policy_env(
     requested: KernelEngineSelection,
     lean_toolchain: &str,
@@ -723,6 +747,7 @@ fn probe_con_leche_details_with_policy_env(
     con_leche_bin_env: Option<&OsStr>,
     require_receipt_env: Option<&OsStr>,
     allowlist_env: Option<&OsStr>,
+    pin_free: bool,
 ) -> std::result::Result<ProbedConLeche, String> {
     if !matches!(
         requested,
@@ -733,7 +758,7 @@ fn probe_con_leche_details_with_policy_env(
         return Err("con-leche probing skipped for `standard` kernel selection".to_string());
     }
     let normalized_tc = normalize_lean_toolchain(lean_toolchain);
-    if normalized_tc != PINNED_CON_LECHE_TOOLCHAIN {
+    if !pin_free && normalized_tc != PINNED_CON_LECHE_TOOLCHAIN {
         return Err(format!(
             "toolchain `{normalized_tc}` does not exactly match pinned `{PINNED_CON_LECHE_TOOLCHAIN}`"
         ));
@@ -742,10 +767,16 @@ fn probe_con_leche_details_with_policy_env(
         .map_err(|e| e.to_string())?;
     check_con_leche_checkout_boundary(&bin, workspace_root)?;
     let bin_digest = compute_file_sha256_hex(&bin).map_err(|e| e.to_string())?;
-    check_con_leche_digest_policy(&bin_digest, workspace_root, require_receipt_env, allowlist_env)?;
+    let eff_require_receipt = if pin_free { None } else { require_receipt_env };
+    check_con_leche_digest_policy(&bin_digest, workspace_root, eff_require_receipt, allowlist_env)?;
     check_con_leche_help_capabilities(&bin, CON_LECHE_PROBE_HELP_TIMEOUT)?;
+    let rev = if !pin_free || normalized_tc == PINNED_CON_LECHE_TOOLCHAIN {
+        PINNED_CON_LECHE_REV.to_string()
+    } else {
+        format!("pin-free:{}", &bin_digest[..12.min(bin_digest.len())])
+    };
     Ok(ProbedConLeche {
-        rev: PINNED_CON_LECHE_REV.to_string(),
+        rev,
         binary_path: bin,
         bin_digest,
     })
@@ -780,6 +811,7 @@ pub fn probe_con_leche_support_for_selection_with_bin_env(
         con_leche_bin_env,
         std::env::var_os(CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV).as_deref(),
         std::env::var_os(CON_LECHE_ALLOWLIST_SHA256_ENV).as_deref(),
+        pin_free_enabled(),
     )
     .ok()
     .map(|p| p.rev)
@@ -848,6 +880,7 @@ pub fn resolve_kernel_engine_in_workspace_with_trust(
         std::env::var_os(ALIEN_BIN_ENV).as_deref(),
         std::env::var_os(ALIEN_SHA256_ENV).as_deref(),
         trusted_path,
+        pin_free_enabled(),
     )
 }
 
@@ -879,6 +912,27 @@ pub fn resolve_kernel_engine_in_workspace_with_policy_env(
     require_receipt_env: Option<&OsStr>,
     allowlist_env: Option<&OsStr>,
 ) -> Result<KernelProvenance> {
+    resolve_kernel_engine_in_workspace_with_policy_env_and_pin_free(
+        requested,
+        lean_toolchain,
+        workspace_root,
+        con_leche_bin_env,
+        require_receipt_env,
+        allowlist_env,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_kernel_engine_in_workspace_with_policy_env_and_pin_free(
+    requested: KernelEngineSelection,
+    lean_toolchain: &str,
+    workspace_root: Option<&Path>,
+    con_leche_bin_env: Option<&OsStr>,
+    require_receipt_env: Option<&OsStr>,
+    allowlist_env: Option<&OsStr>,
+    pin_free: bool,
+) -> Result<KernelProvenance> {
     resolve_kernel_engine_inner(
         requested,
         lean_toolchain,
@@ -889,6 +943,7 @@ pub fn resolve_kernel_engine_in_workspace_with_policy_env(
         std::env::var_os(ALIEN_BIN_ENV).as_deref(),
         std::env::var_os(ALIEN_SHA256_ENV).as_deref(),
         false,
+        pin_free,
     )
 }
 
@@ -903,13 +958,14 @@ fn resolve_kernel_engine_inner(
     alien_bin_env: Option<&OsStr>,
     alien_sha256_env: Option<&OsStr>,
     trusted_path: bool,
+    pin_free: bool,
 ) -> Result<KernelProvenance> {
     let lean_toolchain = normalize_lean_toolchain(lean_toolchain);
     let probe_res = match workspace_root {
-        Some(root) => probe_con_leche_details_with_policy_env(requested, &lean_toolchain, Some(root), con_leche_bin_env, require_receipt_env, allowlist_env),
+        Some(root) => probe_con_leche_details_with_policy_env(requested, &lean_toolchain, Some(root), con_leche_bin_env, require_receipt_env, allowlist_env, pin_free),
         None => Err(format!("con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`")),
     };
-    let alien_res = probe_alien_details_with_policy_env(requested, workspace_root, alien_bin_env, alien_sha256_env);
+    let alien_res = probe_alien_details_with_policy_env(requested, workspace_root, alien_bin_env, alien_sha256_env, pin_free);
     let routed_tag = crate::c_abi::route_kernel_engine(requested.to_c_abi_tag(), probe_res.is_ok(), alien_res.is_ok(), trusted_path);
     let Some(kernel_engine) = ResolvedKernelEngine::from_c_abi_tag(routed_tag) else {
         let probe_err = match requested {
@@ -922,7 +978,7 @@ fn resolve_kernel_engine_inner(
     let mut prov = KernelProvenance {
         requested_engine: requested, kernel_engine, lean_toolchain: lean_toolchain.clone(),
         con_leche_rev: None, con_leche_bin_digest: None, alien_rev: None, alien_bin_digest: None,
-        fallback_reason: None, con_leche_bin_path: None, alien_bin_path: None, export: None,
+        fallback_reason: None, con_leche_bin_path: None, alien_bin_path: None, export: None, pin_free,
     };
     match kernel_engine {
         ResolvedKernelEngine::Standard if requested == KernelEngineSelection::Auto => {
@@ -1354,7 +1410,7 @@ pub fn verify_and_run_con_leche_olean(
         )
     })?;
     verify_resolved_con_leche_binary(bin_path, expected_digest)?;
-    let report = verify_olean_modules_with_con_leche(
+    let mut report = verify_olean_modules_with_con_leche(
         bin_path,
         search_paths,
         root_modules,
@@ -1362,6 +1418,9 @@ pub fn verify_and_run_con_leche_olean(
         requested_jobs,
         scratch_tmpdir,
     )?;
+    if let Some(ref rev) = prov.con_leche_rev {
+        report.con_leche_rev = rev.clone();
+    }
     evaluate_con_leche_outcome(prov, report, context)
 }
 
@@ -1403,6 +1462,7 @@ fn probe_alien_details_with_policy_env(
     workspace_root: Option<&Path>,
     alien_bin_env: Option<&OsStr>,
     alien_sha256_env: Option<&OsStr>,
+    pin_free: bool,
 ) -> std::result::Result<ProbedConLeche, String> {
     if !matches!(requested, KernelEngineSelection::Alien | KernelEngineSelection::BothAlien) {
         return Err("alien probing skipped".to_string());
@@ -1418,7 +1478,12 @@ fn probe_alien_details_with_policy_env(
             return Err(format!("alien binary SHA-256 `{lower}` is not in `{ALIEN_SHA256_ENV}` allowlist"));
         }
     }
-    Ok(ProbedConLeche { rev: PINNED_ALIEN_REV.to_string(), binary_path: bin, bin_digest })
+    let rev = if !pin_free || alien_sha256_env.is_some() {
+        PINNED_ALIEN_REV.to_string()
+    } else {
+        format!("pin-free:{}", &bin_digest[..12.min(bin_digest.len())])
+    };
+    Ok(ProbedConLeche { rev, binary_path: bin, bin_digest })
 }
 
 pub fn verify_resolved_alien_binary(path: &Path, expected_sha256: &str) -> Result<()> {
@@ -3567,7 +3632,7 @@ exit 0
             alien_bin_digest: None,
             fallback_reason: None,
             con_leche_bin_path: None,
-            alien_bin_path: None, export: None,
+            alien_bin_path: None, export: None, pin_free: false,
         };
         let native_prov = KernelProvenance {
             con_leche_bin_digest: Some(
@@ -3596,7 +3661,7 @@ exit 0
                 alien_bin_digest: None,
                 fallback_reason: None,
                 con_leche_bin_path: None,
-                alien_bin_path: None, export: None,
+                alien_bin_path: None, export: None, pin_free: false,
             };
             assert_eq!(
                 std_prov.shard_cache_digest(),
@@ -3615,7 +3680,7 @@ exit 0
                 alien_bin_digest: None,
                 fallback_reason: None,
                 con_leche_bin_path: None,
-                alien_bin_path: None, export: None,
+                alien_bin_path: None, export: None, pin_free: false,
             };
             assert!(
                 prov.shard_cache_digest().is_some(),
@@ -3636,7 +3701,7 @@ exit 0
             alien_bin_digest: None,
             fallback_reason: None,
             con_leche_bin_path: None,
-            alien_bin_path: None, export: None,
+            alien_bin_path: None, export: None, pin_free: false,
         };
         let dig_a = "1".repeat(64);
         let dig_b = "2".repeat(64);
@@ -3908,6 +3973,44 @@ exit 0
             }
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pin_free_con_leche_non_pinned_toolchain_and_digest_separation() {
+        let root = unique_test_dir("pinfree-cl");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin = root.join("bin").join("con-leche");
+        write_exec_script(&bin, VALID_FAKE_CON_LECHE_SCRIPT);
+        let rc_tc = "leanprover/lean4:v4.37.0-rc2";
+
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env_and_pin_free(
+            KernelEngineSelection::ConLeche, rc_tc, Some(&ws), Some(bin.as_os_str()), None, None, false,
+        ).is_err());
+
+        let prov_pf = resolve_kernel_engine_in_workspace_with_policy_env_and_pin_free(
+            KernelEngineSelection::ConLeche, rc_tc, Some(&ws), Some(bin.as_os_str()), None, None, true,
+        ).unwrap();
+        assert_eq!(prov_pf.kernel_engine, ResolvedKernelEngine::ConLeche);
+        assert!(prov_pf.pin_free && prov_pf.con_leche_rev.as_deref().is_some_and(|r| r.starts_with("pin-free:")));
+        assert!(prov_pf.ci_action_kernel_tag().ends_with(":pin-free"));
+
+        let mut json = serde_json::json!({});
+        prov_pf.insert_json_fields(&mut json);
+        assert_eq!(json.get("pin_free").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(json.get("kernel_pinned").and_then(|v| v.as_bool()), Some(false));
+
+        let mut prov_pinned_same = prov_pf.clone();
+        prov_pinned_same.pin_free = false;
+        assert_ne!(prov_pf.shard_cache_digest(), prov_pinned_same.shard_cache_digest());
+        assert_ne!(prov_pf.ci_action_kernel_tag(), prov_pinned_same.ci_action_kernel_tag());
+
+        let wrong_sha = "0".repeat(64);
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env_and_pin_free(
+            KernelEngineSelection::ConLeche, rc_tc, Some(&ws), Some(bin.as_os_str()), None, Some(OsStr::new(&wrong_sha)), true,
+        ).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

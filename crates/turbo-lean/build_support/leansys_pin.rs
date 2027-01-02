@@ -145,3 +145,31 @@ pub fn enforce_lean_sys_pin(lean_dir: &Path) -> Result<String, String> {
     }
     Ok(pinned)
 }
+
+/// Returns true when a `TURBO_LEAN_PIN_FREE` value opts into pin-free mode.
+pub fn is_pin_free_value(val: Option<&str>) -> bool {
+    val.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Enforce the `lean-sys` pin strictly by default, or return `Ok(None)` together with a warning
+/// message when `pin_free` is true and verification fails.
+pub fn enforce_lean_sys_pin_with_mode(
+    lean_dir: &Path,
+    pin_free: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    match enforce_lean_sys_pin(lean_dir) {
+        Ok(rev) => Ok((Some(rev), None)),
+        Err(err) if pin_free => Ok((
+            None,
+            Some(format!(
+                "TURBO_LEAN_PIN_FREE=1: relaxed lean-sys pin check: {err}"
+            )),
+        )),
+        Err(err) => Err(err),
+    }
+}

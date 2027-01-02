@@ -5421,6 +5421,7 @@ pub fn run_ci_verify_command(
         per_file_interfaces,
     );
     ver_receipt.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
+    ver_receipt.bind_pin_free(kernel_prov.pin_free);
     let resolved_ci_csimp_posture = match ci_build_csimp_posture {
         Some(p) => Some(p),
         None => crate::zygote::compute_project_transitive_csimp_posture_digest(
@@ -5576,6 +5577,7 @@ fn build_pr_verification_receipt(
         classification.per_file_interfaces.clone(),
     );
     rec.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
+    rec.bind_pin_free(kernel_prov.pin_free);
     rec
 }
 

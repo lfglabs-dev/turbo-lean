@@ -216,3 +216,18 @@ fn repo_lean_dir_passes_the_gate() {
         .expect("the repository's own lean/ must pass its pin gate");
     assert_eq!(rev.len(), 40, "the enforced pin is a full revision: {rev}");
 }
+
+#[test]
+fn enforce_lean_sys_pin_with_mode_strict_vs_pin_free() {
+    let f = fixture("pinfree-mode");
+    write_lakefile(&f.0, "main");
+    write_manifest(&f.0, PIN_A);
+    assert!(leansys_pin::enforce_lean_sys_pin_with_mode(&f.0, false).is_err());
+    let (rev, warn) = leansys_pin::enforce_lean_sys_pin_with_mode(&f.0, true).unwrap();
+    assert_eq!(rev, None);
+    assert!(warn.is_some_and(|w| w.contains("TURBO_LEAN_PIN_FREE=1")));
+    assert!(leansys_pin::is_pin_free_value(Some("1")));
+    assert!(leansys_pin::is_pin_free_value(Some("true")));
+    assert!(!leansys_pin::is_pin_free_value(Some("0")));
+    assert!(!leansys_pin::is_pin_free_value(None));
+}
