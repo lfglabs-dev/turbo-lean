@@ -1623,9 +1623,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
     // Charge bound plain workers before replay, including fan-out and crash retries.
     let spawn_zygote_worker = |limit| -> Result<ZygoteChild> {
         let mut w = spawn_zygote_worker_with_guard(limit, None)?;
-        if closure.binding() == ClosureBinding::Bound {
+        // Ephemeral sandbox workers accept exactly one audit request.
+        if sandbox.is_none() && closure.binding() == ClosureBinding::Bound {
             let warm = attach_host_closure_digest(&format!("{}\t\tstrict\n", imports_csv), host_closure_digest);
-            let WorkerReqOutcome::Reply(rep) = run_worker_req(&mut w, &warm, "warm plain worker") else { anyhow::bail!("Zygote worker failed during import admission"); };
+            let rep = match run_worker_req(&mut w, &warm, "warm plain worker") {
+                WorkerReqOutcome::Reply(rep) => rep,
+                WorkerReqOutcome::TimedOut { .. } => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                WorkerReqOutcome::Crashed(diag) => anyhow::bail!("Zygote import admission failed: {}", diag.message),
+            };
             let pss = measure_process_pss_or_rss_mb(w.pid()).max(1);
             anyhow::ensure!(w.admission.reconcile_pss_mb(pss, true, true), "Warmed Zygote worker PSS ({pss} MiB) exceeds total Zygote RSS budget");
             if rep.ok && rep.import_ok { w.cold_import_us = Some(rep.import_us); }
@@ -2519,7 +2524,10 @@ pub(super) fn eval_with_zygote_pool_attempt(
     if worker.is_some() {
         mark_closure_snapshot_used(host_closure_digest);
     }
-    if std::time::Instant::now() >= deadline {
+    let admission_timed_out = |err: &anyhow::Error| {
+        err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    };
+    let mut admission_timeout = || {
         let mut rep = ZygoteEvalReply::timed_out_reply(
             eval_mode,
             request_started.elapsed().as_micros() as u64,
@@ -2535,10 +2543,16 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 "cross-file fan-out fell back to the serial arm: {reason}"
             ));
         }
-        return Ok((rep, ClosureBinding::Unproven, executed_identity));
+        rep
+    };
+    if std::time::Instant::now() >= deadline {
+        return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity));
     }
     if worker.is_none() {
-        worker = Some(acquire_worker(None)?);
+        worker = match acquire_worker(None) {
+            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity)),
+            result => Some(result?),
+        };
     }
 
     let mut w = worker.unwrap();
@@ -2562,6 +2576,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         }
         match spawn_zygote_worker(None) {
             Ok(retry_w) => w = retry_w,
+            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity)),
             Err(_) => {
                 let mut diag = first_diag;
                 diag.message = format!("{} (respawn failed)", diag.message);
