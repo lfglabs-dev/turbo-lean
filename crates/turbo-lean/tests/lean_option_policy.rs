@@ -281,7 +281,7 @@ impl Drop for Server {
     }
 }
 
-fn start_option_server(dir: &Path, real_auditor: Option<&Path>) -> (Server, String) {
+fn start_option_server(dir: &Path) -> (Server, String) {
     use std::{
         net::TcpListener,
         time::{Duration, Instant},
@@ -302,10 +302,8 @@ fn start_option_server(dir: &Path, real_auditor: Option<&Path>) -> (Server, Stri
                 "option-test",
             ])
             .env("TURBO_LEAN_HOME", dir)
+            .env("TURBO_LEAN_STAGING_DIR", dir.join("staging"))
             .env("TURBO_LEAN_NO_DAEMON", "1");
-        if let Some(real) = real_auditor {
-            cmd.env("TURBO_LEAN_TEST_REAL_AUDITOR", real);
-        }
         let mut server = Server(
             cmd.stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -338,7 +336,7 @@ fn start_option_server(dir: &Path, real_auditor: Option<&Path>) -> (Server, Stri
 #[test]
 fn http_lean_args_fail_closed_on_every_endpoint() {
     let dir = temp_test_dir("turbo_option_http");
-    let (server, addr) = start_option_server(&dir, None);
+    let (server, addr) = start_option_server(&dir);
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(180))
         .build();
@@ -588,9 +586,8 @@ fn source_bypasses_never_certify_with_daemon_disabled() {
 
 #[test]
 fn http_stock_lean_fallback_rejects_source_bypasses() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = temp_test_dir("turbo_option_http_fallback");
-    let (server, addr) = start_option_server(&dir, None);
+    let (server, addr) = start_option_server(&dir);
     let post = |addr: &str, source: &str, decl: &str, key: &str| {
         let result = ureq::post(&format!("http://{addr}/check-shard"))
             .timeout(std::time::Duration::from_secs(180))
@@ -614,39 +611,8 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
     assert_eq!(warm["zygote_used"], true, "{warm}");
     drop(server);
 
-    // Simulate an unavailable interactive worker, while retaining the real artifact auditor.
-    // Publish a new inode: cached worker executables may be hard-linked to the shared cache.
-    let bins = dir.join("fastcheck_bins");
-    let worker = fs::read_dir(&bins)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.extension().is_none()
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("turbo_zygote_")
-        })
-        .unwrap();
-    let real = dir.join("real-auditor");
-    fs::copy(&worker, &real).unwrap();
-    let wrapper = dir.join("unavailable-worker");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\ncase \"$1\" in --*) exec \"$TURBO_LEAN_TEST_REAL_AUDITOR\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n",
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    // Give the replacement its own seal, or the server will restore the shared
-    // worker on startup. Replace both inodes without modifying shared files.
-    let seal = dir.join("unavailable-worker.blake3");
-    let digest = blake3::hash(&fs::read(&wrapper).unwrap());
-    fs::write(&seal, digest.to_hex().as_bytes()).unwrap();
-    fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::rename(seal, worker.with_extension("blake3")).unwrap();
-    fs::rename(wrapper, worker).unwrap();
-    let (server, addr) = start_option_server(&dir, Some(&real));
+    replace_interactive_workers(&dir);
+    let (server, addr) = start_option_server(&dir);
     let good = post(
         &addr,
         "set_option maxHeartbeats 400000\ntheorem fallback_good : True := True.intro",
@@ -683,5 +649,64 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
         "{missing}"
     );
     drop(server);
+    remove_temp_dir(&dir);
+}
+
+// The server can prewarm a different toolchain from the one requested over
+// HTTP. Keep the matching auditor for every worker in this private fixture.
+fn replace_interactive_workers(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bins = dir.join("fastcheck_bins");
+    let workers: Vec<_> = fs::read_dir(&bins)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_none()
+                && path.file_name().unwrap().to_string_lossy().starts_with("turbo_zygote_")
+                && path.is_file()
+        })
+        .collect();
+    assert!(!workers.is_empty(), "warm request produced no workers");
+    for worker in workers {
+        fs::copy(&worker, worker.with_extension("real")).unwrap();
+        let wrapper = dir.join("unavailable-worker");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \"$1\" in --*) exec \"$0.real\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        // Give the replacement its own seal, or the server will restore the shared
+        // worker on startup. Replace both inodes without modifying shared files.
+        let seal = dir.join("unavailable-worker.blake3");
+        let digest = blake3::hash(&fs::read(&wrapper).unwrap());
+        fs::write(&seal, digest.to_hex().as_bytes()).unwrap();
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(seal, worker.with_extension("blake3")).unwrap();
+        fs::rename(wrapper, &worker).unwrap();
+    }
+}
+
+#[test]
+fn fallback_preserves_each_toolchain_auditor() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_test_dir("turbo_option_auditors");
+    let bins = dir.join("fastcheck_bins");
+    fs::create_dir_all(&bins).unwrap();
+    let workers = [
+        bins.join("turbo_zygote_old"),
+        bins.join("turbo_zygote_current"),
+    ];
+    for (i, path) in workers.iter().enumerate() {
+        fs::write(path, format!("#!/bin/sh\necho {i}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    replace_interactive_workers(&dir);
+    for (i, path) in workers.iter().enumerate() {
+        let audit = Command::new(path).arg("--audit").output().unwrap();
+        assert!(audit.status.success());
+        assert_eq!(audit.stdout, format!("{i}\n").as_bytes());
+        assert!(Command::new(path).output().unwrap().stdout.is_empty());
+    }
     remove_temp_dir(&dir);
 }
