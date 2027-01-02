@@ -64,7 +64,7 @@ partial def globMatch : List Char → List Char → Bool
     `Lean.trustCompiler`, `Lean.ofReduceBool`, or `Lean.ofReduceNat`. -/
 def isAllowedAxiom (patterns : List String) (ax : Name) : Bool :=
   isAllowedStandardAxiom ax ||
-    (ax != Name.mkSimple ("sor" ++ "ryAx") &&
+    (!ax.isAnonymous && ax != Name.mkSimple ("sor" ++ "ryAx") &&
      ax != Name.mkStr2 "Lean" ("trust" ++ "Compiler") &&
      ax != Name.mkStr2 "Lean" ("ofReduce" ++ "Bool") &&
      ax != Name.mkStr2 "Lean" ("ofReduce" ++ "Nat") &&
@@ -165,8 +165,8 @@ def constAxiomEdgesInEnv (env : Environment) (cinfo : ConstantInfo) (skipThmValu
     Bool × Array Name × Array Name :=
   match cinfo with
   | .axiomInfo v =>
-    let exportedAxs : Array Name :=
-      Id.run ((Lean.collectAxioms v.name : ReaderT Environment Id (Array Name)).run env)
+    let (axs, unresolved) := TurboLean.StatementHash.auditDependencies env v.name
+    let exportedAxs := if unresolved.isEmpty then axs else axs.push .anonymous
     (exportedAxs.contains v.name, v.type.getUsedConstants ++ exportedAxs, exportedAxs)
   | other =>
     let (isAx, deps) := constAxiomEdges other skipThmValue
@@ -520,7 +520,7 @@ def checkStructuralClique (patterns : List String) (peers : Array Name) (fresh :
         defs.forM addAsAxiom
         defs.mapM fun d => do
           let v ← unfoldCliqueAuxThms fresh d.value
-          return { d with value := (← Structural.preprocess v fresh 0) }
+          return { d with value := (← turbo_structural_preprocess v fresh defs) }
       let perms ← withoutModifyingEnv do
         defs.forM addAsAxiom
         let info ← getFixedParamsInfo defs
@@ -1201,7 +1201,8 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
   for (n, _) in env.constants.map₂.toList do
     if ownedByTarget targets fastMap n then
       matched := true
-      let axs : Array Name := Id.run ((Lean.collectAxioms n : ReaderT Environment Id (Array Name)).run env)
+      let (axs, unresolved) := TurboLean.StatementHash.auditDependencies env n
+      unless unresolved.isEmpty do return none
       for ax in axs do
         let s := canonicalName ax
         if !(seen[s]?.getD false) then

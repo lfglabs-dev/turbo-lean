@@ -134,6 +134,7 @@ def provedRunsIsForbiddenUnwaiverableAxiom (ax : Name) :
     some ("trustCompiler", .compilerTrustAx)
   else if ax == Name.mkStr2 "Lean" ("ofReduce" ++ "Bool") ||
           ax == Name.mkStr2 "Lean" ("ofReduce" ++ "Nat") ||
+          (s.splitOn "._native.decide.").length > 1 ||
           (s.splitOn "._native.native_decide.").length > 1 ||
           (s.splitOn "._native.bv_decide.").length > 1 then
     some ("native_decide", .nativeDecideAx)
@@ -159,7 +160,7 @@ partial def provedRunsCollectLcnfConsts (c : Lean.Compiler.LCNF.Code .pure)
 partial def provedRunsCollectIrCalls (b : Lean.IR.FnBody)
     (acc : Std.HashSet Name := {}) : Std.HashSet Name :=
   match b with
-  | .vdecl _ _ (.fap c _) rest | .vdecl _ _ (.pap c _) rest =>
+  | .vdecl _ _ (.fap c ..) rest | .vdecl _ _ (.pap c ..) rest =>
     provedRunsCollectIrCalls rest (acc.insert c)
   | .vdecl _ _ _ rest => provedRunsCollectIrCalls rest acc
   | .jdecl _ _ v rest =>
@@ -690,7 +691,7 @@ def provedRunsAuditCliMain
           if !seenUnwaiverable.contains msg then
             seenUnwaiverable := seenUnwaiverable.insert msg
             unwaiverable := unwaiverable.push msg
-        let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+        let axs ← TurboLean.StatementHash.checkedAxioms env c
         for ax in axs do
           if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom ax then
             declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
@@ -862,10 +863,10 @@ def provedRunsAuditCliMain
         seenUnwaiverable := seenUnwaiverable.insert msg
         unwaiverable := unwaiverable.push msg
 
-  let computeTrustBoundariesFor (c : Name) : List TurboLean.ProvedRuns.TrustBoundaryKind :=
+  let computeTrustBoundariesFor (c : Name) : IO (List TurboLean.ProvedRuns.TrustBoundaryKind) :=
     if !isNonSysrootConst c then
-      []
-    else Id.run do
+      pure []
+    else do
       let mut kinds : List TurboLean.ProvedRuns.TrustBoundaryKind := []
       if Lean.isExtern env c then
         kinds := kinds ++ [.externAttr]
@@ -878,7 +879,7 @@ def provedRunsAuditCliMain
         if ci.isPartial && (Lean.Compiler.isUnsafeRecName? c).isNone then
           kinds := kinds ++ [.partialDecl]
         if ci matches .axiomInfo _ then
-          let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+          let axs ← TurboLean.StatementHash.checkedAxioms env c
           let isRealAxiom := axs.contains c
           if isRealAxiom && !isAllowedStandardAxiom c && (provedRunsIsForbiddenUnwaiverableAxiom c).isNone then
             kinds := kinds ++ [.customAxiom]
@@ -892,7 +893,7 @@ def provedRunsAuditCliMain
         seenUnwaiverable := seenUnwaiverable.insert msg
         unwaiverable := unwaiverable.push msg
     if isNonSysrootConst c then
-      let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+      let axs ← if env.contains c then TurboLean.StatementHash.checkedAxioms env c else pure #[]
       for ax in axs do
         if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom ax then
           declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
@@ -975,7 +976,7 @@ def provedRunsAuditCliMain
         lcnfIrDeps := nodeLcnfIrDeps[c]?.getD []
         implByTarget := nodeImplTarget[c]?.getD none
         unwaiverable := declUnwaiverableMap[c]?.getD []
-        trustBoundaries := computeTrustBoundariesFor c
+        trustBoundaries := ← computeTrustBoundariesFor c
       }
       certDecls := certDecls.push declNode
 
@@ -992,11 +993,11 @@ def provedRunsAuditCliMain
   for (l, r, _) in equivBridges do
     rawTwinBridgePairs := (l, r) :: rawTwinBridgePairs
   for (fromD, toD, thmD) in csimpRawEdges do
-    let thmPure :=
-      if thmD.isAnonymous then true
-      else
-        let axs : Array Name := Id.run ((Lean.collectAxioms thmD : ReaderT Environment Id (Array Name)).run env)
-        axs.all isAllowedStandardAxiom
+    let thmPure ←
+      if thmD.isAnonymous then pure true
+      else do
+        let axs ← TurboLean.StatementHash.checkedAxioms env thmD
+        pure (axs.all isAllowedStandardAxiom)
     if thmPure then
       rawTwinBridgePairs :=
         (provedRunsNodeId fromD, provedRunsNodeId toD) :: rawTwinBridgePairs
