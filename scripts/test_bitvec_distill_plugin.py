@@ -32,7 +32,7 @@ class BitvecDistillPluginTests(unittest.TestCase):
             "available_constants": [],
             "budget_ms": 25,
         })
-        self.assertEqual(r2["new_body_src"], "by decide")
+        self.assertEqual(r2["new_body_src"], "by decide +revert")
 
         for r in (r1, r2):
             self.assertNotIn("bv_decide", r["new_body_src"])
@@ -69,7 +69,7 @@ class BitvecDistillPluginTests(unittest.TestCase):
             "available_constants": [],
         })
         self.assertEqual(cex_shift["kind"], "counterexample_found")
-        self.assertEqual(cex_shift["suggested_hypothesis"], "k < 32")
+        self.assertEqual(cex_shift["suggested_hypothesis"], "k = 0")
 
         guarded_shift = mod.handle_req({
             "stmt_src": "(x : BitVec 32) (k : Nat) (hk : k < 32) : ((x <<< k) >>> k) = x",
@@ -92,7 +92,45 @@ class BitvecDistillPluginTests(unittest.TestCase):
             "available_constants": [],
         })
         self.assertEqual(guarded_min["kind"], "rewritten_proof")
-        self.assertEqual(guarded_min["new_body_src"], "by decide")
+        self.assertEqual(guarded_min["new_body_src"], "by decide +revert")
+
+    def test_no_counterexample_from_partial_matches(self):
+        for stmt in (
+            "(x : BitVec 8) : (0#8 - x) = (0#8 - x) ∧ 128#8 = 128#8",
+            "(x : BitVec 8) (k : Nat) : k = 0 → ((x <<< k) >>> k) = x",
+            "(x : UInt8) (k : UInt8) : ((x <<< k) >>> k) = x",
+            "(x : BitVec 8) (k : Nat) (h : k < 1) : ((x >>> k) <<< k) = x",
+        ):
+            self.assertNotEqual(mod.handle_req({"stmt_src": stmt, "body_src": "by simp"}).get("kind"),
+                                "counterexample_found")
+
+    def test_unknown_binders_and_non_identifiers(self):
+        for stmt in ("{x : BitVec 8} : x = x", "(f : Nat → Nat) : f 0 = 0",
+                     "(x : BitVec " + "9" * 5000 + ") : x = x"):
+            self.assertEqual(mod.handle_req({"stmt_src": stmt, "body_src": "by simp"}), {})
+        self.assertEqual(mod._select_simp_lemmas("x ^^^ x", ["BitVec.xor_zero]"]), [])
+
+    def test_lean_elaborates_generated_finite_proofs_and_checks_witnesses(self):
+        statements = [
+            ": (BitVec.ofNat 32 0x1234 ^^^ BitVec.ofNat 32 0x1234) = 0#32",
+            "(x : BitVec 8) : (x ^^^ x) = 0#8",
+            "(x : Fin 16) : x = x",
+            "(a b : Nat) (h : a < b) : a + 1 ≤ b",
+            "(x : BitVec 8) (hx : x != 128#8) : (((if (x &&& 128#8) != 0#8 then 0#8 - x else x) &&& 128#8) == 0#8) = true",
+        ]
+        lines = ["import Std"]
+        for stmt in statements:
+            result = mod.handle_req({"stmt_src": stmt, "body_src": "by simp"})
+            lines.append(f"example {stmt} := {result['new_body_src']}")
+        lines.extend([
+            "example : ((1#32 <<< (32 : Nat)) >>> (32 : Nat)) ≠ 1#32 := by decide",
+            "example : ((1#32 >>> (32 : Nat)) <<< (32 : Nat)) ≠ 1#32 := by decide",
+            "example : ((128#8 <<< (1 : Nat)) >>> (1 : Nat)) ≠ 128#8 := by decide",
+            "example : (0#8 - 128#8) &&& 128#8 ≠ 0#8 := by decide",
+        ])
+        result = subprocess.run(["lean", "--stdin"], cwd=ROOT / "lean", text=True,
+                                input="\n".join(lines), capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_fail_closed_invalid_and_already_minimal_inputs_and_cli_jsonl(self) -> None:
         for bad in (
@@ -116,7 +154,7 @@ class BitvecDistillPluginTests(unittest.TestCase):
         lines = proc.stdout.strip().splitlines()
         self.assertEqual(len(lines), 2)
         self.assertEqual(json.loads(lines[0]), {})
-        self.assertEqual(json.loads(lines[1])["new_body_src"], "by decide")
+        self.assertEqual(json.loads(lines[1])["new_body_src"], "by decide +revert")
 
 
 if __name__ == "__main__":

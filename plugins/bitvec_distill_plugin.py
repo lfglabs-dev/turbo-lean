@@ -20,79 +20,71 @@ OP_STEMS = (
     ("==", ("beq",)), ("=", ("eq",)), ("<", ("lt",)), ("≤", ("le",)), ("<=", ("le",)),
     ("toNat", ("toNat",)), ("ofNat", ("ofNat",)), ("msb", ("msb",)), ("zeroExtend", ("zeroExtend",)),
 )
-BOUND_TY_RE = re.compile(r"\(([^():]+):\s*(BitVec\s+(\d+)|UInt(8|16|32|64)|Fin\s+(\d+)|Nat|Int|Bool)\s*\)")
+NAME = r"[A-Za-z][A-Za-z0-9_']*"
+BINDER = re.compile(rf"\(({NAME}(?: {NAME})*)\s*:\s*([^():]+)\)\s*")
+TYPE = re.compile(r"(BitVec |Fin |UInt)([0-9]{1,3})")
 
 
-def _split_top_level_colon(sig: str) -> str:
-    depth = 0
-    for i, ch in enumerate(sig):
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}" and depth > 0:
-            depth -= 1
-        elif ch == ":" and depth == 0 and sig[i : i + 2] != ":=":
-            return sig[i + 1 :].strip()
-    return sig.strip()
+def _signature(stmt: str):
+    """Only parse complete, explicit binder lists. Never infer binders from the goal."""
+    rest = " ".join(stmt.split())
+    if any(t in rest for t in (":=", "--", "/-", "«", "»", '"')):
+        return None
+    binders = {}
+    hypotheses = []
+    names = set()
+    while match := BINDER.match(rest):
+        rest = rest[match.end():]
+        ty = match[2].strip()
+        for name in match[1].split():
+            if name in names:
+                return None
+            names.add(name)
+            if TYPE.fullmatch(ty) or ty in ("Nat", "Int", "Bool"):
+                binders[name] = ty
+            elif re.fullmatch(rf"{NAME} (?:<|≤|≠|!=) (?:{NAME}|[0-9]+(?:#[0-9]+)?)", ty):
+                hypotheses.append(ty)
+            else:
+                return None
+    if not rest.startswith(":") or not rest[1:].strip():
+        return None
+    return binders, hypotheses, rest[1:].strip()
 
 
-def _extract_binders(stmt: str) -> tuple[list[tuple[str, str, int | None]], str]:
-    sig = stmt.split(":=", 1)[0]
-    binders: list[tuple[str, str, int | None]] = []
-    for m in BOUND_TY_RE.finditer(sig):
-        names_raw, ty_raw = m.group(1).strip(), m.group(2).strip()
-        if not all(re.fullmatch(r"[A-Za-z_][\w']*", n) for n in names_raw.split()):
-            continue
-        width = int(m.group(3) or m.group(4) or m.group(5)) if (m.group(3) or m.group(4) or m.group(5)) else None
-        for n in names_raw.split():
-            binders.append((n, ty_raw, width))
-    return binders, _split_top_level_colon(sig)
-
-
-def _detect_counterexample(stmt: str, binders: list[tuple[str, str, int | None]]) -> dict | None:
-    width_by_var = {n: w for n, ty, w in binders if w is not None and (ty.startswith("BitVec") or ty.startswith("UInt"))}
-    is_bv_var = {n: ty.startswith("BitVec") for n, ty, _ in binders}
-
-    # 1. Unbounded shift round-trip `(x <<< k) >>> k = x` or `(x >>> k) <<< k = x`
-    sh = re.search(
-        r"\(\s*([A-Za-z_]\w*)\s*(<<<|>>>)\s*([A-Za-z_]\w*)\s*\)\s*(<<<|>>>)\s*\3\b(?:\s*\))?\s*=+\s*\1\b",
-        stmt,
+def _counterexample(goal, binders, hypotheses):
+    # A witness is a claim about the full proposition. Unknown premises or an
+    # enclosing implication can invalidate it. Only recognize exact identities.
+    if hypotheses:
+        return None
+    shift = re.fullmatch(
+        rf"\(\(({NAME}) (<<<|>>>) ({NAME})\) (<<<|>>>) \3\) = \1", goal
     )
-    if sh and sh.group(2) != sh.group(4):
-        x_var, k_var = sh.group(1), sh.group(3)
-        w = width_by_var.get(x_var)
-        if w in (8, 16, 32, 64):
-            bounded = bool(re.search(
-                rf"\b{re.escape(k_var)}\s*(?:<|≤|<=)\s*(?:{w}(?!\d)|{w - 1}(?!\d))",
-                stmt,
-            ))
-            if not bounded:
-                lit_sfx = f"#{w}" if is_bv_var.get(x_var) else ""
-                return {
-                    "kind": "counterexample_found",
-                    "witness_summary": f"{x_var} = 1{lit_sfx}, {k_var} = {w} shifts out all {w} bits (returns 0 != 1)",
-                    "suggested_hypothesis": f"{k_var} < {w}",
-                    "accelerator_name": ACCEL,
-                }
-
-    # 2. Two's-complement `intMin` fixed-point negation / sign-bit trap (`0 - x` or `-x`)
-    for var, ty, w in binders:
-        if w not in (8, 16, 32, 64) or not (ty.startswith("BitVec") or ty.startswith("UInt")):
-            continue
-        int_min = 1 << (w - 1)
-        hex_min = f"0x{int_min:x}"
-        has_neg_abs = bool(re.search(rf"(?:0\s*-\s*|-\s*){re.escape(var)}\b", stmt))
-        has_neq_guard = bool(re.search(
-            rf"\b{re.escape(var)}\s*(?:!=|≠)\s*(?:{int_min}(?:#{w})?|{hex_min}(?:#{w})?|intMin)\b",
-            stmt,
-        ))
-        if has_neg_abs and not has_neq_guard and ("intMin" in stmt or hex_min in stmt or str(int_min) in stmt or "!= 0" in stmt):
-            lit = f"{int_min}#{w}" if ty.startswith("BitVec") else hex_min
+    if shift and shift[2] != shift[4] and len(binders) == 2:
+        x, k = shift[1], shift[3]
+        ty = binders.get(x, "")
+        if binders.get(k) == "Nat" and ty in ("BitVec 8", "BitVec 16", "BitVec 32", "BitVec 64"):
+            w = ty.split()[1]
             return {
                 "kind": "counterexample_found",
-                "witness_summary": f"{var} = {lit} (intMin) is fixed under two's-complement negation: 0 - {lit} = {lit}",
-                "suggested_hypothesis": f"{var} != {lit}",
+                "witness_summary": f"{x} = 1#{w}, {k} = {w} shifts out all {w} bits",
+                # Merely bounding k by the width still allows loss of high/low bits.
+                "suggested_hypothesis": f"{k} = 0",
                 "accelerator_name": ACCEL,
             }
+    if len(binders) == 1:
+        x, ty = next(iter(binders.items()))
+        if ty in ("BitVec 8", "BitVec 16", "BitVec 32", "BitVec 64"):
+            w = int(ty.split()[1])
+            sign = f"{1 << (w - 1)}#{w}"
+            zero = f"0#{w}"
+            if goal == (f"(((if ({x} &&& {sign}) != {zero} then {zero} - {x} else {x})"
+                        f" &&& {sign}) == {zero}) = true"):
+                return {
+                    "kind": "counterexample_found",
+                    "witness_summary": f"{x} = {sign} is fixed by negation and retains the sign bit",
+                    "suggested_hypothesis": f"{x} != {sign}",
+                    "accelerator_name": ACCEL,
+                }
     return None
 
 
@@ -103,7 +95,7 @@ def _select_simp_lemmas(stmt: str, avail: list[str]) -> list[str]:
             active_stems.update(stems)
     selected: list[str] = []
     for c in avail:
-        if any(c.startswith(p) for p in DOMAIN_PREFIXES):
+        if c.startswith(DOMAIN_PREFIXES) and re.fullmatch(rf"{NAME}(?:\.{NAME})+", c):
             low = c.lower()
             if not active_stems or any(st.lower() in low for st in active_stems):
                 if c not in selected:
@@ -130,8 +122,11 @@ def handle_req(req: object) -> dict:
     if body_norm in MINIMAL_BODIES:
         return {}
 
-    binders, concl = _extract_binders(stmt)
-    if cex := _detect_counterexample(stmt, binders):
+    signature = _signature(stmt)
+    if signature is None:
+        return {}
+    binders, hypotheses, concl = signature
+    if cex := _counterexample(concl, binders, hypotheses):
         return cex
 
     if not any(t in body_norm for t in ("simp", "aesop", "rw")):
@@ -143,7 +138,7 @@ def handle_req(req: object) -> dict:
         return {}
 
     has_eq_or_ord = any(op in concl for op in ("=", "==", "<", "≤", "<=", ">", "≥", ">=", "true", "false"))
-    if not binders and has_eq_or_ord and any(k in stmt for k in ("BitVec", "UInt", "Fin", "Nat", "Bool", "#")):
+    if not binders and not hypotheses and has_eq_or_ord and any(k in stmt for k in ("BitVec", "UInt", "Fin", "Nat", "Bool", "#")):
         return {
             "kind": "rewritten_proof",
             "new_body_src": "by decide",
@@ -151,24 +146,18 @@ def handle_req(req: object) -> dict:
             "estimated_speedup_hint": "14.5x",
         }
 
-    if len(binders) == 1 and binders[0][2] is not None:
-        _, ty, w = binders[0]
-        small_decidable = (ty.startswith("BitVec") and 1 <= w <= 8) or (ty.startswith("Fin") and 1 <= w <= 256)
-        skip_toks = {"if", "then", "else", "let", "in", "match", "with", "fun", "true", "false"} | {n for n, _, _ in binders}
-        has_uninterp = any(
-            m.group(1) not in skip_toks and m.group(2) not in skip_toks
-            for m in re.finditer(r"\b([a-z]\w*)\s+([A-Za-z_]\w*)", concl)
-        ) and "BitVec." not in concl
-        if small_decidable and has_eq_or_ord and not has_uninterp and "opaque" not in stmt:
+    if len(binders) == 1 and has_eq_or_ord:
+        match = TYPE.fullmatch(next(iter(binders.values())))
+        if match and 1 <= int(match[2]) <= {"BitVec ": 8, "Fin ": 256, "UInt": 0}[match[1]]:
             return {
                 "kind": "rewritten_proof",
-                "new_body_src": "by decide",
+                "new_body_src": "by decide +revert",
                 "accelerator_name": ACCEL,
                 "estimated_speedup_hint": "9.2x",
             }
 
     is_bitwise = any(k in stmt for k in ("BitVec", "UInt", "&&&", "|||", "^^^", "~~~", "<<<", ">>>"))
-    if not is_bitwise and any(ty in ("Nat", "Int") or ty.startswith("Fin") for _, ty, _ in binders):
+    if not is_bitwise and any(ty in ("Nat", "Int") or ty.startswith("Fin") for ty in binders.values()):
         has_linear_only = not re.search(r"\b[A-Za-z_]\w*\s*\*\s*[A-Za-z_]\w*\b", concl)
         if has_linear_only and has_eq_or_ord:
             return {
@@ -206,7 +195,7 @@ if __name__ == "__main__":
         if line.strip():
             try:
                 req = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 print("{}", flush=True)
                 continue
             print(json.dumps(handle_req(req)), flush=True)
