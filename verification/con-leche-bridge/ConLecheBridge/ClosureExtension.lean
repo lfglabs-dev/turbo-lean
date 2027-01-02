@@ -167,4 +167,81 @@ theorem checkDecls_extension_accepts_prefix_with_model (V : Type w) [SetTheory V
     exact ⟨fe₁.env, hpre, henv, henv ▸ Cached.streamEnv_consts _ _,
       bridgeModelOfAccept V hpre⟩
 
+theorem driver_turbo_olean_constant_empty_never_exits_zero (V : Type w) [SetTheory V]
+    {jobsStr dirs : String} {jobs : Nat} {constants roots : List String}
+    {m : Name} {fs : FS} {d : Olean.ModDecoded}
+    {c : Olean.CEntryF Name Expr} {v : Expr} {all : List Name}
+    (hjobs : Driver.jobsCount jobsStr = .ok jobs)
+    (hnamed : c.name ∈ constants.toArray.filterMap Olean.parseConstName)
+    (hcl : Olean.InClosure (Driver.searchPathOf dirs) fs
+      (roots.toArray.filterMap Olean.parseModName) m)
+    (hv : Olean.ViewOf (Driver.searchPathOf dirs) fs m d)
+    (hmem : c ∈ d.constants) (hk : c.kind = .thm v all)
+    (hty : c.type = .const emptyName []) :
+    ¬ ModelIO.CanGive
+      (Driver.runArgs
+        (["--verified", "--jobs=" ++ jobsStr, "--olean", "--search-path=" ++ dirs] ++
+          constants.map ("--constant=" ++ ·) ++ ("--" :: roots)))
+      fs 0 := by
+  rintro ⟨_, _, h⟩
+  obtain ⟨_, _, env, _, -, hd, hchk, -⟩ :=
+    driver_turbo_olean_constant_exit_zero_checks_named_theorem V hjobs hnamed hcl hv hmem hk h
+  exact checkDecls_verified_no_Empty_theorem_accepted V _ _ _ _ _ hd hty env hchk
+
+theorem driver_turbo_olean_failed_read_never_exits_zero
+    {jobsStr dirs : String} {jobs : Nat} {constants roots : List String} {fs : FS}
+    (hjobs : Driver.jobsCount jobsStr = .ok jobs)
+    (hfail : ∀ rd, ¬ ModelIO.CanGive
+      (Olean.readOleansAt (Driver.searchPathOf dirs)
+        (roots.toArray.filterMap Olean.parseModName)
+        (if constants.toArray.isEmpty then none
+         else some (constants.toArray.filterMap Olean.parseConstName)))
+      fs (.ok rd)) :
+    ¬ ModelIO.CanGive
+      (Driver.runArgs
+        (["--verified", "--jobs=" ++ jobsStr, "--olean", "--search-path=" ++ dirs] ++
+          constants.map ("--constant=" ++ ·) ++ ("--" :: roots)))
+      fs 0 := by
+  rintro ⟨_, _, h⟩
+  obtain ⟨hh, hp⟩ := parseArgs_turbo_olean_invocation jobsStr dirs jobs constants roots hjobs
+  obtain ⟨_, rd, _, -, hrd, -, -⟩ :=
+    Driver.runArgs_oleans_accept hh (by rw [hp]) (by rw [hp]) (by rw [hp]) (by rw [hp])
+      (by rw [hp]) (by rw [hp]) (by rw [hp]) (by rw [hp]) h
+  rw [hp] at hrd
+  simp only [Driver.Args.rootConstants] at hrd
+  exact hfail rd hrd
+
+theorem checkDecls_extension_rejects_false_thm (V : Type w) [SetTheory V]
+    {pins : List NatOpPinSet} {maxNatSize : Nat} {ds extra : Array Declaration}
+    {cv : ConstantVal} {v : Expr}
+    (hmem : Declaration.thmDecl cv v ∈ ds ∨ Declaration.thmDecl cv v ∈ extra)
+    (hty : cv.type = .const falseName []) :
+    ∀ env', Cached.checkDecls .verified pins maxNatSize (ds ++ extra) ≠ .ok env' :=
+  no_False_theorem_accepted V pins maxNatSize (ds ++ extra) (Array.mem_append.mpr hmem) hty
+
+theorem checkDecls_extension_rejects_empty_thm (V : Type w) [SetTheory V]
+    {pins : List NatOpPinSet} {maxNatSize : Nat} {ds extra : Array Declaration}
+    {cv : ConstantVal} {v : Expr}
+    (hmem : Declaration.thmDecl cv v ∈ ds ∨ Declaration.thmDecl cv v ∈ extra)
+    (hty : cv.type = .const emptyName []) :
+    ∀ env', Cached.checkDecls .verified pins maxNatSize (ds ++ extra) ≠ .ok env' :=
+  checkDecls_verified_no_Empty_theorem_accepted V pins maxNatSize (ds ++ extra) cv v
+    (Array.mem_append.mpr hmem) hty
+
+theorem checkDecls_extension_preserves_prefix_find (V : Type w) [SetTheory V]
+    {pins : List NatOpPinSet} {maxNatSize : Nat} {ds extra : Array Declaration}
+    {env env' : Env} {n : Name} {ci : ConstantInfo}
+    (hpre : Cached.checkDecls .verified pins maxNatSize ds = .ok env)
+    (hacc : Cached.checkDecls .verified pins maxNatSize (ds ++ extra) = .ok env')
+    (hf : env.find? n = some ci) :
+    env'.find? n = some ci := by
+  obtain ⟨env₀, hpre₀, -, hconsts, -⟩ := checkDecls_extension_accepts_prefix_with_model V hacc
+  cases hpre₀.symm.trans hpre
+  have hmem : ci ∈ env'.consts := by
+    rw [hconsts]
+    exact List.mem_append_right _ (Env.find?_mem hf)
+  have hnd : NodupNames env' := (Cached.checkDecls_inv (V := V) hacc).names
+  have hname : ci.name = n := by simpa using List.find?_some hf
+  simpa [hname] using Cached.find?_of_mem_nodup hnd hmem
+
 end ConLecheBridge
