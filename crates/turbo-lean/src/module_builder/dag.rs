@@ -17449,15 +17449,20 @@ mod tests {
             let disagree = "comment/string scanners disagree: fail-closed";
             let recorded = "target_needs [\"Base\"]";
             let flag = "Unsupported effective Lean compiler flag";
+            let absolute = "Unsupported path `/-` for `libName`";
+            let nested = "Unsupported `libName` `-/`: must be a single relative file-name stem";
             for (field, opener, want) in [
                 // A read field: the flag check refuses the value itself.
                 ("moreLeanArgs", "#[\"/-\"]", flag),
                 ("moreLeanArgs", "#[\"--\"]", flag),
                 ("moreLeanArgs", "#[\"-/\"]", flag),
-                // A passive field the trust does not read: the `needs` below is still recorded.
-                ("libName", "\"/-\"", recorded),
+                // Slash-bearing library stems fail the path gate. Valid source
+                // paths containing the same delimiters must retain the needs.
+                ("libName", "\"/-\"", absolute),
                 ("libName", "\"--\"", recorded),
-                ("libName", "\"-/\"", recorded),
+                ("libName", "\"-/\"", nested),
+                ("srcDir", "\"src/-part\"", recorded),
+                ("srcDir", "\"src-/part\"", recorded),
             ] {
                 let block =
                     format!("lean_lib A where\n  {field} := {opener}\n  needs := #[Base]\n");
@@ -17465,6 +17470,8 @@ mod tests {
                 let read = match parse_lakefile_lean(&dir, &lean, false) {
                     Err(e) if format!("{e:#}").contains(disagree) => disagree.to_string(),
                     Err(e) if format!("{e:#}").contains(flag) => flag.to_string(),
+                    Err(e) if format!("{e:#}").contains(absolute) => absolute.to_string(),
+                    Err(e) if format!("{e:#}").contains(nested) => nested.to_string(),
                     Err(e) => format!("other error: {e:#}"),
                     Ok(pkg) => {
                         let a = pkg.libs.iter().find(|l| l.name == "A").expect("library A");
