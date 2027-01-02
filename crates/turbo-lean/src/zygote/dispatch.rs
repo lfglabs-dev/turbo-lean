@@ -1620,8 +1620,32 @@ pub(super) fn eval_with_zygote_pool_attempt(
             }
         };
 
+    let admission_timed_out = |err: &anyhow::Error| {
+        err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    };
+    let admission_timeout = |miss: Option<String>| {
+        let mut rep = ZygoteEvalReply::timed_out_reply(
+            eval_mode,
+            request_started.elapsed().as_micros() as u64,
+            effective_timeout_ms,
+            0,
+            String::new(),
+            Some(request_identity.clone()),
+        );
+        // H2.3 (review r2 F3): a permit or plan shortage that pushed the body here is
+        // named beside the timeout, never silently folded into it.
+        if let Some(reason) = miss {
+            rep.messages.push(format!(
+                "cross-file fan-out fell back to the serial arm: {reason}"
+            ));
+        }
+        rep
+    };
     // Charge bound plain workers before replay, including fan-out and crash retries.
     let spawn_zygote_worker = |limit| -> Result<ZygoteChild> {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
         let mut w = spawn_zygote_worker_with_guard(limit, None)?;
         // Ephemeral sandbox workers accept exactly one audit request.
         if sandbox.is_none() && closure.binding() == ClosureBinding::Bound {
@@ -1940,6 +1964,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
             while workers.len() < permits.len() {
                 match acquire_worker(pool_rlimit_mb) {
                     Ok(w) => workers.push(w),
+                    Err(err) if admission_timed_out(&err) => {
+                        return Ok((admission_timeout(None), ClosureBinding::Unproven, executed_identity));
+                    }
                     // H2.3: one failed spawn (a process or memory limit)
                     // does not abort the batch once a worker is held; the queue runs at
                     // the reduced width, and the error surfaces with the
@@ -2089,6 +2116,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
                     while retry_workers.len() < permits.len().min(missing.len()) {
                         match spawn_zygote_worker(pool_rlimit_mb) {
                             Ok(w) => retry_workers.push(w),
+                            Err(err) if admission_timed_out(&err) => {
+                                return Ok((admission_timeout(None), ClosureBinding::Unproven, executed_identity));
+                            }
                             Err(e) => {
                                 if spawn_shortfall.is_none() {
                                     spawn_shortfall = Some(e);
@@ -2524,33 +2554,12 @@ pub(super) fn eval_with_zygote_pool_attempt(
     if worker.is_some() {
         mark_closure_snapshot_used(host_closure_digest);
     }
-    let admission_timed_out = |err: &anyhow::Error| {
-        err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-    };
-    let mut admission_timeout = || {
-        let mut rep = ZygoteEvalReply::timed_out_reply(
-            eval_mode,
-            request_started.elapsed().as_micros() as u64,
-            effective_timeout_ms,
-            0,
-            String::new(),
-            Some(request_identity.clone()),
-        );
-        // H2.3 (review r2 F3): a permit or plan shortage that pushed the body here is
-        // named beside the timeout, never silently folded into it.
-        if let Some(reason) = fanout_miss.take() {
-            rep.messages.push(format!(
-                "cross-file fan-out fell back to the serial arm: {reason}"
-            ));
-        }
-        rep
-    };
     if std::time::Instant::now() >= deadline {
-        return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity));
+        return Ok((admission_timeout(fanout_miss.take()), ClosureBinding::Unproven, executed_identity));
     }
     if worker.is_none() {
         worker = match acquire_worker(None) {
-            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity)),
+            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(fanout_miss.take()), ClosureBinding::Unproven, executed_identity)),
             result => Some(result?),
         };
     }
@@ -2576,7 +2585,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         }
         match spawn_zygote_worker(None) {
             Ok(retry_w) => w = retry_w,
-            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(), ClosureBinding::Unproven, executed_identity)),
+            Err(err) if admission_timed_out(&err) => return Ok((admission_timeout(fanout_miss.take()), ClosureBinding::Unproven, executed_identity)),
             Err(_) => {
                 let mut diag = first_diag;
                 diag.message = format!("{} (respawn failed)", diag.message);
