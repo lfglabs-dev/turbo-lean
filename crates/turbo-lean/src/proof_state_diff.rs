@@ -303,20 +303,22 @@ pub fn compute_proof_state_diff(
         Vec::with_capacity(unmatched_after.len());
     for ag in &unmatched_after {
         let parent = select_parent_goal(&before, ag);
-        let parent_keys: HashSet<(String, String)> = parent
-            .map(|g| {
-                g.hyps
-                    .iter()
-                    .map(|(n, t)| (normalize_hygiene_ident(n), t.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let new_hyps: Vec<(String, String)> = ag
-            .hyps
-            .iter()
-            .filter(|(hn, hty)| !parent_keys.contains(&(normalize_hygiene_ident(hn), hty.clone())))
-            .cloned()
-            .collect();
+        let mut remaining = HashMap::new();
+        if let Some(parent) = parent {
+            for (name, ty) in &parent.hyps {
+                *remaining.entry((normalize_hygiene_ident(name), ty)).or_insert(0usize) += 1;
+            }
+        }
+        let mut new_hyps = Vec::new();
+        for hyp in &ag.hyps {
+            if let Some(count) = remaining.get_mut(&(normalize_hygiene_ident(&hyp.0), &hyp.1)) {
+                if *count > 0 {
+                    *count -= 1;
+                    continue;
+                }
+            }
+            new_hyps.push(hyp.clone());
+        }
         opened_entries.push((ag, new_hyps));
     }
 
@@ -326,17 +328,22 @@ pub fn compute_proof_state_diff(
         let ag = &after[ai];
         if bg.case_tag != ag.case_tag {
             if let Some(tag) = ag.case_tag.as_deref().filter(|t| !t.is_empty()) {
-                let pkeys: HashSet<(String, String)> = bg
-                    .hyps
-                    .iter()
-                    .map(|(n, t)| (normalize_hygiene_ident(n), t.clone()))
-                    .collect();
-                let nh: Vec<(String, String)> = ag
-                    .hyps
-                    .iter()
-                    .filter(|(hn, hty)| !pkeys.contains(&(normalize_hygiene_ident(hn), hty.clone())))
-                    .cloned()
-                    .collect();
+                // Match diff_hypotheses by normalized name and occurrence.
+                // A changed type on an aligned binder is a modification.
+                let mut remaining = HashMap::<String, usize>::new();
+                for (name, _) in &bg.hyps {
+                    *remaining.entry(normalize_hygiene_ident(name)).or_default() += 1;
+                }
+                let mut nh = Vec::new();
+                for hyp in &ag.hyps {
+                    if let Some(count) = remaining.get_mut(&normalize_hygiene_ident(&hyp.0)) {
+                        if *count > 0 {
+                            *count -= 1;
+                            continue;
+                        }
+                    }
+                    nh.push(hyp.clone());
+                }
                 tagged_new_hyps.push((tag, nh));
             }
         }
@@ -348,7 +355,16 @@ pub fn compute_proof_state_diff(
     }
 
     let mut grouped_keys: HashSet<(String, String, String)> = HashSet::new();
-    if tagged_new_hyps.len() >= 2 {
+    // A global skip set is safe only when every branch is uniquely identified
+    // and no branch adds the same binder twice. Otherwise emit per goal.
+    let mut tags = HashSet::new();
+    if before.len() == 1 && tagged_new_hyps.len() >= 2
+        && after.iter().all(|ag| ag.case_tag.as_deref().is_some_and(|t| !t.is_empty() && tags.insert(t)))
+        && tagged_new_hyps.iter().all(|(_, hyps)| {
+            let mut seen = HashSet::new();
+            hyps.iter().all(|hyp| seen.insert(hyp))
+        })
+    {
         let mut key_order: Vec<(String, String, String)> = Vec::new();
         let mut key_tags: HashMap<(String, String, String), Vec<String>> = HashMap::new();
         for (tag, new_hyps) in &tagged_new_hyps {
@@ -368,6 +384,7 @@ pub fn compute_proof_state_diff(
         for key in key_order {
             if let Some(tags) = key_tags.get(&key) {
                 if tags.len() >= 2 {
+                    added += tags.len() - 1;
                     grouped_keys.insert(key.clone());
                     grouped_emit.push((format!("[case {}] ", tags.join(", ")), key.1, key.2));
                 }
@@ -502,12 +519,12 @@ fn select_parent_goal<'a>(
     ag: &ParsedGoalBlock,
 ) -> Option<&'a ParsedGoalBlock> {
     if let Some(atag) = ag.case_tag.as_deref().filter(|t| !t.is_empty()) {
-        if let Some(exact_or_prefix) = before.iter().find(|bg| {
+        if let Some(exact_or_prefix) = before.iter().filter(|bg| {
             bg.case_tag
                 .as_deref()
                 .filter(|bt| !bt.is_empty())
                 .is_some_and(|bt| atag == bt || atag.starts_with(&format!("{bt}.")))
-        }) {
+        }).max_by_key(|bg| bg.case_tag.as_ref().map_or(0, String::len)) {
             return Some(exact_or_prefix);
         }
     }
@@ -708,6 +725,33 @@ pub fn record_and_diff_session_goals(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn repeated_binders_keep_their_counts() {
+        let d = compute_proof_state_diff(
+            "h : Nat\n⊢ P",
+            Some("case a\nh : Nat\nh : Nat\n⊢ P\n\ncase b\nh : Nat\nh : Nat\n⊢ Q"),
+        ).unwrap();
+        assert_eq!(d.added, 3, "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "+ [case a, b] h : Nat"));
+        let d = compute_proof_state_diff(
+            "⊢ P", Some("case a\nh : Nat\n⊢ P\n\ncase a\nh : Nat\n⊢ Q"),
+        ).unwrap();
+        assert_eq!(d.added, 3);
+        assert!(!d.compact.contains("case a, a"));
+    }
+
+    #[test]
+    fn aligned_change_is_not_also_a_grouped_addition() {
+        let d = compute_proof_state_diff(
+            "h : OldTy\n⊢ P",
+            Some("case true\nh : NewTy\n⊢ P\n\ncase false\nh : NewTy\n⊢ Q"),
+        ).unwrap();
+        assert_eq!(d.modified, 1);
+        assert!(d.lines.iter().any(|l| l.starts_with("~ [case true] h :")));
+        assert!(!d.lines.iter().any(|l| l.starts_with("+ [case true") && l.contains("h :")));
+        assert!(d.lines.iter().any(|l| l == "+ [case false] h : NewTy"));
+    }
 
     #[test]
     fn test_proof_state_diff_add_remove_modify_hygiene_and_subgoal_ops_under_1ms() {
