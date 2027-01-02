@@ -3111,6 +3111,21 @@ pub(super) fn run_build(
     store: &mut TurboStore, json_output: bool, targets: Vec<String>, project_dir: PathBuf,
     trust_domain: String, pin_level: i64, seed_shards: bool, audit: bool,
 ) -> Result<Option<crate::module_builder::NativeBuildReport>> {
+    run_build_with_mode(store, json_output, targets, project_dir, trust_domain, pin_level, seed_shards, audit, false, false)
+}
+
+pub(crate) fn run_build_for_ingest(
+    store: &mut TurboStore, targets: Vec<String>, project_dir: PathBuf, pin_level: i64, seed_shards: bool,
+) -> Result<Option<crate::module_builder::NativeBuildReport>> {
+    run_build_with_mode(store, true, targets, project_dir, "trusted".to_string(), pin_level, seed_shards, true, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_build_with_mode(
+    store: &mut TurboStore, json_output: bool, targets: Vec<String>, project_dir: PathBuf,
+    trust_domain: String, pin_level: i64, seed_shards: bool, audit: bool,
+    quiet_output: bool, skip_exe_link: bool,
+) -> Result<Option<crate::module_builder::NativeBuildReport>> {
     let _ = ensure_materialized_outputs_replayed_in_store;
     anyhow::ensure!(!seed_shards || audit, "`turbo-lean build --seed-shards` requires `--audit` so seeded theorem shards carry full kernel replay attestation");
     crate::module_builder::reset_lake_inputs_tag_memo();
@@ -3164,7 +3179,7 @@ pub(super) fn run_build(
                     "noop_fastpath": true, "modules_total": rec.modules_total, "modules_up_to_date_reused": rec.modules_total,
                     "modules_compiled": 0, "modules_cached": 0, "elapsed_ms": dur_ms,
                 }));
-                if json_output {
+                if !quiet_output && json_output {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                         "status": "cache_hit", "audited": false, "audit_mode": audit_mode, "build_engine": "noop_fastpath",
                         "trust_domain": &effective_trust_domain, "noop_fastpath": true,
@@ -3172,7 +3187,7 @@ pub(super) fn run_build(
                         "modules_compiled": 0, "modules_cached": 0, "executables_restored": 0,
                         "config_digest": rec.config_digest, "elapsed_ms": dur_ms,
                     }))?);
-                } else {
+                } else if !quiet_output {
                     println!("[turbo-lean] UP-TO-DATE {} ({} modules, {} ms)", project_name, rec.modules_total, dur_ms);
                 }
                 return Ok(None);
@@ -3289,7 +3304,7 @@ pub(super) fn run_build(
                 "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
-            if json_output {
+            if !quiet_output && json_output {
                 let mut obj = serde_json::json!({
                     "status": if cache_hit { "cache_hit" } else { "built" }, "audited": audited, "audit_mode": audit_mode,
                     "build_engine": "native_module_dag", "target_cone_scoped": true, "targets": targets,
@@ -3304,7 +3319,7 @@ pub(super) fn run_build(
                     obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
                 }
                 println!("{}", serde_json::to_string_pretty(&obj)?);
-            } else {
+            } else if !quiet_output {
                 println!("[turbo-lean] BUILT TARGET CONE {} ({} modules: {} reused, {} cached, {} compiled in {} ms)",
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
                     build_report.modules_cached, build_report.modules_compiled, dur_ms);
@@ -3387,7 +3402,7 @@ pub(super) fn run_build(
     };
     let unbound = scoped.is_none();
     let action_key = scoped.unwrap_or_else(|| base_key.clone());
-    let mut local_only = static_local_only || unbound;
+    let mut local_only = static_local_only || unbound || (skip_exe_link && !resolved_exe_targets.is_empty());
     let mut roots = Vec::new();
     for t in &resolved_exe_targets {
         let (p, exe) = find_resolved_exe_cfg(cfg, t).context("missing executable package")?;
@@ -3505,7 +3520,7 @@ pub(super) fn run_build(
                     crate::module_builder::print_lake_trace_log(&arr);
                 }
             }
-            let auto_link_off = targets.is_empty() && preserve;
+            let auto_link_off = skip_exe_link || (targets.is_empty() && preserve);
             if !auto_link_off && !resolved_exe_targets.is_empty() && !executable_closure_is_fresh(&canon_dir, cfg, &resolved_exe_targets) {
                 ensure_clean_pkg_build_dirs(&canon_dir, cfg, false);
                 let _ = crate::module_builder::build_project_modules_native_with_audit(
@@ -3528,14 +3543,14 @@ pub(super) fn run_build(
                 "coalesced_singleflight": coalesced, "action_key": action_key, "interface_hash": interface_hash,
                 "materialized_files": linked, "shards_seeded": seeded_shards, "elapsed_ms": elapsed_ms,
             }));
-            if json_output {
+            if !quiet_output && json_output {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                     "status": "cache_hit", "audited": effective_audit, "audit_mode": audit_mode,
                     "trust_domain": &effective_trust_domain,
                     "coalesced_singleflight": coalesced, "action_key": action_key, "interface_hash": interface_hash,
                     "materialized_files": linked, "shards_seeded": seeded_shards, "elapsed_ms": elapsed_ms
                 }))?);
-            } else {
+            } else if !quiet_output {
                 println!("[turbo-lean] CACHE HIT (coalesced={}) for {} ({} artifacts linked in {} ms)", coalesced, project_name, linked, elapsed_ms);
             }
             if let Some(ref pre_inputs) = noop_pre_inputs {
@@ -3561,6 +3576,10 @@ pub(super) fn run_build(
             }
             crate::module_builder::census_whole_build_hit(elapsed_ms, linked);
             crate::module_builder::census_emit_summary(elapsed_ms as u64, None);
+            if quiet_output {
+                let mc = outputs.iter().filter(|o| o.rel_path.ends_with(".olean")).count();
+                return Ok(Some(crate::module_builder::NativeBuildReport { modules_total: mc, modules_cached: mc, ..Default::default() }));
+            }
         }
         leader_opt => {
             let lease_opt = match leader_opt { Some(SingleflightOutcome::Leader(lease)) => Some(lease), _ => None };
@@ -3678,7 +3697,7 @@ pub(super) fn run_build(
                 .filter(|t| !overlapped_specs.contains(&t.lake_spec))
                 .cloned()
                 .collect();
-            let exes_restored = restore_or_link_executables(store, &remaining_exes)?;
+            let exes_restored = if skip_exe_link { 0 } else { restore_or_link_executables(store, &remaining_exes)? };
             let link_ms = t_link.elapsed().as_millis();
             let has_cone = coverage.prepared(&build_report);
             local_only |= !has_cone;
@@ -3765,7 +3784,7 @@ pub(super) fn run_build(
                 "manifest_hash": manifest_hash, "artifacts_stored": outputs.len(), "materialized_files": linked,
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
-            if json_output {
+            if !quiet_output && json_output {
                 let mut obj = serde_json::json!({
                     "status": "built", "audited": audited, "audit_mode": audit_mode, "build_engine": "native_module_dag",
                     "trust_domain": &effective_trust_domain,
@@ -3783,9 +3802,9 @@ pub(super) fn run_build(
                     obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
                 }
                 println!("{}", serde_json::to_string_pretty(&obj)?);
-            } else if manifest_hash.is_empty() {
+            } else if !quiet_output && manifest_hash.is_empty() {
                 println!("[turbo-lean] BUILT {} (full action not cached)", project_name);
-            } else {
+            } else if !quiet_output {
                 println!("[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)", project_name, linked, &interface_hash[..12], dur_ms);
             }
             // F6: publish the no-op receipt ONLY at final build completion (after `coverage.prepared`,
@@ -3807,6 +3826,9 @@ pub(super) fn run_build(
             }
             // `link_us` carries microseconds (1000× `link_ms`, which stays in the ms log line).
             crate::module_builder::census_emit_summary(dur_ms.max(0) as u64, Some(t_link.elapsed().as_micros() as u64));
+            if quiet_output {
+                return Ok(Some(build_report));
+            }
         }
     }
     Ok(None)

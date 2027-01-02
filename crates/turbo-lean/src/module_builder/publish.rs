@@ -6780,6 +6780,12 @@ pub(crate) fn install_module_accepted_hook(
     ModuleAcceptedHookGuard { prev, _not_send: std::marker::PhantomData }
 }
 
+thread_local! { static ADOPT_ONLY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) struct AdoptOnlyGuard(bool);
+impl Drop for AdoptOnlyGuard { fn drop(&mut self) { ADOPT_ONLY_MODE.with(|c| c.set(self.0)); } }
+pub(crate) fn enter_adopt_only_mode(enabled: bool) -> AdoptOnlyGuard { AdoptOnlyGuard(ADOPT_ONLY_MODE.with(|c| c.replace(enabled))) }
+fn adopt_only_enabled() -> bool { ADOPT_ONLY_MODE.with(|c| c.get()) }
+
 fn notify_module_accepted(mod_name: &str) {
     let cb = ON_MODULE_ACCEPTED.with(|cell| cell.borrow().clone());
     if let Some(cb) = cb {
@@ -8879,6 +8885,9 @@ fn build_project_modules_native_inner(
                                 pending_audit_queue.push_back(mod_name);
                                 return Ok(());
                             }
+                            if adopt_only_enabled() {
+                                anyhow::bail!("replay-only ingest (`--no-compile`) refused to compile `{}` (`{}`): invalid CAS artifacts", mod_name, node.src_path.display());
+                            }
                             let can_spec_compile = !is_untrusted
                                 && !preserve_lake
                                 && !node
@@ -8998,6 +9007,9 @@ fn build_project_modules_native_inner(
                                     pending_audit_queue.push_back(mod_name);
                                     return Ok(());
                                 }
+                            }
+                            if adopt_only_enabled() {
+                                anyhow::bail!("replay-only ingest (`--no-compile`) refused to compile `{}` (`{}`): missing, stale, or incompatible prebuilt artifacts (pass `--allow-compile` to compile missing modules)", mod_name, node.src_path.display());
                             }
                             let can_spec_compile = !is_untrusted
                                 && !preserve_lake
@@ -10254,6 +10266,9 @@ fn build_project_modules_native_inner(
                                         None
                                     };
                                 if post_audit_dig.as_deref() != Some(dig.as_str()) {
+                                    if adopt_only_enabled() {
+                                        anyhow::bail!("replay-only ingest (`--no-compile`) rejected `{}` during kernel replay / KernelGate audit", mod_name);
+                                    }
                                     if spec_unlocked.remove(&mod_name) {
                                         let mut inv_stack: Vec<String> = vec![mod_name.clone()];
                                         let mut seen_inv: HashSet<String> = HashSet::new();

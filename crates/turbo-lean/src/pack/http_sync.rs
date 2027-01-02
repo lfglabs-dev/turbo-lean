@@ -874,102 +874,55 @@ pub(crate) fn ensure_export_not_silently_empty(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn export_pack_file_with_options(
+    store: &TurboStore, output: &std::path::Path, portable_only: bool, signing_key: Option<&str>,
+    cone: Option<&str>, project_dir: Option<&std::path::Path>, delta_from: Option<&std::path::Path>, allow_empty: bool,
+) -> Result<(usize, usize, u64, u64, String, Option<crate::pack::BaseAttestation>)> {
+    if !allow_empty { ensure_export_not_silently_empty(store, None)?; }
+    let cone_filter = if let Some(cone_target) = cone {
+        let proj = match project_dir { Some(p) => p.to_path_buf(), None => std::env::current_dir().context("Failed to resolve current working directory")? };
+        let targets: Vec<&str> = cone_target.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        anyhow::ensure!(!targets.is_empty(), "`--cone` target must be a non-empty module or library name");
+        if targets.len() == 1 {
+            Some(crate::module_builder::build_cone_export_filter(store, &proj, targets[0])?)
+        } else {
+            let (mut merged_actions, mut merged_mods, mut merged_digs) = (HashSet::new(), HashSet::new(), HashSet::new());
+            for target in targets {
+                let f = crate::module_builder::build_cone_export_filter(store, &proj, target)?;
+                if let Some(acts) = f.allowed_actions { merged_actions.extend(acts); }
+                if let Some(mods) = f.allowed_replay_modules { merged_mods.extend(mods); }
+                if let Some(digs) = f.allowed_replay_artifact_digests { merged_digs.extend(digs); }
+            }
+            Some(ExportInclusionFilter { allowed_actions: Some(merged_actions), allowed_replay_modules: Some(merged_mods), allowed_replay_artifact_digests: Some(merged_digs) })
+        }
+    } else { None };
+    let loaded_delta = delta_from.map(load_delta_base_from_path).transpose()?;
+    let empty_set = HashSet::new();
+    let exclude_actions = loaded_delta.as_ref().map_or(&empty_set, |d| &d.exclude_actions);
+    let exclude_blobs = loaded_delta.as_ref().map_or(&empty_set, |d| &d.exclude_blobs);
+    let exclude_replayed = loaded_delta.as_ref().map(|d| &d.exclude_replayed_oleans);
+    let base_attestation = loaded_delta.as_ref().map(|d| d.base_attestation.clone());
+
+    let (acts, blobs, bytes, attestation_digest) = export_pack_with_delta_and_signing_key(
+        store, output, portable_only, exclude_actions, exclude_blobs, exclude_replayed, cone_filter.as_ref(), base_attestation.as_ref(), signing_key,
+    )?;
+    if !allow_empty && delta_from.is_none() {
+        if let Err(e) = ensure_export_not_silently_empty(store, Some((acts, blobs))) { let _ = fs::remove_file(output); return Err(e); }
+    }
+    Ok((acts, blobs, bytes, fs::metadata(output).map(|m| m.len()).unwrap_or(0), attestation_digest, base_attestation))
+}
+
 /// Execute `turbo-lean export` with optional `--delta-from <base.tlpack | base-manifest-json>`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_export_command_with_delta(
-    store: &TurboStore,
-    json: bool,
-    output: std::path::PathBuf,
-    portable_only: bool,
-    signing_key: Option<String>,
-    cone: Option<String>,
-    project_dir: Option<std::path::PathBuf>,
-    delta_from: Option<std::path::PathBuf>,
-    allow_empty: bool,
+    store: &TurboStore, json: bool, output: std::path::PathBuf, portable_only: bool, signing_key: Option<String>,
+    cone: Option<String>, project_dir: Option<std::path::PathBuf>, delta_from: Option<std::path::PathBuf>, allow_empty: bool,
 ) -> Result<()> {
-    if !allow_empty {
-        ensure_export_not_silently_empty(store, None)?;
-    }
-    let cone_filter = if let Some(ref cone_target) = cone {
-        let proj = match project_dir {
-            Some(p) => p,
-            None => {
-                std::env::current_dir().context("Failed to resolve current working directory")?
-            }
-        };
-        let targets: Vec<&str> = cone_target
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        anyhow::ensure!(
-            !targets.is_empty(),
-            "`--cone` target must be a non-empty module or library name"
-        );
-        if targets.len() == 1 {
-            Some(crate::module_builder::build_cone_export_filter(
-                store, &proj, targets[0],
-            )?)
-        } else {
-            let mut merged_actions = HashSet::new();
-            let mut merged_mods = HashSet::new();
-            let mut merged_digs = HashSet::new();
-            for target in targets {
-                let f = crate::module_builder::build_cone_export_filter(store, &proj, target)?;
-                if let Some(acts) = f.allowed_actions {
-                    merged_actions.extend(acts);
-                }
-                if let Some(mods) = f.allowed_replay_modules {
-                    merged_mods.extend(mods);
-                }
-                if let Some(digs) = f.allowed_replay_artifact_digests {
-                    merged_digs.extend(digs);
-                }
-            }
-            Some(ExportInclusionFilter {
-                allowed_actions: Some(merged_actions),
-                allowed_replay_modules: Some(merged_mods),
-                allowed_replay_artifact_digests: Some(merged_digs),
-            })
-        }
-    } else {
-        None
-    };
-    let loaded_delta = match delta_from.as_deref() {
-        Some(base_path) => Some(load_delta_base_from_path(base_path)?),
-        None => None,
-    };
-    let empty_set = HashSet::new();
-    let exclude_actions = loaded_delta
-        .as_ref()
-        .map(|d| &d.exclude_actions)
-        .unwrap_or(&empty_set);
-    let exclude_blobs = loaded_delta
-        .as_ref()
-        .map(|d| &d.exclude_blobs)
-        .unwrap_or(&empty_set);
-    let exclude_replayed = loaded_delta.as_ref().map(|d| &d.exclude_replayed_oleans);
-    let base_attestation = loaded_delta.as_ref().map(|d| &d.base_attestation);
-
-    let (acts, blobs, bytes, attestation_digest) = export_pack_with_delta_and_signing_key(
-        store,
-        &output,
-        portable_only,
-        exclude_actions,
-        exclude_blobs,
-        exclude_replayed,
-        cone_filter.as_ref(),
-        base_attestation,
-        signing_key.as_deref(),
+    let (acts, blobs, bytes, archive_bytes, attestation_digest, base_attestation) = export_pack_file_with_options(
+        store, &output, portable_only, signing_key.as_deref(), cone.as_deref(),
+        project_dir.as_deref(), delta_from.as_deref(), allow_empty,
     )?;
-    // A `--cone` can select nothing audited even when other actions are; a delta may be empty.
-    if !allow_empty && delta_from.is_none() {
-        if let Err(e) = ensure_export_not_silently_empty(store, Some((acts, blobs))) {
-            let _ = fs::remove_file(&output);
-            return Err(e);
-        }
-    }
-    let archive_bytes = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
     if json {
         let mut obj = serde_json::json!({
             "exported_actions": acts,

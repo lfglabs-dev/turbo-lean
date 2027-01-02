@@ -11034,6 +11034,42 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     Some(actual_olean_digest)
 }
 
+pub(crate) fn compute_module_candidate_lake_dep_hashes(
+    cfg: &ProjectConfig, dag: &ModuleDag, node: &ModuleNode,
+    exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
+) -> Result<Vec<String>> {
+    let src_raw = fs::read_to_string(&node.src_path)?;
+    let header = parse_header_info(&src_raw);
+    let raw_imp_dynlibs = compute_module_raw_import_dynlibs(dag, node);
+    let (mut import_entries, mut visiting) = (Vec::new(), HashSet::new());
+    for imp in &header.import_specs {
+        let is_ws_or_pkg = dag.nodes.contains_key(&imp.module)
+            || node.external_olean_deps.iter().any(|(m, _)| m == &imp.module)
+            || resolve_importable_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
+            || cfg.dep_pkgs.iter().any(|dp| resolve_importable_module_in_package(dp, false, &imp.module).is_some())
+            || matches!(resolve_import_site(cfg, &imp.module), ImportSite::Module(_) | ImportSite::Prebuilt(_));
+        if !is_ws_or_pkg {
+            if is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &imp.module) { continue; }
+            return Ok(Vec::new());
+        }
+        import_entries.extend(lake_import_trace_entries(node.is_module, imp, &compute_lake_export_info(cfg, dag, node, &imp.module, exp_memo, &mut visiting)?));
+    }
+    let Some(candidates) = resolve_trace_target_candidates(
+        cfg, &node.pkg_root, &node.target_name, node.is_exe_target, &node.module_name,
+        node.platform_independent, &node.lean_options, &node.strong_args, &[],
+    ) else { return Ok(Vec::new()); };
+    let (src_h, mut out) = (lake_hash_text(&src_raw), Vec::new());
+    for cand in candidates.iter().filter(|c| c.matchable_by_hash()) {
+        if let Some(hex) = compute_expected_lake_module_dep_hash_for_candidate(
+            cfg, &node.pkg_name, &node.pkg_base_name, cand, &node.module_name,
+            node.is_module, &node.src_path, src_h, import_entries.clone(), &raw_imp_dynlibs,
+        ).map(|h| format!("{h:016x}")) {
+            if !out.contains(&hex) { out.push(hex); }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

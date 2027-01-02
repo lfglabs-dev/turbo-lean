@@ -317,6 +317,22 @@ enum Commands {
         #[arg(long)]
         allow_empty: bool,
     },
+    /// Ingest Lake CAS / release archive / `.lake/build` via kernel replay into CAS & optional `.tlpack`
+    Ingest {
+        targets: Vec<String>,
+        #[arg(short = 'p', long, default_value = ".")] project_dir: PathBuf,
+        #[arg(long)] lake_cache: Option<PathBuf>,
+        #[arg(long)] mappings: Option<PathBuf>,
+        #[arg(long)] lake_archive: Option<PathBuf>,
+        #[arg(short, long)] output: Option<PathBuf>,
+        #[arg(long, default_value_t = true)] portable_only: bool,
+        #[arg(long)] signing_key: Option<String>,
+        #[arg(long)] cone: Option<String>,
+        #[arg(long)] delta_from: Option<PathBuf>,
+        #[arg(long, default_value_t = false)] allow_compile: bool,
+        #[arg(long, default_value_t = 0)] pin_level: i64,
+        #[arg(long, default_value_t = false)] seed_shards: bool,
+    },
     /// Import and BLAKE3-verify a .tlpack CAS bundle into local SQLite & CAS
     Import {
         /// Input .tlpack file path
@@ -1885,6 +1901,7 @@ fn run(cli: Cli) -> Result<()> {
         } => (Some(project_dir.clone()), Some(base.as_str())),
         Commands::CiVerify { base: None, .. } => (None, None),
         Commands::Build { project_dir, .. }
+        | Commands::Ingest { project_dir, .. }
         | Commands::SeedShards { project_dir, .. }
         | Commands::SeedOleans { project_dir, .. }
         | Commands::HydrateTraces { project_dir } => (Some(project_dir.clone()), None),
@@ -3189,6 +3206,14 @@ fn run(cli: Cli) -> Result<()> {
             delta_from,
             allow_empty,
         ),
+
+        Commands::Ingest {
+            targets, project_dir, lake_cache, mappings, lake_archive, output,
+            portable_only, signing_key, cone, delta_from, allow_compile, pin_level, seed_shards,
+        } => pack::run_ingest_command(&mut store, cli.json, pack::IngestOptions {
+            targets, project_dir, lake_cache, mappings, lake_archive, output,
+            portable_only, signing_key, cone, delta_from, allow_compile, pin_level, seed_shards,
+        }),
 
         Commands::Import {
             input,
