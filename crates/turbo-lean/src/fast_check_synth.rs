@@ -564,7 +564,7 @@ fn synth_uint_corners(
         match r % 4 {
             0 => corners[(r as usize / 4) % corners.len()],
             1 => ((r >> 8) % 64) & max_v,
-            _ => (r >> 8) & max_v,
+            _ => r.rotate_right(8) & max_v,
         }
     };
     SynthVal::UInt { bits: w, val, is_bitvec, is_usize }
@@ -3045,7 +3045,7 @@ fn eval_projection(base: &SynthVal, field: &str) -> Option<SynthVal> {
         (SynthVal::UInt { val, .. } | SynthVal::Fin { val, .. }, "val" | "toNat") => {
             Some(SynthVal::Nat(*val))
         }
-        (SynthVal::UInt { bits, val, is_bitvec: true, .. }, f @ ("msb" | "toInt")) => {
+        (SynthVal::UInt { bits, val, is_bitvec: true, .. }, f @ ("msb" | "toInt" | "abs")) => {
             eval_bitvec_method(*bits, *val, f, &[])
         }
         (SynthVal::Int(i), "natAbs") => Some(SynthVal::Nat(i.unsigned_abs())),
@@ -3813,7 +3813,11 @@ fn synthesize_non_vacuous_hypothesis(
             }
             (SynthType::BitVec(w), SynthVal::UInt { val: v, .. }) => {
                 let bits = (*w).clamp(1, 64);
-                cands.push(format!("{nm} != {v}#{bits}"));
+                // Prefer a narrow exclusion only for exhaustively checked domains.
+                let exclusion = format!("{nm} != {v}#{bits}");
+                if bits <= 8 && prepared.params.len() == 1 {
+                    cands.push(exclusion.clone());
+                }
                 let (hi, half) = (1u64 << (bits - 1), 1u64 << (bits / 2));
                 if *v >= hi {
                     cands.push(format!("{nm} < {hi}#{bits}"));
@@ -3821,6 +3825,7 @@ fn synthesize_non_vacuous_hypothesis(
                 if bits >= 2 && *v >= half && half < hi {
                     cands.push(format!("{nm} < {half}#{bits}"));
                 }
+                cands.push(exclusion);
             }
             (
                 SynthType::UInt8 | SynthType::UInt16 | SynthType::UInt32 | SynthType::UInt64 | SynthType::USize,
@@ -3872,7 +3877,9 @@ fn synthesize_non_vacuous_hypothesis(
             continue;
         }
 
-        let (mut satisfied, mut ok) = (0u64, true);
+        let mut first_witness = None;
+        let mut distinct = false;
+        let mut ok = true;
         let total = small_bv.map(|(w, _)| 1u64 << w).unwrap_or(sweep);
         for idx in 0..total {
             let row = if let Some((w, is_bitvec)) = small_bv {
@@ -3885,14 +3892,20 @@ fn synthesize_non_vacuous_hypothesis(
             };
             match eval_prepared(&aug, ctx, &row, None, None) {
                 Some(EvalOutcome::PreconditionSkipped) => {}
-                Some(EvalOutcome::Satisfied) => satisfied += 1,
+                Some(EvalOutcome::Satisfied) => {
+                    if let Some(first) = &first_witness {
+                        distinct |= first != &row;
+                    } else {
+                        first_witness = Some(row);
+                    }
+                }
                 Some(EvalOutcome::Violated { .. }) | None => {
                     ok = false;
                     break;
                 }
             }
         }
-        if ok && satisfied >= 2 {
+        if ok && distinct {
             return Some(cand);
         }
     }
@@ -3905,6 +3918,31 @@ mod tests {
 
     fn mk_binders(pairs: &[(&str, &str)]) -> Vec<(Vec<String>, String)> {
         pairs.iter().map(|(n, t)| (vec![(*n).to_string()], (*t).to_string())).collect()
+    }
+
+    #[test]
+    fn signed_methods_and_full_width_sampling() {
+        let bv = |val| SynthVal::UInt { bits: 8, val, is_bitvec: true, is_usize: false };
+        assert_eq!(eval_projection(&bv(255), "abs"), Some(bv(1)));
+        assert_eq!(eval_projection(&bv(128), "abs"), Some(bv(128)));
+        assert_eq!(eval_projection(&bv(128), "msb"), Some(SynthVal::Bool(true)));
+        assert_eq!(eval_projection(&bv(128), "toInt"), Some(SynthVal::Int(-128)));
+        assert_eq!(eval_bitvec_method(8, 255, "slt", &[bv(0)]), Some(SynthVal::Bool(true)));
+        assert_eq!(eval_bitvec_method(8, 255, "sle", &[bv(255)]), Some(SynthVal::Bool(true)));
+        assert_eq!(eval_bitvec_method(8, 128, "sshiftRight", &[SynthVal::Nat(8)]), Some(bv(255)));
+        let sample = synth_uint_corners(64, true, false, 44, 0, 0x82);
+        assert!(matches!(sample, SynthVal::UInt { val, .. } if val >> 56 == 0x82));
+    }
+
+    #[test]
+    fn repeated_samples_do_not_count_as_distinct_witnesses() {
+        for (bound, expected) in [(1, None), (2, Some("x != 1#32"))] {
+            let hyp = format!("x <= {bound}#32");
+            let binders = mk_binders(&[("x", "BitVec 32"), ("h", &hyp)]);
+            let out = run_typed_synth_fastcheck("", "distinct", &binders, "x * x != 1#32", 256, 20).unwrap();
+            assert!(out.violations > 0);
+            assert_eq!(out.suggested_hypothesis.as_deref(), expected);
+        }
     }
 
     #[test]
@@ -3938,7 +3976,7 @@ mod tests {
         let out = run_typed_synth_fastcheck("", "nilpotent_sq", &mk_binders(&base), prop, 64, 20).unwrap();
         assert!(!out.verified && out.witness_summary.contains("65536"), "{}", out.witness_summary);
         let hyp = out.suggested_hypothesis.clone().expect("expected hypothesis repair");
-        assert!(hyp == "x != 65536#32" || hyp == "x < 65536#32", "{hyp}");
+        assert_eq!(hyp, "x < 65536#32");
 
         let mut ok_b = mk_binders(&base);
         ok_b.push((vec!["h3".to_string()], hyp));
