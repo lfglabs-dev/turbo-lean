@@ -6,6 +6,8 @@
 `*.ltar`), a raw `LAKE_CACHE_DIR`, a Lake release archive (`.tar.gz` / `.tgz` / `.tar.zst` /
 `.tar`), or a warm `.lake/build`.
 
+For a release, use a fresh, dedicated store, for example `turbo-lean --cache-dir "$(mktemp -d)" --json ingest -p . -o release.tlpack`. Without `--cone`, export can include eligible actions already in the store from other projects. Positional targets select what to build and replay. The export filter does not restrict archive extraction or replay.
+
 ## Input modes
 
 ### 1. Staged Lake CAS (`outputs.jsonl` + `*.ltar`)
@@ -26,6 +28,8 @@ turbo-lean --json ingest -p . --lake-cache "$LAKE_CACHE_DIR" -o release.tlpack
 ```
 
 ### 3. Release archive (`lake pack` / `lake upload`)
+
+Lake archives can include `bin/`. Ingest skips those entries and restores only `lib/` and `ir/`.
 
 Accepts `.tar.gz`, `.tgz`, `.tar.zst`, or uncompressed `.tar` archives:
 
@@ -97,7 +101,7 @@ turbo-lean --json build --audit -p .
 | `-o`, `--output <FILE>` | Destination `.tlpack` bundle path. |
 | `--portable-only` | Export only portable artifacts (omit host-specific native outputs). |
 | `--signing-key <KEY>` | Ed25519 signing key (seed hex or path) for attesting the `.tlpack`. |
-| `--cone <TARGET>` | Restrict ingestion and export to the import cone of `<TARGET>`. |
+| `--cone <TARGET>` | Restrict the exported bundle to the import cone of `<TARGET>`. |
 | `--delta-from <FILE>` | Emit a delta `.tlpack` relative to a baseline `.tlpack` manifest. |
 | `--allow-compile` | Allow compiling missing `.olean` modules instead of `--no-compile`. |
 | `--pin-level <LEVEL>` | Pin-level metadata recorded on exported store entries. |

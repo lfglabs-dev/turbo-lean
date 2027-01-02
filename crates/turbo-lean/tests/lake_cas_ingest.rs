@@ -61,6 +61,11 @@ fn ingest_lake_cache_and_archive_to_tlpack_zero_compile() {
         assert!(v["exported_actions"].as_u64().unwrap_or(0) >= 2 && fs::metadata(pack).unwrap().len() > 0, "{tag}: {v}");
     }
     let _ = fs::remove_dir_all(proj.join(".lake/build"));
+    let repeat = tl_json(&t.0.join("c-m3"), &t.0.join("h-m3"), &["ingest", "-p", p, "--lake-archive", tgz.to_str().unwrap()]);
+    assert_eq!(repeat["modules_total"], 2, "{repeat}");
+    assert_eq!(repeat["modules_compiled"], 0, "{repeat}");
+    assert!(!bin.join("probe-tool").exists());
+    let _ = fs::remove_dir_all(proj.join(".lake/build"));
     let (cn, hn) = (t.0.join("c-new"), t.0.join("h-new"));
     tl_json(&cn, &hn, &["import", b1.to_str().unwrap(), "--allow-unattested-trusted"]);
     let b = tl_json(&cn, &hn, &["build", "--audit", "--project-dir", p]);

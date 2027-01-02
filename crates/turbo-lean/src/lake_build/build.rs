@@ -3402,7 +3402,8 @@ fn run_build_with_mode(
     };
     let unbound = scoped.is_none();
     let action_key = scoped.unwrap_or_else(|| base_key.clone());
-    let mut local_only = static_local_only || unbound || (skip_exe_link && !resolved_exe_targets.is_empty());
+    // Ingest needs a per-module report even if a previous whole-build action matches.
+    let mut local_only = static_local_only || unbound || skip_exe_link;
     let mut roots = Vec::new();
     for t in &resolved_exe_targets {
         let (p, exe) = find_resolved_exe_cfg(cfg, t).context("missing executable package")?;
