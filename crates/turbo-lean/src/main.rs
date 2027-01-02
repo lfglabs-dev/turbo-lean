@@ -173,6 +173,9 @@ enum Commands {
         /// Optional trust-isolated `slean` toolchain directory or `lean` binary for `--olean` module compilation (`SLEAN_PACK=0 SLEAN_CDN=0`; isolated in `slean_untrusted` CAS unless `--audit` replays every `.olean` through stock Lean's kernel)
         #[arg(long, env = "TURBO_LEAN_SLEAN_BACKEND")]
         slean_backend: Option<PathBuf>,
+        /// Relax exact kernel/toolchain/build-pin checks (records `pin_free: true`, `kernel_pinned: false`)
+        #[arg(long, default_value_t = false)]
+        pin_free: bool,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -230,6 +233,9 @@ enum Commands {
         /// run, instead of re-checking every dependent with Lake (for proof-only edits)
         #[arg(long, default_value_t = false)]
         disallow_statement_changes: bool,
+        /// Relax exact kernel/toolchain/build-pin checks (records `pin_free: true`, `kernel_pinned: false`)
+        #[arg(long, default_value_t = false)]
+        pin_free: bool,
     },
     /// Read-only public-signature & dependent blast-radius analyzer (`turbo-lean impact <file>` or `turbo-lean impact --changed-from <git-rev>`)
     Impact {
@@ -401,6 +407,9 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Relax exact kernel/toolchain/build-pin checks (records `pin_free: true`, `kernel_pinned: false`)
+        #[arg(long, default_value_t = false)]
+        pin_free: bool,
     },
     /// Seed TheoremProofCAS with theorem shards from verified/hygienic project modules in a single SQLite transaction
     SeedShards {
@@ -496,6 +505,9 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Relax exact kernel/toolchain/build-pin checks (records `pin_free: true`, `kernel_pinned: false`)
+        #[arg(long, default_value_t = false)]
+        pin_free: bool,
     },
     /// Unified sub-millisecond to few-millisecond agent verification funnel:
     /// Stage 0 (hygiene & cone cache) -> Stage 1 (spec vacuity & certified fast-check with hypothesis suggestion) -> Stage 2 (Zygote kernel verification)
@@ -1965,6 +1977,8 @@ fn run(cli: Cli) -> Result<()> {
         std::env::var(splitter::EXCLUDE_FROM_CONFIG_ENV).as_deref() == Ok("1");
     let kernel_from_config =
         std::env::var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV).as_deref() == Ok("1");
+    let pin_free_from_config =
+        std::env::var(kernel::PIN_FREE_FROM_CONFIG_ENV).as_deref() == Ok("1");
     if matches!(&cli.command, Commands::CiVerify { base: None, .. }) {
         // Neither checkout policy nor inherited allowlists can authorize CI
         // without a trusted revision, in either execution mode.
@@ -1996,6 +2010,10 @@ fn run(cli: Cli) -> Result<()> {
         if kernel_from_config {
             std::env::remove_var(kernel::KERNEL_ENGINE_ENV);
             std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
+        }
+        if pin_free_from_config {
+            std::env::remove_var(kernel::PIN_FREE_ENV);
+            std::env::remove_var(kernel::PIN_FREE_FROM_CONFIG_ENV);
         }
         eprintln!("[turbo-lean] ci-verify without --base: using restrictive default policy (no project allowlists)");
     }
@@ -2058,6 +2076,19 @@ fn run(cli: Cli) -> Result<()> {
         std::env::remove_var(kernel::KERNEL_ENGINE_ENV);
         std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
     }
+    if pin_free_from_config && dir.is_none() {
+        std::env::remove_var(kernel::PIN_FREE_ENV);
+        std::env::remove_var(kernel::PIN_FREE_FROM_CONFIG_ENV);
+    }
+    let cli_pin_free = matches!(
+        &cli.command,
+        Commands::Build { pin_free: true, .. }
+            | Commands::Check { pin_free: true, .. }
+            | Commands::CiVerify { pin_free: true, .. }
+            | Commands::PrVerify { pin_free: true, .. }
+    );
+    let caller_pin_free_env = !pin_free_from_config && kernel::pin_free_enabled();
+    let mut config_pin_free = false;
     let cli_kernel_override = match &cli.command {
         Commands::Check { kernel, .. }
         | Commands::CiVerify { kernel, .. }
@@ -2083,6 +2114,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
+        config_pin_free = shm_cache::toml_value(&config, "kernel", "pin_free")
+            .map(|v| shm_cache::unquote_toml_scalar(&v))
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            });
         // W1.5-CSIMP-D layered resolution: a pinned revision, config provenance, or an
         // untrusted `check`/`build` route forces the checkout config as the base (ambient
         // inherited overrides are ignored, like `pr-verify`); otherwise an explicitly supplied
@@ -2302,6 +2341,17 @@ fn run(cli: Cli) -> Result<()> {
             std::env::remove_var(kernel::KERNEL_ENGINE_ENV);
             std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
         }
+    }
+    if cli_pin_free || caller_pin_free_env || config_pin_free {
+        std::env::set_var(kernel::PIN_FREE_ENV, "1");
+        if !cli_pin_free && !caller_pin_free_env && config_pin_free {
+            std::env::set_var(kernel::PIN_FREE_FROM_CONFIG_ENV, "1");
+        } else {
+            std::env::remove_var(kernel::PIN_FREE_FROM_CONFIG_ENV);
+        }
+    } else {
+        std::env::remove_var(kernel::PIN_FREE_ENV);
+        std::env::remove_var(kernel::PIN_FREE_FROM_CONFIG_ENV);
     }
 
     module_builder::ensure_caller_lean_path_utf8()?;

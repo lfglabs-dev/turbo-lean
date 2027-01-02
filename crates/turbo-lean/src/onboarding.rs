@@ -744,11 +744,40 @@ fn claude_local_entry(dirs: &[&Path]) -> Option<(PathBuf, Value)> {
 /// tables nothing reads (#798 item 3).
 fn project_config_checks(root: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
+    let toml = crate::shm_cache::find_nearest_project_toml(Some(root))
+        .and_then(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?)));
     if ["lakefile.lean", "lakefile.toml"]
         .iter()
         .any(|n| root.join(n).is_file())
     {
-        checks.push(match crate::module_builder::resolve_project_config(root) {
+        let prev_ex = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+        let mut applied_excl = false;
+        if prev_ex.is_none() {
+            if let Some((_, ref text)) = toml {
+                let excl = crate::shm_cache::toml_string_array(text, "project", "exclude")
+                    .unwrap_or_default();
+                if !excl.is_empty() {
+                    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                    std::env::set_var(crate::splitter::EXCLUDE_ENV, excl.join(","));
+                    std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, canon_root);
+                    applied_excl = true;
+                }
+            }
+        }
+        let outcome = crate::module_builder::resolve_project_config(root)
+            .and_then(|cfg| crate::lake_build::validate_output_layout(&cfg, &[]));
+        if applied_excl {
+            match prev_ex {
+                Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+                None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+            }
+            match prev_root {
+                Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+                None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+            }
+        }
+        checks.push(match outcome {
             Ok(_) => Check::new("project_config", Status::Ok, "Lake config passes the static gate", None),
             Err(e) => Check::new(
                 "project_config",
@@ -758,10 +787,7 @@ fn project_config_checks(root: &Path) -> Vec<Check> {
             ),
         });
     }
-    let toml = crate::shm_cache::find_nearest_project_toml(Some(root));
-    if let Some((path, text)) =
-        toml.and_then(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?)))
-    {
+    if let Some((path, text)) = toml {
         if let Some(warning) = crate::shm_cache::unknown_project_toml_warning(&text) {
             checks.push(Check::new(
                 "turbo_lean_toml",

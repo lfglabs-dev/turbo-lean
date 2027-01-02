@@ -410,8 +410,12 @@ fn main() {
     // `"rev"`, and (when readable) the checked-out package `HEAD` must all
     // name one revision; a mismatch fails the build naming every revision
     // and the hand-fix.
-    if let Err(err) = leansys_pin::enforce_lean_sys_pin(&lean_dir) {
-        panic!("{err}");
+    println!("cargo:rerun-if-env-changed=TURBO_LEAN_PIN_FREE");
+    let pin_free = leansys_pin::is_pin_free_value(env::var("TURBO_LEAN_PIN_FREE").ok().as_deref());
+    match leansys_pin::enforce_lean_sys_pin_with_mode(&lean_dir, pin_free) {
+        Ok((_, Some(warn))) => println!("cargo:warning={warn}"),
+        Ok((_, None)) => {}
+        Err(err) => panic!("{err}"),
     }
     let lean_sys_olean = lean_sys_lib.join("LeanSys.olean");
     let lean_sys_gate_olean = lean_sys_lib.join("LeanSys/Gate.olean");

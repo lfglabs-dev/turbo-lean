@@ -32,6 +32,8 @@ pub struct VerificationReceipt {
     pub kernel_engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lean_toolchain: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin_free: bool,
     #[serde(default)]
     pub con_leche_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -575,6 +577,16 @@ impl VerificationReceipt {
         blake3::hash(&serde_json::to_vec(&payload).unwrap()).to_hex().to_string()
     }
 
+    fn bind_pin_free_hash(base: String, pin_free: bool) -> String {
+        if !pin_free { return base; }
+        let mut h = blake3::Hasher::new();
+        h.update(b"turbo-lean-receipt-pin-free-v1\n");
+        h.update(&(base.len() as u64).to_le_bytes());
+        h.update(base.as_bytes());
+        h.update(b"pin_free=1");
+        h.finalize().to_hex().to_string()
+    }
+
     fn base_receipt_hash_with_csimp(
         &self,
         active_csimp_digest: Option<&str>,
@@ -610,10 +622,21 @@ impl VerificationReceipt {
                     &self.per_file_interfaces,
                 );
                 let with_cl = bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref());
-                self.bind_export_hash(bind_alien_provenance_hash(&with_cl, self.alien_rev.as_deref(), self.alien_bin_digest.as_deref()))
+                let with_exp = self.bind_export_hash(bind_alien_provenance_hash(&with_cl, self.alien_rev.as_deref(), self.alien_bin_digest.as_deref()));
+                Self::bind_pin_free_hash(with_exp, self.pin_free)
             }
         };
         bind_transitive_csimp_posture_digest(&with_active, transitive_csimp_posture_digest)
+    }
+
+    pub fn bind_pin_free(&mut self, pin_free: bool) {
+        if !pin_free { return; }
+        self.pin_free = true;
+        self.receipt_blake3 = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
+        if let Some(sk) = resolve_ed25519_signing_key() { attach_ed25519_signature(self, &sk); }
     }
 
     pub fn bind_alien_provenance(&mut self, alien_rev: Option<&str>, alien_bin_digest: Option<&str>, export: Option<&crate::kernel::ExportProvenance>) {
@@ -1024,6 +1047,7 @@ pub fn build_verification_receipt_with_full_provenance(
         mode: mode.to_string(),
         kernel_engine: Some(kernel_engine.to_string()),
         lean_toolchain: Some(normalized_tc),
+        pin_free: false,
         con_leche_rev: con_leche_rev.map(String::from),
         con_leche_bin_digest: con_leche_bin_digest.map(String::from),
         alien_rev: None,
@@ -1212,6 +1236,11 @@ fn verify_single_receipt_integrity_and_provenance(
             "{label} receipt kernel provenance check FAILED: non-con-leche `kernel_engine` cannot carry `con_leche_bin_digest`"
         );
     }
+    if receipt.schema_version == 1 && receipt.pin_free {
+        anyhow::bail!(
+            "{label} receipt schema_version 1 cannot carry unauthenticated `pin_free`; use schema_version 2"
+        );
+    }
     let (ar, ad) = (classify_receipt_str_field(receipt.alien_rev.as_deref()), classify_receipt_str_field(receipt.alien_bin_digest.as_deref()));
     anyhow::ensure!(receipt.schema_version != 1 || (ar == 0 && ad == 0), "{label} receipt v1 cannot carry alien provenance");
     if receipt.has_export() {
@@ -1266,7 +1295,8 @@ fn verify_single_receipt_integrity_and_provenance(
                     &receipt.per_file_interfaces,
                 );
                 let with_cl = bind_con_leche_bin_digest(&base, receipt.con_leche_bin_digest.as_deref());
-                receipt.bind_export_hash(bind_alien_provenance_hash(&with_cl, receipt.alien_rev.as_deref(), receipt.alien_bin_digest.as_deref()))
+                let with_exp = receipt.bind_export_hash(bind_alien_provenance_hash(&with_cl, receipt.alien_rev.as_deref(), receipt.alien_bin_digest.as_deref()));
+                VerificationReceipt::bind_pin_free_hash(with_exp, receipt.pin_free)
             }),
         _ => None,
     }
@@ -2949,5 +2979,29 @@ open Lean TurboLean.ZygoteWorker
         let mut bad_status = signed;
         bad_status.status = "fail".into();
         assert!(verify_stage4_cas_receipt(&bad_status, &key, Some(&pk_a_hex)).is_err());
+    }
+
+    #[test]
+    fn test_pin_free_receipt_binding_and_v1_rejection() {
+        let files = BTreeMap::from([("Main.lean".to_string(), "ih_main".to_string())]);
+        let mut rec = build_verification_receipt_with_provenance("trusted", "standard", "leanprover/lean4:v4.37.0-rc2", None, "proj_ih", "act_pf", 1, 2, 0, files.clone());
+        verify_receipt_data(&rec, None, None).unwrap();
+        let pinned_hash = rec.receipt_blake3.clone();
+
+        let mut tampered = rec.clone();
+        tampered.pin_free = true;
+        assert!(verify_receipt_data(&tampered, None, None).is_err());
+
+        rec.bind_pin_free(true);
+        assert!(rec.pin_free && rec.receipt_blake3 != pinned_hash);
+        verify_receipt_data(&rec, None, None).unwrap();
+
+        let mut v1 = build_verification_receipt_with_provenance("trusted", "standard", "leanprover/lean4:v4.37.0-rc2", None, "proj_ih", "act_v1", 1, 1, 0, files);
+        v1.schema_version = 1;
+        v1.kernel_engine = None;
+        v1.lean_toolchain = None;
+        v1.pin_free = true;
+        v1.receipt_blake3 = compute_receipt_blake3_v1(1, "trusted", "proj_ih", "act_v1", 1, 1, 0, &v1.per_file_interfaces);
+        assert!(verify_receipt_data(&v1, None, None).unwrap_err().to_string().contains("cannot carry unauthenticated `pin_free`"));
     }
 }

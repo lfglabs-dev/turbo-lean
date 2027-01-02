@@ -1700,7 +1700,7 @@ fn kernel_alien_cached_streaming_leanexport_invalidation_tamper_and_multi_root()
         alien_rev: Some(kernel::PINNED_ALIEN_REV.to_string()),
         alien_bin_digest: Some(alien_sha),
         fallback_reason: None, con_leche_bin_path: None,
-        alien_bin_path: Some(mock_alien.clone()), export: None,
+        alien_bin_path: Some(mock_alien.clone()), export: None, pin_free: false,
     };
     let count_lines = |p: &Path| fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0);
     std::env::set_var(kernel::LEAN_EXPORT_BIN_ENV, &mock_export);
