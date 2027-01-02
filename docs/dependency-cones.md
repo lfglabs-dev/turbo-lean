@@ -107,3 +107,10 @@ recomputed transitive environment digest is the entry's; an audit entry also nee
 local audit policy digest (kernel policy plus pinned FFI allowances) to be the entry's. The rest
 are counted (`digest_mismatch`, `env_mismatch`, `policy_mismatch`, `unresolved`) and replayed or
 audited by the next build as usual.
+
+## GitHub-Release `TLCP` v1 bundles (without `cas.lean.ci`)
+
+For repositories and forks without a `cas.lean.ci` endpoint, `cache push --dep-cones` and
+`cache pull --dep-cones` also support zstd-compressed `TLCP` v1 shards
+(`depcone-<key16>-s<idx>.tlcp.zst`) stored directly on the rolling GitHub Release. See
+[`docs/pin-free-and-release-dep-cones.md`](pin-free-and-release-dep-cones.md) for details and opt-in pin-free toolchain mode.

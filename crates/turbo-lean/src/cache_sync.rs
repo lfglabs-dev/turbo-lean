@@ -361,6 +361,32 @@ impl VerifyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseDepConeShard {
+    pub asset: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub shard_idx: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseDepConeEntry {
+    pub key: String,
+    pub package: String,
+    pub shards: Vec<ReleaseDepConeShard>,
+}
+
+pub(crate) fn release_dep_cone_asset_name(key: &str, shard_idx: usize) -> Result<String> {
+    let key_lc = key.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        key_lc.len() == 64 && key_lc.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid dep-cone key `{key}`"
+    );
+    let name = format!("depcone-{}-s{shard_idx}.tlcp.zst", &key_lc[..16]);
+    validate_asset_name(&name)?;
+    Ok(name)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheManifestEntry {
     pub schema: u32,
     pub tree: String,
@@ -382,6 +408,8 @@ pub struct CacheManifestEntry {
     pub exported_blobs: usize,
     #[serde(default)]
     pub created_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dep_cones: Vec<ReleaseDepConeEntry>,
 }
 
 impl CacheManifestEntry {
@@ -489,6 +517,8 @@ pub struct CachePushReport {
     pub transport: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas: Option<CasPushSummary>,
+    #[serde(default)]
+    pub dep_cone_modules: usize,
 }
 
 fn default_push_transport() -> String {
@@ -2713,6 +2743,76 @@ fn fetch_existing_release_assets_and_latest(
     Ok((true, existing_assets, prev_latest))
 }
 
+const MAX_DEP_CONE_SHARD_RAW_BYTES: usize = 512 * 1024 * 1024;
+
+/// Encode and zstd-compress `dep_cones` into `depcone-<key16>-s<idx>.tlcp.zst` files in `stage_dir`.
+pub(crate) fn encode_release_dep_cone_shards(
+    store: &TurboStore, dep_cones: &[crate::module_builder::DepConePublication], key_to_package: &HashMap<String, String>, stage_dir: &Path,
+) -> Result<(Vec<ReleaseDepConeEntry>, Vec<PathBuf>, usize)> {
+    let mut by_key: BTreeMap<&str, (String, Vec<&crate::module_builder::DepConePublication>)> = BTreeMap::new();
+    let (mut csimp_cands, mut total_modules) = (HashMap::new(), 0usize);
+    for c in dep_cones {
+        let pkg_name = key_to_package.get(&c.key.to_ascii_lowercase()).cloned()
+            .unwrap_or_else(|| c.module.split('.').next().unwrap_or(&c.module).to_string());
+        by_key.entry(c.key.as_str()).or_insert_with(|| (pkg_name, Vec::new())).1.push(c);
+        total_modules += 1;
+        if let Some(cs) = &c.csimp_posture {
+            if !csimp_cands.contains_key(&cs.blob_hash) {
+                csimp_cands.insert(cs.blob_hash.clone(), local_blob_candidates(store, &cs.blob_hash)?);
+            }
+        }
+    }
+    let (mut entries, mut files_to_upload) = (Vec::with_capacity(by_key.len()), Vec::new());
+    for (key, (package, group)) in by_key {
+        let raw_shards = crate::module_builder::encode_dep_cone_pack_shards(
+            key, &group, crate::module_builder::DEP_CONE_PACK_TARGET_BYTES,
+            |cs| read_local_blob(&csimp_cands[&cs.blob_hash], &cs.blob_hash, cs.size_bytes),
+        )?;
+        let mut shards = Vec::with_capacity(raw_shards.len());
+        for (shard_idx, raw) in raw_shards.into_iter().enumerate() {
+            let asset = release_dep_cone_asset_name(key, shard_idx)?;
+            let out_path = stage_dir.join(&asset);
+            let compressed = zstd::bulk::compress(&raw, 3).with_context(|| format!("Failed to zstd-compress `{asset}`"))?;
+            fs::write(&out_path, &compressed)?;
+            let (size_bytes, sha256) = sha256_file(&out_path)?;
+            shards.push(ReleaseDepConeShard { asset, sha256, size_bytes, shard_idx });
+            files_to_upload.push(out_path);
+        }
+        entries.push(ReleaseDepConeEntry { key: key.to_ascii_lowercase(), package, shards });
+    }
+    Ok((entries, files_to_upload, total_modules))
+}
+
+/// Compute the set of Release assets retained by `latest` (including referenced `depcone-*.tlcp.zst` shards).
+pub(crate) fn retained_release_assets(latest: &CacheLatestIndex) -> HashSet<String> {
+    let mut retained = HashSet::from(["latest.json".to_string()]);
+    for item in &latest.entries {
+        if let Ok(pa) = item.pack_asset_name() { retained.insert(pa); }
+        if let Ok(ma) = item.manifest_asset_name() { retained.insert(ma); }
+        for dc in &item.dep_cones {
+            for sh in &dc.shards {
+                if validate_asset_name(&sh.asset).is_ok() { retained.insert(sh.asset.clone()); }
+            }
+        }
+    }
+    retained
+}
+
+/// Verify SHA-256 and bounded-decompress a `depcone-*.tlcp.zst` shard file into raw `TLCP` v1 bytes.
+pub(crate) fn read_verified_release_dep_cone_shard(path: &Path, expected_sha256: &str, expected_size: u64) -> Result<Vec<u8>> {
+    let expected_sha = validate_sha256_hex(expected_sha256)?;
+    let (actual_size, actual_sha) = sha256_file(path)?;
+    anyhow::ensure!(actual_size == expected_size, "Dep-cone shard size mismatch for {}: expected {expected_size}, got {actual_size}", path.display());
+    anyhow::ensure!(actual_sha.eq_ignore_ascii_case(&expected_sha), "Dep-cone shard SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}", path.display());
+    let file = fs::File::open(path)?;
+    let mut decoder = zstd::stream::Decoder::new(file).with_context(|| format!("Failed to open zstd decoder for {}", path.display()))?;
+    let mut raw = Vec::new();
+    let mut limited = std::io::Read::take(&mut decoder, MAX_DEP_CONE_SHARD_RAW_BYTES as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut raw).with_context(|| format!("Failed to decompress dep-cone shard {}", path.display()))?;
+    anyhow::ensure!(raw.len() <= MAX_DEP_CONE_SHARD_RAW_BYTES, "Decompressed dep-cone shard {} exceeds maximum size ({MAX_DEP_CONE_SHARD_RAW_BYTES} bytes)", path.display());
+    Ok(raw)
+}
+
 pub fn run_cache_push(
     store: &TurboStore,
     repo_opt: Option<&str>,
@@ -2757,6 +2857,8 @@ pub fn run_cache_push(
     let mut scoped_export = None;
     let mut cas_summary: Option<CasPushSummary> = None;
     let mut cas_warning: Option<String> = None;
+    let want_dep_cones = (cas.dep_cones || cache_cfg.dep_cones) && scope_file.is_none();
+    let mut collected_dep_cones: Option<Vec<crate::module_builder::DepConePublication>> = None;
     if let Some(endpoint) = endpoint {
         // A shared store can contain private work from other checkouts. Establish the
         // publication scope before either transport can upload even its first blob.
@@ -2852,6 +2954,7 @@ pub fn run_cache_push(
                         proxy_warning: None,
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         transport: "cas".to_string(),
+                        dep_cone_modules: summary.dep_cone_modules,
                         cas: Some(summary),
                     });
                 }
@@ -2859,6 +2962,9 @@ pub fn run_cache_push(
             }
             Ok(CasAttempt::Unavailable(why)) => cas_warning = Some(why),
             Err(e) => cas_warning = Some(format!("{e:#}")),
+        }
+        if want_dep_cones {
+            collected_dep_cones = Some(dep_cones);
         }
         if let Some(why) = &cas_warning {
             eprintln!("[turbo-lean] warning: cache push: CAS unavailable ({why}); using GitHub Releases");
@@ -2890,6 +2996,21 @@ pub fn run_cache_push(
         exported_actions > 0,
         "No portable CAS actions found to push; run `turbo-lean build` first"
     );
+    let (release_dep_cones, dep_cone_files, dep_cone_modules) = if want_dep_cones {
+        let cones = match collected_dep_cones {
+            Some(c) => c,
+            None => collect_push_dep_cones(store, &lean_dir, &push_targets).context("Cannot collect the dependency cones to publish")?,
+        };
+        if cones.is_empty() { (Vec::new(), Vec::new(), 0) } else {
+            let dc_stage = stage.path().join("dep-cones");
+            fs::create_dir_all(&dc_stage)?;
+            let key_to_package: HashMap<String, String> = lean_dir.canonicalize().ok()
+                .and_then(|c| crate::module_builder::resolve_project_config(&c).ok())
+                .map(|cfg| crate::module_builder::dep_cone_keys(&cfg).into_values().map(|k| (k.key.to_ascii_lowercase(), k.package)).collect())
+                .unwrap_or_default();
+            encode_release_dep_cone_shards(store, &cones, &key_to_package, &dc_stage)?
+        }
+    } else { (Vec::new(), Vec::new(), 0) };
     let (pack_size_bytes, pack_sha256) = sha256_file(&pack_path)?;
     let now = crate::db::now_unix();
     let entry = CacheManifestEntry {
@@ -2906,6 +3027,7 @@ pub fn run_cache_push(
         exported_actions,
         exported_blobs,
         created_at_unix: now,
+        dep_cones: release_dep_cones,
     };
     fs::write(&manifest_path, serde_json::to_vec_pretty(&entry)?)?;
 
@@ -2932,6 +3054,20 @@ pub fn run_cache_push(
             "`gh release create {tag} --repo {repo}` failed: {}",
             String::from_utf8_lossy(&create.stderr).trim()
         );
+    }
+
+    // Upload missing or changed dep-cone shard assets before pack/manifest/`latest.json`.
+    let existing_set: HashSet<String> = existing_assets.iter().cloned().collect();
+    let attested_shards: HashSet<(String, String, u64)> = prev_latest.iter().flat_map(|l| &l.entries)
+        .flat_map(|e| &e.dep_cones).flat_map(|dc| &dc.shards).map(|s| (s.asset.clone(), s.sha256.to_ascii_lowercase(), s.size_bytes)).collect();
+    let local_shard_meta: HashMap<&str, (&str, u64)> = entry.dep_cones.iter().flat_map(|dc| &dc.shards)
+        .map(|s| (s.asset.as_str(), (s.sha256.as_str(), s.size_bytes))).collect();
+    for dc_file in &dep_cone_files {
+        let Some(name) = dc_file.file_name().and_then(|n| n.to_str()) else { continue };
+        if local_shard_meta.get(name).is_some_and(|&(sha, sz)| existing_set.contains(name) && attested_shards.contains(&(name.to_string(), sha.to_ascii_lowercase(), sz))) { continue; }
+        let dc_str = dc_file.to_string_lossy().to_string();
+        let up_dc = run_gh(&git_top, &["release", "upload", &tag, "--repo", &repo, "--clobber", &dc_str])?;
+        anyhow::ensure!(up_dc.status.success(), "`gh release upload` (dep-cone shard `{name}`) failed: {}", String::from_utf8_lossy(&up_dc.stderr).trim());
     }
 
     let latest = upsert_latest_index(prev_latest, &repo, &tag, entry, keep, now);
@@ -2977,20 +3113,13 @@ pub fn run_cache_push(
         String::from_utf8_lossy(&up_latest.stderr).trim()
     );
 
-    // Prune superseded `cas-*` / `manifest-*` assets beyond `--keep`.
-    let mut retained: HashSet<String> = HashSet::new();
-    retained.insert("latest.json".to_string());
-    for item in &latest.entries {
-        if let Ok(pa) = item.pack_asset_name() {
-            retained.insert(pa);
-        }
-        if let Ok(ma) = item.manifest_asset_name() {
-            retained.insert(ma);
-        }
-    }
+    // Prune superseded `cas-*` / `manifest-*` / `depcone-*` assets beyond `--keep`.
+    let retained = retained_release_assets(&latest);
     let mut pruned_assets = Vec::new();
     for asset in existing_assets {
-        if (asset.starts_with("cas-") || asset.starts_with("manifest-"))
+        if (asset.starts_with("cas-")
+            || asset.starts_with("manifest-")
+            || asset.starts_with("depcone-"))
             && !retained.contains(&asset)
             && validate_asset_name(&asset).is_ok()
         {
@@ -3009,6 +3138,18 @@ pub fn run_cache_push(
     let mut proxy_warning = cas_warning;
     if let Some(proxy_base) = read_proxy_url().filter(|_| cas_summary.is_none()) {
         let warm_res = (|| -> Result<()> {
+            for dc_file in &dep_cone_files {
+                if let Some(name) = dc_file.file_name().and_then(|n| n.to_str()) {
+                    proxy_put_file(
+                        &proxy_base,
+                        &repo,
+                        &tag,
+                        name,
+                        dc_file,
+                        "application/octet-stream",
+                    )?;
+                }
+            }
             proxy_put_file(
                 &proxy_base,
                 &repo,
@@ -3067,6 +3208,7 @@ pub fn run_cache_push(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         transport: default_push_transport(),
         cas: cas_summary,
+        dep_cone_modules,
     })
 }
 
@@ -3133,18 +3275,53 @@ pub fn run_cache_pull(
         }
         None => None,
     };
-    let dep_cones = match &cas_ctx {
+    let explicit_repo = allow_explicit_override && repo_opt.is_some_and(|r| !r.trim().is_empty());
+    let explicit_tag = allow_explicit_override && tag_opt.is_some_and(|t| !t.trim().is_empty());
+    let release_dep_cone_source = match &cas_ctx {
         Some((client, _)) => dep_cone_pull_allowed(
             cas,
             &cache_cfg,
             config_rev,
-            allow_explicit_override && repo_opt.is_some_and(|r| !r.trim().is_empty()),
+            explicit_repo,
             client.endpoint.source,
             is_untrusted,
         ),
-        None => None,
+        None => {
+            if !(cas.dep_cones || cache_cfg.dep_cones) {
+                None
+            } else if std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                eprintln!(
+                    "[turbo-lean] warning: dependency cones are unsigned and `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed trusted imports; skipping them"
+                );
+                None
+            } else {
+                let pinned = config_rev.is_some()
+                    || (cas.dep_cones
+                        && explicit_repo
+                        && (explicit_tag || cache_cfg.tag.is_none()));
+                match (pinned, is_untrusted) {
+                    (true, _) => Some(crate::module_builder::DepConeSource::Pinned),
+                    (false, false) => Some(crate::module_builder::DepConeSource::Local),
+                    (false, true) => {
+                        eprintln!(
+                            "[turbo-lean] warning: an untrusted Release pull installs dependency cones only with `--base <trusted rev>`, or with `--dep-cones --repo --tag`; skipping them"
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    };
+    let dep_cones = if cas_ctx.is_some() {
+        release_dep_cone_source
+    } else {
+        None
     };
     let mut cas_newest_available = false;
+    let mut cas_unavail_msg: Option<String> = None;
     if let Some((client, branch)) = &cas_ctx {
         let cas_stage = stage.path().join("cas-ancestor");
         fs::create_dir_all(&cas_stage)?;
@@ -3163,10 +3340,7 @@ pub fn run_cache_pull(
             CasAttempt::Done(report) => return Ok(report),
             CasAttempt::Unavailable(why) => {
                 cas_newest_available = why == CAS_NO_ANCESTOR;
-                eprintln!(
-                    "[turbo-lean] cache pull: CAS unavailable ({why}); using GitHub Releases{}",
-                    if cas.cone.is_empty() { "" } else { " (full pull; `--cone` needs the CAS)" }
-                );
+                cas_unavail_msg = Some(why);
             }
         }
     }
@@ -3334,6 +3508,10 @@ pub fn run_cache_pull(
             expected_pack_sha256 == index_pack_sha,
             "Manifest `{manifest_asset}` pack_sha256 `{expected_pack_sha256}` != latest.json pack_sha256 `{index_pack_sha}`"
         );
+        anyhow::ensure!(
+            manifest.dep_cones == entry.dep_cones,
+            "Manifest `{manifest_asset}` dep_cones metadata differs from latest.json"
+        );
     
         // Fetch `cas-<tree12>.tlpack` and fail closed on any SHA-256 mismatch.
         let pack_path = stage.path().join(&pack_asset);
@@ -3359,6 +3537,37 @@ pub fn run_cache_pull(
             allow_unattested_trusted,
         )
         .with_context(|| format!("Failed to import verified `{pack_asset}` into CAS"))?;
+
+        let dep_cone_report = if let Some(source) = release_dep_cone_source.filter(|_| !manifest.dep_cones.is_empty() && crate::module_builder::dep_cone_dir().is_some()) {
+            let canon = lean_dir.canonicalize()?;
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&canon, is_untrusted)?;
+            let local_keys: HashSet<String> = crate::module_builder::dep_cone_keys(&cfg).into_values().map(|k| k.key.to_ascii_lowercase()).collect();
+            let dc_stage = stage.path().join("release-dep-cones");
+            fs::create_dir_all(&dc_stage)?;
+            let (mut cones_to_install, mut seen_cone_keys): (BTreeMap<String, Vec<crate::module_builder::DepConeInstallModule>>, HashSet<String>) = (BTreeMap::new(), HashSet::new());
+            for dc in &manifest.dep_cones {
+                let key_lc = dc.key.trim().to_ascii_lowercase();
+                if !local_keys.contains(&key_lc) { continue; }
+                anyhow::ensure!(seen_cone_keys.insert(key_lc.clone()), "Duplicate dep-cone key `{key_lc}` in release manifest");
+                let mut seen_mods = HashSet::new();
+                for (expected_idx, sh) in dc.shards.iter().enumerate() {
+                    anyhow::ensure!(sh.shard_idx == expected_idx, "Non-contiguous dep-cone shard index {} (expected {expected_idx})", sh.shard_idx);
+                    let expected_name = release_dep_cone_asset_name(&key_lc, sh.shard_idx)?;
+                    anyhow::ensure!(sh.asset == expected_name, "Non-canonical dep-cone asset `{}` (expected `{expected_name}`)", sh.asset);
+                    let shard_path = dc_stage.join(&sh.asset);
+                    fetch_with_fallback(&sh.asset, &shard_path, MAX_PACK_BYTES)?;
+                    let raw = read_verified_release_dep_cone_shard(&shard_path, &sh.sha256, sh.size_bytes)?;
+                    for m in crate::module_builder::decode_dep_cone_pack_shard(&key_lc, &raw, &dc_stage, sh.shard_idx)? {
+                        anyhow::ensure!(seen_mods.insert(m.module.clone()), "Duplicate module `{}` across release dep-cone shards", m.module);
+                        cones_to_install.entry(key_lc.clone()).or_default().push(m);
+                    }
+                }
+            }
+            if cones_to_install.is_empty() { None } else {
+                let domains: &[&str] = if is_untrusted { &["untrusted", "untrusted:ci", "untrusted:pr"] } else { &["trusted"] };
+                Some(crate::module_builder::install_dep_cones(store, &cfg, source, cones_to_install, domains)?)
+            }
+        } else { None };
     
         let hydrate = if is_untrusted {
             HydrateCasSummary::default()
@@ -3388,7 +3597,7 @@ pub fn run_cache_pull(
             verified_manifest_entries: hydrate.verified_manifest_entries,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             cas: None,
-            dep_cones: None,
+            dep_cones: dep_cone_report,
         })
     })();
     match (released, &cas_ctx) {
@@ -3409,10 +3618,25 @@ pub fn run_cache_pull(
                 dep_cones,
             )? {
                 CasAttempt::Done(report) => Ok(report),
-                CasAttempt::Unavailable(_) => Err(release_err),
+                CasAttempt::Unavailable(_) => {
+                    if let Some(why) = cas_unavail_msg {
+                        eprintln!(
+                            "[turbo-lean] cache pull: CAS unavailable ({why}); GitHub Releases also failed"
+                        );
+                    }
+                    Err(release_err)
+                }
             }
         }
-        (Err(e), _) => Err(e),
+        (Err(e), _) => {
+            if let Some(why) = cas_unavail_msg {
+                eprintln!(
+                    "[turbo-lean] cache pull: CAS unavailable ({why}); using GitHub Releases{}",
+                    if cas.cone.is_empty() { "" } else { " (full pull; `--cone` needs the CAS)" }
+                );
+            }
+            Err(e)
+        }
     }
 }
 
@@ -6653,6 +6877,7 @@ mod tests {
             exported_actions: 1,
             exported_blobs: 1,
             created_at_unix: 1,
+            dep_cones: Vec::new(),
         };
         assert!(bad_entry.pack_asset_name().is_err());
         assert_eq!(
@@ -6677,6 +6902,7 @@ mod tests {
             exported_actions: 1,
             exported_blobs: 1,
             created_at_unix: 10,
+            dep_cones: Vec::new(),
         };
         let t_new = "1111111111111111111111111111111111111111";
         let t_old = "2222222222222222222222222222222222222222";
@@ -6743,6 +6969,7 @@ mod tests {
             exported_actions: 1,
             exported_blobs: 1,
             created_at_unix: 1,
+            dep_cones: Vec::new(),
         };
         let mut idx = None;
         for c in ['a', 'b', 'c', 'd', 'e', 'f'] {
@@ -7238,5 +7465,78 @@ protected_paths = [
         assert!(!ka.ends_with('.') && !kb.ends_with('.'));
         assert!(validate_cas_branch(&artifact_branch(&ka).unwrap()).is_ok());
         assert_eq!(sanitize_artifact_key("///"), "___");
+    }
+
+    #[test]
+    fn test_release_dep_cone_shard_roundtrip_tamper_and_retention() {
+        let dir = std::env::temp_dir().join(format!(
+            "tl-rel-dc-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = TurboStore::open(Some(&dir)).unwrap();
+
+        let key = "a".repeat(64);
+        let olean_bytes = b"fake-olean-payload";
+        let olean_b3 = blake3::hash(olean_bytes).to_hex().to_string();
+        let olean_path = dir.join("Demo.olean");
+        fs::write(&olean_path, olean_bytes).unwrap();
+        let pub_entry = crate::module_builder::DepConePublication {
+            key: key.clone(),
+            module: "Demo".to_string(),
+            imports: Vec::new(),
+            files: vec![(
+                "olean".to_string(),
+                crate::module_builder::DepConeFile {
+                    blake3: olean_b3,
+                    size: olean_bytes.len() as u64,
+                },
+                olean_path,
+            )],
+            csimp_posture: None,
+            env_digest: "b".repeat(64),
+        };
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let mut key_to_package = HashMap::new();
+        key_to_package.insert(key.clone(), "demo".to_string());
+        let (entries, files, mod_count) =
+            encode_release_dep_cone_shards(&store, &[pub_entry], &key_to_package, &stage).unwrap();
+        assert_eq!(mod_count, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].shards.len(), 1);
+        let sh = entries[0].shards[0].clone();
+        assert_eq!(files.len(), 1);
+        assert!(sh.asset.starts_with("depcone-aaaaaaaaaaaaaaaa-s0.tlcp.zst"));
+
+        // Verify round-trip read + decode.
+        let raw = read_verified_release_dep_cone_shard(&files[0], &sh.sha256, sh.size_bytes).unwrap();
+        let decode_dir = dir.join("decode");
+        fs::create_dir_all(&decode_dir).unwrap();
+        let decoded =
+            crate::module_builder::decode_dep_cone_pack_shard(&key, &raw, &decode_dir, 0).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].module, "Demo");
+
+        // Tampered SHA-256 fails closed.
+        let bad_sha = "0".repeat(64);
+        assert!(read_verified_release_dep_cone_shard(&files[0], &bad_sha, sh.size_bytes).is_err());
+
+        // Pruning retention keeps shards referenced by latest.entries.
+        let idx = CacheLatestIndex {
+            schema: 1, repo: "lfglabs-dev/turbo-lean".into(), tag: "turbo-lean-cache".into(), updated_at_unix: 1,
+            entries: vec![CacheManifestEntry {
+                schema: 1, tree: "1".repeat(40), tree12: "1".repeat(12), commit: "2".repeat(40),
+                lean_toolchain: "leanprover/lean4:v4.37.0-rc2".into(), lake_manifest_sha256: String::new(),
+                pack_sha256: "3".repeat(64), pack_asset: None, manifest_asset: None,
+                pack_size_bytes: 10, exported_actions: 1, exported_blobs: 1, created_at_unix: 1, dep_cones: entries,
+            }],
+        };
+        let retained = retained_release_assets(&idx);
+        assert!(retained.contains(&sh.asset));
+        assert!(!retained.contains("depcone-deadbeefdeadbeef-s0.tlcp.zst"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
