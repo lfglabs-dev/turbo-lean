@@ -1305,6 +1305,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd release-binary && sha256sum -c ./*.sha256)
+          for f in release-binary/*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
           scripts/release_binary.sh publish turbo-lean-bin release-binary
 
   # The darwin asset, published on its own so that macOS runner capacity never gates the Linux
@@ -1350,6 +1353,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd release-binary && sha256sum -c ./*.sha256)
+          for f in release-binary/*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
           scripts/release_binary.sh publish turbo-lean-bin release-binary
 
   # Fail-closed required-check roll-up preserving the exact check name.

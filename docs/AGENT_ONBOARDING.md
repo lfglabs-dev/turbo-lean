@@ -5,14 +5,14 @@ Audience: an AI coding agent (Claude Code, Codex, OpenCode) that was handed this
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/lfglabs-dev/turbo-lean/main/install.sh | sh
 ```
 
 This installs a prebuilt binary to `~/.local/bin/turbo-lean` (override with `TURBO_LEAN_INSTALL_DIR`). Make sure that directory is on `PATH` (`export PATH="$HOME/.local/bin:$PATH"`). Prerequisites: [elan](https://github.com/leanprover/elan) with the project's toolchain, and git ≥ 2.46 (see [Git requirement](#git-requirement)).
 
 The installer supports Linux x86-64 and arm64 with glibc 2.34 or newer, and Apple Silicon macOS 13 or newer. It checks the archive against the adjacent SHA-256 file before unpacking. That detects corruption but cannot authenticate the publisher if both files are replaced.
 
-When GitHub CLI is available, the installer also runs `gh attestation verify <archive> --repo Th0rgal/turbo-lean` to check the archive against the repository’s signed build provenance. By default a missing CLI or failed verification prints a warning and installation continues. To require verified provenance, authenticate `gh`, review the installer from a trusted checkout, and run
+When GitHub CLI is available, the installer also runs `gh attestation verify <archive> --repo lfglabs-dev/turbo-lean` to check the archive against the repository’s signed build provenance. By default a missing CLI or failed verification prints a warning and installation continues. To require verified provenance, authenticate `gh`, review the installer from a trusted checkout, and run
 
 ```sh
 TURBO_LEAN_REQUIRE_ATTESTATION=1 sh ./install.sh

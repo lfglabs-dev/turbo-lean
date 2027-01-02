@@ -8,15 +8,15 @@
 
 | What you need | Where to go |
 | --- | --- |
-| Available work | Check [contribution targets](ROADMAP.md) and [unassigned help-wanted issues](https://github.com/Th0rgal/turbo-lean/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22). Each issue should name the problem, a contact and one way to verify the result. |
-| Claimed work | Check [open PRs, including drafts](https://github.com/Th0rgal/turbo-lean/pulls) and the owner or claim comment on the issue. Claim a target by commenting on its issue with a branch or draft PR; a maintainer can assign the issue. |
-| Needs a maintainer decision | Use the existing [question queue](https://github.com/Th0rgal/turbo-lean/issues?q=is%3Aissue+is%3Aopen+label%3Aquestion). Link the PR, state the decision needed and identify who can make it. |
+| Available work | Check [contribution targets](ROADMAP.md) and [unassigned help-wanted issues](https://github.com/lfglabs-dev/turbo-lean/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22). Each issue should name the problem, a contact and one way to verify the result. |
+| Claimed work | Check [open PRs, including drafts](https://github.com/lfglabs-dev/turbo-lean/pulls) and the owner or claim comment on the issue. Claim a target by commenting on its issue with a branch or draft PR; a maintainer can assign the issue. |
+| Needs a maintainer decision | Use the existing [question queue](https://github.com/lfglabs-dev/turbo-lean/issues?q=is%3Aissue+is%3Aopen+label%3Aquestion). Link the PR, state the decision needed and identify who can make it. |
 
 GitHub applies PR triage labels automatically. For a fixture or measurement, give the reviewer the input, command and observed result. Changes to proof assumptions, acceptance criteria or trusted code follow the protected review lane below. Cite the commit reviewed; identify agent-assisted reviews when posting with a maintainer account.
 
 The PR owner follows the change through its consumer check. When a job or reviewer is pending, link it on the PR with one owner and the next action. Reuse that handoff if an agent stops or a provider cools down.
 
-For an elaboration speedup, compare the pinned stock and warm Zygote paths on the same input. Record accepted proofs, elapsed time, memory and toolchain. Include queueing and replay in the end-to-end time. [Current elaboration experiments](https://github.com/Th0rgal/turbo-lean/issues/703).
+For an elaboration speedup, compare the pinned stock and warm Zygote paths on the same input. Record accepted proofs, elapsed time, memory and toolchain. Include queueing and replay in the end-to-end time. [Current elaboration experiments](https://github.com/lfglabs-dev/turbo-lean/issues/703).
 
 ## 1. Build and verify locally
 
@@ -96,7 +96,7 @@ permissions:
 
 jobs:
   triage:
-    uses: Th0rgal/turbo-lean/.github/workflows/pr-triage.yml@main
+    uses: lfglabs-dev/turbo-lean/.github/workflows/pr-triage.yml@main
     with:
       enable-auto-merge: true
       max-mechanical-net-loc: "400"

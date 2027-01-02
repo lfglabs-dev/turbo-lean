@@ -1,15 +1,15 @@
 #!/bin/sh
 # TurboLean installer: downloads the prebuilt `turbo-lean` CLI, verifies its SHA-256 and installs it.
-#   curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh | sh
-# Env: TURBO_LEAN_INSTALL_DIR (default ~/.local/bin), TURBO_LEAN_REPO (default Th0rgal/turbo-lean),
+#   curl -fsSL https://raw.githubusercontent.com/lfglabs-dev/turbo-lean/main/install.sh | sh
+# Env: TURBO_LEAN_INSTALL_DIR (default ~/.local/bin), TURBO_LEAN_REPO (default lfglabs-dev/turbo-lean),
 #      TURBO_LEAN_RELEASE_TAG (default turbo-lean-bin, the rolling release of green main).
 # Provenance: CI attests every asset. To verify one independently of the SHA-256 published beside it:
-#   gh attestation verify turbo-lean-<arch>-<os>.tar.gz --repo Th0rgal/turbo-lean
+#   gh attestation verify turbo-lean-<arch>-<os>.tar.gz --repo lfglabs-dev/turbo-lean
 # Everything runs inside main(), called on the last line, so a truncated `curl | sh` does nothing.
 set -eu
 
 main() {
-  repo=${TURBO_LEAN_REPO:-Th0rgal/turbo-lean}
+  repo=${TURBO_LEAN_REPO:-lfglabs-dev/turbo-lean}
   tag=${TURBO_LEAN_RELEASE_TAG:-turbo-lean-bin}
   dest=${TURBO_LEAN_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
 

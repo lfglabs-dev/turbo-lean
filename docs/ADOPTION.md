@@ -11,27 +11,27 @@ Choose whichever installation path fits your workflow (`x86_64` and `aarch64` Li
 ### Recommended: `install.sh` + `setup` + `doctor`
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh | sh   # installs ~/.local/bin/turbo-lean
+curl -fsSL https://raw.githubusercontent.com/lfglabs-dev/turbo-lean/main/install.sh | sh   # installs ~/.local/bin/turbo-lean
 turbo-lean setup     # registers the `turbo-lean mcp` server with detected coding agents (Claude Code, Codex; prints OpenCode steps)
 turbo-lean doctor    # checks toolchain, git, bwrap, MCP handshake and registration; non-zero only on blocking failures
 ```
 
-The installer verifies the archive's SHA-256 and, when GitHub CLI is available, runs `gh attestation verify <archive> --repo Th0rgal/turbo-lean`. A missing `gh` or failed attestation only warns by default; to require signed build provenance, authenticate `gh`, review `install.sh` from a trusted checkout, and run `TURBO_LEAN_REQUIRE_ATTESTATION=1 sh ./install.sh`. Coding agents should follow [`docs/AGENT_ONBOARDING.md`](AGENT_ONBOARDING.md).
+The installer verifies the archive's SHA-256 and, when GitHub CLI is available, runs `gh attestation verify <archive> --repo lfglabs-dev/turbo-lean`. A missing `gh` or failed attestation only warns by default; to require signed build provenance, authenticate `gh`, review `install.sh` from a trusted checkout, and run `TURBO_LEAN_REQUIRE_ATTESTATION=1 sh ./install.sh`. Coding agents should follow [`docs/AGENT_ONBOARDING.md`](AGENT_ONBOARDING.md).
 
 ### Option A: `cargo install` (from Git)
 
 ```bash
-cargo install --git https://github.com/Th0rgal/turbo-lean --locked turbo-lean
+cargo install --git https://github.com/lfglabs-dev/turbo-lean --locked turbo-lean
 turbo-lean --version
 ```
 
 ### Option B: Prebuilt Release Binary
 
-Download the archive for your platform from [GitHub Releases](https://github.com/Th0rgal/turbo-lean/releases), extract `turbo-lean` into a directory on your `PATH` (e.g. `~/.local/bin`), and confirm with `turbo-lean --version`.
+Download the archive for your platform from [GitHub Releases](https://github.com/lfglabs-dev/turbo-lean/releases), extract `turbo-lean` into a directory on your `PATH` (e.g. `~/.local/bin`), and confirm with `turbo-lean --version`.
 
 ### Option C: GitHub Actions (`action.yml`)
 
-No manual install is required in CI: reference `uses: Th0rgal/turbo-lean@main` (or pin a commit SHA) in your workflow. The composite action builds and caches the `turbo-lean` binary automatically per runner OS/arch.
+No manual install is required in CI: reference `uses: lfglabs-dev/turbo-lean@main` (or pin a commit SHA) in your workflow. The composite action builds and caches the `turbo-lean` binary automatically per runner OS/arch.
 
 > **Prerequisite for `pr-verify` / `ci-verify`:** Git `>= 2.46` is required (if system `/usr/bin/git` is older, set `TURBO_LEAN_GIT=/path/to/git`). Untrusted PR mode (`--mode untrusted`) uses `bubblewrap` (`bwrap`) on Linux.
 
@@ -112,7 +112,7 @@ jobs:
           fetch-depth: 0
 
       - name: Pull Rolling turbo-lean CAS Cache
-        uses: Th0rgal/turbo-lean@main
+        uses: lfglabs-dev/turbo-lean@main
         with:
           project-dir: "."
           command: "cache-pull"
@@ -120,7 +120,7 @@ jobs:
 
       - name: Incremental Lean 4 PR Verification
         id: verify
-        uses: Th0rgal/turbo-lean@main
+        uses: lfglabs-dev/turbo-lean@main
         with:
           project-dir: "."
           command: "pr-verify"
@@ -143,7 +143,7 @@ jobs:
 
       - name: Full Trusted CI Verification & CAS Seed
         id: ci
-        uses: Th0rgal/turbo-lean@main
+        uses: lfglabs-dev/turbo-lean@main
         with:
           project-dir: "."
           command: "ci-verify"
@@ -156,7 +156,7 @@ jobs:
       - name: Publish Rolling turbo-lean CAS Cache
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: Th0rgal/turbo-lean@main
+        uses: lfglabs-dev/turbo-lean@main
         with:
           project-dir: "."
           command: "cache-push"
