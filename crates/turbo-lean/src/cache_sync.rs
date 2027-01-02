@@ -258,6 +258,44 @@ pub enum CacheCommands {
         #[arg(long)]
         decl_signature: String,
     },
+    /// Upload a regular file as chunked 16 MiB zstd blobs to `/v1/cas` under `artifacts/<safe_key>`
+    ArtifactPush {
+        /// Logical artifact key (sanitized to `artifacts/<safe_key>`)
+        #[arg(long)]
+        key: String,
+        /// Path to the regular file to upload
+        file: PathBuf,
+        /// Lean project or repository root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Target GitHub repository (`OWNER/REPO`; defaults to `[cache] repo` or git `upstream`/`origin`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Per-module CAS endpoint (e.g. `https://cas.lean.ci`); defaults to `LEANCI_CACHE_PROXY_URL`, then `[cache] url`
+        #[arg(long)]
+        url: Option<String>,
+        /// Number of recent entries to keep on the artifact branch
+        #[arg(long, default_value_t = DEFAULT_CACHE_KEEP)]
+        keep: usize,
+    },
+    /// Download, BLAKE3-verify, and atomically materialize an artifact from `/v1/cas` under `artifacts/<safe_key>`
+    ArtifactPull {
+        /// Logical artifact key (sanitized to `artifacts/<safe_key>`)
+        #[arg(long)]
+        key: String,
+        /// Destination path to write atomically
+        #[arg(long)]
+        out: PathBuf,
+        /// Lean project or repository root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Target GitHub repository (`OWNER/REPO`; defaults to `[cache] repo` or git `upstream`/`origin`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Per-module CAS endpoint (e.g. `https://cas.lean.ci`); defaults to `LEANCI_CACHE_PROXY_URL`, then `[cache] url`
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 /// `cas.lean.ci` options shared by `cache push` / `cache pull`.
@@ -1508,8 +1546,15 @@ fn read_proxy_url() -> Option<String> {
         .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://")))
 }
 
+fn read_remote_token() -> Option<String> {
+    std::env::var("TURBO_LEAN_REMOTE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn read_proxy_token() -> Option<String> {
-    for var in ["LEANCI_CACHE_PROXY_TOKEN", "TURBO_LEAN_REMOTE_TOKEN"] {
+    for var in ["TURBO_LEAN_REMOTE_TOKEN", "LEANCI_CACHE_PROXY_TOKEN"] {
         if let Ok(val) = std::env::var(var) {
             let t = val.trim();
             if !t.is_empty() {
@@ -3703,6 +3748,98 @@ pub fn run_cache_command(
             }
             Ok(())
         }
+        CacheCommands::ArtifactPush {
+            key,
+            file,
+            project_dir,
+            repo,
+            url,
+            keep,
+        } => {
+            let safe_key = sanitize_artifact_key(&key);
+            let (client, repo_name) = artifact_client(&project_dir, repo.as_deref(), url.as_deref())?;
+            let stats = artifact_push_to_cas(&client, &safe_key, &file, keep)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "key": stats.key,
+                        "branch": stats.branch,
+                        "repo": repo_name,
+                        "blake3": stats.blake3,
+                        "bytes": stats.bytes,
+                        "chunks": stats.chunks,
+                        "uploaded_chunks": stats.uploaded_chunks,
+                        "already_published": stats.already_published,
+                    })
+                );
+            } else {
+                println!(
+                    "[turbo-lean] ARTIFACT PUSHED {} ({}@{}): {} chunks, {} bytes, blake3={}{}",
+                    stats.key,
+                    repo_name,
+                    stats.branch,
+                    stats.chunks,
+                    stats.bytes,
+                    &stats.blake3[..12],
+                    if stats.already_published { " (already published)" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        CacheCommands::ArtifactPull {
+            key,
+            out,
+            project_dir,
+            repo,
+            url,
+        } => {
+            let safe_key = sanitize_artifact_key(&key);
+            let (client, repo_name) = artifact_client(&project_dir, repo.as_deref(), url.as_deref())?;
+            match artifact_pull_from_cas(&client, &safe_key, &out)? {
+                ArtifactPullOutcome::Hit(stats) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "hit": true,
+                                "key": stats.key,
+                                "branch": stats.branch,
+                                "repo": repo_name,
+                                "blake3": stats.blake3,
+                                "bytes": stats.bytes,
+                                "chunks": stats.chunks,
+                                "out": out,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "[turbo-lean] ARTIFACT PULLED {} -> {} ({}@{}): {} chunks, {} bytes, blake3={}",
+                            stats.key,
+                            out.display(),
+                            repo_name,
+                            stats.branch,
+                            stats.chunks,
+                            stats.bytes,
+                            &stats.blake3[..12]
+                        );
+                    }
+                    Ok(())
+                }
+                ArtifactPullOutcome::Miss => {
+                    // Cache miss is a clean, detectable outcome: `--json` prints `hit:false`
+                    // and the process exits 1.
+                    if json {
+                        println!("{}", serde_json::json!({"ok": false, "hit": false, "key": safe_key}));
+                    } else {
+                        println!("[turbo-lean] ARTIFACT MISS {} (no `latest.json` on its artifact branch)", safe_key);
+                    }
+                    anyhow::bail!("artifact `{safe_key}` is not in the CAS");
+                }
+            }
+        }
     }
 }
 
@@ -4093,16 +4230,21 @@ impl CasClient {
                 || std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some())
     }
 
-    /// `LEANCI_CACHE_PROXY_TOKEN` / `TURBO_LEAN_REMOTE_TOKEN` (see `may_send_static_token`), else a
-    /// GitHub Actions OIDC token whose audience is this endpoint's origin (overridable with
-    /// `LEANCI_CAS_OIDC_AUDIENCE`). Never sent over plain HTTP to non-loopback hosts.
+    /// `TURBO_LEAN_REMOTE_TOKEN` (highest priority), else on `https://cas.lean.ci` a GitHub Actions
+    /// OIDC token when `ACTIONS_ID_TOKEN_REQUEST_URL` is set (so recycled VMs with a stale/read-only
+    /// `LEANCI_CACHE_PROXY_TOKEN` prefer fresh OIDC), falling back to `LEANCI_CACHE_PROXY_TOKEN`.
+    /// On other endpoints: static token (`may_send_static_token`), else OIDC. Never sent over plain
+    /// HTTP to non-loopback hosts.
     fn token(&self) -> Option<&str> {
         self.token
             .get_or_init(|| {
                 if !self.secure_transport() {
                     return None;
                 }
-                self.static_token().or_else(|| {
+                if let Some(tok) = read_remote_token().filter(|_| self.endpoint.may_send_static_token()) {
+                    return Some(tok);
+                }
+                let mint_oidc = || {
                     // The audience override (e.g. an alias of cas.lean.ci) is honoured only for
                     // operator-chosen endpoints; a PR-controlled url gets its own origin.
                     let aud = std::env::var("LEANCI_CAS_OIDC_AUDIENCE")
@@ -4114,7 +4256,13 @@ impl CasClient {
                         eprintln!("[turbo-lean] warning: {e}");
                         None
                     })
-                })
+                };
+                if self.endpoint.origin() == DEFAULT_CAS_AUDIENCE
+                    && std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some()
+                {
+                    return mint_oidc().or_else(|| self.static_token());
+                }
+                self.static_token().or_else(mint_oidc)
             })
             .as_deref()
     }
@@ -4941,6 +5089,421 @@ fn cas_push(
         deps_complete,
         authority_entries_published,
     }))
+}
+
+// --------------------------------------------------------------------------- `artifact-push` / `artifact-pull`
+
+/// Chunk size of an `artifact-push` upload: ordered 16 MiB slices.
+pub const ARTIFACT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// `lean_toolchain` of an artifact manifest (never matched against a local toolchain).
+pub const ARTIFACT_TOOLCHAIN_TAG: &str = "artifact-v1";
+/// Branch prefix of an artifact key: `artifacts/<safe_key>`.
+pub const ARTIFACT_BRANCH_PREFIX: &str = "artifacts";
+/// Module name of the single `CasModule` in an artifact manifest.
+pub const ARTIFACT_MODULE_NAME: &str = "ArtifactPack";
+
+/// `SAFE_KEY`: `[A-Za-z0-9._-]+`, at most 120 chars; a longer key is truncated and disambiguated
+/// with a `~<blake3[..12]>` suffix so distinct keys never collide on the same branch.
+pub fn sanitize_artifact_key(raw: &str) -> String {
+    let mut key: String = raw
+        .trim()
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    const MAX_KEY: usize = 120;
+    if key.len() > MAX_KEY {
+        // Truncate, then disambiguate with a blake3 suffix so distinct long keys never
+        // collide on the same branch; never end on `.` (git ref hygiene).
+        let digest = blake3::hash(raw.trim().as_bytes()).to_hex();
+        let keep = MAX_KEY.saturating_sub(13);
+        let mut cut = keep;
+        while cut > 0 && key.as_bytes()[cut - 1] == b'.' {
+            cut -= 1;
+        }
+        key.truncate(cut);
+        key.push('-');
+        key.push_str(&digest[..12]);
+    }
+    while key.starts_with('.') || key.starts_with('-') {
+        key.remove(0);
+    }
+    if key.is_empty() {
+        key = "_".to_string();
+    }
+    key
+}
+
+/// The CAS branch an artifact key publishes to / reads from.
+pub fn artifact_branch(safe_key: &str) -> Result<String> {
+    validate_cas_branch(&format!("{ARTIFACT_BRANCH_PREFIX}/{safe_key}"))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactPushStats {
+    pub key: String,
+    pub branch: String,
+    pub blake3: String,
+    pub bytes: u64,
+    pub chunks: usize,
+    pub uploaded_chunks: usize,
+    pub already_published: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactPullStats {
+    pub key: String,
+    pub branch: String,
+    pub blake3: String,
+    pub bytes: u64,
+    pub chunks: usize,
+}
+
+/// Resolved client + repo for the artifact subcommands (same resolution as `cache push`).
+fn artifact_client(
+    project_dir: &Path,
+    repo: Option<&str>,
+    url: Option<&str>,
+) -> Result<(CasClient, String)> {
+    let cache_cfg = read_cache_config(project_dir, None)?;
+    let repo = resolve_canonical_repo(repo, project_dir, None, true)?;
+    let endpoint = resolve_cas_url(url, true, &cache_cfg, None)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "`cache artifact-push`/`artifact-pull` requires a CAS endpoint (`--url`, `LEANCI_CACHE_PROXY_URL`, or `[cache] url`)"
+        )
+    })?;
+    Ok((CasClient::new(&endpoint, &repo), repo))
+}
+
+/// Upload `file` as ordered 16 MiB zstd-compressed chunks and publish a deterministic
+/// `CasManifest` on `artifacts/<safe_key>`. Zero server changes: identical blob + manifest
+/// protocol to `cas_push`.
+fn artifact_push_to_cas(
+    client: &CasClient,
+    safe_key: &str,
+    file: &Path,
+    keep: usize,
+) -> Result<ArtifactPushStats> {
+    let branch = artifact_branch(safe_key)?;
+    let meta = fs::symlink_metadata(file)
+        .with_context(|| format!("Cannot stat artifact input `{}`", file.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "artifact-push requires a regular file, `{}` is not one",
+        file.display()
+    );
+    let bytes = fs::read(file).with_context(|| format!("Cannot read artifact `{}`", file.display()))?;
+    let total_blake3 = blake3::hash(&bytes).to_hex().to_string();
+    let chunks: Vec<&[u8]> = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        bytes
+            .chunks(ARTIFACT_CHUNK_BYTES.max(1))
+            .collect::<Vec<&[u8]>>()
+    };
+    let hashed: Vec<(usize, String, &[u8])> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, blake3::hash(c).to_hex().to_string(), *c))
+        .collect();
+    let uploaded = run_parallel(&hashed, |(_, hash, chunk)| {
+        let frame = zstd::stream::encode_all(*chunk, CAS_ZSTD_LEVEL)?;
+        let path = format!("/v1/cas/blobs/{hash}?repo={}", client.repo);
+        match client.send("PUT", &path, true, Some("application/zstd"), Some(&frame))? {
+            CasReply::Ok(resp) => {
+                let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+                Ok(frame.len() as u64)
+            }
+            CasReply::Status(code, text) => anyhow::bail!(
+                "CAS artifact chunk upload {hash} returned HTTP {code}: {}",
+                text.trim()
+            ),
+        }
+    })?;
+    // Deterministic manifest: every field is derived from the content, so re-pushing the same
+    // bytes is an idempotent `409 manifest_exists` instead of a conflict.
+    let outputs: Vec<CasOutput> = hashed
+        .iter()
+        .map(|(i, hash, chunk)| CasOutput {
+            blob_hash: hash.clone(),
+            kind: "receipt".to_string(),
+            size_bytes: chunk.len() as u64,
+            rel_path: format!("chunk/{i:06}"),
+            zstd: true,
+        })
+        .collect();
+    let manifest = CasManifest {
+        schema: CAS_MANIFEST_SCHEMA,
+        repo: client.repo.clone(),
+        commit: total_blake3[..40].to_string(),
+        tree: total_blake3.clone(),
+        tree12: total_blake3[..12].to_string(),
+        lean_toolchain: ARTIFACT_TOOLCHAIN_TAG.to_string(),
+        lake_manifest_sha256: total_blake3.clone(),
+        created_at_unix: 0,
+        deps_complete: true,
+        modules: vec![CasModule {
+            module: ARTIFACT_MODULE_NAME.to_string(),
+            action_key: total_blake3.clone(),
+            direct_deps: Vec::new(),
+            outputs,
+            action: CasActionMeta {
+                toolchain_githash: ARTIFACT_TOOLCHAIN_TAG.to_string(),
+                kind: "module_unit".to_string(),
+                output_manifest_hash: total_blake3.clone(),
+                fencing_token: 0,
+                duration_ms: 0,
+                peak_pss_bytes: 0,
+                heartbeats: 0,
+            },
+        }],
+        ed25519_pubkey: None,
+        ed25519_signature: None,
+    };
+    let body = serde_json::to_vec(&manifest)?;
+    let path = client.repo_path(&format!(
+        "manifests/{}.json?branch={}&keep={}",
+        manifest.tree12,
+        percent_encode_segment(&branch),
+        keep.clamp(1, 20)
+    ));
+    let already_published =
+        match client.send("PUT", &path, true, Some("application/json"), Some(&body))? {
+            CasReply::Ok(resp) => {
+                let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+                false
+            }
+            // Idempotent success: identical deterministic bytes were already published.
+            CasReply::Status(409, text) if text.contains("manifest_exists") => true,
+            CasReply::Status(code, text) if cas_refused(code) => {
+                anyhow::bail!(
+                    "{} refused the artifact manifest for `{}`@{branch} (HTTP {code}: {})",
+                    client.base,
+                    client.repo,
+                    text.trim()
+                );
+            }
+            CasReply::Status(code, text) => anyhow::bail!(
+                "CAS artifact manifest publish for `{}` returned HTTP {code}: {}",
+                client.repo,
+                text.trim()
+            ),
+        };
+    Ok(ArtifactPushStats {
+        key: safe_key.to_string(),
+        branch,
+        blake3: total_blake3,
+        bytes: bytes.len() as u64,
+        chunks: hashed.len(),
+        uploaded_chunks: uploaded.len(),
+        already_published,
+    })
+}
+
+/// Outcome of `artifact_pull_from_cas`.
+enum ArtifactPullOutcome {
+    Hit(ArtifactPullStats),
+    /// No `latest.json` for the artifact branch (a clean miss, not an error).
+    Miss,
+}
+
+/// Fetch + BLAKE3-verify every chunk of `artifacts/<safe_key>`, reassemble into a temp sibling of
+/// `out`, verify the total digest against the manifest `tree`, and `fs::rename` into place.
+fn artifact_pull_from_cas(
+    client: &CasClient,
+    safe_key: &str,
+    out: &Path,
+) -> Result<ArtifactPullOutcome> {
+    let branch = artifact_branch(safe_key)?;
+    let latest_path = client.repo_path(&format!(
+        "refs/{}/latest.json",
+        percent_encode_segment(&branch)
+    ));
+    let latest_bytes = match client.get_small(&latest_path, MAX_INDEX_BYTES) {
+        Ok(Ok(b)) => b,
+        Ok(Err((404, _))) => return Ok(ArtifactPullOutcome::Miss),
+        Ok(Err((code, text))) => {
+            anyhow::bail!(
+                "CAS artifact index for `{}`@{branch} returned HTTP {code}: {}",
+                client.repo,
+                text.trim()
+            );
+        }
+        Err(_e) => return Ok(ArtifactPullOutcome::Miss),
+    };
+    let index: CasLatestIndex = serde_json::from_slice(&latest_bytes)
+        .with_context(|| format!("Malformed CAS artifact latest.json for {branch}"))?;
+    anyhow::ensure!(
+        index.schema == CAS_MANIFEST_SCHEMA && index.repo.eq_ignore_ascii_case(&client.repo),
+        "CAS artifact latest.json is for `{}@{}` (schema {}), expected `{}@{branch}`",
+        index.repo,
+        index.branch,
+        index.schema,
+        client.repo
+    );
+    let Some(entry) = index.entries.first() else {
+        return Ok(ArtifactPullOutcome::Miss);
+    };
+    let tree12 = entry.tree12.to_ascii_lowercase();
+    anyhow::ensure!(
+        tree12.len() >= 12
+            && tree12.bytes().all(|b| b.is_ascii_hexdigit())
+            && entry.tree.to_ascii_lowercase().starts_with(&tree12),
+        "Invalid tree12 `{}` in CAS artifact latest.json",
+        entry.tree12
+    );
+    let manifest_bytes = match client.get_small(
+        &client.repo_path(&format!(
+            "manifests/{tree12}.json?branch={}",
+            percent_encode_segment(&branch)
+        )),
+        MAX_CAS_MANIFEST_BYTES,
+    ) {
+        Ok(Ok(b)) => b,
+        Ok(Err((code, text))) => anyhow::bail!(
+            "CAS artifact manifest {tree12} returned HTTP {code}: {}",
+            text.trim()
+        ),
+        Err(e) => anyhow::bail!("CAS artifact manifest {tree12} fetch failed: {e:#}"),
+    };
+    let actual = blake3::hash(&manifest_bytes).to_hex().to_string();
+    anyhow::ensure!(
+        actual.eq_ignore_ascii_case(&entry.manifest_blake3),
+        "BLAKE3 integrity mismatch for CAS artifact manifest {tree12}: latest.json pins {}, got {actual}",
+        entry.manifest_blake3
+    );
+    let manifest: CasManifest =
+        serde_json::from_slice(&manifest_bytes).context("Malformed CAS artifact manifest")?;
+    anyhow::ensure!(
+        manifest.schema == CAS_MANIFEST_SCHEMA && manifest.repo.eq_ignore_ascii_case(&client.repo),
+        "CAS artifact manifest {tree12} does not match latest.json"
+    );
+    anyhow::ensure!(
+        manifest.tree12.eq_ignore_ascii_case(&tree12)
+            && manifest.tree.eq_ignore_ascii_case(&entry.tree),
+        "CAS artifact manifest {tree12} does not agree with latest.json tree"
+    );
+    let mut modules = manifest.modules.iter().filter(|m| m.module == ARTIFACT_MODULE_NAME);
+    let module = modules.next().ok_or_else(|| {
+        anyhow::anyhow!("CAS artifact manifest {tree12} lacks the `{ARTIFACT_MODULE_NAME}` module")
+    })?;
+    anyhow::ensure!(
+        modules.next().is_none(),
+        "CAS artifact manifest {tree12} has more than one `{ARTIFACT_MODULE_NAME}` module"
+    );
+    anyhow::ensure!(
+        manifest
+            .modules
+            .iter()
+            .all(|m| m.module == ARTIFACT_MODULE_NAME),
+        "CAS artifact manifest {tree12} contains unexpected non-artifact modules"
+    );
+    // Ordered chunks: `chunk/000000`, `chunk/000001`, ...
+    let mut outputs: Vec<&CasOutput> = module.outputs.iter().collect();
+    outputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    for (i, o) in outputs.iter().enumerate() {
+        anyhow::ensure!(
+            o.rel_path == format!("chunk/{i:06}")
+                && o.blob_hash.len() == 64
+                && o.blob_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && o.zstd,
+            "CAS artifact manifest {tree12}: invalid chunk output {}",
+            o.rel_path
+        );
+    }
+    let stage = TempStageDir::new("artifact-pull")?;
+    let downloaded = run_parallel(&outputs, |o| {
+        let dest = stage.path().join(&o.blob_hash);
+        cas_fetch_blob(client, &o.blob_hash, o.size_bytes, &dest)?;
+        Ok((o.blob_hash.clone(), o.size_bytes))
+    })?;
+    let mut total_hasher = blake3::Hasher::new();
+    let mut total_bytes = 0u64;
+    let out_parent = out.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_parent)
+        .with_context(|| format!("Cannot create parent directory of `{}`", out.display()))?;
+    let partial = out_parent.join(format!(
+        ".{}.artifact-partial-{}",
+        out.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "artifact".to_string()),
+        std::process::id()
+    ));
+    let res = (|| -> Result<()> {
+        {
+            let mut writer = std::io::BufWriter::new(fs::File::create(&partial)?);
+            for (hash, size) in &downloaded {
+                let raw = fs::read(stage.path().join(hash))?;
+                anyhow::ensure!(
+                    raw.len() as u64 == *size && blake3::hash(&raw).to_hex().as_str() == hash,
+                    "CAS artifact chunk {hash} failed local BLAKE3 verification"
+                );
+                std::io::Write::write_all(&mut writer, &raw)?;
+                total_hasher.update(&raw);
+                total_bytes += raw.len() as u64;
+            }
+            writer.flush()?;
+        }
+        let actual_total = total_hasher.finalize().to_hex().to_string();
+        anyhow::ensure!(
+            actual_total.eq_ignore_ascii_case(&manifest.tree)
+                && actual_total.eq_ignore_ascii_case(&module.action.output_manifest_hash),
+            "CAS artifact {tree12} total BLAKE3 mismatch: expected {}, got {actual_total}",
+            manifest.tree
+        );
+        // Atomic materialize: rename(2) within the destination directory.
+        let _ = fs::remove_file(out);
+        fs::rename(&partial, out).with_context(|| {
+            format!("Cannot move verified artifact into `{}`", out.display())
+        })?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    res?;
+    Ok(ArtifactPullOutcome::Hit(ArtifactPullStats {
+        key: safe_key.to_string(),
+        branch,
+        blake3: manifest.tree,
+        bytes: total_bytes,
+        chunks: downloaded.len(),
+    }))
+}
+
+/// CAS mirror hook for the native linker (`TURBO_LEAN_CAS_CONE_NATIVE=1`): try pulling `key` into
+/// `dest`. `Ok(true)` on a hit, `Ok(false)` on a clean miss; `Err` on a hard protocol failure.
+pub(crate) fn artifact_try_pull(
+    project_dir: &Path,
+    repo: Option<&str>,
+    url: Option<&str>,
+    key: &str,
+    dest: &Path,
+) -> Result<bool> {
+    let (client, _) = artifact_client(project_dir, repo, url)?;
+    let safe_key = sanitize_artifact_key(key);
+    Ok(matches!(
+        artifact_pull_from_cas(&client, &safe_key, dest)?,
+        ArtifactPullOutcome::Hit(_)
+    ))
+}
+
+/// CAS mirror hook: push `file` under `key` and return its total BLAKE3.
+pub(crate) fn artifact_try_push(
+    project_dir: &Path,
+    repo: Option<&str>,
+    url: Option<&str>,
+    key: &str,
+    file: &Path,
+) -> Result<String> {
+    let (client, _) = artifact_client(project_dir, repo, url)?;
+    let safe_key = sanitize_artifact_key(key);
+    Ok(artifact_push_to_cas(&client, &safe_key, file, DEFAULT_CACHE_KEEP)?.blake3)
 }
 
 /// Download `hash` and verify that its zstd frame decodes to exactly `size` bytes whose BLAKE3
@@ -6499,5 +7062,181 @@ protected_paths = [
         assert!(bad(&|o| o.kind = "o-lean".into()));
         assert!(bad(&|o| o.size_bytes = MAX_CAS_RAW_BLOB_BYTES + 1));
         assert!(bad(&|o| o.rel_path = ".lake/build/lib/A.so".into()));
+    }
+
+    /// Serializes the env-mutating token tests in this module.
+    fn token_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        use std::sync::Mutex;
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn serve_mock_oidc() -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::BufRead;
+        use std::io::BufReader;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let audiences: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stop_bg, aud_bg) = (Arc::clone(&stop), Arc::clone(&audiences));
+        let handle = std::thread::spawn(move || {
+            eprintln!("[mock-oidc] serving");
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let mut h = String::new();
+                        loop {
+                            h.clear();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                        let aud = target
+                            .split_once("audience=")
+                            .map(|(_, v)| v.to_string())
+                            .unwrap_or_default();
+                        aud_bg.lock().unwrap().push(aud);
+        let doc = br#"{"value":"oidc-token"}"#;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            doc.len()
+        );
+        let mut stream = stream;
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(doc);
+        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        eprintln!("[mock-oidc] accept error: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+        (url, handle, stop, audiences)
+    }
+
+    #[test]
+    fn cas_lean_ci_oidc_precedence_over_static_and_remote_override() {
+        let _guard = token_env_lock();
+        let saved = [
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL")),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_TOKEN")),
+            ("LEANCI_CACHE_PROXY_TOKEN", std::env::var_os("LEANCI_CACHE_PROXY_TOKEN")),
+            ("TURBO_LEAN_REMOTE_TOKEN", std::env::var_os("TURBO_LEAN_REMOTE_TOKEN")),
+            ("LEANCI_CAS_OIDC_AUDIENCE", std::env::var_os("LEANCI_CAS_OIDC_AUDIENCE")),
+        ];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(saved.to_vec());
+
+        let (oidc_url, handle, stop, audiences) = serve_mock_oidc();
+        let client_for = |url: &str| {
+            CasClient::new(
+                &CasEndpoint::new(url.to_string(), CasUrlSource::Explicit),
+                "Th0rgal/turbo-lean",
+            )
+        };
+
+        // 1. On `https://cas.lean.ci` with Actions OIDC available, a stale/read-only
+        //    `LEANCI_CACHE_PROXY_TOKEN` loses: OIDC is minted first.
+        std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_URL", &oidc_url);
+        std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "req-token");
+        std::env::set_var("LEANCI_CACHE_PROXY_TOKEN", "stale-static-token");
+        std::env::remove_var("TURBO_LEAN_REMOTE_TOKEN");
+        std::env::remove_var("LEANCI_CAS_OIDC_AUDIENCE");
+        let cas_client = client_for(DEFAULT_CAS_AUDIENCE);
+        assert_eq!(cas_client.token(), Some("oidc-token"));
+        let decode_audience = |aud: &str| aud.replace("%3A", ":").replace("%2F", "/");
+        assert_eq!(
+            audiences.lock().unwrap().last().map(|a| decode_audience(a)),
+            Some(DEFAULT_CAS_AUDIENCE.to_string()),
+            "the OIDC token must be minted for the endpoint origin"
+        );
+
+        // 2. `TURBO_LEAN_REMOTE_TOKEN` still overrides everything when explicitly set.
+        std::env::set_var("TURBO_LEAN_REMOTE_TOKEN", "remote-override");
+        let cas_client = client_for(DEFAULT_CAS_AUDIENCE);
+        assert_eq!(cas_client.token(), Some("remote-override"));
+        assert_eq!(audiences.lock().unwrap().len(), 1, "no OIDC round-trip on the override path");
+
+        // 3. When OIDC minting fails, `cas.lean.ci` falls back to the static token.
+        std::env::set_var(
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "http://127.0.0.1:1/oidc",
+        );
+        std::env::remove_var("TURBO_LEAN_REMOTE_TOKEN");
+        let cas_client = client_for(DEFAULT_CAS_AUDIENCE);
+        assert_eq!(cas_client.token(), Some("stale-static-token"));
+
+        // 4. Other endpoints keep the existing precedence: static token first, OIDC second.
+        std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_URL", &oidc_url);
+        let other = client_for("https://cas.example.org");
+        assert_eq!(other.token(), Some("stale-static-token"));
+        std::env::remove_var("LEANCI_CACHE_PROXY_TOKEN");
+        let other = client_for("https://cas.example.org");
+        assert_eq!(other.token(), Some("oidc-token"));
+        assert_eq!(
+            audiences.lock().unwrap().last().map(|a| decode_audience(a)),
+            Some("https://cas.example.org".to_string()),
+            "a non-default endpoint mints its own origin audience"
+        );
+
+        // 5. Plain-HTTP non-loopback endpoints never receive a credential.
+        let insecure = client_for("http://cas.example.org");
+        assert_eq!(insecure.token(), None);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn artifact_keys_are_sanitized_deterministically() {
+        assert_eq!(sanitize_artifact_key("demo/Multi:Chunk v1"), "demo_Multi_Chunk_v1");
+        assert_eq!(sanitize_artifact_key("cone-native-pkg_ab12-0123456789abcdef"), "cone-native-pkg_ab12-0123456789abcdef");
+        // The same sanitized key always maps to the same valid CAS branch.
+        let branch = artifact_branch(&sanitize_artifact_key("demo/Multi:Chunk v1")).unwrap();
+        assert_eq!(branch, "artifacts/demo_Multi_Chunk_v1");
+        // Long keys truncate deterministically with a content-bound suffix; distinct keys never
+        // collide and no truncated key ends on `.`.
+        let long_a = "a".repeat(200);
+        let long_b = format!("{}b", "a".repeat(199));
+        let ka = sanitize_artifact_key(&long_a);
+        let kb = sanitize_artifact_key(&long_b);
+        assert_eq!(ka.len(), 120);
+        assert_ne!(ka, kb);
+        assert_eq!(sanitize_artifact_key(&long_a), ka, "sanitize is deterministic");
+        assert!(!ka.ends_with('.') && !kb.ends_with('.'));
+        assert!(validate_cas_branch(&artifact_branch(&ka).unwrap()).is_ok());
+        assert_eq!(sanitize_artifact_key("///"), "___");
     }
 }

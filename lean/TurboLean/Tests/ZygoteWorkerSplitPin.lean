@@ -28,6 +28,8 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
   `TurboLean.ZygoteWorker.originatingMessage?,
+  `TurboLean.ZygoteWorker.buildModuleElabCmd,
+  `TurboLean.ZygoteWorker.buildModuleRecordLints,
   `TurboLean.ZygoteWorker.hexDigitVal,
   `TurboLean.ZygoteWorker.decodeHexToString,
   `TurboLean.ZygoteWorker.encodeStringToHex,
@@ -171,6 +173,8 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.TimeoutHotspotEntry,
   `TurboLean.ZygoteWorker.SimpHotspotEntry,
   `TurboLean.ZygoteWorker.diagnoseShardHotspots,
+  `TurboLean.ZygoteWorker.buildModuleProcessCommands,
+  `TurboLean.ZygoteWorker.buildModuleParentMain,
   `main
 ]
 
@@ -303,6 +307,49 @@ def expectedPublicMachineryDecls : List Name := [
   `TurboLean.ZygoteWorker.provedRunsSplitTwinStem,
   `TurboLean.ZygoteWorker.provedRunsTrustBypassToJson,
   `TurboLean.ZygoteWorker.provedRunsTwinSuffixes,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.mk,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.ownerMod,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.scope,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.thmName,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.fromDecl,
+  `TurboLean.ZygoteWorker.CsimpObservedEntry.toDecl,
+  `TurboLean.ZygoteWorker.csimpEntryKey,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy.mk,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy.authorizedMods,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy.sysrootMods,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy.allowedAxiom,
+  `TurboLean.ZygoteWorker.CsimpEffectivePolicy.ffiAllow,
+  `TurboLean.ZygoteWorker.CsimpEvidence,
+  `TurboLean.ZygoteWorker.CsimpEvidence.mk,
+  `TurboLean.ZygoteWorker.CsimpEvidence.entry,
+  `TurboLean.ZygoteWorker.CsimpEvidence.snapshotComplete,
+  `TurboLean.ZygoteWorker.CsimpEvidence.ownershipAuthorized,
+  `TurboLean.ZygoteWorker.CsimpEvidence.replayedExactEq,
+  `TurboLean.ZygoteWorker.CsimpEvidence.axiomClosureAllowed,
+  `TurboLean.ZygoteWorker.CsimpEvidence.orientedPairExact,
+  `TurboLean.ZygoteWorker.CsimpEvidence.verifiedChain,
+  `TurboLean.ZygoteWorker.CsimpEvidence.executablePolicyOk,
+  `TurboLean.ZygoteWorker.CsimpEvidence.reasons,
+  `TurboLean.ZygoteWorker.CsimpEvidence.complete,
+  `TurboLean.ZygoteWorker.csimpEvidenceFor,
+  `TurboLean.ZygoteWorker.csimpEvidenceAll,
+  `TurboLean.ZygoteWorker.csimpEvidenceAugmentedRoots,
+  `TurboLean.ZygoteWorker.csimpAdmissionDigest,
+  `TurboLean.ZygoteWorker.CsimpSnapshot,
+  `TurboLean.ZygoteWorker.CsimpSnapshot.mk,
+  `TurboLean.ZygoteWorker.CsimpSnapshot.entries,
+  `TurboLean.ZygoteWorker.CsimpSnapshot.byFrom,
+  `TurboLean.ZygoteWorker.CsimpSnapshot.originConflicts,
+  `TurboLean.ZygoteWorker.collectCsimpSnapshot,
+  `TurboLean.ZygoteWorker.csimpDupThmExtras,
+  `TurboLean.ZygoteWorker.CsimpAugmentedRoots,
+  `TurboLean.ZygoteWorker.CsimpAugmentedRoots.mk,
+  `TurboLean.ZygoteWorker.CsimpAugmentedRoots.endpoints,
+  `TurboLean.ZygoteWorker.CsimpAugmentedRoots.proofs,
+  `TurboLean.ZygoteWorker.csimpAugmentedEntryRoots,
+  `TurboLean.ZygoteWorker.verifyProvedRunsCertificateWithCsimpRoots,
   `TurboLean.ZygoteWorker.ImportedAxiomMemo.memo
 ]
 
@@ -351,8 +398,16 @@ graph), so `initFn._@` carries the `Wire` module component with identical stable
 (b) `walkHotspotMessageData`'s matcher-aux set renumbers because the earlier ranges are
 imported modules, changing delta-reduction paths during equation compilation. -/
 def expectedPrivateMangledStrings : List String := [
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditRejectedTag",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditTicks",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.auditSample",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit._sparseCasesOn_5",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_1",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_10",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_3",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_5",
+  "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.forkAudit.match_8",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatAttrKind",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatAttrKind.match_1",
   "_private.TurboLean.ZygoteWorker.0.TurboLean.ZygoteWorker.formatCoeFnType",
@@ -482,7 +537,9 @@ def rootResidentShimPublics : List Name := [
   `TurboLean.ZygoteWorker.publicImportArtifacts,
   `TurboLean.ZygoteWorker.monoTypeModuleEntries,
   `TurboLean.ZygoteWorker.hasMonoTypeModuleEntries,
-  `TurboLean.ZygoteWorker.originatingMessage?
+  `TurboLean.ZygoteWorker.originatingMessage?,
+  `TurboLean.ZygoteWorker.buildModuleElabCmd,
+  `TurboLean.ZygoteWorker.buildModuleRecordLints
 ]
 
 /-- The only ZygoteWorker-family submodules permitted by the revised decomposition. -/

@@ -401,32 +401,44 @@ pub(crate) fn publish_sealed_anchored(store_root: Option<&Path>, tmp: &Path, des
 }
 
 /// True iff `bin` is an owned, not group/other-writable file whose content still has the
-/// digest sealed next to it when it was published. Hashed once per process per file version
-/// (path, inode, size, mtime, ctime).
+/// digest sealed next to it when it was published. Hashed once per process per file version, once
+/// the file is old enough for its stat to identify one.
 fn sealed_worker_ok_anchored(store_root: Option<&Path>, bin: &Path) -> bool {
     use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-    type Version = (PathBuf, u64, u64, std::time::SystemTime, i64, i64);
-    static VERIFIED: std::sync::Mutex<Vec<Version>> = std::sync::Mutex::new(Vec::new());
+    static VERIFIED: std::sync::Mutex<Vec<(PathBuf, OleanFileStatSig)>> = std::sync::Mutex::new(Vec::new());
     let (Some(dir), Some(bin_leaf)) = (bin.parent(), bin.file_name().and_then(|s| s.to_str())) else { return false };
     let Ok(dir_fd) = open_worker_dir_fd(store_root, dir, false) else { return false };
     let (Ok(bin_c), Ok(seal_c)) = (crate::db::c_store_leaf(bin_leaf), crate::db::c_store_leaf(&format!("{bin_leaf}.blake3"))) else { return false };
+    let observed_ns = wall_clock_ns();
     let (Ok((mut bf, meta)), Ok((mut sf, smeta))) = (
         crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &bin_c),
         crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &seal_c),
     ) else { return false };
     let uid = unsafe { libc::geteuid() };
     if meta.uid() != uid || smeta.uid() != uid || (meta.mode() | smeta.mode()) & 0o022 != 0 { return false; }
-    let id = (bin.to_path_buf(), meta.ino(), meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec());
+    let id = (bin.to_path_buf(), OleanFileStatSig::from_meta(&meta));
     if VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) { return true; }
     let (mut want, mut hasher) = (String::new(), blake3::Hasher::new());
     let ok = std::io::Read::read_to_string(&mut sf, &mut want).is_ok()
         && std::io::copy(&mut bf, &mut hasher).is_ok() && hasher.finalize().to_hex().as_str() == want.trim();
-    if ok { VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id); }
+    if ok && crate::module_builder::olean_stat_sig_trusted_at(&id.1, observed_ns) { VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id); }
     ok
 }
 
 #[cfg(test)]
 fn sealed_worker_ok(bin: &Path) -> bool { sealed_worker_ok_anchored(None, bin) }
+
+#[cfg(test)]
+#[test]
+fn sealed_worker_check_follows_same_size_edits_within_one_clock_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let bin = dir.0.join("worker");
+    fs::write(bin.with_file_name("worker.blake3"), blake3::hash(b"version 2").to_hex().as_str()).unwrap();
+    fs::write(&bin, "").unwrap();
+    for p in [&bin, &bin.with_file_name("worker.blake3")] { fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap(); }
+    digest_test_hooks::assert_same_tick_edits_seen(&bin, || sealed_worker_ok(&bin), |c| c == b"version 2");
+}
 
 /// Remove a worker binary and its seal (under the build lock).
 fn remove_sealed_anchored(store_root: Option<&Path>, bin: &Path) -> std::io::Result<()> {
@@ -2415,15 +2427,13 @@ pub fn query_lean_native_core_worker(
 /// Drop pooled children before returning from a CLI invocation or shutting down a server.
 pub(crate) fn clear_zygote_pool() {
     clear_cow_zygote_pool();
-    if let Some(pool) = ZYGOTE_POOL.get() {
-        pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    if let Some(pool) = ZYGOTE_POOL.get() { let d: Vec<_> = pool.lock().unwrap_or_else(|e| e.into_inner()).drain().collect(); drop(d); }
     if let Some(masters) = ZYGOTE_MASTERS.get() {
-        masters.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let d: Vec<_> = masters.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, m)| m).collect();
+        for m in &d { m.mark_retired(); }
+        drop(d);
     }
-    if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() {
-        *worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() { let p = worker.lock().unwrap_or_else(|e| e.into_inner()).take(); drop(p); }
 }
 
 /// Test-only, targeted sibling of `clear_zygote_pool`: drop the cached external
@@ -2551,7 +2561,9 @@ pub struct ZygoteWorkerProcess {
     pub(super) cold_import_us: Option<u64>,
     pub(super) is_master: bool,
     pub(super) sandboxed: bool,
+    pub(super) leader_reaped: bool,
     pub(super) _master: Option<std::sync::Arc<ZygoteMasterEntry>>,
+    pub(super) start_ticks: Option<u64>, pub(super) proc_pidfd: Option<std::sync::Arc<VerifiedPidfd>>, #[cfg(unix)] pub(super) tree_pipe_read: Option<std::sync::Arc<std::os::fd::OwnedFd>>, pub(super) admission: ZygoteAdmissionGuard, pub(super) ambiguous_clone_guards: Vec<ZygoteAdmissionGuard>,
     /// H2.3: the effective RLIMIT_DATA cap this worker runs under, if any — the smaller
     /// of the process-uniform budgeted cap and a replay fan-out's width-derived share.
     /// `apply_worker_rlimit` lowers `rlim_max` too, so the cap is permanent; every pool
@@ -2584,13 +2596,89 @@ pub(super) fn worker_output(output: std::process::ChildStdout) -> WorkerOutput {
     { output }
 }
 
-impl ZygoteWorkerProcess {
-    pub(super) fn pid(&self) -> u32 {
-        self.clone_pid.unwrap_or_else(|| self.child.as_ref().unwrap().id())
+#[cfg(unix)] pub(super) fn open_tree_pipe() -> Result<(std::sync::Arc<std::os::fd::OwnedFd>, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd; let mut fds = [-1i32; 2];
+    #[cfg(target_os = "linux")] let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))] let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    anyhow::ensure!(rc == 0, "pipe failed: {}", std::io::Error::last_os_error());
+    unsafe {
+        let fl = libc::fcntl(fds[0], libc::F_GETFL); if fl >= 0 { libc::fcntl(fds[0], libc::F_SETFL, fl | libc::O_NONBLOCK); }
+        #[cfg(not(target_os = "linux"))] for fd in fds { let cf = libc::fcntl(fd, libc::F_GETFD); if cf >= 0 { libc::fcntl(fd, libc::F_SETFD, cf | libc::FD_CLOEXEC); } }
+        Ok((std::sync::Arc::new(std::os::fd::OwnedFd::from_raw_fd(fds[0])), std::os::fd::OwnedFd::from_raw_fd(fds[1])))
     }
-
+}
+#[cfg(unix)] pub(super) fn pipe_eof_reached(rd: &std::os::fd::OwnedFd, wait_ms: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    if wait_ms > 0 { let mut pfd = libc::pollfd { fd: rd.as_raw_fd(), events: libc::POLLIN | libc::POLLHUP, revents: 0 }; let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) }; }
+    let mut b = [0u8; 1]; unsafe { libc::read(rd.as_raw_fd(), b.as_mut_ptr().cast(), 1) == 0 }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(super) enum ProcObs { Alive, ConfirmedDeadOrReplaced, Unknown }
+pub(super) fn observe_incarnation(pid: u32, expected_ticks: Option<u64>) -> ProcObs {
+    #[cfg(test)] if TEST_FORCE_PROC_OBS_UNKNOWN.load(std::sync::atomic::Ordering::SeqCst) { return ProcObs::Unknown; }
+    let Some(exp) = (pid != 0).then_some(expected_ticks).flatten() else { return if pid == 0 { ProcObs::ConfirmedDeadOrReplaced } else { ProcObs::Unknown }; };
+    #[cfg(target_os = "linux")] {
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) { Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return ProcObs::ConfirmedDeadOrReplaced, Err(_) => return ProcObs::Unknown };
+        stat.rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().nth(19)).and_then(|s| s.parse::<u64>().ok()).map_or(ProcObs::Unknown, |t| if t != exp { ProcObs::ConfirmedDeadOrReplaced } else { ProcObs::Alive })
+    }
+    #[cfg(not(target_os = "linux"))] { let _ = exp; if owned_process_alive(pid) { ProcObs::Alive } else { ProcObs::Unknown } }
+}
+#[cfg_attr(target_os = "linux", allow(dead_code))] pub(super) fn proc_rpc_ready_portable(alive: bool, expected_ticks: Option<u64>) -> bool { let _ = expected_ticks; alive }
+pub(super) fn proc_rpc_ready(pid: u32, expected_ticks: Option<u64>) -> bool {
+    #[cfg(target_os = "linux")] { let Some(exp) = expected_ticks else { return false; }; fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit_once(") ").map(|(_, r)| { let mut it = r.split_whitespace(); matches!((it.next(), it.nth(18).and_then(|x| x.parse::<u64>().ok())), (Some(st), Some(t)) if st != "Z" && t == exp) })).unwrap_or(false) && owned_process_alive(pid) }
+    #[cfg(not(target_os = "linux"))] { proc_rpc_ready_portable(owned_process_alive(pid), expected_ticks) }
+}
+#[cfg(not(target_os = "linux"))] pub(super) struct VerifiedPidfd;
+#[cfg(target_os = "linux")] pub(super) struct VerifiedPidfd(std::os::fd::OwnedFd);
+#[cfg(target_os = "linux")]
+impl VerifiedPidfd {
+    pub(super) fn open_owned(pid: u32, expected_ticks: Option<u64>, expected_ppid: Option<u32>) -> std::result::Result<Self, ProcObs> {
+        use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
+        #[cfg(test)] if TEST_FORCE_PROC_OBS_UNKNOWN.load(std::sync::atomic::Ordering::SeqCst) { return Err(ProcObs::Unknown); }
+        let Some(exp) = (pid != 0).then_some(expected_ticks).flatten() else { return Err(if pid == 0 { ProcObs::ConfirmedDeadOrReplaced } else { ProcObs::Unknown }); };
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 { return Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) { ProcObs::ConfirmedDeadOrReplaced } else { ProcObs::Unknown }); }
+        let pfd = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) });
+        if fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid()) != Some(unsafe { libc::geteuid() }) { return Err(ProcObs::Unknown); }
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) { Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return Err(ProcObs::ConfirmedDeadOrReplaced), Err(_) => return Err(ProcObs::Unknown) };
+        let Some((ppid, ticks)) = stat.rsplit_once(") ").and_then(|(_, r)| { let mut it = r.split_whitespace(); let _ = it.next(); Some((it.next()?.parse::<u32>().ok()?, it.nth(17)?.parse::<u64>().ok()?)) }) else { return Err(ProcObs::Unknown); };
+        if ticks != exp { Err(ProcObs::ConfirmedDeadOrReplaced) } else if expected_ppid.is_some_and(|ep| ppid != ep) { Err(ProcObs::Unknown) } else { Ok(pfd) }
+    }
+    pub(super) fn signal_kill(&self) { use std::os::fd::AsRawFd; let _ = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) }; }
+    pub(super) fn wait_exited(&self, wait_ms: i32) -> bool { use std::os::fd::AsRawFd; let mut pfd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }; unsafe { libc::poll(&mut pfd, 1, wait_ms) > 0 && (pfd.revents & libc::POLLIN) != 0 } }
+}
+impl ZygoteWorkerProcess {
+    pub(super) fn watchdog_target(&self) -> WatchdogTarget { WatchdogTarget { pid: self.pid(), start_ticks: self.start_ticks, pidfd: self.proc_pidfd.clone() } }
+    #[allow(clippy::type_complexity)]
+    pub(super) fn settle_spawned_child(child: &mut std::process::Child, adm: &mut ZygoteAdmissionGuard, #[cfg(unix)] tree_pipe_read: Option<&std::sync::Arc<std::os::fd::OwnedFd>>) -> Result<(WorkerInput, WorkerOutput, Option<u64>, Option<std::sync::Arc<VerifiedPidfd>>)> {
+        let cpid = child.id();
+        #[cfg(target_os = "linux")] let (start_ticks, proc_pidfd) = { let st = process_start_time(cpid); (st, VerifiedPidfd::open_owned(cpid, st, Some(std::process::id())).ok().map(std::sync::Arc::new)) };
+        #[cfg(not(target_os = "linux"))] let (start_ticks, proc_pidfd) = (None, None);
+        let fail_child = |c: &mut std::process::Child, a: &mut ZygoteAdmissionGuard, pfd: &Option<std::sync::Arc<VerifiedPidfd>>, msg: String| -> Result<(WorkerInput, WorkerOutput, Option<u64>, Option<std::sync::Arc<VerifiedPidfd>>)> {
+            #[cfg(target_os = "linux")] if tree_pipe_read.is_some() { unsafe { libc::killpg(cpid as i32, libc::SIGKILL); } }
+            let _ = c.kill(); let dead = c.wait().is_ok() && { #[cfg(unix)] { tree_pipe_read.is_none_or(|rd| pipe_eof_reached(rd, 100)) } #[cfg(not(unix))] { true } };
+            if !dead {
+                #[cfg(target_os = "linux")] let w = if let Some(rd) = tree_pipe_read { DeathWitness::PipeEof(rd.clone()) } else if let Some(p) = pfd { DeathWitness::Pidfd { pfd: p.clone(), kill_on_prune: true } } else { DeathWitness::Incarnation { pid: cpid, start_ticks } };
+                #[cfg(all(unix, not(target_os = "linux")))] let w = tree_pipe_read.map_or(DeathWitness::Incarnation { pid: cpid, start_ticks }, |rd| DeathWitness::PipeEof(rd.clone()));
+                #[cfg(not(unix))] let w = DeathWitness::Incarnation { pid: cpid, start_ticks };
+                let _ = pfd; a.retain_unconfirmed_witness(w);
+            }
+            anyhow::bail!("{msg}");
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return fail_child(child, adm, &proc_pidfd, "Missing Zygote stdio".into()); };
+        let live_pss = ZygoteMasterEntry::spawn_measured_pss_mb(cpid);
+        if !adm.reconcile_pss_mb(live_pss, true, true) { return fail_child(child, adm, &proc_pidfd, format!("Spawned Zygote PSS ({live_pss} MiB) exceeds total Zygote RSS budget")); }
+        Ok((worker_input(stdin), worker_output(stdout), start_ticks, proc_pidfd))
+    }
+    pub(super) fn pid(&self) -> u32 { self.clone_pid.unwrap_or_else(|| self.child.as_ref().unwrap().id()) }
+    #[cfg(target_os = "linux")] pub(super) fn fork_clone(&mut self, deadline: std::time::Instant) -> Result<Self> {
+        self.fork_clone_reserved(deadline, ZygoteAdmissionGuard::reserve(1, super::measure_process_pss_or_rss_mb(self.pid()).max(1), true, true).ok_or_else(|| anyhow::anyhow!("Zygote process/PSS budget saturated"))?)
+    }
+    #[cfg(target_os = "linux")] pub(super) fn reap_clones_only(&mut self, deadline: std::time::Instant) -> Result<()> {
+        writeln!(self.stdin, "fork_clone:")?; self.stdin.flush()?; #[cfg(test)] if TEST_REAP_TIMEOUT_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("injected post-write reap_clones_only timeout"); }
+        let mut r = String::new(); anyhow::ensure!(matches!(read_line_with_timeout(&mut self.stdout, &mut r, deadline), Ok(Some(n)) if n > 0) && r.trim() == "reaped", "reap_clones_only failed"); Ok(())
+    }
     #[cfg(target_os = "linux")]
-    pub(super) fn fork_clone(&mut self, deadline: std::time::Instant) -> Result<Self> {
+    pub(super) fn fork_clone_reserved(&mut self, deadline: std::time::Instant, mut admission: ZygoteAdmissionGuard) -> Result<Self> {
         use std::os::unix::{io::OwnedFd, net::UnixListener};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use std::os::unix::ffi::OsStrExt;
@@ -2620,11 +2708,13 @@ impl ZygoteWorkerProcess {
         let _cleanup = Cleanup(path.clone());
         let listener = UnixListener::bind(&path)?;
         let errors = UnixListener::bind(path.with_extension("err"))?;
-        writeln!(self.stdin, "fork_clone:{}", path.display())?;
-        self.stdin.flush()?;
+        if let Err(e) = writeln!(self.stdin, "fork_clone:{}", path.display()).and_then(|_| self.stdin.flush()) { self.ambiguous_clone_guards.push(admission); return Err(e.into()); }
+        #[cfg(test)] if TEST_PRE_PID_TIMEOUT_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) { self.ambiguous_clone_guards.push(admission); anyhow::bail!("injected pre-PID clone timeout"); }
         let mut reply = String::new();
-        read_line_with_timeout(&mut self.stdout, &mut reply, deadline)?;
-        let pid: u32 = reply.trim().strip_prefix("clone ").ok_or_else(|| anyhow::anyhow!("clone unavailable"))?.parse()?;
+        match read_line_with_timeout(&mut self.stdout, &mut reply, deadline) { Ok(Some(n)) if n > 0 => {} Ok(_) => { self.ambiguous_clone_guards.push(admission); anyhow::bail!("clone reply timed out or EOF"); } Err(e) => { self.ambiguous_clone_guards.push(admission); return Err(e.into()); } }
+        let Some(pid) = reply.trim().strip_prefix("clone ").and_then(|s| s.parse::<u32>().ok()) else { if reply.trim() != "unavailable" { self.ambiguous_clone_guards.push(admission); } anyhow::bail!("clone unavailable"); };
+        let start_ticks = process_start_time(pid);
+        let mut proc_pidfd = match VerifiedPidfd::open_owned(pid, start_ticks, Some(self.pid())) { Ok(p) => Some(std::sync::Arc::new(p)), Err(_) => { self.ambiguous_clone_guards.push(admission); anyhow::bail!("unverified clone ownership for pid {pid}"); } };
         let accept = |l: UnixListener| -> Result<std::os::unix::net::UnixStream> {
             l.set_nonblocking(true)?;
             loop {
@@ -2640,11 +2730,14 @@ impl ZygoteWorkerProcess {
                 }
             }
         };
-        let channels = (|| Ok::<_, anyhow::Error>((accept(listener)?, accept(errors)?)))();
-        let (stream, mut err) = match channels {
-            Ok(c) => c,
-            Err(e) => { unsafe { libc::kill(pid as i32, libc::SIGKILL); } return Err(e); }
+        let (stream, mut err, stream_dup) = match (|| -> Result<_> { let (s, e) = (accept(listener)?, accept(errors)?); let sd = s.try_clone()?; Ok((s, e, sd)) })() {
+            Ok(t) => t,
+            Err(e) => { terminate_clone_and_settle_guard(pid, start_ticks, proc_pidfd.take(), true, &mut admission); return Err(e); }
         };
+        let live_pss = super::measure_process_pss_or_rss_mb(pid).max(1);
+        if !admission.reconcile_pss_mb(live_pss, true, false) {
+            terminate_clone_and_settle_guard(pid, start_ticks, proc_pidfd.take(), true, &mut admission); anyhow::bail!("Cloned Zygote PSS ({live_pss} MiB) exceeds total Zygote RSS budget");
+        }
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_scan = std::sync::Arc::new(StderrScan::default());
         let (tail, scan) = (stderr_tail.clone(), stderr_scan.clone());
@@ -2661,124 +2754,138 @@ impl ZygoteWorkerProcess {
                 }
             }
         });
-        #[cfg(target_os = "linux")]
-        if let Some(proc) = LifecycleProcess::open(pid, None, Some(self.pid())) {
-            let map = CLONE_LIFECYCLES
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-            if let Ok(mut g) = map.lock() {
-                g.insert(pid, proc);
-            }
-        }
         Ok(Self {
             child: None, clone_pid: Some(pid), _owner: self._owner.clone(),
-            stdin: std::fs::File::from(OwnedFd::from(stream.try_clone()?)),
+            stdin: std::fs::File::from(OwnedFd::from(stream_dup)),
             stdout: BufReader::new(std::fs::File::from(OwnedFd::from(stream))),
             stderr_tail, stderr_scan, pinned_snapshot_dir: self.pinned_snapshot_dir,
             spawn_lean_path: self.spawn_lean_path.clone(), warm_prefixes: self.warm_prefixes.clone(),
-            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, sandboxed: false, is_master: false, _master: None,
-            // A clone inherits the master's process limits across fork, so it carries
-            // the master's recorded cap.
+            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, sandboxed: false, is_master: false, leader_reaped: false, _master: None,
+            start_ticks, proc_pidfd, #[cfg(unix)] tree_pipe_read: None, admission, ambiguous_clone_guards: Vec::new(),
             rlimit_mb: self.rlimit_mb,
         })
     }
 }
 
-#[cfg(target_os = "linux")]
-static CLONE_LIFECYCLES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<u32, LifecycleProcess>>,
-> = std::sync::OnceLock::new();
-
-#[allow(dead_code)]
-extern "C" {
-    pub(super) fn turbo_spec_zygote_lca_reuse_safe(ancestor_len: u64, prefix_len: u64) -> u8;
+pub(super) fn terminate_clone_and_settle_guard(pid: u32, start_ticks: Option<u64>, clone_pidfd: Option<std::sync::Arc<VerifiedPidfd>>, kill_now: bool, admission: &mut ZygoteAdmissionGuard) {
+    #[cfg(target_os = "linux")] match clone_pidfd {
+        Some(pfd) => if !((!kill_now && pfd.wait_exited(50)) || { pfd.signal_kill(); pfd.wait_exited(500) }) { admission.retain_unconfirmed_witness(DeathWitness::Pidfd { pfd, kill_on_prune: true }); },
+        None => if !matches!(observe_incarnation(pid, start_ticks), ProcObs::ConfirmedDeadOrReplaced) { admission.retain_unconfirmed_witness(DeathWitness::Incarnation { pid, start_ticks }); },
+    }
+    #[cfg(not(target_os = "linux"))] { let _ = (clone_pidfd, kill_now); if !matches!(observe_incarnation(pid, start_ticks), ProcObs::ConfirmedDeadOrReplaced) { admission.retain_unconfirmed_witness(DeathWitness::Incarnation { pid, start_ticks }); } }
 }
+
+#[allow(dead_code)] extern "C" { pub(super) fn turbo_spec_zygote_lca_reuse_safe(ancestor_len: u64, prefix_len: u64) -> u8; }
 
 impl Drop for ZygoteWorkerProcess {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
-            #[cfg(target_os = "linux")]
-            if self.sandboxed {
-                // Keep the leader unreaped until killpg so its process ID cannot be reused.
-                // Killing namespace init also tears down descendants that changed groups.
-                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); }
+            let cpid = child.id();
+            if !self.leader_reaped && self.is_master && self.ambiguous_clone_guards.is_empty() {
+                let _ = self.stdin.write_all(b"shutdown\n").and_then(|_| self.stdin.flush());
+                #[cfg(target_os = "linux")] if let Some(ref pfd) = self.proc_pidfd { let _ = pfd.wait_exited(1000); }
             }
-            // Let a master kill and reap its clones before reaping the master itself.
-            if self.is_master {
-                let _ = self.stdin.write_all(b"shutdown\n");
-                let _ = self.stdin.flush();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(target_os = "linux")] if !self.leader_reaped && (self.sandboxed || self.tree_pipe_read.is_some()) { unsafe { libc::killpg(cpid as i32, libc::SIGKILL); } }
+            let waited_ok = if self.leader_reaped { true } else { let _ = child.kill(); let ok = child.wait().is_ok(); self.leader_reaped = ok; ok };
+            #[cfg(unix)] let tree_dead = self.tree_pipe_read.as_ref().is_some_and(|rd| pipe_eof_reached(rd, 250));
+            #[cfg(not(unix))] let tree_dead = false;
+            let fallback_witness = || { #[cfg(unix)] if let Some(ref rd) = self.tree_pipe_read { return DeathWitness::PipeEof(rd.clone()); } DeathWitness::UnknownNeverRelease };
+            if !waited_ok && !tree_dead { self.admission.retain_unconfirmed_witness(fallback_witness()); }
+            if !tree_dead { for amb in &mut self.ambiguous_clone_guards { amb.retain_unconfirmed_witness(fallback_witness()); } }
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.clone_pid {
-            #[cfg(target_os = "linux")]
-            let proc_guard = CLONE_LIFECYCLES
-                .get()
-                .and_then(|m| m.lock().ok())
-                .and_then(|mut g| g.remove(&pid))
-                .or_else(|| {
-                    let parent = self._master.as_ref().map(|m| m.pid);
-                    LifecycleProcess::open(pid, None, parent)
-                });
-            let _ = self.stdin.write_all(b"shutdown\n");
-            let _ = self.stdin.flush();
-            #[cfg(target_os = "linux")]
-            if let Some(proc) = proc_guard {
-                // Linux `pidfd` `POLLIN` only fires once the ENTIRE thread group exits (not when
-                // only the leader enters `'Z'` while Lean's `TaskManager` threads stay parked in
-                // `'S'`). If the whole thread group does not exit promptly after `"shutdown\n"`,
-                // send `SIGKILL` directly via the verified `pidfd` and wait for `POLLIN` so
-                // `master`'s subsequent `waitpid(WNOHANG)` reaps `pid` immediately.
-                if !proc.wait_exited(std::time::Duration::from_millis(50)) {
-                    proc.signal_verified_pidfd(libc::SIGKILL);
-                    let _ = proc.wait_exited(std::time::Duration::from_millis(500));
-                }
-            } else {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                if owned_process_alive(pid) {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
-                    }
-                    let kill_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(80);
-                    while owned_process_alive(pid) && std::time::Instant::now() < kill_deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                }
-            }
+        #[cfg(unix)] if let Some(pid) = self.clone_pid {
+            let _ = self.stdin.write_all(b"shutdown\n").and_then(|_| self.stdin.flush());
+            terminate_clone_and_settle_guard(pid, self.start_ticks, self.proc_pidfd.take(), false, &mut self.admission);
         }
     }
 }
 
 pub(super) type ZygoteChild = ZygoteWorkerProcess;
-
-pub(super) struct ZygoteMasterEntry {
-    pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>,
-    pub(super) pid: u32,
-    pub(super) last_used_seq: std::sync::atomic::AtomicU64,
+pub(super) enum DeathWitness { #[cfg(target_os = "linux")] Pidfd { pfd: std::sync::Arc<VerifiedPidfd>, kill_on_prune: bool }, #[cfg(unix)] PipeEof(std::sync::Arc<std::os::fd::OwnedFd>), Incarnation { pid: u32, start_ticks: Option<u64> }, UnknownNeverRelease }
+pub(super) struct UnconfirmedDeadCharge { pub(super) charged_mb: u64, pub(super) witness: DeathWitness }
+impl UnconfirmedDeadCharge {
+    fn confirmed_dead(&mut self) -> bool {
+        match &self.witness {
+            #[cfg(target_os = "linux")] DeathWitness::Pidfd { pfd, kill_on_prune } => pfd.wait_exited(0) || (*kill_on_prune && { pfd.signal_kill(); pfd.wait_exited(5) }),
+            #[cfg(unix)] DeathWitness::PipeEof(rd) => pipe_eof_reached(rd, 0),
+            DeathWitness::Incarnation { pid, start_ticks } => {
+                let (pid, start_ticks) = (*pid, *start_ticks);
+                #[cfg(target_os = "linux")] match VerifiedPidfd::open_owned(pid, start_ticks, None) {
+                    Err(ProcObs::ConfirmedDeadOrReplaced) => true, Err(ProcObs::Alive | ProcObs::Unknown) => false,
+                    Ok(pfd) => { let dead = pfd.wait_exited(0); if !dead { self.witness = DeathWitness::Pidfd { pfd: std::sync::Arc::new(pfd), kill_on_prune: false }; } dead }
+                }
+                #[cfg(not(target_os = "linux"))] { matches!(observe_incarnation(pid, start_ticks), ProcObs::ConfirmedDeadOrReplaced) }
+            }
+            DeathWitness::UnknownNeverRelease => false,
+        }
+    }
 }
 
+pub(super) struct ZygoteAdmissionLedger { pub(super) procs: usize, pub(super) pss_mb: u64, pub(super) unconfirmed_dead: Vec<UnconfirmedDeadCharge>, #[cfg(test)] pub(super) peak_procs: usize, #[cfg(test)] pub(super) peak_pss_mb: u64 }
+impl ZygoteAdmissionLedger {
+    pub(super) fn prune_confirmed_dead(&mut self) {
+        let mut i = 0;
+        while i < self.unconfirmed_dead.len() { if !self.unconfirmed_dead[i].confirmed_dead() { i += 1; } else { let done = self.unconfirmed_dead.swap_remove(i); assert!(self.procs >= 1 && self.pss_mb >= done.charged_mb); self.procs -= 1; self.pss_mb -= done.charged_mb; } }
+    }
+    fn record_peak(&mut self) { #[cfg(test)] { self.peak_procs = self.peak_procs.max(self.procs); self.peak_pss_mb = self.peak_pss_mb.max(self.pss_mb); } }
+}
+pub(super) static ZYGOTE_ADMISSION_LEDGER: std::sync::Mutex<ZygoteAdmissionLedger> = std::sync::Mutex::new(ZygoteAdmissionLedger { procs: 0, pss_mb: 0, unconfirmed_dead: Vec::new(), #[cfg(test)] peak_procs: 0, #[cfg(test)] peak_pss_mb: 0 });
+#[cfg(test)] pub(super) static TEST_FORCE_PROC_OBS_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)] pub(super) static TEST_PRE_PID_TIMEOUT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)] pub(super) static TEST_REAP_TIMEOUT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) struct ZygoteAdmissionGuard { pub(super) procs: usize, pub(super) pss_mb: u64, pub(super) unconfirmed: Option<UnconfirmedDeadCharge> }
+impl ZygoteAdmissionGuard {
+    #[cfg(test)] pub(super) fn untracked_for_test() -> Self { Self { procs: 0, pss_mb: 0, unconfirmed: None } }
+    pub(super) fn reserve(req_procs: usize, req_pss_mb: u64, allow_pool: bool, allow_masters: bool) -> Option<Self> {
+        let (max_p, max_mb) = (super::max_zygote_processes(), super::max_total_zygote_rss_mb());
+        loop {
+            { let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner()); led.prune_confirmed_dead(); if led.procs.saturating_add(req_procs) <= max_p && led.pss_mb.saturating_add(req_pss_mb) <= max_mb { led.procs += req_procs; led.pss_mb += req_pss_mb; led.record_peak(); return Some(Self { procs: req_procs, pss_mb: req_pss_mb, unconfirmed: None }); } }
+            if !ZygoteMasterEntry::evict_one_victim(allow_pool, allow_masters) { return None; }
+        }
+    }
+    pub(super) fn reconcile_pss_mb(&mut self, actual_mb: u64, allow_pool: bool, allow_masters: bool) -> bool {
+        let actual_mb = actual_mb.max(1);
+        loop {
+            { let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner()); led.prune_confirmed_dead(); if actual_mb <= self.pss_mb { let d = self.pss_mb - actual_mb; assert!(led.pss_mb >= d); led.pss_mb -= d; self.pss_mb = actual_mb; return true; } let extra = actual_mb - self.pss_mb; if led.pss_mb.saturating_add(extra) <= super::max_total_zygote_rss_mb() { led.pss_mb += extra; self.pss_mb = actual_mb; led.record_peak(); return true; } }
+            if !ZygoteMasterEntry::evict_one_victim(allow_pool, allow_masters) { return false; }
+        }
+    }
+    pub(super) fn retain_unconfirmed_witness(&mut self, witness: DeathWitness) { if self.procs == 1 { self.unconfirmed = Some(UnconfirmedDeadCharge { charged_mb: self.pss_mb, witness }); } }
+}
+impl Drop for ZygoteAdmissionGuard {
+    fn drop(&mut self) {
+        if self.procs == 0 && self.pss_mb == 0 { return; }
+        let mut led = ZYGOTE_ADMISSION_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(unc) = self.unconfirmed.take() { assert_eq!(self.procs, 1); led.unconfirmed_dead.push(unc); } else { assert!(led.procs >= self.procs && led.pss_mb >= self.pss_mb, "ZygoteAdmissionLedger underflow"); led.procs -= self.procs; led.pss_mb -= self.pss_mb; }
+        self.procs = 0; self.pss_mb = 0;
+    }
+}
+pub(super) struct ZygoteMasterEntry { pub(super) retired: std::sync::atomic::AtomicBool, pub(super) worker: std::sync::Mutex<ZygoteWorkerProcess>, pub(super) pid: u32, pub(super) last_used_seq: std::sync::atomic::AtomicU64 }
 impl ZygoteMasterEntry {
+    pub(super) fn new(pid: u32, worker: ZygoteWorkerProcess) -> Self { Self { retired: std::sync::atomic::AtomicBool::new(false), worker: std::sync::Mutex::new(worker), pid, last_used_seq: std::sync::atomic::AtomicU64::new(0) } }
+    pub(super) fn mark_retired(&self) { self.retired.store(true, std::sync::atomic::Ordering::Release); }
+    pub(super) fn spawn_estimate_pss_mb() -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().or_else(|| std::env::var("TURBO_LEAN_TEST_SYNTHETIC_PSS_MB").ok()).and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } 64 }
+    pub(super) fn spawn_measured_pss_mb(cpid: u32) -> u64 { #[cfg(test)] if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SPAWN_EST_PSS_MB").ok().and_then(|v| v.parse::<u64>().ok()) { return mb.max(1); } super::measure_process_pss_or_rss_mb(cpid).max(1) }
+    pub(super) fn evict_one_victim(allow_pool: bool, allow_masters: bool) -> bool {
+        if allow_pool {
+            if let Some(w) = ZYGOTE_POOL.get().and_then(|p| {
+                let mut pool = p.lock().unwrap_or_else(|e| e.into_inner());
+                let k = pool.iter().find(|(_, v)| v.iter().any(|c| !proc_rpc_ready(c.pid(), c.start_ticks))).or_else(|| pool.iter().find(|(_, v)| !v.is_empty())).map(|(k, _)| k.clone())?;
+                let v = pool.get_mut(&k)?; let idx = v.iter().position(|c| !proc_rpc_ready(c.pid(), c.start_ticks)).or_else(|| v.iter().position(|c| c.warm_prefixes.is_empty())).unwrap_or(0);
+                let w = v.remove(idx); if v.is_empty() { pool.remove(&k); } Some(w)
+            }) { drop(w); return true; }
+        }
+        if allow_masters {
+            if let Some(ev) = ZYGOTE_MASTERS.get().and_then(|m| { let mut map = m.lock().unwrap_or_else(|e| e.into_inner()); let k = map.iter().filter(|(_, e)| std::sync::Arc::strong_count(e) == 1).min_by_key(|(_, e)| e.last_used_seq.load(std::sync::atomic::Ordering::Relaxed)).map(|(k, _)| k.clone())?; map.remove(&k) }) { ev.mark_retired(); drop(ev); return true; }
+        }
+        false
+    }
     pub(super) fn touch(&self) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.last_used_seq.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
-        govern_machine_wide_zygote_rss(self.pid, measure_process_rss_mb(self.pid));
+        govern_machine_wide_zygote_rss(self.pid);
     }
 }
 
@@ -2805,23 +2912,18 @@ pub(crate) fn measure_private_rss_mb(pid: u32) -> u64 {
     measure_process_rss_mb(pid)
 }
 
-/// Enforce a per-worker private-RSS ceiling while one replay request is in flight: polls `pid`
-/// until `stop` fires (sender dropped or sent) and `SIGKILL`s it above `ceiling_mb`; `true` if so.
-pub(super) fn rss_watchdog(pid: u32, ceiling_mb: u64, stop: &std::sync::mpsc::Receiver<()>) -> bool {
+pub(super) struct WatchdogTarget { pub(super) pid: u32, pub(super) start_ticks: Option<u64>, pub(super) pidfd: Option<std::sync::Arc<VerifiedPidfd>> }
+/// Enforce a per-worker private-RSS ceiling via a kernel-pinned `VerifiedPidfd` (zero raw-PID kill).
+pub(super) fn rss_watchdog(target: &WatchdogTarget, ceiling_mb: u64, stop: &std::sync::mpsc::Receiver<()>) -> bool {
     loop {
-        if measure_private_rss_mb(pid) > ceiling_mb {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-            return true;
-        }
-        if !matches!(
-            stop.recv_timeout(std::time::Duration::from_millis(20)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ) {
-            return false;
-        }
+        #[cfg(target_os = "linux")] if let Some(ref pfd) = target.pidfd {
+            if pfd.wait_exited(0) { return false; }
+            let rss = measure_private_rss_mb(target.pid);
+            if !pfd.wait_exited(0) && rss > ceiling_mb { pfd.signal_kill(); return true; }
+        } else if matches!(observe_incarnation(target.pid, target.start_ticks), ProcObs::ConfirmedDeadOrReplaced) { return false; }
+        else if measure_private_rss_mb(target.pid) > ceiling_mb { return true; }
+        #[cfg(not(target_os = "linux"))] if owned_process_alive(target.pid) && measure_private_rss_mb(target.pid) > ceiling_mb { return true; }
+        if !matches!(stop.recv_timeout(std::time::Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) { return false; }
     }
 }
 
@@ -2846,6 +2948,10 @@ pub struct ProcSmapsRollup {
 pub fn read_proc_smaps_rollup(pid: u32) -> Option<ProcSmapsRollup> {
     #[cfg(target_os = "linux")]
     {
+        #[cfg(test)]
+        if let Some(mb) = std::env::var("TURBO_LEAN_TEST_SYNTHETIC_PSS_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            if owned_process_alive(pid) { let b = mb << 20; return Some(ProcSmapsRollup { rss_bytes: b, pss_bytes: b, ..Default::default() }); }
+        }
         let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
         let mut out = ProcSmapsRollup::default();
         let mut found_any = false;
@@ -2896,30 +3002,28 @@ pub fn read_proc_smaps_rollup(pid: u32) -> Option<ProcSmapsRollup> {
     }
 }
 
-/// Fast stat memo key `(path, dev, ino, size, mtime_ns, ctime_ns)` used to skip redundant
-/// closure re-scans and compiler re-hashing on warm worktree requests.
+/// Memo key of a file's or directory's content, used to skip redundant closure re-scans and
+/// compiler re-hashing on warm worktree requests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FastFileStatKey {
     pub path: PathBuf,
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_ns: i128,
-    pub ctime_ns: i128,
+    pub stamp: ContentStamp,
 }
 
 pub(crate) fn fast_file_stat_key(path: &Path) -> Option<FastFileStatKey> {
-    let meta = fs::metadata(path).ok()?;
-    let sig = OleanFileStatSig::from_meta(&meta);
-    let mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
-    Some(FastFileStatKey {
-        path: path.to_path_buf(),
-        dev: sig.dev,
-        ino: sig.ino,
-        size: sig.size,
-        mtime_ns,
-        ctime_ns: sig.ctime_ns(),
-    })
+    let observed_ns = wall_clock_ns();
+    let stamp = ContentStamp::of(path, &fs::metadata(path).ok()?, observed_ns)?;
+    Some(FastFileStatKey { path: path.to_path_buf(), stamp })
+}
+
+impl FastFileStatKey {
+    /// Whether the path still holds what the key was taken from.
+    pub(super) fn still_current(&mut self) -> bool {
+        let observed_ns = wall_clock_ns();
+        let ok = fs::metadata(&self.path).is_ok_and(|m| self.stamp.matches(&self.path, &m));
+        if ok { self.stamp.settle(observed_ns); }
+        ok
+    }
 }
 
 /// Worktree-local delta module outside the shared immutable `base_closure_prefix`.
@@ -3118,7 +3222,9 @@ pub(crate) fn clear_cow_zygote_pool() {
         }
     }
     if let Some(bases) = COW_POOL_BASES.get() {
-        bases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let d: Vec<_> = bases.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, b)| b).collect();
+        for b in &d { b.master.mark_retired(); }
+        drop(d);
     }
     if let Some(vcache) = COW_POOL_VERDICT_CACHE.get() {
         vcache.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3472,11 +3578,15 @@ pub(super) fn build_worker_crash_diagnostics(
     peak_rss_mb: u64,
     last_request: &str,
 ) -> WorkerCrashDiagnostics {
-    let status = if worker.sandboxed {
-        None // Drop owns the group leader until the entire sandbox has been killed.
-    } else {
-        worker.child.as_mut().and_then(collect_worker_exit_status)
-    };
+    let status = if worker.sandboxed || worker.is_master || !worker.ambiguous_clone_guards.is_empty() {
+        None // Drop owns the group leader until the entire group / fork tree has been killed.
+    } else if let Some(child) = worker.child.as_mut() {
+        #[cfg(target_os = "linux")] let st = if !worker.leader_reaped && worker.tree_pipe_read.is_some() {
+            worker.proc_pidfd.as_ref().is_some_and(|p| p.wait_exited(20)).then(|| { unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); } let s = child.try_wait().ok().flatten(); if let Some(es) = s { crate::shm_cache::record_child_exit_status(es); worker.leader_reaped = true; } s }).flatten()
+        } else { let s = collect_worker_exit_status(child); if s.is_some() { worker.leader_reaped = true; } s };
+        #[cfg(not(target_os = "linux"))] let st = { let s = collect_worker_exit_status(child); if s.is_some() { worker.leader_reaped = true; } s };
+        st
+    } else { None };
     let exit_code = status.and_then(|st| st.code());
     #[cfg(unix)]
     let exit_signal = {
@@ -5223,6 +5333,19 @@ mod worker_embed_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Writes a script that is run right away, from a child process. If this process had it open
+    /// for writing, a child that another test's thread starts at that moment would inherit the
+    /// open file, and running the script would fail with "Text file busy".
+    #[cfg(unix)]
+    fn write_script(path: &Path, script: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\"", "sh", script])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {}", path.display());
+    }
+
     /// A toolchain whose `lean`/`leanc` are shell scripts: `lean` writes the files it is asked
     /// for, `leanc` writes objects, and on link appends a line (and its environment) to
     /// `links.log`, fails while `fail` exists, and writes a script worker.
@@ -5245,7 +5368,7 @@ mod worker_embed_tests {
             ("leanc", leanc.as_str()),
             ("lake", "#!/bin/sh\n"),
         ] {
-            fs::write(bin.join(name), script).unwrap();
+            write_script(&bin.join(name), script);
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
         bin.join("lean").canonicalize().unwrap()
@@ -5585,33 +5708,23 @@ cat "${0%/*}/${ELAN_TOOLCHAIN:-default}"
     #[test]
     #[cfg(target_os = "linux")]
     fn test_rss_watchdog_enforces_per_worker_ceiling() {
-        // Over the ceiling: killed while the request is in flight.
-        let mut hog = Command::new("/bin/sh")
-            .args(["-c", "x=$(head -c 33554432 /dev/zero | tr '\\0' a); sleep 60"])
-            .spawn()
-            .unwrap();
+        let mk_target = |pid: u32| { let st = process_start_time(pid); WatchdogTarget { pid, start_ticks: st, pidfd: VerifiedPidfd::open_owned(pid, st, Some(std::process::id())).ok().map(std::sync::Arc::new) } };
+        let mut hog = Command::new("/bin/sh").args(["-c", "x=$(head -c 33554432 /dev/zero | tr '\\0' a); sleep 60"]).spawn().unwrap();
         let (stop, rx) = std::sync::mpsc::channel::<()>();
-        let bound = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            drop(stop);
-        });
-        assert!(rss_watchdog(hog.id(), 8, &rx), "a 32 MiB worker exceeds an 8 MiB ceiling");
+        let bound = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(20)); drop(stop); });
+        assert!(rss_watchdog(&mk_target(hog.id()), 8, &rx), "a 32 MiB worker exceeds an 8 MiB ceiling");
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(hog.wait().unwrap().signal(), Some(libc::SIGKILL));
-        drop(bound);
-        // Under the ceiling: the watchdog returns as soon as the request finishes.
-        let mut idle = Command::new("/bin/sh").args(["-c", "sleep 60"]).spawn().unwrap();
-        let (stop, rx) = std::sync::mpsc::channel::<()>();
-        let t0 = std::time::Instant::now();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            drop(stop);
-        });
-        assert!(!rss_watchdog(idle.id(), u64::MAX, &rx));
-        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
-        assert!(idle.try_wait().unwrap().is_none(), "an in-budget worker is left alive");
-        let _ = idle.kill();
-        let _ = idle.wait();
+        assert_eq!(hog.wait().unwrap().signal(), Some(libc::SIGKILL)); drop(bound);
+        let mut bystander = Command::new("/bin/sh").args(["-c", "x=$(head -c 33554432 /dev/zero | tr '\\0' a); sleep 60"]).spawn().unwrap();
+        let (bticks, dl) = (process_start_time(bystander.id()).unwrap(), std::time::Instant::now() + std::time::Duration::from_secs(3));
+        while measure_private_rss_mb(bystander.id()) <= 8 && std::time::Instant::now() < dl { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        let ((_s1, rx1), (_s2, rx2), (_s3, rx3)) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+        assert!(rss_watchdog(&WatchdogTarget { pid: bystander.id(), start_ticks: None, pidfd: None }, 8, &rx1) && rss_watchdog(&WatchdogTarget { pid: bystander.id(), start_ticks: Some(bticks), pidfd: None }, 8, &rx3) && bystander.try_wait().unwrap().is_none() && !rss_watchdog(&WatchdogTarget { pid: bystander.id(), start_ticks: Some(bticks.wrapping_add(1)), pidfd: None }, 8, &rx2) && bystander.try_wait().unwrap().is_none());
+        let _ = (bystander.kill(), bystander.wait());
+        let (mut idle, (stop, rx), t0) = (Command::new("/bin/sh").args(["-c", "sleep 60"]).spawn().unwrap(), std::sync::mpsc::channel::<()>(), std::time::Instant::now());
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(50)); drop(stop); });
+        assert!(!rss_watchdog(&mk_target(idle.id()), u64::MAX, &rx) && t0.elapsed() < std::time::Duration::from_secs(5) && idle.try_wait().unwrap().is_none());
+        let _ = (idle.kill(), idle.wait());
     }
 }
 

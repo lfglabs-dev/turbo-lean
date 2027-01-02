@@ -1237,7 +1237,8 @@ def isDerivedCtorIdxImplDecl (env : Environment) (n : Name) : Bool :=
 def auditNewKernelDecls
     (beforeEnv afterEnv : Environment)
     (stubExempt : Name → Bool := fun _ => false)
-    (allowSorry : Bool := false) : IO (Bool × List String × List String) := do
+    (allowSorry : Bool := false)
+    (sessionMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Bool × List String × List String) := do
   let sorryAxName := Name.mkSimple ("sor" ++ "ryAx")
   let unsfTag := "un" ++ "safe"
   let beforeMap := beforeEnv.constants.map₂
@@ -1261,7 +1262,14 @@ def auditNewKernelDecls
   let hasOutlineMods := afterEnv.header.moduleNames.any (fun m => m.toString.startsWith "_TurboOutline_")
   let importedAxiomMemoRef? ←
     if hasOutlineMods then pure none
-    else pure (some (← IO.mkRef ({} : ImportedAxiomMemo)))
+    else match sessionMemoRef? with
+      | some ref => pure (some ref)
+      | none => pure (some (← IO.mkRef ({} : ImportedAxiomMemo)))
+  let beforeCsimpStack := Lean.Compiler.CSimp.ext.ext.getState beforeEnv
+  let afterCsimpStack := Lean.Compiler.CSimp.ext.ext.getState afterEnv
+  let csimpEntriesGrew := afterCsimpStack.newEntries.length != beforeCsimpStack.newEntries.length
+  let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
+  let scopedSt := afterCsimpStack.scopedEntries.map
   for (name, cinfo) in orderedNewDecls do
     -- Lean v4.36 derived-`ctorIdx` exemption, held once above: the unsafe `_impl` half is
     -- admitted only with its pair direction (see `isDerivedCtorIdxImplDecl`).
@@ -1281,8 +1289,18 @@ def auditNewKernelDecls
        (Lean.Compiler.getImplementedBy? afterEnv name).any
          (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
-    let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
-    if csimpSt.thmNames.contains name || csimpSt.map.contains name then
+    -- W1.5-CSIMP-B: a `@[csimp]` bypass is forbidden on every route lacking equivalent
+    -- evidence — global and `scoped [ns]` registrations alike, over the theorem and both
+    -- replacement endpoints. Skip the full-Mathlib `toList` scan when no local `@[csimp]`
+    -- entry was added since `beforeEnv`.
+    let csimpTouch :=
+      if !csimpEntriesGrew then false
+      else
+        (csimpSt.map.toList.any fun (_, e) =>
+          e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+        || (scopedSt.toList.any fun (_, es) =>
+          es.toArray.any fun e => e.thmName == name || e.fromDeclName == name || e.toDeclName == name)
+    if csimpSt.thmNames.contains name || csimpTouch then
       violations := violations ++ [s!"[TurboLean.KernelGate] csimp replacement bypass on `{name}` is forbidden"]
     let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef?
     for ax in axs do

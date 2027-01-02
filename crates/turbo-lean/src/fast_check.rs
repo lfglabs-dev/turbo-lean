@@ -165,10 +165,10 @@ fn is_ident_continue(c: char) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct ExtractedDecl {
-    name: String,
-    binders: Vec<(Vec<String>, String)>,
-    prop_str: String,
+pub(crate) struct ExtractedDecl {
+    pub(crate) name: String,
+    pub(crate) binders: Vec<(Vec<String>, String)>,
+    pub(crate) prop_str: String,
 }
 
 fn extract_lean_theorem(clean_src: &str, target_name: Option<&str>) -> Result<ExtractedDecl> {
@@ -1264,7 +1264,7 @@ fn build_decl_cex_refutation_body(
     ))
 }
 
-fn eval_refutation_snippet_via_lean_kernel(
+pub(crate) fn eval_refutation_snippet_via_lean_kernel(
     store_opt: Option<&crate::db::TurboStore>,
     project_dir: Option<&Path>,
     resolved_file: Option<&Path>,
@@ -1412,7 +1412,7 @@ fn eval_refutation_snippet_via_lean_kernel(
     ok
 }
 
-fn certify_standalone_decl_cex_via_lean_kernel(
+pub(crate) fn certify_standalone_decl_cex_via_lean_kernel(
     lean_src: &str,
     decl: &ExtractedDecl,
     ce: &CounterexampleWitness,
@@ -3693,7 +3693,7 @@ fn classify_stage1_param_kind(lean_ty: &str) -> Option<Stage1ParamKind> {
     }
 }
 
-fn eval_extracted_decl_in_memory(
+pub(crate) fn eval_extracted_decl_in_memory(
     decl: &ExtractedDecl,
     n_states: u64,
 ) -> Option<(TranspiledFastCheckReport, String, String)> {
@@ -4208,7 +4208,7 @@ fn try_eval_decl_stage1_cex_json(
     }))
 }
 /// Resolve against qualified shard identities before extracting any statement for evaluation.
-fn extract_selected_decls(src: &str, target: Option<&str>) -> Result<Vec<ExtractedDecl>> {
+pub(crate) fn extract_selected_decls(src: &str, target: Option<&str>) -> Result<Vec<ExtractedDecl>> {
     let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
     anyhow::ensure!(!split.has_ambiguous_scope,
         "Extension scope requires whole-file verification with turbo-lean check");
@@ -4449,16 +4449,14 @@ pub fn evaluate_agent_step_value(
             &canon_dir,
             std::slice::from_ref(&canon_resolved),
         )?;
-        let st_path_opt = fs::metadata(&canon_resolved)
-            .ok()
-            .map(|m| crate::db::TurboStore::extract_file_stat_tuple(&m))
+        let src_b3 = blake3::hash(src_text.as_bytes()).to_hex().to_string();
+        let st_path_opt = crate::db::TurboStore::file_stat_key_of(&canon_resolved, &src_b3)
             .map(|(ms, mn, sz)| {
                 let pk = canon_resolved.to_string_lossy();
                 let st_hash = crate::lake_build::compute_single_stat_hash(&pk, ms, mn, sz);
                 crate::lake_build::shm_file_splits_dir(store)
                     .join(format!("st_{}.json", &st_hash[..24]))
             });
-        let src_b3 = blake3::hash(src_text.as_bytes()).to_hex().to_string();
         let disk_spill_dir = store.root.join("disk_spill");
         let st_split_opt = st_path_opt
             .as_ref()

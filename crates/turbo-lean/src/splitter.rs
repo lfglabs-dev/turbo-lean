@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TheoremShard {
@@ -836,6 +837,80 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             diagnostics and build success) or the listed helpers, including their deprecated \
             `Batteries.Tactic.Lint` aliases; `#list_linters` only reads the linter extension.",
     },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Says",
+        source_blake3: "111f41061681a8db5ec8442c1c1d744c45236bcf48324ee8cdcbe86bfabc3f6c",
+        invoked_by: &["says"],
+        host_helpers: &[],
+        review: "mathlib 58f6e1ab (Lean v4.37.1). Own elaboration: no host read (`register_option`, \
+            `syntax (name := says)`, `elab_rules : tactic`, `initialize addIgnoreTacticKind` only). \
+            Direct read - `IO.getEnv \"CI\"` inside the `says` tactic elaborator only, selecting whether \
+            to re-verify `tac₁` against `tac₂` (`evalTacticCapturingTryThis`, throwing an error or \
+            adding a TryThis suggestion). Importers invoking `says` retain taint.",
+    },
+    AuditedPinnedModule {
+        module: "Plausible.Testable",
+        source_blake3: "fb50d6fbf6c8fbd5ef5d032cc072f0e1123ed019c703521eb89b8a2b38142ee4",
+        invoked_by: &["#test"],
+        host_helpers: &[("checkIO", "Plausible.Testable"), ("check", "Plausible.Testable")],
+        review: "plausible a8bf4891. Own elaboration: no host read (pure definitions, `scoped elab \
+            \"mk_decorations\"` purely inspects `Expr` via `MetaM`, and `macro \"#test \"` expands to \
+            `#eval Testable.check`). Host interaction (`stdGenRef` RNG / `IO` via `Testable.checkIO` and \
+            `Testable.check`) runs only when `#test` or the listed helpers are invoked.",
+    },
+    AuditedPinnedModule {
+        module: "Plausible.Tactic",
+        source_blake3: "36d44f1ee6e923ed1c96e02112ab8d387a7cf47f27cc35ba13d4ffa1461a7e19",
+        invoked_by: &["plausible"],
+        host_helpers: &[],
+        review: "plausible a8bf4891. Own elaboration: no host read (`syntax (name := plausibleSyntax)` \
+            and `elab_rules : tactic` only; zero `initialize` blocks and zero public helper definitions). \
+            Builds `Plausible.Testable.check` and runs `evalExpr` only inside the `plausible` tactic \
+            elaborator when invoked; importers invoking `plausible` retain taint.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.LoogleSyntax",
+        source_blake3: "142922731a42fbf809189cc2ebd4a6ea239ce8378bedbcd5b347b0828260dead",
+        invoked_by: &["#loogle"],
+        host_helpers: &[
+            ("getLoogleQueryJson", "LeanSearchClient"), ("loogleCache", "LeanSearchClient"),
+            ("loogleCmdImpl", "LeanSearchClient"), ("loogleTermImpl", "LeanSearchClient"),
+            ("loogleTacticImpl", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize loogleCache` \
+            allocates an empty `IO.Ref`). Direct reads - `IO.getEnv \"LEANSEARCHCLIENT_LOOGLE_API_URL\"` \
+            and network `curl` via `getLoogleQueryJson` run only inside `#loogle` elaborators or the \
+            listed helpers.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.Syntax",
+        source_blake3: "52ab58cd52ef706d412bd8ca70e1c39a8e30d386aca8b24f9e564d242657f75a",
+        invoked_by: &["#leansearch", "#statesearch", "#search"],
+        host_helpers: &[
+            ("getLeanSearchQueryJson", "LeanSearchClient"), ("getStateSearchQueryJson", "LeanSearchClient"),
+            ("queryLeanSearch", "LeanSearchClient"), ("queryStateSearch", "LeanSearchClient"),
+            ("leanSearchServer", "LeanSearchClient"), ("leanSearchCache", "LeanSearchClient"),
+            ("stateSearchCache", "LeanSearchClient"), ("leanSearchCommandImpl", "LeanSearchClient"),
+            ("searchCommandImpl", "LeanSearchClient"), ("leanSearchTermImpl", "LeanSearchClient"),
+            ("searchTermImpl", "LeanSearchClient"), ("leanSearchTacticImpl", "LeanSearchClient"),
+            ("stateSearchTacticImpl", "LeanSearchClient"), ("searchTacticImpl", "LeanSearchClient"),
+            ("getCommandSuggestions", "LeanSearchClient.SearchServer"),
+            ("getTermSuggestions", "LeanSearchClient.SearchServer"),
+            ("getTacticSuggestionGroups", "LeanSearchClient.SearchServer"),
+            ("searchCommandSuggestions", "LeanSearchClient.SearchServer"),
+            ("searchTermSuggestions", "LeanSearchClient.SearchServer"),
+            ("searchTacticSuggestions", "LeanSearchClient.SearchServer"),
+            ("query", "LeanSearchClient.SearchServer"),
+            ("SearchServer", "LeanSearchClient"),
+            ("instInhabitedSearchServer", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize leanSearchCache` \
+            and `initialize stateSearchCache` allocate empty `IO.Ref`s). Direct reads - \
+            `IO.getEnv \"LEANSEARCHCLIENT_LEANSEARCH_API_URL\"`, \
+            `IO.getEnv \"LEANSEARCHCLIENT_LEANSTATESEARCH_API_URL\"`, and `IO.Process.output` (`curl`) \
+            run only inside `#leansearch`/`#statesearch`/`#search` elaborators, the listed helpers, or \
+            `SearchServer.query` (including via `instance : Inhabited SearchServer := ⟨leanSearchServer⟩`).",
+    },
 ];
 
 #[cfg(test)]
@@ -892,8 +967,8 @@ pub(crate) fn audited_pinned_modules_policy() -> String {
 }
 
 /// Policy identity of every persistent record whose validity depends on host-effect eligibility
-/// (review B04-2B-01): the kernel policy digest (user allowlists and trust lists, empty by default and
-/// kept byte-compatible) together with the built-in audited-module table. Never empty.
+/// (review B04-2B-01): the kernel policy digest (user allowlists and trust lists, versioned and
+/// never empty since W1.5-CSIMP-B) together with the built-in audited-module table. Never empty.
 pub(crate) fn current_policy_identity() -> String {
     policy_identity_of(&current_kernel_policy_digest())
 }
@@ -915,13 +990,44 @@ fn policy_identity_of(kernel_policy: &str) -> String {
 /// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax, or
 /// can resolve one of its host-interacting helpers (names it and every segment of its namespace,
 /// anywhere in the file: fail closed).
-fn invokes_audited_host_effects(unquoted: &str) -> bool {
-    audited_pinned_modules().iter().any(|a| {
-        a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
-            || a.host_helpers.iter().any(|(name, ns)| {
-                contains_lean_ident_segment(unquoted, name) && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
-            })
+fn audited_entry_syntax_invoked(unquoted: &str, a: &AuditedPinnedModule) -> bool {
+    a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
+}
+
+fn audited_entry_helper_called(unquoted: &str, a: &AuditedPinnedModule) -> bool {
+    a.host_helpers.iter().any(|(name, ns)| {
+        contains_lean_ident_segment(unquoted, name)
+            && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
     })
+}
+
+fn calls_audited_host_helpers(unquoted: &str) -> bool {
+    audited_pinned_modules().iter().any(|a| audited_entry_helper_called(unquoted, a))
+}
+
+fn invokes_audited_host_effects(unquoted: &str) -> bool {
+    audited_pinned_modules()
+        .iter()
+        .any(|a| audited_entry_syntax_invoked(unquoted, a) || audited_entry_helper_called(unquoted, a))
+}
+
+/// Deduplicated names of audited pinned modules whose `invoked_by` syntax appears in `src`
+/// (after comment, string, guillemet, and isolated-stream scrubbing).
+/// Direct calls to raw `host_helpers` are NOT included here and ALWAYS taint via
+/// `calls_audited_host_helpers` in `*_excluding_audited` (so `[host_effects] trust`
+/// can clear trusted syntax like `says` without ever letting callers run raw IO helpers).
+pub(crate) fn invoked_audited_syntax_modules(src: &str) -> Vec<String> {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted_raw, _) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    let mut out: Vec<String> = Vec::new();
+    for a in audited_pinned_modules() {
+        if audited_entry_syntax_invoked(&unquoted, a) && !out.iter().any(|m| m == a.module) {
+            out.push(a.module.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
@@ -972,7 +1078,8 @@ pub(crate) fn current_kernel_policy_digest() -> String {
 
 /// Canonical kernel-policy digest binding active allowlists plus an optional explicit
 /// `transitive_csimp_posture_digest` (`G1` Stage B). When `posture_override` is `None`,
-/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set.
+/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set. Never empty: the
+/// always-mixed v2 version tag invalidates every pre-W1.5-CSIMP-B (empty-policy `""`) entry.
 pub(crate) fn current_kernel_policy_digest_with_posture(
     posture_override: Option<&str>,
 ) -> String {
@@ -995,23 +1102,12 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let neg_control_modules = normalized_policy_env_vec(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     let excludes = active_exclude_patterns();
     let allow_macro_cmd = allow_macro_cmd_enabled();
-    if axioms.is_empty()
-        && csimp.is_empty()
-        && transitive_csimp.is_none()
-        && unsafe_decls.is_empty()
-        && impl_by.is_empty()
-        && ffi.is_empty()
-        && host_effects.is_empty()
-        && trust_pure_elab.is_empty()
-        && test_modules.is_empty()
-        && neg_control_modules.is_empty()
-        && excludes.is_empty()
-        && !allow_macro_cmd
-    {
-        return String::new();
-    }
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-kernel-policy-v1\n");
+    // v2 (W1.5-CSIMP-B): semantic `@[csimp]` admission invalidates every pre-enforcement
+    // policy digest, cascading to module CAS keys, shard and module replay shortcuts. The
+    // version tag is ALWAYS mixed in — even for a fully default/empty policy — so legacy
+    // empty-policy entries (keyed by the old `""` digest) can never be reused.
+    h.update(b"turbo-lean-kernel-policy-v2\n");
     for (tag, list) in [
         ("axioms", &axioms),
         ("csimp", &csimp),
@@ -1144,8 +1240,20 @@ impl HygieneReport {
     /// kernel gate (`ZygoteWorker` `--audit-modules`) under active `[axioms]`, `[csimp]`, `[unsafe]`,
     /// and `[implemented_by]` policies rather than requiring immediate source-level rejection.
     pub(crate) fn is_clean_or_deferred_to_kernel_gate(&self) -> bool {
+        self.is_clean_or_deferred_under(has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"))
+    }
+
+    /// [`is_clean_or_deferred_to_kernel_gate`] deferring every `csimp` finding to the unstubbed
+    /// declaration shard route, which keeps each registered replacement and its proof closure
+    /// verbatim and kernel-audits them — no `TURBO_LEAN_ALLOWED_CSIMP` policy required. A `csimp`
+    /// finding still blocks certification (`is_clean_for_certification` is untouched), so the
+    /// declaration route stays the unstubbed audit (W1.5-CSIMP-C).
+    pub(crate) fn is_clean_or_deferred_to_csimp_shard_route(&self) -> bool {
+        self.is_clean_or_deferred_under(true)
+    }
+
+    fn is_clean_or_deferred_under(&self, allow_csimp: bool) -> bool {
         let allow_axioms = Self::has_custom_axiom_policy();
-        let allow_csimp = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP");
         let allow_unsafe = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_UNSAFE");
         let allow_impl_by = has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
         self.disallowed_items()
@@ -1183,6 +1291,140 @@ pub fn blocking_items(items: &[String]) -> Vec<String> {
 /// `unsafe`, `extern`/`implemented_by`/`csimp`, and checking-weakening.
 pub fn blocking_items_modulo_sorry(items: &[String]) -> Vec<String> {
     blocking_items_under(items, &allowed_axioms(), true)
+}
+
+/// One live `@[csimp]` replacement registration and the backward proof closure it requires.
+#[derive(Clone, Debug)]
+pub(crate) struct CsimpClosure {
+    /// The replacement name(s) the registration binds, for diagnostics.
+    pub(crate) reg_name: String,
+    /// Comment-stripped texts of every required span: the registering command, the theorem, its
+    /// endpoints, and every transitive proof helper of its equality.
+    pub(crate) texts: Vec<String>,
+    /// Names of required spans whose proof carries `sorry`/`admit`.
+    pub(crate) sorried: Vec<String>,
+}
+
+/// The backward closure every live `@[csimp]` replacement in `src` requires, by every
+/// registration spelling: the theorem's own leading `@[csimp]`/`@[scoped csimp]` prefix, or a
+/// standalone `attribute [csimp] t` naming a theorem declared in the same source. The seed scan
+/// reads each span's whole token stream, so a registration behind `open ... in` or
+/// `set_option ... in`, a `local`/`scoped attribute`, or inside a `mutual ... end` block (whose
+/// members share one span) is found too. Every scan walks its backward closure over the
+/// declarations its commands name — the theorem, its endpoints, and every transitive proof helper
+/// of its equality, all same-last-component candidates across namespaces — the closure a
+/// declaration-shard render keeps verbatim, so a required equality proof is never dropped, not
+/// even a guillemet-quoted one (W1.5-CSIMP-C).
+pub(crate) fn csimp_closures(src: &str) -> Vec<CsimpClosure> {
+    if !src.contains("csimp") {
+        return Vec::new();
+    }
+    let span_has_sorry = |text: &str| {
+        text.lines().any(|l| {
+            let t = l.trim();
+            contains_word(t, "sorry")
+                || contains_sorry_ax_invocation(t, src)
+                || contains_admit_tactic(t)
+        })
+    };
+    let csimp_entry = |entry: &[&str]| entry.split(|w| *w == ",").any(|item| item.iter().filter(|w| !matches!(**w, "local" | "scoped")).eq(["csimp"].iter()));
+    let last = |name: &str| {
+        let name = name.strip_prefix('@').unwrap_or(name);
+        canonical_lean_name_component(split_lean_name_components(name).last().copied().unwrap_or(name))
+    };
+    // A span's declaration names: guillemets scrubbed, past `open ... in`/`set_option ... in`
+    // prefixes; a `mutual` block declares one name per member line.
+    let decl_names_of = |text: &str| -> Vec<String> {
+        let mut text = scrub_lean_guillemet_idents(text.trim());
+        while text.starts_with("open ") || text.starts_with("set_option ") {
+            let Some(at) = text.find(" in ") else { break };
+            text = text[at + 4..].to_string();
+        }
+        chunk_decl_header(&text).names
+    };
+    let clean = strip_lean_comments(src);
+    let spans = parse_command_spans(src, &clean);
+    // Every declaration name → every span declaring it, across namespaces: a registration names
+    // its target by the last component wherever that was declared.
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, span) in spans.iter().enumerate() {
+        for n in decl_names_of(span.clean_text) {
+            by_name.entry(n).or_default().push(i);
+        }
+    }
+    let mut closures = Vec::new();
+    for (i, span) in spans.iter().enumerate() {
+        if !span.clean_text.contains("csimp") {
+            continue;
+        }
+        let toks = header_tokens(&span.clean_text);
+        // Seeds: the registering span itself, plus the targets a standalone attachment names
+        // (their proof lives in their own span). The scan reads the whole token stream, so a
+        // registration behind `open ... in`/`set_option ... in`, a `local`/`scoped attribute`,
+        // or inside a `mutual ... end` block (whose members share one span) still seeds.
+        let (mut seed, mut named) = (false, Vec::<String>::new());
+        let group = |at: usize| -> Option<&[&str]> {
+            let rest = &toks[at..];
+            balanced_group_len(rest, "[", "]").map(|len| &rest[1..len - 1])
+        };
+        for (at, tok) in toks.iter().enumerate() {
+            match *tok {
+                // `@[csimp] theorem t ..`: the registering span carries the proof itself.
+                "@" if toks.get(at + 1) == Some(&"[") => {
+                    seed |= group(at + 1).is_some_and(csimp_entry);
+                }
+                // `attribute [csimp] t, u` (also `local`/`scoped`): the targets are declared
+                // (and proved) elsewhere.
+                "attribute" if toks.get(at + 1) == Some(&"[") => {
+                    if let Some(entry) = group(at + 1) {
+                        if csimp_entry(entry) {
+                            seed = true;
+                            named.extend(
+                                toks[at + 2 + entry.len()..].iter().copied()
+                                    .filter(|t| !matches!(*t, "," | ":" | "@" | "[" | "]" | "("))
+                                    .map(str::to_string),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !seed {
+            continue;
+        }
+        let reg_name = if named.is_empty() { decl_names_of(span.clean_text).join(", ") } else { named.join(", ") };
+        let mut reached = vec![false; spans.len()];
+        reached[i] = true;
+        for n in &named {
+            for &j in by_name.get(&last(n)).into_iter().flatten() {
+                reached[j] = true;
+            }
+        }
+        // A reached command's tokens pull the declarations they name — the backward closure the
+        // render keeps verbatim — to a fixpoint.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (j, s2) in spans.iter().enumerate() {
+                if !reached[j] {
+                    continue;
+                }
+                for tok in header_tokens(&s2.clean_text) {
+                    for &k in by_name.get(&last(tok)).into_iter().flatten() {
+                        changed |= !reached[k];
+                        reached[k] = true;
+                    }
+                }
+            }
+        }
+        let reached_spans: Vec<_> = spans.iter().zip(&reached).filter(|(_, r)| **r).map(|(s, _)| *s).collect();
+        let texts = reached_spans.iter().map(|s| s.clean_text.to_string()).collect();
+        let sorried = reached_spans.iter().filter(|s| span_has_sorry(s.clean_text))
+            .flat_map(|s| decl_names_of(s.clean_text)).collect();
+        closures.push(CsimpClosure { reg_name, texts, sorried });
+    }
+    closures
 }
 
 impl HygieneReport {
@@ -3720,9 +3962,8 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         if trimmed.is_empty() {
             continue;
         }
-        if ["sorry", "sorryAx"]
-            .iter()
-            .any(|w| contains_word(trimmed, w))
+        if contains_word(trimmed, "sorry")
+            || contains_sorry_ax_invocation(trimmed, clean_src)
             || contains_admit_tactic(trimmed)
         {
             report.has_sorry = true;
@@ -5017,16 +5258,79 @@ fn binds_host_reader(src: &str, pinned: bool) -> bool {
     })
 }
 
+/// `IO.FS.withIsolatedStreams` is Lean core's in-memory stdout/stderr capture wrapper
+/// (`Init.System.IO`), not a host filesystem/env/process read. Scrub standalone occurrences
+/// (not preceded/followed by Lean ident-rest chars, and not locally redefined) so `IO.FS` / `.FS`
+/// host-read scans do not falsely refuse pure stream-capture helpers like `Batteries.Tactic.DoCommand`.
+fn scrub_with_isolated_streams(src: &str) -> std::borrow::Cow<'_, str> {
+    const NEEDLE: &str = "IO.FS.withIsolatedStreams";
+    if !src.contains(NEEDLE) {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let locally_defined = top_level_command_chunks(src).iter().any(|chunk| {
+        chunk_decl_header(chunk)
+            .names
+            .iter()
+            .any(|n| n.split('.').next_back() == Some("withIsolatedStreams"))
+    });
+    if locally_defined {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    let mut replaced = false;
+    while let Some(idx) = rest.find(NEEDLE) {
+        let before_ok = rest[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_lean_id_rest(c) && c != '.');
+        let after = &rest[idx + NEEDLE.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| !is_lean_id_rest(c) && c != '.');
+        out.push_str(&rest[..idx]);
+        if before_ok && after_ok {
+            out.push_str("IO.tl_mem_stream_capture");
+            replaced = true;
+        } else {
+            out.push_str(NEEDLE);
+        }
+        rest = after;
+    }
+    if !replaced {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Returns true if `src` may read external host state (filesystem, environment variables,
 /// subprocesses, sockets, monotonic/wall clocks, randomness, or out-of-package `include_str`)
 /// during elaboration. Runtime-only `IO` definitions without an elaboration-time execution
 /// trigger (`elab`, `#eval`, `#guard_msgs`, `initialize`, `simproc`, `@[command_elab]`, etc.)
 /// remain allowed unless [`binds_host_reader`] finds a reader importers can call.
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
+    source_may_read_host_state_impl(src, true)
+}
+
+/// Same as [`source_may_read_host_state`] without the `invokes_audited_host_effects` term
+/// (still checking `calls_audited_host_helpers`), so policy-aware callers can evaluate
+/// [`invoked_audited_syntax_modules`] against `[host_effects] trust`.
+pub(crate) fn source_may_read_host_state_excluding_audited(src: &str) -> bool {
+    source_may_read_host_state_impl(src, false)
+}
+
+fn source_may_read_host_state_impl(src: &str, include_audited_invokers: bool) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) || invokes_audited_host_effects(&unquoted) {
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    if has_unterminated_guillemet
+        || binds_host_reader(&unquoted, false)
+        || calls_audited_host_helpers(&unquoted)
+        || (include_audited_invokers && invokes_audited_host_effects(&unquoted))
+    {
         return true;
     }
     if ["#eval", "#eval!"]
@@ -5274,10 +5578,26 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
 ///   chunk.
 /// * Out-of-package `include_str`/`include_bin` and any `#eval` still taint unconditionally.
 pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
+    pinned_dep_source_may_read_host_state_impl(src, true)
+}
+
+/// Same as [`pinned_dep_source_may_read_host_state`] without the `invokes_audited_host_effects`
+/// term (still checking `calls_audited_host_helpers`), so policy-aware callers can evaluate
+/// [`invoked_audited_syntax_modules`] against `[host_effects] trust`.
+pub(crate) fn pinned_dep_source_may_read_host_state_excluding_audited(src: &str) -> bool {
+    pinned_dep_source_may_read_host_state_impl(src, false)
+}
+
+fn pinned_dep_source_may_read_host_state_impl(src: &str, include_audited_invokers: bool) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) || invokes_audited_host_effects(&unquoted) {
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    if has_unterminated_guillemet
+        || binds_host_reader(&unquoted, true)
+        || calls_audited_host_helpers(&unquoted)
+        || (include_audited_invokers && invokes_audited_host_effects(&unquoted))
+    {
         return true;
     }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
@@ -5320,7 +5640,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let unq_chunks = top_level_command_chunks(&unquoted);
     if cf_chunks.len() != unq_chunks.len() {
         // Chunking diverged between views: fall back to the whole-file detector (fail closed).
-        return source_may_read_host_state(src);
+        return source_may_read_host_state_impl(src, include_audited_invokers);
     }
     let reads_directly = |i: usize| -> bool {
         let unq = &unq_chunks[i];
@@ -5330,6 +5650,8 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
             std::borrow::Cow::Owned(format!("{open_io_header}\n{unq}"))
         };
         unquoted_has_host_read_tokens(&cf_chunks[i], &with_open)
+            || calls_audited_host_helpers(&with_open)
+            || (include_audited_invokers && invokes_audited_host_effects(&with_open))
     };
     let executes = |chunk: &str| -> bool {
         unquoted_has_elab_exec_trigger(chunk)
@@ -5378,6 +5700,369 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
                 || (!chunk_is_pure_linter_registration(chunk)
                     && (unnamed_host_reader || host_chunk[i])))
     })
+}
+
+/// True if `unquoted` contains a `#<ident>` command token (ASCII or Unicode, e.g. `#lint`,
+/// `#eval`, `#π`), ignoring array literals `#[]` and `#(...)`.
+fn has_hash_command_token(unquoted: &str) -> bool {
+    for (i, ch) in unquoted.char_indices() {
+        if ch == '#' {
+            let prev_ok = i == 0 || !unquoted[..i].chars().next_back().is_some_and(is_lean_id_rest);
+            let next_ok = unquoted[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|n| n.is_alphabetic() || n == '_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True iff a top-level `elab` chunk declares a **mandatory leading** `#<ident>` command
+/// elaborator (`elab "#list_linters" : command =>` or `elab tk:"#lint" ... : command =>`, with
+/// optional leading `open ... in`), rejecting optional `(...) ?`, alternatives `<|>`, non-command
+/// categories, and non-ASCII/symbolic prefixes not covered by [`has_hash_command_token`].
+fn elab_chunk_is_hash_prefixed_command(cf_chunk: &str, unq_chunk: &str) -> bool {
+    let t = unq_chunk.trim_start();
+    let after_open = strip_leading_open_in(t).unwrap_or(t).trim_start();
+    if !after_open
+        .strip_prefix("elab")
+        .is_some_and(|r| r.starts_with(char::is_whitespace))
+    {
+        return false;
+    }
+    // Must not also contain independent execution triggers, a second `elab`, or non-`#` hooks
+    // (e.g. an indented `run_cmd` / `run_tac` / `initialize` absorbed into this chunk).
+    if ["macro", "macro_rules", "syntax", "simproc", "dsimproc", "elab_rules",
+        "run_cmd", "run_tac", "run_elab", "run_meta", "drun_elab", "initialize", "builtin_initialize"]
+        .iter()
+        .any(|w| contains_lean_word(unq_chunk, w))
+        || contains_lean_attribute_word(unq_chunk, &["command_elab", "term_elab", "tactic", "macro", "simproc"])
+        || lean_word_ends(unq_chunk, "elab", true).count() != 1
+    {
+        return false;
+    }
+    // Locate the `elab` header in `comment_free` (skipping optional leading `open ... in`).
+    let cf_t = cf_chunk.trim_start();
+    let cf_after_open = strip_leading_open_in(cf_t).unwrap_or(cf_t).trim_start();
+    let Some(after_elab) = cf_after_open
+        .strip_prefix("elab")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+    else {
+        return false;
+    };
+    let Some((header_part, _body)) = after_elab.split_once("=>") else {
+        return false;
+    };
+    // Require explicit `: command` category right before `=>`.
+    let Some((_, cat)) = header_part.rsplit_once(':') else {
+        return false;
+    };
+    if cat.trim() != "command" {
+        return false;
+    }
+    // The VERY FIRST parser item after `elab` must be either `"#<ident>"` or `<ident>:"#<ident>"`
+    // (no leading `(`, `?`, `<|>`, or optional wrapper).
+    let rest = if after_elab.starts_with('"') {
+        after_elab
+    } else if let Some((_, after_id)) = take_leading_lean_ident(after_elab) {
+        if let Some(after_colon) = after_id.strip_prefix(':') {
+            after_colon
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    let Some(lit_tail) = rest.strip_prefix("\"#") else {
+        return false;
+    };
+    let Some((cmd_name, after_quote)) = lit_tail.split_once('"') else {
+        return false;
+    };
+    let valid_cmd = !cmd_name.is_empty()
+        && cmd_name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && cmd_name.chars().all(is_lean_id_rest);
+    // Reject trailing `?` or `*` or `<|>` immediately modifying the leading hash literal.
+    let next_ch = after_quote.trim_start().chars().next();
+    valid_cmd && !matches!(next_ch, Some('?' | '*' | '<'))
+}
+
+/// V3-WARM-9MODS: returns `true` iff a root-package module that triggered [`source_may_read_host_state`]
+/// does **NOT** execute any host read (or any non-exempt elaboration effect such as `run_cmd`,
+/// `run_tac`, `macro`, non-pure `initialize`, or non-`#` `elab`) during its own elaboration.
+/// Only pure runtime/meta definitions, exact single-statement `initialize registerTraceClass`
+/// registrations, and mandatory leading `#<ident>` `: command =>` elaborator definitions (when no
+/// `#<ident>` command is invoked in the same file) are permitted.
+pub(crate) fn source_host_read_is_binding_only(src: &str) -> bool {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted_raw, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let unquoted = scrub_with_isolated_streams(&unquoted_raw);
+    if has_unterminated_guillemet
+        || include_escapes_package(&comment_free, &unquoted)
+        || has_hash_command_token(&unquoted)
+        || ["#eval", "#eval!"].iter().any(|w| contains_lean_word(&unquoted, w))
+        || ["unsafeCast", "unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe", "lcProof"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["extern"])
+        || ["macro", "macro_rules"].iter().any(|w| contains_lean_word(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["macro", "macro_rules"])
+    {
+        return false;
+    }
+    let cf_chunks = top_level_command_chunks(&comment_free);
+    let unq_chunks = top_level_command_chunks(&unquoted);
+    if cf_chunks.len() != unq_chunks.len() {
+        return false;
+    }
+    let open_io_header: String = unquoted
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            (t.starts_with("open ") || t.contains(" open ") || t.starts_with("namespace ") || t.contains(" namespace "))
+                && (contains_lean_ident_segment(t, "IO") || contains_lean_ident_segment(t, "System") || contains_lean_ident_segment(t, "DateTime"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reads_directly = |i: usize| -> bool {
+        let unq = &unq_chunks[i];
+        let with_open = if open_io_header.is_empty() || chunk_is_pure_linter_registration(unq) {
+            std::borrow::Cow::Borrowed(unq.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{open_io_header}\n{unq}"))
+        };
+        unquoted_has_host_read_tokens(&cf_chunks[i], &with_open) || invokes_audited_host_effects(&with_open)
+    };
+    let mut host_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut host_chunk = vec![false; unq_chunks.len()];
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        if reads_directly(i) {
+            host_chunk[i] = true;
+            host_names.extend(chunk_decl_header(chunk).names);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, chunk) in unq_chunks.iter().enumerate() {
+            if host_chunk[i] {
+                continue;
+            }
+            let hdr = chunk_decl_header(chunk);
+            if host_names.iter().any(|n| !hdr.names.contains(n) && contains_lean_ident_segment(chunk, n)) {
+                host_chunk[i] = true;
+                for n in hdr.names {
+                    changed |= host_names.insert(n);
+                }
+            }
+        }
+    }
+    // Canonical check: EVERY chunk with `unquoted_has_elab_exec_trigger` (which covers `run_cmd`,
+    // `run_tac`, `run_elab`, `initialize`, `elab`, `simproc`, `@[command_elab]`, etc.) is REJECTED
+    // unless it is one of the 2 proven non-host-executing forms:
+    //   1. exact single-statement `initialize registerTraceClass `<LeanName>` (no host reads/refs),
+    //   2. a mandatory leading `#<ident>` `: command =>` elaborator definition (not invoked here).
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        if !unquoted_has_elab_exec_trigger(chunk) {
+            continue;
+        }
+        let is_pure_trace_reg = {
+            // Exact single-statement form only: `initialize registerTraceClass `<LeanName>`
+            // (no `do`, no extra statements, no host reads/refs).
+            let mut toks = chunk.split_whitespace();
+            matches!(toks.next(), Some("initialize"))
+                && matches!(toks.next(), Some("registerTraceClass"))
+                && toks.next().is_some_and(|n| {
+                    n.strip_prefix('`').is_some_and(|id| {
+                        !id.is_empty() && id.split('.').all(|seg| !seg.is_empty() && seg.chars().all(is_lean_id_rest))
+                    })
+                })
+                && toks.next().is_none()
+                && !reads_directly(i)
+                && !host_chunk[i]
+        };
+        let is_hash_cmd_elab = elab_chunk_is_hash_prefixed_command(&cf_chunks[i], chunk);
+        if !(is_pure_trace_reg || is_hash_cmd_elab) {
+            return false;
+        }
+    }
+    true
+}
+
+/// V3-LOCAL-POLICY-CLEAN: returns `Some(uses_unsafe_cast)` iff a root-package module with
+/// deterministic pure-unsafe primitives (`lcProof` and/or `unsafeCast`) has ZERO host reads,
+/// ZERO non-deterministic/unsafe-IO features (`ptrAddrUnsafe`, `unsafeIO`, `unsafeBaseIO`,
+/// `unsafePerformIO`, `@[extern]`), ZERO top-level `#<ident>` command invocations, and ZERO
+/// elaboration-execution triggers other than:
+///   1. exact pure `initialize <id> : EnvExtension <ty> ← registerEnvExtension (pure {})`,
+///   2. mandatory leading `#<ident>` `: command =>` elaborator definitions, or
+///   3. `@[command_elab ...]` attribute definitions (whose only `#<ident>` tokens, if any, appear
+///      inside `` `(#... `` syntax quotations — never as top-level command invocations).
+pub(crate) fn source_unsafe_pure_is_binding_only(src: &str) -> Option<bool> {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    let has_unsafe_cast = contains_lean_ident_segment(&unquoted, "unsafeCast");
+    let has_lc_proof = contains_lean_ident_segment(&unquoted, "lcProof");
+    if has_unterminated_guillemet
+        || !(has_unsafe_cast || has_lc_proof)
+        || source_may_read_host_state(src)
+        || include_escapes_package(&comment_free, &unquoted)
+        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["extern", "macro", "macro_rules"])
+        || ["macro", "macro_rules"].iter().any(|w| contains_lean_word(&unquoted, w))
+    {
+        return None;
+    }
+    let cf_chunks = top_level_command_chunks(&comment_free);
+    let unq_chunks = top_level_command_chunks(&unquoted);
+    if cf_chunks.len() != unq_chunks.len() {
+        return None;
+    }
+    // When `@[command_elab ...]` is present, fail closed if the file contains guillemets, ANY
+    // `end` keyword, more than one `namespace` keyword, a `namespace` after any `syntax`/
+    // `command_elab`, or ANY `syntax` keyword occurrence that is not a unique, unindented,
+    // single-line `syntax (name := <id>) "#<ident>..." : command` declaration. With at most one
+    // leading `namespace` and zero `end`s, every `syntax` and `@[command_elab]` shares the exact
+    // same current namespace, so Lean name resolution guarantees an unqualified local `<id>`
+    // resolves to that local hash-prefixed syntax (never an imported non-hash syntax).
+    let mut hash_syntax_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if contains_lean_attribute_word(&unquoted, &["command_elab"]) {
+        if comment_free.contains('«') || comment_free.contains('»') || contains_lean_word(&unquoted, "end") {
+            return None;
+        }
+        let (mut ns_count, mut seen_syntax_or_elab) = (0usize, false);
+        for line in comment_free.lines() {
+            if contains_lean_word(line, "namespace") {
+                if seen_syntax_or_elab || ns_count > 0 || !line.starts_with("namespace ") || contains_lean_word(&line["namespace ".len()..], "namespace") {
+                    return None;
+                }
+                ns_count += 1;
+            }
+            if contains_lean_word(line, "command_elab") {
+                seen_syntax_or_elab = true;
+                for (pos, _) in line.match_indices("command_elab") {
+                    let before_ok = pos == 0 || !line[..pos].chars().next_back().is_some_and(is_lean_id_rest);
+                    let after = &line[pos + "command_elab".len()..];
+                    if !before_ok || after.chars().next().is_some_and(is_lean_id_rest) { continue; }
+                    if !after.starts_with(char::is_whitespace)
+                        || !after.split(|c: char| c.is_whitespace() || c == ',' || c == ']').find(|s| !s.is_empty()).is_some_and(|n| hash_syntax_names.contains(n))
+                    {
+                        return None;
+                    }
+                }
+            }
+            if !contains_lean_word(line, "syntax") {
+                continue;
+            }
+            seen_syntax_or_elab = true;
+            let Some(rest) = line.strip_prefix("syntax").filter(|r| r.starts_with(char::is_whitespace)) else {
+                return None;
+            };
+            if contains_lean_word(rest, "syntax") {
+                return None;
+            }
+            let Some(after_name) = rest.trim_start().strip_prefix('(').and_then(|s| s.trim_start().strip_prefix("name")).and_then(|s| s.trim_start().strip_prefix(":=")) else {
+                return None;
+            };
+            let Some((name_part, after_paren)) = after_name.split_once(')') else {
+                return None;
+            };
+            let name = name_part.trim();
+            if name.is_empty() || !name.chars().all(is_lean_id_rest) {
+                return None;
+            }
+            let after_paren = after_paren.trim_start();
+            let is_valid_hash_cmd = after_paren.strip_prefix("\"#").and_then(|lit_tail| lit_tail.split_once('"')).is_some_and(|(cmd_lit, after_quote)| {
+                let cmd_id = cmd_lit.trim_end();
+                let cmd_core = cmd_id.strip_suffix('!').unwrap_or(cmd_id);
+                let valid_cmd = !cmd_core.is_empty()
+                    && cmd_core.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && cmd_core.chars().all(is_lean_id_rest);
+                let next_ch = after_quote.trim_start().chars().next();
+                valid_cmd
+                    && !matches!(next_ch, Some('?' | '*' | '<'))
+                    && !after_quote.contains('"')
+                    && !after_quote.contains(';')
+                    && after_quote.trim_end().ends_with(": command")
+            });
+            if !is_valid_hash_cmd || !hash_syntax_names.insert(name) {
+                return None;
+            }
+        }
+    }
+    for (i, chunk) in unq_chunks.iter().enumerate() {
+        let (mut cmd_elab_any, mut cmd_elab_all_hash) = (false, true);
+        for (pos, _) in chunk.match_indices("command_elab") {
+            let before_ok = pos == 0 || !chunk[..pos].chars().next_back().is_some_and(is_lean_id_rest);
+            let after = &chunk[pos + "command_elab".len()..];
+            if !before_ok || !after.starts_with(char::is_whitespace) { continue; }
+            cmd_elab_any = true;
+            let target_ok = after
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ']')
+                .find(|s| !s.is_empty())
+                .is_some_and(|name| hash_syntax_names.contains(name));
+            if !target_ok { cmd_elab_all_hash = false; break; }
+        }
+        let is_cmd_elab_attr_only = contains_lean_attribute_word(chunk, &["command_elab"])
+            && cmd_elab_any
+            && cmd_elab_all_hash
+            && !ELAB_IO_WORDS.iter().any(|w| contains_lean_word(chunk, w))
+            && !ELAB_EXEC_SEGMENTS.iter().any(|w| contains_lean_ident_segment(chunk, w))
+            && !contains_lean_attribute_word(
+                chunk,
+                &["term_elab", "app_elab", "tactic", "init", "builtin_init", "env_linter", "package_check", "cpass", "user_attr", "env_extension", "builtin_env_extension"],
+            );
+        // Reject any `#<ident>` command invocation; Lean's `#v[...]` vector literal and
+        // `` `(#... `` syntax quotations are not top-level command invocations.
+        let chunk_for_hash_check = chunk.replace("`(#", "`(_").replace("#v[", "_v[");
+        if has_hash_command_token(&chunk_for_hash_check) {
+            return None;
+        }
+        if !unquoted_has_elab_exec_trigger(chunk) {
+            continue;
+        }
+        let is_pure_env_ext = {
+            let toks: Vec<&str> = chunk.split_whitespace().collect();
+            toks.len() == 9
+                && toks[0] == "initialize"
+                && toks[1].chars().all(is_lean_id_rest)
+                && toks[2] == ":"
+                && toks[3] == "EnvExtension"
+                && toks[4].split('.').all(|s| !s.is_empty() && s.chars().all(is_lean_id_rest))
+                && toks[5] == "←"
+                && toks[6] == "registerEnvExtension"
+                && toks[7] == "(pure"
+                && toks[8] == "{})"
+        };
+        let is_hash_cmd_elab = elab_chunk_is_hash_prefixed_command(&cf_chunks[i], chunk);
+        if !(is_pure_env_ext || is_hash_cmd_elab || is_cmd_elab_attr_only) {
+            return None;
+        }
+    }
+    Some(has_unsafe_cast)
+}
+
+/// V3-WARM-9MODS: returns `true` if `src` could invoke an imported host-reading helper or
+/// `#`-prefixed custom command during its own elaboration (any elab trigger, `#<ident>` command,
+/// or unsafe IO primitive). Pure import-only umbrella modules and pure runtime `def`s return `false`.
+pub(crate) fn source_may_invoke_imported_host_reader(src: &str) -> bool {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    has_unterminated_guillemet
+        || unquoted_has_elab_exec_trigger(&unquoted)
+        || has_hash_command_token(&unquoted)
+        || ["unsafeCast", "unsafeIO", "unsafeBaseIO", "unsafePerformIO", "ptrAddrUnsafe"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
 }
 
 /// True if an `include_str` / `include_bin` argument is non-literal, absolute, or climbs more than
@@ -5648,6 +6333,104 @@ fn contains_word(haystack: &str, word: &str) -> bool {
             || !haystack.as_bytes()[end].is_ascii_alphanumeric()
                 && haystack.as_bytes()[end] != b'_';
         if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `line` references `sorryAx` outside a positively recognized read-only `Lean.Name`
+/// membership/equality check (e.g. `if axioms.contains ``sorryAx then` as in
+/// `Batteries/Util/Eval.lean`, or `n == ``sorryAx` / `if ``sorryAx ∈ axioms`). Fails closed on
+/// function applications with trailing comparisons (`mkConst ``sorryAx == e`), bare/locally-defined
+/// `contains`/`elem` functions, variable bindings (`def n := ``sorryAx`), arrays, syntax
+/// quotations `` `(sorryAx) ``, and direct invocations.
+fn contains_sorry_ax_invocation(line: &str, module_src: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let local_defines_method = |m: &str| {
+        module_src.lines().any(|l| {
+            let t = strip_decl_prefixes(l.trim_start());
+            ["def ", "abbrev ", "opaque ", "theorem ", "lemma ", "macro ", "elab ", "instance "]
+                .iter()
+                .any(|kw| {
+                    t.strip_prefix(kw).is_some_and(|rest| {
+                        let name = rest.split_whitespace().next().unwrap_or("");
+                        name == m || name.rsplit('.').next() == Some(m)
+                    })
+                })
+        })
+    };
+    for (idx, _) in line.match_indices("sorryAx") {
+        let prev_ok = idx == 0
+            || !line[..idx].chars().next_back().is_some_and(is_ident_char);
+        let end = idx + "sorryAx".len();
+        let next_ok = end >= bytes.len()
+            || !line[end..].chars().next().is_some_and(is_ident_char);
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        // Require a Lean Name literal (`sorryAx or ``sorryAx) — never `(sorryAx).
+        let mut tick_start = idx;
+        while tick_start > 0 && bytes[tick_start - 1] == b'`' {
+            tick_start -= 1;
+        }
+        if tick_start == idx || idx - tick_start > 2 {
+            return true;
+        }
+        let before = line[..tick_start].trim_end();
+        let after = line[end..].trim_start();
+        // Leading operand context for trailing `==`/`!=`/`≠`/`∈`/`∉`: must be a non-empty
+        // delimiter or keyword boundary, NEVER an empty line prefix (multiline application) or
+        // a function application head like `mkConst ``sorryAx == e` or `mkConst! ``sorryAx == e`.
+        let before_is_bang = before
+            .strip_suffix('!')
+            .is_some_and(|p| p.is_empty() || !p.chars().next_back().is_some_and(is_ident_char));
+        let before_is_delim = before.ends_with(['(', '[', '{', ',', ';', '|', '¬'])
+            || before_is_bang
+            || before.ends_with(":=")
+            || before.ends_with("=>")
+            || before.ends_with("&&")
+            || before.ends_with("||")
+            || ["if", "then", "else", "return", "let", "where", "do"]
+                .iter()
+                .any(|kw| {
+                    before.strip_suffix(kw).is_some_and(|p| {
+                        p.is_empty() || !p.chars().next_back().is_some_and(is_ident_char)
+                    })
+                });
+        let after_is_cmp = after.starts_with("==")
+            || after.starts_with("!=")
+            || after.starts_with('≠')
+            || after.starts_with('∈')
+            || after.starts_with('∉');
+        let after_ends_arg = after.is_empty()
+            || after.starts_with([')', ']', '}', ',', ';'])
+            || after.starts_with("&&")
+            || after.starts_with("||")
+            || ["then", "else", "do"].iter().any(|kw| {
+                after.strip_prefix(kw).is_some_and(|r| {
+                    r.is_empty() || !r.chars().next().is_some_and(is_ident_char)
+                })
+            });
+        // Check `<receiver>.contains` / `<receiver>.elem` (dot-projected, Unicode-safe, not
+        // locally redefined in this module, and no trailing extra arguments).
+        let dot_method_ok = before.rsplit(|c: char| !(is_ident_char(c) || c == '.')).next()
+            .and_then(|tok| tok.rsplit_once('.'))
+            .is_some_and(|(recv, method)| {
+                !recv.is_empty()
+                    && matches!(method, "contains" | "elem")
+                    && after_ends_arg
+                    && !local_defines_method(method)
+            });
+        let before_is_cmp = before.ends_with("==")
+            || before.ends_with("!=")
+            || before.ends_with('≠')
+            || before.ends_with('∈')
+            || before.ends_with('∉');
+        let readonly_rhs = (before_is_cmp && after_ends_arg) || dot_method_ok;
+        let readonly_lhs = before_is_delim && after_is_cmp;
+        if !(readonly_rhs || readonly_lhs) {
             return true;
         }
     }
@@ -7798,6 +8581,13 @@ fn extract_inductive_constructors(clean_text: &str) -> Vec<String> {
     ctors
 }
 
+/// Whether the command's first balanced Lean token is exactly `word`: `grind_pattern` as a
+/// command, not a `grind_pattern2` declaration and not the word inside a string or comment
+/// (`clean_text` is comment-stripped, so the token check is what keeps strings out).
+fn cone_command_leads_with_token(clean_text: &str, word: &str) -> bool {
+    take_leading_lean_ident(clean_text).is_some_and(|(name, _)| name == word)
+}
+
 fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
     let trimmed = clean_text.trim();
     if trimmed.is_empty() {
@@ -7810,7 +8600,11 @@ fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
         || is_scope_or_context_command(trimmed)
         || extract_leading_attributes(trimmed)
             .iter()
-            .any(|attr| contains_word(attr, "simproc") || contains_word(attr, "csimp"))
+            .any(|attr| {
+                contains_word(attr, "simproc")
+                    || contains_word(attr, "csimp")
+                    || contains_word(attr, "grind")
+            })
     {
         return true;
     }
@@ -7834,6 +8628,10 @@ fn is_cone_scope_or_header_directive(clean_text: &str) -> bool {
     ]
     .iter()
     .any(|&kw| after == kw || after.starts_with(kw))
+        // A standalone registration command, read at the token level: the whole normalized
+        // command (patterns, `=` and priority modifiers, qualified names) hashes as one
+        // scope event, and a declaration may not be named past its boundary.
+        || cone_command_leads_with_token(after, "grind_pattern")
 }
 
 fn register_prior_decl(
@@ -7937,6 +8735,26 @@ fn compute_cone_env_hash_for_theorem(
     }
 
     hasher.finalize().to_hex().to_string()
+}
+
+/// Versioned digest binding a rendered declaration cone: the ordered original retained spans
+/// (the render, framed per line), the recognized scope and registration events (`cone_env_hash`
+/// folds the ordered directive lines and the prior-decl cone closure), and the widening tier
+/// that produced the render (`cone-render-v1`). Kept as the versioned primitive for any future
+/// render-bound cache domain; the receipt and fission store keys stay on the raw shard prefix
+/// env, whose consumers all derive the plain key.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cone_render_digest(rendered_cone: &str, cone_env_hash: &str, tier: u8) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cone-render-v1");
+    h.update(&[tier]);
+    h.update(&(rendered_cone.len() as u64).to_le_bytes());
+    for line in rendered_cone.split_inclusive('\n') {
+        h.update(&(line.len() as u64).to_le_bytes());
+        h.update(line.as_bytes());
+    }
+    h.update(cone_env_hash.as_bytes());
+    h.finalize().to_hex()[..32].to_string()
 }
 
 // A command name from an optional library can be a plain identifier
@@ -8141,7 +8959,7 @@ pub(crate) fn qualified_decl_name(name: &str, stack: &[ScopeFrame]) -> String {
 /// Format closing `end` statements for all currently open frames on `stack`.
 /// Consecutive `Namespace` frames opened by the same multi-token `namespace A.B.C` command
 /// (`open_span_idx`) are re-joined as `end A.B.C` (or `end A.B` if `C` was already closed).
-fn format_closing_scopes(stack: &[ScopeFrame]) -> String {
+pub(crate) fn format_closing_scopes(stack: &[ScopeFrame]) -> String {
     if stack.is_empty() {
         return String::new();
     }
@@ -15887,6 +16705,45 @@ mod tests {
     }
 
     #[test]
+    fn test_v3_hygiene_exempts_readonly_sorry_ax_name_literal_only() {
+        // Real Batteries/Util/Eval.lean L52 pattern: read-only membership/equality checks are clean.
+        for clean in [
+            "def checkAxioms (axioms : Array Name) : Bool := axioms.contains ``sorryAx\n",
+            "def isSorry (n : Name) : Bool := n == `sorryAx\n",
+            "def notSorry (n : Name) : Bool := ``sorryAx != n\n",
+            "def hasSorry (axioms : List Name) : Prop := ``sorryAx ∈ axioms\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(clean));
+            assert!(!rep.has_sorry, "read-only Name check must not trigger has_sorry: {clean}");
+        }
+        // Direct invocations, syntax quotations, variable bindings, application precedence,
+        // bare/locally-defined `contains`/`elem`, and synthesis ALL fail closed.
+        for dirty in [
+            "theorem t : False := sorryAx False false\n",
+            "theorem t : False := @sorryAx False false\n",
+            "macro \"m\" : term => `(sorryAx False false)\n",
+            "def n := ``sorryAx\n",
+            "def arr := #[``sorryAx]\n",
+            "def e := mkConst ``sorryAx [0]\n",
+            "def e := Expr.const ``sorryAx []\n",
+            "def e := .const ``sorryAx []\n",
+            "def e := mkConstWithLevelParams ``sorryAx\n",
+            "def e := mkConst ``sorryAx == target\n",
+            "def e := mkConst!\n  ``sorryAx == target\n",
+            "def e := mkConst! ``sorryAx == target\n",
+            "def e := contains ``sorryAx\n",
+            "def e := x.αcontains ``sorryAx\n",
+            "def contains (n : Name) := n\ndef e := x.contains ``sorryAx\n",
+            "private def Nat.contains (n : Name) := n\ndef e := x.contains ``sorryAx\n",
+            "theorem t : False := sorry\n",
+            "theorem t : False := by admit\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(dirty));
+            assert!(rep.has_sorry, "must fail closed with has_sorry: {dirty}");
+        }
+    }
+
+    #[test]
     fn test_axiom_allowlist_globs_hygiene_and_base_revision() {
         assert!(glob_match(
             "*._native.bv_decide.ax_*",
@@ -19391,6 +20248,42 @@ public def api := by
                 "{src}initialize y ← help"
             )));
         }
+        // V3-WARM-9MODS: `IO.FS.withIsolatedStreams` is in-memory stream capture, not a host read.
+        assert!(!source_may_read_host_state("def run := IO.FS.withIsolatedStreams (pure ())"));
+        assert!(source_may_read_host_state("def withIsolatedStreams := 1\ndef run := IO.FS.withIsolatedStreams"));
+        assert!(source_may_read_host_state("@[inline] def IO.FS.withIsolatedStreams : Nat := 7\n#check IO.FS.withIsolatedStreams"));
+        // V3-WARM-9MODS: binding-only root host readers vs elab-executing host readers.
+        for binding_only in [
+            "namespace IO.Process\ndef runCmd (c : String) : IO Output := spawn { cmd := c }\nend IO.Process",
+            "def main : IO Unit := do let _ ← IO.FS.readFile \"x\"; pure ()",
+            "def lintCore : IO Unit := do let _ ← IO.getEnv \"LEAN_NUM_THREADS\"; pure ()\nelab tk:\"#lint\" : command => do liftCoreM lintCore\ninitialize registerTraceClass `Batteries.Lint\n",
+        ] {
+            assert!(source_may_read_host_state(binding_only), "still flagged by raw scan: {binding_only}");
+            assert!(source_host_read_is_binding_only(binding_only), "expected binding-only: {binding_only}");
+        }
+        for elab_exec in [
+            "run_cmd do let _ ← IO.getEnv \"X\"; pure ()",
+            "def readIt := IO.getEnv \"HOME\"\nrun_cmd pure ()",
+            "example : True := by\n  run_tac do let _ ← IO.FS.readFile \"/dev/null\"\n  trivial",
+            "def readIt := IO.FS.readFile \"input.txt\"\nexample : True := by\n  run_tac do let _ ← readIt\n  trivial",
+            "#eval IO.FS.readFile \"x\"",
+            "def read := IO.getEnv \"X\"\ninitialize _ ← read",
+            "def read := IO.getEnv \"X\"\nelab \"mycmd\" : command => do let _ ← read; pure ()",
+            "elab (\"#read\")? \"readNow\" : command => do let _ ← IO.FS.readFile \"/dev/null\"",
+            "elab \"#π\" : command => do let _ ← IO.FS.readFile \"/dev/null\"\n#π",
+            "def read := IO.getEnv \"X\"\nelab tk:\"#lint\" : command => do let _ ← read; pure ()\n#lint\n",
+            "elab \"#myProbe\" : command => pure ()\n  run_cmd do\n    let _ ← IO.getEnv \"HOME\"\n    pure ()",
+            "def readIt := IO.getEnv \"HOME\"\ninitialize do\n  registerTraceClass `MyProbe\n  IO.println \"extra\"",
+            "namespace Demo\ndef readIt := IO.getEnv \"HOME\"\ndef addLinter (a : IO (Option String)) : IO Unit := do let _ ← a; pure ()\ninitialize Demo.addLinter readIt\nend Demo",
+            "def bad := unsafePerformIO (IO.getEnv \"X\")",
+        ] {
+            assert!(!source_host_read_is_binding_only(elab_exec), "must NOT be binding-only: {elab_exec}");
+        }
+        assert!(!source_may_invoke_imported_host_reader("module\npublic import Batteries.Linter.Frontend\ndeprecated_module (since := \"2026-10-10\")\n"));
+        assert!(!source_may_invoke_imported_host_reader("def main : IO Unit := do let xs := #[]; pure ()\n"));
+        assert!(source_may_invoke_imported_host_reader("#lint\n"));
+        assert!(source_may_invoke_imported_host_reader("#π\n"));
+        assert!(source_may_invoke_imported_host_reader("run_cmd pure ()\n"));
     }
 
     #[test]
@@ -21146,7 +22039,7 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         // empty `hygiene_test_modules` list (#730), so an empty test-module allowlist stays bound.
         let baseline_digest = |axioms: &[&str], excludes: &[&str]| -> String {
             let mut h = blake3::Hasher::new();
-            h.update(b"turbo-lean-kernel-policy-v1\n");
+            h.update(b"turbo-lean-kernel-policy-v2\n");
             for (tag, list) in [
                 ("axioms", axioms),
                 ("csimp", &[][..]),
@@ -21174,7 +22067,9 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             h.finalize().to_hex().to_string()
         };
 
-        assert_eq!(current_kernel_policy_digest(), "");
+        // Fully default/empty policy: still a non-empty v2 digest (version tag always mixed in),
+        // cleanly invalidating every pre-W1.5-CSIMP-B empty-policy (`""`) CAS/shard/replay entry.
+        assert_eq!(current_kernel_policy_digest(), baseline_digest(&[], &[]));
 
         // Non-empty other policy (`axioms`) with empty `host_effects` (unset, empty, or blank)
         // must produce the exact pre-PR baseline digest.
@@ -21218,7 +22113,7 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         // Non-empty `host_effects` alone (all other policies empty) still produces a non-empty digest.
         std::env::remove_var(ALLOWED_AXIOMS_ENV);
         std::env::remove_var(EXCLUDE_ENV);
-        assert_eq!(current_kernel_policy_digest(), "");
+        assert_eq!(current_kernel_policy_digest(), baseline_digest(&[], &[]));
         std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says");
         let host_effects_only = current_kernel_policy_digest();
         assert!(!host_effects_only.is_empty());

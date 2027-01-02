@@ -21,7 +21,7 @@ static SHM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Emit a diagnostic warning to `stderr` when `TURBO_LEAN_DEBUG=1` is set in the environment.
 pub fn debug_log_cache_err(context: &str, err: &dyn std::fmt::Display) {
     if std::env::var("TURBO_LEAN_DEBUG").as_deref() == Ok("1") {
-        eprintln!("[turbo-lean:shm-debug] {}: {}", context, err);
+        let _ = writeln!(std::io::stderr(), "[turbo-lean:shm-debug] {}: {}", context, err);
     }
 }
 
@@ -66,6 +66,17 @@ pub fn configured_cache_root_env() -> Option<PathBuf> {
 pub fn cache_root() -> PathBuf {
     persistent_cache_root().unwrap_or_else(|| PathBuf::from("/tmp/.cache/turbo-lean"))
 }
+
+/// Max bytes for one burned-path cache entry read (fail-closed bounded read, W1-FUNNEL0).
+pub(crate) const BURNED_ENTRY_MAX_BYTES: usize = 64 * 1024;
+
+/// Shared cross-agent negative-witness cache root for `turbo_burned_path` (W1-FUNNEL0):
+/// `<persistent_cache_root>/burned_v1/<2-hex shard>/<digest>.json`, resolved through
+/// [`persistent_store_private_subdir`] so every component is a verified `0o700`
+/// `euid`-owned non-symlink directory. `None` when no private root exists or it is
+/// untrusted — never the world-shared `/tmp/.cache/turbo-lean` fallback. Writes go
+/// through [`atomic_write_shm`] (advisory: no fsync, no SQLite).
+pub fn burned_path_dir(create: bool) -> Option<PathBuf> { persistent_store_private_subdir("burned_v1", create) }
 
 /// [`cache_root`] without its shared, un-UID-scoped `/tmp/.cache/turbo-lean` last resort:
 /// `None` when `TURBO_LEAN_HOME`, `TURBO_LEAN_CACHE_DIR`, and `HOME` are all unset.
@@ -203,11 +214,34 @@ pub fn acquire_publish_flock(
     exclusive: bool,
     preserve_lake: bool,
 ) -> std::io::Result<PublishFlockGuard> {
+    let guard = publish_flock(pkg_root, exclusive, preserve_lake, false)?;
+    // A blocking `flock_file` returns a guard or an error, never `None`.
+    guard.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
+/// [`acquire_publish_flock`] without waiting: `Ok(None)`, with nothing held, when another open
+/// holds a conflicting lock on the package directory or on the legacy lock file.
+pub fn try_acquire_publish_flock(
+    pkg_root: &Path,
+    exclusive: bool,
+    preserve_lake: bool,
+) -> std::io::Result<Option<PublishFlockGuard>> {
+    publish_flock(pkg_root, exclusive, preserve_lake, true)
+}
+
+fn publish_flock(
+    pkg_root: &Path,
+    exclusive: bool,
+    preserve_lake: bool,
+    nonblocking: bool,
+) -> std::io::Result<Option<PublishFlockGuard>> {
     let mut d_opts = fs::OpenOptions::new();
     d_opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut d_opts, libc::O_DIRECTORY | libc::O_CLOEXEC);
-    let directory = flock_file(d_opts.open(pkg_root)?, exclusive, false)?;
+    let Some(directory) = flock_file(d_opts.open(pkg_root)?, exclusive, nonblocking)? else {
+        return Ok(None);
+    };
     let lock_path = pkg_root.join(".lake/build/.turbo_publish.lock");
     let legacy = if preserve_lake {
         let mut l_opts = fs::OpenOptions::new();
@@ -215,18 +249,24 @@ pub fn acquire_publish_flock(
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut l_opts, libc::O_NOFOLLOW | libc::O_CLOEXEC);
         match l_opts.open(&lock_path) {
-            Ok(file) => flock_file(file, exclusive, false)?,
+            Ok(file) => match flock_file(file, exclusive, nonblocking)? {
+                Some(guard) => Some(guard),
+                None => return Ok(None),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         }
     } else {
-        acquire_flock(&lock_path, exclusive, false)?
+        match acquire_flock(&lock_path, exclusive, nonblocking)? {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        }
     };
-    Ok(PublishFlockGuard {
+    Ok(Some(PublishFlockGuard {
         _legacy: legacy,
-        _directory: directory,
+        _directory: Some(directory),
         lock_path,
-    })
+    }))
 }
 
 /// Release the legacy lock before the package directory lock (field drop order).
@@ -1255,11 +1295,16 @@ pub(crate) fn persistent_store_private_subdir(subdir: &str, create: bool) -> Opt
 /// returns `None` if root/subdir/file is missing, symlinked, foreign-owned, group/other readable,
 /// or multiply linked (`nlink != 1`).
 pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) -> Option<Vec<u8>> {
+    read_verified_private_store_file_bounded(subdir, file_name, usize::MAX)
+}
+
+/// Like [`read_verified_private_store_file`], but the read is bounded to `max_bytes` — `None`
+/// beyond the cap, never an unbounded `read_to_end` on a cache-controlled file.
+pub(crate) fn read_verified_private_store_file_bounded(subdir: &str, file_name: &str, max_bytes: usize) -> Option<Vec<u8>> {
     if !is_safe_single_shm_segment(subdir) || !is_safe_single_shm_segment(file_name) {
         return None;
     }
-    let dir = persistent_store_private_subdir(subdir, false)?;
-    let file_path = dir.join(file_name);
+    let file_path = persistent_store_private_subdir(subdir, false)?.join(file_name);
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -1269,9 +1314,7 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
             return None;
         }
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&file_path).ok()?;
+        let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&file_path).ok()?;
         let meta = f.metadata().ok()?;
         let euid = unsafe { libc::geteuid() };
         // Reject hardlinks (`nlink > 1`); allow `nlink == 0` when a concurrent atomic `rename`
@@ -1283,14 +1326,35 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
         {
             return None;
         }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+        f.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf).ok()?;
+        (buf.len() <= max_bytes).then_some(buf)
     }
     #[cfg(not(unix))]
+    fs::read(&file_path).ok().filter(|b| b.len() <= max_bytes)
+}
+
+/// Bounded (`<= [`BURNED_ENTRY_MAX_BYTES`]`) `O_NOFOLLOW` read of one burned-path cache
+/// entry (`<shard>/<digest>.json`) under the verified private burned store: `None` when
+/// the private root is missing/untrusted, the shard or entry is a symlink or non-regular,
+/// or the entry is foreign-owned, group/other-readable, hardlinked, or oversized (never
+/// follows symlinks).
+pub(crate) fn read_verified_burned_entry(shard: &str, file_name: &str) -> Option<Vec<u8>> {
+    if !is_safe_single_shm_segment(shard) || !is_safe_single_shm_segment(file_name) { return None; }
+    let path = burned_path_dir(false)?.join(shard).join(file_name);
+    #[cfg(unix)]
     {
-        fs::read(&file_path).ok()
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if !fs::symlink_metadata(burned_path_dir(false)?.join(shard)).ok()?.is_dir() { return None; }
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() > 1 || meta.len() > BURNED_ENTRY_MAX_BYTES as u64 || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0 { return None; }
+        let mut buf = Vec::new();
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path).ok()?.take((BURNED_ENTRY_MAX_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+        (buf.len() <= BURNED_ENTRY_MAX_BYTES).then_some(buf)
     }
+    #[cfg(not(unix))]
+    fs::read(&path).ok().filter(|b| b.len() <= BURNED_ENTRY_MAX_BYTES)
 }
 
 /// Atomically write `bytes` to `<persistent_cache_root>/<subdir>/<file_name>` with `0o600`
@@ -1461,7 +1525,7 @@ static VERIFIED_SHM_FILE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<
         std::collections::HashMap<
             (u64, u64, String),
-            (u64, u64, u64, u32, i64, i64, i64, i64, Vec<u8>),
+            (crate::zygote::OleanFileStatSig, u32, Vec<u8>),
         >,
     >,
 > = std::sync::OnceLock::new();
@@ -1602,6 +1666,20 @@ fn private_parent_chain_io(sub_path: &Path) -> std::io::Result<()> {
     })
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn private_file_cache_follows_same_size_edits_within_one_clock_tick() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::zygote::digest_test_hooks::ClockTestDir::new();
+    let sub = dir.0.join("private");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = sub.join("entry.json");
+    fs::write(&file, "").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    crate::zygote::digest_test_hooks::assert_same_tick_edits_seen(&file, || read_verified_private_file_at(&file), |c| Some(c.to_vec()));
+}
+
 /// Read a private cache file at `file_path` fail-closed WITHOUT mutating permissions:
 /// verifies `file_path.parent()` (and its parent when under `staging_shm_dir()` or `<root>/staging`)
 /// is a non-symlink directory owned by `geteuid()` with `0o700` permissions, and opens `file_path`
@@ -1621,17 +1699,18 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         let leaf_c = crate::db::c_store_leaf(&file_name).ok()?;
         let cache_key = (parent_meta.dev(), parent_meta.ino(), file_name);
 
+        let observed_ns = crate::zygote::wall_clock_ns();
         let sym_meta = fs::symlink_metadata(file_path).ok()?;
         let euid = unsafe { libc::geteuid() };
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() || sym_meta.nlink() != 1 || sym_meta.uid() != euid || (sym_meta.mode() & 0o077) != 0 {
             return None;
         }
-        let (mtime, mtime_nsec, ctime, ctime_nsec) = (sym_meta.mtime(), sym_meta.mtime_nsec(), sym_meta.ctime(), sym_meta.ctime_nsec());
+        let sig = crate::zygote::OleanFileStatSig::from_meta(&sym_meta);
         {
             let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(g) = cache.lock() {
-                if let Some((dev, ino, size, mode, mt, mtn, ct, ctn, bytes)) = g.get(&cache_key) {
-                    if (*dev, *ino, *size, *mode, *mt, *mtn, *ct, *ctn) == (sym_meta.dev(), sym_meta.ino(), sym_meta.len(), sym_meta.mode() & 0o777, mtime, mtime_nsec, ctime, ctime_nsec) {
+                if let Some((s, mode, bytes)) = g.get(&cache_key) {
+                    if (*s, *mode) == (sig, sym_meta.mode() & 0o777) {
                         return Some(bytes.clone());
                     }
                 }
@@ -1639,17 +1718,18 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         }
         let (mut f, meta) = crate::db::open_regular_at_nofollow(sub_fd.as_raw_fd(), &leaf_c).ok()?;
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != euid || (meta.mode() & 0o077) != 0
-            || (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()) != (sym_meta.dev(), sym_meta.ino(), mtime, mtime_nsec, ctime, ctime_nsec)
+            || crate::zygote::OleanFileStatSig::from_meta(&meta) != sig
             || !inode_matches_nofollow(&f, file_path)
         {
             return None;
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut buf).ok()?;
+        if !crate::module_builder::olean_stat_sig_trusted_at(&sig, observed_ns) { return Some(buf); }
         let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut g) = cache.lock() {
             if g.len() >= 8192 { g.clear(); }
-            g.insert(cache_key, (meta.dev(), meta.ino(), meta.len(), meta.mode() & 0o777, meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), buf.clone()));
+            g.insert(cache_key, (sig, meta.mode() & 0o777, buf.clone()));
         }
         Some(buf)
     }
@@ -2661,7 +2741,10 @@ pub fn record_project_peak_rss_kib(project_dir: &Path, peak_rss_kib: u64) {
     };
     if peak_rss_kib <= existing { return; }
     if let Ok(bytes) = serde_json::to_vec(&PersistedPeakRss { peak_rss_kib }) {
-        let _ = crate::db::write_in_store_subdir_durable(&root, "peak_rss", &leaf, 0o644, &bytes);
+        // `W2-FSYNC-BATCH`: the peak-RSS receipt is an advisory memory-preflight hint — a crash
+        // losing it only resets the hint (the next build re-records its own peak), so publish it
+        // rename-atomically without file/dir durability barriers.
+        let _ = crate::db::write_in_store_subdir_volatile(&root, "peak_rss", &leaf, 0o644, &bytes);
     }
 }
 
@@ -2678,6 +2761,312 @@ pub fn resolve_historical_peak_rss_mb(
             .and_then(read_receipt_peak_rss_mb)
             .max(project_dir.and_then(read_project_peak_rss_mb))
     })
+}
+
+/// Bounded read cap for one peak-RSS receipt (a `{"peak_rss_kib": <n>}` JSON object).
+const W2_RSS_RECEIPT_MAX_BYTES: usize = 4096;
+
+/// Per-module peak-RSS receipt leaf under `peak_rss/`: `<proj16>_mod_<module>.json`.
+fn module_peak_rss_cache_leaf(project_dir: &Path, mod_name: &str) -> String {
+    let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let proj = &blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex().to_string()[..16];
+    let safe: String = mod_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{proj}_mod_{safe}.json")
+}
+
+/// Read the persisted historical peak RSS (MiB) a module previously measured in `project_dir`:
+/// a bounded (4096 bytes) verified-private read — `None` unless the receipt is a regular,
+/// `euid`-owned, non-symlink, non-world-readable file under the verified `0o700` `peak_rss/`
+/// dir (never the shared `/tmp/.cache/turbo-lean` fallback).
+pub fn read_module_peak_rss_mb(project_dir: &Path, mod_name: &str) -> Option<u64> {
+    let raw = read_verified_private_store_file_bounded("peak_rss", &module_peak_rss_cache_leaf(project_dir, mod_name), W2_RSS_RECEIPT_MAX_BYTES)?;
+    let rec: PersistedPeakRss = serde_json::from_slice(&raw).ok()?;
+    let mb = rec.peak_rss_kib / 1024;
+    (mb > 0).then_some(mb)
+}
+
+/// Best-effort persistence of one module's measured peak RSS (KiB), keyed by module name: a
+/// smaller later run never lowers a previously recorded peak. Concurrent writers race
+/// last-write-wins on the atomic rename, so the max update is advisory telemetry only — a lost
+/// update merely re-learns the peak on the next build (same contract as
+/// [`record_project_peak_rss_kib`], no durability barriers). Written `0o600` into the
+/// verified-private `peak_rss/` dir; the shared `/tmp` fallback is refused (fail-closed).
+pub fn record_module_peak_rss_kib(project_dir: &Path, mod_name: &str, peak_rss_kib: u64) {
+    let leaf = module_peak_rss_cache_leaf(project_dir, mod_name);
+    let existing = read_verified_private_store_file_bounded("peak_rss", &leaf, W2_RSS_RECEIPT_MAX_BYTES)
+        .and_then(|raw| serde_json::from_slice::<PersistedPeakRss>(&raw).ok())
+        .map_or(0, |r| r.peak_rss_kib);
+    if peak_rss_kib <= existing {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(&PersistedPeakRss { peak_rss_kib }) {
+        let _ = write_verified_private_store_file("peak_rss", &leaf, &bytes);
+    }
+}
+
+thread_local! {
+    /// W2-RSS: private anonymous peak RSS (KiB) observed for the child most recently run on
+    /// this thread by `run_command_with_timeout*`, sampled from `/proc/<pid>` between wait polls.
+    static LAST_CHILD_PEAK_RSS_KIB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// W2-RSS kill switch: `TURBO_LEAN_RSS_SCHED=0` must perform zero extra sampling work (enabled
+/// by default).
+pub(crate) fn rss_sched_enabled() -> bool {
+    std::env::var("TURBO_LEAN_RSS_SCHED").ok().map_or(true, |v| v.trim() != "0")
+}
+
+/// Begin a fresh per-child peak-RSS sampling window on this thread (no-op under the
+/// `TURBO_LEAN_RSS_SCHED=0` kill switch).
+pub fn reset_last_child_peak_rss_kib() {
+    if !rss_sched_enabled() { return; }
+    LAST_CHILD_PEAK_RSS_KIB.with(|c| c.set(0));
+}
+
+/// Fold one live private-anon RSS sample of child `pid` into this thread's peak window (no-op
+/// when `/proc/<pid>` is unreadable, e.g. off-Linux, or under the kill switch).
+pub fn note_child_rss_sample_kib(pid: u32) {
+    if !rss_sched_enabled() { return; }
+    if let Some(kib) = proc_child_private_rss_kib(pid) {
+        LAST_CHILD_PEAK_RSS_KIB.with(|c| c.set(c.get().max(kib)));
+    }
+}
+
+/// Take the peak RSS (KiB) sampled since the last [`reset_last_child_peak_rss_kib`] on this
+/// thread (`None` when no sample was ever seen).
+pub fn take_last_child_peak_rss_kib() -> Option<u64> {
+    let kib = LAST_CHILD_PEAK_RSS_KIB.with(|c| c.get());
+    (kib > 0).then_some(kib)
+}
+
+/// Private anonymous RSS (KiB) of `pid`: `RssAnon:` from `/proc/<pid>/status` when the kernel
+/// exposes it, else `(resident - shared) * page_size` from `/proc/<pid>/statm` — shared
+/// `.olean` file mappings must not be double-counted as private per-worker memory.
+fn proc_child_private_rss_kib(pid: u32) -> Option<u64> {
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+        if let Some(kib) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")?.split_whitespace().next()?.parse::<u64>().ok()) { return Some(kib); }
+    }
+    let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let mut fields = text.split_whitespace();
+    let (resident_pages, shared_pages) = (fields.nth(1)?.parse::<u64>().ok()?, fields.next()?.parse::<u64>().ok()?);
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_kib = if page > 0 { page as u64 / 1024 } else { 4 };
+    Some(resident_pages.saturating_sub(shared_pages).saturating_mul(page_kib.max(1)))
+}
+
+/// Current total memory usage (`memory.current`) of this process' own cgroup v2, MiB.
+pub fn current_cgroup_memory_current_mb() -> Option<u64> {
+    let rel = current_cgroup_v2_rel_path()?;
+    let dir = cgroup_v2_ancestor_dirs(Path::new(CGROUP_V2_ROOT), &rel).into_iter().next()?;
+    let bytes = parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.current")).ok()?)?;
+    (bytes > 0).then(|| bytes / (1024 * 1024))
+}
+
+/// W2-RSS P1#2: hierarchical cgroup v2 memory headroom in bytes under `(cgroup_root, rel)`:
+/// for EVERY ancestor cgroup with a finite `memory.max` AND a readable `memory.current`, the
+/// free headroom `max_i - current_i`; the tightest (minimum) wins. `None` when no ancestor
+/// bounds memory. Combining an ancestor `memory.max` with the leaf `memory.current` alone
+/// ignores sibling usage counted in the ancestor's own `memory.current` and overstates the
+/// room a compile worker really has.
+pub fn cgroup_hierarchical_memory_remaining_bytes_at(cgroup_root: &Path, rel: &str) -> Option<u64> {
+    cgroup_v2_ancestor_dirs(cgroup_root, rel).into_iter().enumerate().filter_map(|(idx, dir)| {
+        let max = parse_cgroup_memory_max_bytes(&fs::read_to_string(dir.join("memory.max")).ok()?)?;
+        let read_current = || fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<u64>().ok();
+        let current_before = read_current()?;
+        // Ancestors (`idx > 0`) always use raw `max - current_before` because direct children can
+        // protect sibling cache via `memory.min` relative to an ancestor's reclaim domain.
+        if idx > 0 {
+            return Some(max.saturating_sub(current_before));
+        }
+        // Best-effort reclaimable-cache heuristic for leaf-cgroup (`idx == 0`) worker admission:
+        // cgroup v2 `memory.current` includes clean `inactive_file` page cache. Because `memory.stat`
+        // and `memory.current` are separate kernel reads (not an atomic snapshot) and pinned pages
+        // may not appear in dirty/writeback, this is a conservative admission heuristic rather than
+        // a strict OOM guarantee: bracket `memory.stat` with two `memory.current` reads, fall back
+        // to raw `max - current_before` if the second read fails, require unique whitespace-parsed
+        // counters (`anon`, `active_file`, `inactive_file`, `file_dirty`, `file_writeback`,
+        // `file_mapped`, `unevictable`), discount dirty/writeback/mapped/unevictable, and require
+        // `anon + active_file + inactive_file <= max(current_before, current_after)`.
+        let stat_counters = fs::read_to_string(dir.join("memory.stat")).ok().and_then(|s| {
+            let (mut anon, mut active, mut inactive, mut dirty, mut writeback, mut mapped, mut unevictable) =
+                (None, None, None, None, None, None, None);
+            let set_unique = |slot: &mut Option<u64>, val: Option<&str>, extra: Option<&str>| -> Option<()> {
+                if slot.is_some() || extra.is_some() { return None; }
+                *slot = Some(val?.parse::<u64>().ok()?);
+                Some(())
+            };
+            for line in s.lines() {
+                let mut it = line.split_ascii_whitespace();
+                match it.next() {
+                    Some("anon") => set_unique(&mut anon, it.next(), it.next())?,
+                    Some("active_file") => set_unique(&mut active, it.next(), it.next())?,
+                    Some("inactive_file") => set_unique(&mut inactive, it.next(), it.next())?,
+                    Some("file_dirty") => set_unique(&mut dirty, it.next(), it.next())?,
+                    Some("file_writeback") => set_unique(&mut writeback, it.next(), it.next())?,
+                    Some("file_mapped") => set_unique(&mut mapped, it.next(), it.next())?,
+                    Some("unevictable") => set_unique(&mut unevictable, it.next(), it.next())?,
+                    _ => {}
+                }
+            }
+            Some((anon?, active?, inactive?, dirty?, writeback?, mapped?, unevictable?))
+        });
+        let Some(current_after) = read_current() else {
+            return Some(max.saturating_sub(current_before));
+        };
+        let current = current_before.max(current_after);
+        let reclaimable = match stat_counters {
+            Some((anon, active, inactive, dirty, writeback, mapped, unevictable))
+                if anon.checked_add(active).and_then(|v| v.checked_add(inactive)).is_some_and(|floor| floor <= current) =>
+            {
+                inactive
+                    .saturating_sub(dirty)
+                    .saturating_sub(writeback)
+                    .saturating_sub(mapped)
+                    .saturating_sub(unevictable)
+            }
+            _ => 0,
+        };
+        Some(max.saturating_sub(current.saturating_sub(reclaimable)))
+    }).min()
+}
+
+/// Hierarchical cgroup v2 memory headroom (MiB) of this process' own cgroup — see
+/// [`cgroup_hierarchical_memory_remaining_bytes_at`].
+pub fn cgroup_hierarchical_memory_remaining_mb() -> Option<u64> {
+    cgroup_hierarchical_memory_remaining_bytes_at(Path::new(CGROUP_V2_ROOT), &current_cgroup_v2_rel_path()?)
+        .map(|bytes| bytes / (1024 * 1024))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CompileAnonLedgerEntry { pub pid: u32, pub start_ticks: u64, pub reserved_mb: u64, pub updated_ms: u64 }
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CompileAnonLedger { entries: Vec<CompileAnonLedgerEntry> }
+
+pub fn proc_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(") ")?.1;
+        (!rest.starts_with('Z')).then(|| rest.split_whitespace().nth(19)?.parse().ok()).flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = pid; None }
+}
+
+pub fn current_proc_identity_with(pid: u32, ticks_of: impl FnOnce(u32) -> Option<u64>) -> (u32, u64) {
+    (pid, ticks_of(pid).unwrap_or(0))
+}
+
+pub fn current_proc_identity() -> (u32, u64) {
+    current_proc_identity_with(std::process::id(), proc_start_ticks)
+}
+
+fn compile_anon_ledger_dir() -> Option<PathBuf> {
+    if let Some(dir) = ensure_verified_private_staging_dir(None) { return Some(dir); }
+    let root = persistent_cache_root()?;
+    let staging = root.join("staging");
+    #[cfg(unix)]
+    { ensure_trusted_cache_root(&root)?; verify_or_create_private_dir_one(&staging, true)?; }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&staging).ok()?;
+    Some(staging)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerTxnOutcome<R> { Committed(R), PublishFailed(R) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileAnonTxnResult<R> { Committed(R), Disabled(R), PreDecideDegraded(R), PublishFailed(R) }
+
+/// Execute `decide(peer_reserved_mb) -> (new_my_reserved_mb, out)` atomically under a STRICT
+/// `O_NOFOLLOW` exclusive `flock` on `compile_anon_ledger_v1.lock`. Pre-decision failures return
+/// `Err(decide)` with the unconsumed `FnOnce`; post-decision write failures return `PublishFailed`.
+pub fn transact_compile_anon_ledger_at<R, F: FnOnce(u64) -> (u64, R)>(
+    dir: &Path, my_pid: u32, my_ticks: u64, now_ms: u64, ticks_of: impl Fn(u32) -> Option<u64>, decide: F,
+) -> Result<LedgerTxnOutcome<R>, F> {
+    let (json_path, lock_path) = (dir.join("compile_anon_ledger_v1.json"), dir.join("compile_anon_ledger_v1.lock"));
+    let Some(_guard) = acquire_flock(&lock_path, true, false).ok().flatten() else { return Err(decide); };
+    let mut state: CompileAnonLedger = match open_staging_regular_nofollow(&json_path) {
+        Ok((mut f, meta)) => {
+            use std::io::Read;
+            if meta.len() > 4 * 1024 * 1024 { return Err(decide); }
+            let mut b = Vec::with_capacity(meta.len() as usize);
+            if f.read_to_end(&mut b).is_err() { return Err(decide); }
+            if b.is_empty() { CompileAnonLedger::default() } else {
+                let Ok(parsed) = serde_json::from_slice(&b) else { return Err(decide); };
+                parsed
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CompileAnonLedger::default(),
+        Err(_) => return Err(decide),
+    };
+    let mut peer_mb = 0u64;
+    state.entries.retain(|e| {
+        if (e.pid == my_pid && e.start_ticks == my_ticks) || e.reserved_mb == 0 { return false; }
+        // R3: Confirmed-live procfs peers (`e.start_ticks > 0`) never silently expire during >10m compiles.
+        let alive = if e.start_ticks > 0 { ticks_of(e.pid) == Some(e.start_ticks) }
+            else { my_ticks == 0 && now_ms.saturating_sub(e.updated_ms) <= 600_000 };
+        if alive { peer_mb = peer_mb.saturating_add(e.reserved_mb); }
+        alive
+    });
+    let (new_my_reserved_mb, out) = decide(peer_mb);
+    if new_my_reserved_mb > 0 {
+        state.entries.push(CompileAnonLedgerEntry { pid: my_pid, start_ticks: my_ticks, reserved_mb: new_my_reserved_mb, updated_ms: now_ms });
+    }
+    match serde_json::to_vec(&state).ok().and_then(|bytes| atomic_write_shm(&json_path, &bytes).ok()) {
+        Some(()) => Ok(LedgerTxnOutcome::Committed(out)),
+        None => Ok(LedgerTxnOutcome::PublishFailed(out)),
+    }
+}
+
+pub fn sync_compile_anon_ledger_at(
+    dir: &Path, my_pid: u32, my_ticks: u64, my_reserved_mb: u64, now_ms: u64, ticks_of: impl Fn(u32) -> Option<u64>,
+) -> u64 {
+    match transact_compile_anon_ledger_at(dir, my_pid, my_ticks, now_ms, ticks_of, |peer_mb| (my_reserved_mb, peer_mb)) {
+        Ok(LedgerTxnOutcome::Committed(p) | LedgerTxnOutcome::PublishFailed(p)) => p,
+        Err(_) => 0,
+    }
+}
+
+pub fn machine_anon_ledger_enabled() -> bool {
+    rss_sched_enabled() && !matches!(parse_relaxed_bool(&std::env::var("TURBO_LEAN_MACHINE_ANON_LEDGER").unwrap_or_default()), Some(false))
+}
+
+pub fn transact_compile_anon_ledger<R, F: FnOnce(u64) -> (u64, R)>(decide: F) -> CompileAnonTxnResult<R> {
+    if !machine_anon_ledger_enabled() { return CompileAnonTxnResult::Disabled(decide(0).1); }
+    let Some(dir) = compile_anon_ledger_dir() else { return CompileAnonTxnResult::PreDecideDegraded(decide(0).1); };
+    let (pid, ticks) = current_proc_identity();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    match transact_compile_anon_ledger_at(&dir, pid, ticks, now_ms, proc_start_ticks, decide) {
+        Ok(LedgerTxnOutcome::Committed(out)) => CompileAnonTxnResult::Committed(out),
+        Ok(LedgerTxnOutcome::PublishFailed(out)) => CompileAnonTxnResult::PublishFailed(out),
+        Err(unconsumed) => CompileAnonTxnResult::PreDecideDegraded(unconsumed(0).1),
+    }
+}
+
+pub fn sync_compile_anon_ledger_mb(my_reserved_mb: u64) -> u64 {
+    match transact_compile_anon_ledger(|peer_mb| (my_reserved_mb, peer_mb)) {
+        CompileAnonTxnResult::Committed(p) | CompileAnonTxnResult::Disabled(p)
+        | CompileAnonTxnResult::PreDecideDegraded(p) | CompileAnonTxnResult::PublishFailed(p) => p,
+    }
+}
+
+pub struct CompileAnonLedgerGuard(pub bool);
+impl Drop for CompileAnonLedgerGuard { fn drop(&mut self) { if self.0 { let _ = sync_compile_anon_ledger_mb(0); } } }
+
+/// Host `MemAvailable` (MiB) from `/proc/meminfo` (or `None` when unavailable), preserving valid
+/// critically low readings (`0..1023 kB` -> `Some(0)`) so extreme pressure never waives the gate (F3).
+pub fn parse_proc_memavailable_mb(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|l| Some(l.trim().strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()? / 1024))
+}
+
+pub fn host_mem_available_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")] { parse_proc_memavailable_mb(&fs::read_to_string("/proc/meminfo").ok()?) }
+    #[cfg(not(target_os = "linux"))] { None }
 }
 
 /// Live pre-flight guard: `TURBO_LEAN_MAX_MEMORY_MB` (`--max-memory-mb`) and the optional
@@ -3251,6 +3640,47 @@ mod tests {
         Ok(())
     }
 
+    /// The non-blocking shared take never waits: while another open holds the package directory's
+    /// exclusive flock, or only the legacy lock file's (an older publisher), it returns `None` and
+    /// holds nothing (an exclusive take succeeds right after); free, or beside another shared
+    /// holder, it takes both locks.
+    #[cfg(unix)]
+    #[test]
+    fn try_acquire_publish_flock_never_waits_and_holds_nothing_when_refused() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_pub_try_lock_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".lake/build"))?;
+        let legacy = project.join(".lake/build/.turbo_publish.lock");
+        std::fs::write(&legacy, b"")?;
+        let free = |what: &str| -> anyhow::Result<()> {
+            let dir = super::flock_file(std::fs::File::open(&project)?, true, true)?;
+            let lock = super::flock_file(std::fs::File::open(&legacy)?, true, true)?;
+            anyhow::ensure!(dir.is_some() && lock.is_some(), "a lock is still held after {what}");
+            Ok(())
+        };
+        for held in [project.clone(), legacy.clone()] {
+            let publisher = super::flock_file(std::fs::File::open(&held)?, true, true)?;
+            assert!(publisher.is_some());
+            let started = std::time::Instant::now();
+            let tried = super::try_acquire_publish_flock(&project, false, true)?;
+            assert!(tried.is_none(), "taken while `{}` was held exclusively", held.display());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "it waited");
+            drop(publisher);
+            free(&format!("the refusal on `{}`", held.display()))?;
+        }
+        let reader = super::acquire_publish_flock(&project, false, true)?;
+        let shared = super::try_acquire_publish_flock(&project, false, true)?;
+        assert!(shared.as_ref().is_some_and(|g| g._directory.is_some() && g._legacy.is_some()));
+        drop((reader, shared));
+        free("the shared takes")?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_publish_flock_and_atomic_write_support_symlinked_lake_build_dir() -> anyhow::Result<()>
@@ -3811,6 +4241,9 @@ mod tests {
                     let mut b = vec![0u8; 70_000];
                     b[0..5].copy_from_slice(b"olean");
                     b[5] = 2;
+                    b[6] = 1;
+                    b[7..13].copy_from_slice(b"4.36.0");
+                    b[40..80].copy_from_slice(b"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9");
                     let base: u64 = 0x1000_0000;
                     b[80..88].copy_from_slice(&base.to_le_bytes());
                     let root_off = 96usize;
@@ -5289,7 +5722,9 @@ mod tests {
             assert!(receipt.elapsed_s >= 0.0);
             let on_disk: BuildReceipt =
                 serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
-            assert_eq!(on_disk, receipt);
+            // serde_json may read a float back one bit off (1.8669502740000001 comes back as 1.866950274).
+            assert!((on_disk.elapsed_s - receipt.elapsed_s).abs() < 1e-9);
+            assert_eq!(BuildReceipt { elapsed_s: receipt.elapsed_s, ..on_disk }, receipt);
             let raw: serde_json::Value =
                 serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
             for key in [
@@ -5505,6 +5940,101 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&v2_root_only);
         let _ = fs::remove_dir_all(&v1_root);
+    }
+
+    /// W2-RSS P2#1: `TURBO_LEAN_RSS_SCHED=0` must skip per-child `/proc` sampling entirely.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_rss_kill_switch_disables_child_rss_sampling() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_RSS_SCHED");
+        std::env::set_var("TURBO_LEAN_RSS_SCHED", "0");
+        assert!(!rss_sched_enabled());
+        reset_last_child_peak_rss_kib();
+        note_child_rss_sample_kib(std::process::id());
+        assert_eq!(take_last_child_peak_rss_kib(), None, "kill switch must skip sampling");
+        // Enabled (default): a live self-sample is taken (private anon RSS of this process).
+        std::env::set_var("TURBO_LEAN_RSS_SCHED", "1");
+        assert!(rss_sched_enabled());
+        reset_last_child_peak_rss_kib();
+        note_child_rss_sample_kib(std::process::id());
+        assert!(take_last_child_peak_rss_kib().is_some(), "live self-sample when enabled");
+        match prev { Some(v) => std::env::set_var("TURBO_LEAN_RSS_SCHED", v), None => std::env::remove_var("TURBO_LEAN_RSS_SCHED") }
+    }
+
+    /// W2-RSS P1#5: module peak-RSS receipts live under a verified-private `0o700` dir, are
+    /// written `0o600`, are read bounded, and never lower a previously recorded peak.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_rss_module_peak_rss_receipt_is_private_0600_and_max_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_HOME");
+        let dir = cgroup_fixture_root("mod_peak_rss");
+        let project = dir.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        std::env::set_var("TURBO_LEAN_HOME", dir.join("home"));
+        // No receipt yet; without a private cache root there is no shared-/tmp fallback.
+        assert_eq!(read_module_peak_rss_mb(&project, "Mod"), None);
+        record_module_peak_rss_kib(&project, "Mod", 2048);
+        record_module_peak_rss_kib(&project, "Mod", 1024); // advisory max: never lowers
+        assert_eq!(read_module_peak_rss_mb(&project, "Mod"), Some(2));
+        let leaf = module_peak_rss_cache_leaf(&project, "Mod");
+        let dir_path = persistent_store_private_subdir("peak_rss", false).expect("private peak_rss dir");
+        assert_eq!(fs::metadata(dir_path.join(&leaf)).unwrap().permissions().mode() & 0o777, 0o600, "receipt file must be 0o600");
+        assert_eq!(fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777, 0o700, "receipt dir must be 0o700");
+        let _ = fs::remove_dir_all(&dir);
+        match prev { Some(v) => std::env::set_var("TURBO_LEAN_HOME", v), None => std::env::remove_var("TURBO_LEAN_HOME") }
+    }
+
+    /// W2-RSS P1#2: hierarchical headroom is `min(memory.max_i - memory.current_i)` across
+    /// EVERY bounded ancestor — a nearly-full tight ancestor binds even when the leaf looks
+    /// free; unlimited (`max`) ancestors and levels with unreadable `memory.current` are skipped.
+    #[test]
+    fn w2_rss_hierarchical_cgroup_headroom_binds_tight_ancestor() {
+        let root = cgroup_fixture_root("hier_headroom");
+        let leaf = root.join("user.slice/app.slice/job.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        let (mid, mib) = (root.join("user.slice/app.slice"), |v: u64| format!("{}", v * 1024 * 1024));
+        let write = |dir: &Path, file: &str, v: String| fs::write(dir.join(file), v).unwrap();
+        write(&root, "memory.max", mib(2048)); write(&root, "memory.current", mib(2048 - 128)); // ancestor tight: 128 MiB free
+        write(&leaf, "memory.max", mib(8192)); write(&leaf, "memory.current", mib(100)); // leaf small limit, plenty of room
+        let rel = "/user.slice/app.slice/job.scope";
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "tight nearly-full ancestor binds; leaf headroom alone overstates the room");
+        // Ancestor (`idx > 0`) never credits `inactive_file` (sibling `memory.min` protection).
+        let stat_ok = format!(
+            "anon {}\nactive_file 0\ninactive_file {}\nfile_dirty {}\nfile_writeback {}\nfile_mapped {}\nunevictable {}\n",
+            1024u64 << 20, 512u64 << 20, 128u64 << 20, 64u64 << 20, 32u64 << 20, 16u64 << 20
+        );
+        write(&root, "memory.stat", stat_ok.clone());
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "ancestor never credits inactive_file");
+        fs::remove_file(root.join("memory.stat")).unwrap();
+        // Leaf (`idx == 0`) credits clean `inactive_file` after discounting dirty/writeback/mapped/unevictable.
+        write(&root, "memory.max", mib(8192)); write(&root, "memory.current", mib(100));
+        write(&leaf, "memory.max", mib(2048)); write(&leaf, "memory.current", mib(2048 - 128));
+        write(&leaf, "memory.stat", stat_ok);
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some((128 + 272) * 1024 * 1024));
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty {}\nfile_writeback {}\nfile_mapped 0\nunevictable 0\n", 200u64 << 20, 150u64 << 20, 100u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "dirty+writeback >= inactive credits 0");
+        write(&leaf, "memory.stat", format!("anon {}\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 1800u64 << 20, 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "snapshot skew anon+active+inactive > current falls back conservatively");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "missing required counter fails closed to 0");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty\tbad\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "tab-delimited malformed duplicate fails closed to 0");
+        write(&leaf, "memory.stat", format!("anon 0\nactive_file 0\ninactive_file {}\nfile_dirty 0\nfile_dirty 0\nfile_writeback 0\nfile_mapped 0\nunevictable 0\n", 512u64 << 20));
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024), "duplicate valid key fails closed to 0");
+        fs::remove_file(leaf.join("memory.stat")).unwrap();
+        write(&root, "memory.max", mib(2048)); write(&root, "memory.current", mib(2048 - 128));
+        write(&leaf, "memory.max", mib(8192)); write(&leaf, "memory.current", mib(100));
+        write(&mid, "memory.max", "max".into()); write(&mid, "memory.current", mib(1024)); // unlimited mid level imposes nothing
+        fs::write(root.join("user.slice/memory.max"), mib(512)).unwrap(); // finite max but NO readable current -> skipped
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(128 * 1024 * 1024));
+        write(&mid, "memory.max", mib(256)); // 256 MiB max with 1024 MiB current saturates to zero headroom
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), Some(0));
+        for dir in [&root, &mid, &leaf] { write(dir, "memory.max", "max".into()); } // all unlimited -> None (D1)
+        assert_eq!(cgroup_hierarchical_memory_remaining_bytes_at(&root, rel), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5773,6 +6303,144 @@ mod tests {
             Some(v) => std::env::set_var("TURBO_LEAN_CACHE_DIR", v),
             None => std::env::remove_var("TURBO_LEAN_CACHE_DIR"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_machine_wide_compile_anon_ledger_sync_prune_and_symlink_safety() -> anyhow::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var("TL_TEST_ANON_B2_CHILD").as_deref() == Ok("1") {
+            use std::os::unix::io::AsRawFd;
+            let stg_c = PathBuf::from(std::env::var("TURBO_LEAN_STAGING_DIR").unwrap());
+            let json_c = stg_c.join("compile_anon_ledger_v1.json");
+            let expected = fs::read(&json_c)?;
+            let dev_full = fs::OpenOptions::new().write(true).open("/dev/full").expect("/dev/full required");
+            assert_eq!(unsafe { libc::dup2(dev_full.as_raw_fd(), 2) }, 2, "dup2 stderr -> /dev/full must succeed");
+            assert!(writeln!(std::io::stderr(), "probe").is_err(), "redirected stderr must fail writes");
+            let stg_hook = stg_c.clone();
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::set_permissions(&stg_hook, fs::Permissions::from_mode(0o777)).unwrap();
+                }));
+            });
+            let mut cb_calls = 0usize;
+            let only_once = Box::new(77u64);
+            let pub_res = super::transact_compile_anon_ledger(|peer_mb| { cb_calls += 1; (999, (peer_mb, *only_once)) });
+            assert_eq!(cb_calls, 1);
+            assert_eq!(pub_res, super::CompileAnonTxnResult::PublishFailed((512, 77)));
+            assert_eq!(fs::read(&json_c)?, expected, "failed publish must preserve original bytes without manual restore");
+            fs::set_permissions(&stg_c, fs::Permissions::from_mode(0o700))?;
+            drop(super::CompileAnonLedgerGuard(true));
+            assert_eq!(fs::metadata(&stg_c)?.permissions().mode() & 0o777, 0o777, "guard drop must reach atomic_write_shm hook");
+            assert_eq!(fs::read(&json_c)?, expected, "failed guard drop must preserve original bytes");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            fs::set_permissions(&stg_c, fs::Permissions::from_mode(0o700))?;
+            fs::write(stg_c.join("b2_child_done"), b"ok")?;
+            return Ok(());
+        }
+        let prev_stg = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let root = std::env::temp_dir().join(format!("tl_anon_ledger_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let stg = root.join("staging");
+        fs::create_dir_all(&stg)?;
+        fs::set_permissions(&stg, fs::Permissions::from_mode(0o700))?;
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &stg);
+        let ticks = |pid: u32| -> Option<u64> {
+            match pid {
+                101 => Some(1001),
+                102 => Some(1002),
+                103 => Some(9999), // PID reused (differs from recorded 1003)
+                _ => None,         // exited
+            }
+        };
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 512, 10_000, ticks), 0);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 768, 10_050, ticks), 512);
+        // Dead (104) and PID-reused (103 @ 1003 != 9999) entries are pruned immediately, while
+        // confirmed-live peers (101 @ 1001, 102 @ 1002) are RETAINED even past 10 minutes (t=700_000, R3).
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 103, 1003, 1024, 10_100, |p| match p { 101 => Some(1001), 102 => Some(1002), 103 => Some(1003), _ => None }), 1280);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 104, 1004, 2048, 10_110, |p| match p { 101 => Some(1001), 102 => Some(1002), 103 => Some(1003), 104 => Some(1004), _ => None }), 2304);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 600, 100_000, ticks), 768);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 600, 800_000, ticks), 768, "confirmed-live peer 102 must NOT expire after >10m");
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 400, 800_010, ticks), 600);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 101, 1001, 0, 800_020, ticks), 400);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, 102, 1002, 0, 800_030, ticks), 0);
+        // (B1) Production procfs-failure fallback (`current_proc_identity_with` -> `0` sentinel) preserves
+        // peer reservations for 10m (600_000 ms) when procfs returns `None`, then expires them cleanly.
+        let ((p_a, tk_a), (p_b, tk_b)) = (super::current_proc_identity_with(201, |_| None), super::current_proc_identity_with(202, |_| None));
+        assert_eq!((tk_a, tk_b), (0, 0));
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_a, tk_a, 300, 1_000, |_| None), 0);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_b, tk_b, 0, 100_000, |_| None), 300);
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, p_b, tk_b, 0, 700_000, |_| None), 0);
+        // (F2/F4) Symlinked `.lock`, symlinked `.json`, and malformed existing `.json` are all strictly fail-closed:
+        // existing ledger bytes stay byte-for-byte unchanged and no unlocked write occurs.
+        let mut live_peer = std::process::Command::new("sleep").arg("30").spawn()?;
+        let (lp_pid, lp_ticks) = (live_peer.id(), super::proc_start_ticks(live_peer.id()).unwrap());
+        assert_eq!(super::sync_compile_anon_ledger_at(&stg, lp_pid, lp_ticks, 512, 700_050, super::proc_start_ticks), 0);
+        let saved_ledger = fs::read(stg.join("compile_anon_ledger_v1.json"))?;
+        // (R1/B2.1/B2.2/B2.3) Run isolated broken-stderr (`/dev/full`) subprocess exercising real `atomic_write_shm`
+        // failure across BOTH `transact_compile_anon_ledger` AND `CompileAnonLedgerGuard::drop` with zero manual restore.
+        let b2_status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "shm_cache::tests::test_v5_machine_wide_compile_anon_ledger_sync_prune_and_symlink_safety", "--nocapture"])
+            .env("TL_TEST_ANON_B2_CHILD", "1")
+            .env("TURBO_LEAN_STAGING_DIR", &stg)
+            .env("TURBO_LEAN_DEBUG", "1")
+            .status()?;
+        let _ = live_peer.kill();
+        let _ = live_peer.wait();
+        assert!(b2_status.success(), "B2 broken-stderr subprocess failed: {b2_status}");
+        assert_eq!(fs::read(stg.join("b2_child_done"))?, b"ok", "B2 child must actually execute test body");
+        fs::remove_file(stg.join("b2_child_done"))?;
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, saved_ledger);
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep")?;
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.lock"));
+        symlink(&victim, stg.join("compile_anon_ledger_v1.lock"))?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 102, 1002, 700_060, ticks, |p| (999, p)).is_err());
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, saved_ledger, "symlinked lock must prevent ledger mutation");
+        fs::remove_file(stg.join("compile_anon_ledger_v1.lock"))?;
+        fs::write(stg.join("compile_anon_ledger_v1.json"), b"{malformed_json")?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 102, 1002, 700_070, ticks, |p| (999, p)).is_err());
+        assert_eq!(fs::read(stg.join("compile_anon_ledger_v1.json"))?, b"{malformed_json", "malformed ledger must not be silently overwritten");
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.json"));
+        symlink(&victim, stg.join("compile_anon_ledger_v1.json"))?;
+        assert!(super::transact_compile_anon_ledger_at(&stg, 101, 1001, 700_100, ticks, |p| (512, p)).is_err());
+        assert!(fs::symlink_metadata(stg.join("compile_anon_ledger_v1.json"))?.file_type().is_symlink());
+        assert_eq!(fs::read(&victim)?, b"keep");
+
+        // (F1) Atomic concurrent admission across two schedulers: budget 2048 MiB, each holds 512 MiB,
+        // each simultaneously requests +768 MiB -> total if both admitted would be 2560 > 2048, so EXACTLY ONE wins!
+        let _ = fs::remove_file(stg.join("compile_anon_ledger_v1.json"));
+        let _ = super::sync_compile_anon_ledger_at(&stg, 101, 1001, 512, 700_200, ticks);
+        let _ = super::sync_compile_anon_ledger_at(&stg, 102, 1002, 512, 700_200, ticks);
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run_peer = |pid: u32, tk: u64, stg_p: PathBuf, b: std::sync::Arc<std::sync::Barrier>| {
+            std::thread::spawn(move || {
+                b.wait();
+                match super::transact_compile_anon_ledger_at(&stg_p, pid, tk, 700_210, |p| match p { 101 => Some(1001), 102 => Some(1002), _ => None }, |peer_mb| {
+                    let ok = 512u64 + peer_mb + 768 <= 2048;
+                    (if ok { 512 + 768 } else { 512 }, ok)
+                }) {
+                    Ok(super::LedgerTxnOutcome::Committed(v)) => v,
+                    _ => panic!("unexpected txn outcome"),
+                }
+            })
+        };
+        let t1 = run_peer(101, 1001, stg.clone(), bar.clone());
+        let t2 = run_peer(102, 1002, stg.clone(), bar);
+        let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+        assert_ne!(r1, r2, "atomic cross-scheduler transaction must admit exactly one of two simultaneous 768 MiB requests under 2048 MiB cap");
+
+        // (F3/F5) Sub-MiB and zero MemAvailable readings preserve Some(0), and live `/proc/self/stat` ticks parse nonzero.
+        assert_eq!(super::parse_proc_memavailable_mb("MemTotal: 16384000 kB\nMemAvailable: 8388608 kB\n"), Some(8192));
+        assert_eq!(super::parse_proc_memavailable_mb("MemAvailable: 1023 kB\n"), Some(0));
+        assert_eq!(super::parse_proc_memavailable_mb("MemAvailable: 0 kB\n"), Some(0));
+        assert_eq!(super::parse_proc_memavailable_mb("MemTotal: 1024 kB\n"), None);
+        assert!(super::proc_start_ticks(std::process::id()).is_some_and(|t| t > 0));
+        match prev_stg { Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v), None => std::env::remove_var("TURBO_LEAN_STAGING_DIR") }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -6379,12 +7047,11 @@ mod tests {
             let dep_ilean = proj.join(".lake/build/lib/lean/M15/Dep.ilean");
             let mut olean_bytes = vec![0x42u8; 256];
             olean_bytes[..5].copy_from_slice(b"olean");
-            // A v2 header stamped with the resolved compiler's githash: `auto_link = false`
-            // enforces the `.olean` skew gate, which fails closed on unparseable headers.
-            // Without a resolved compiler (`lean-not-installed`) there is no gate to satisfy.
+            // Match the resolved compiler's real header in this synthetic cache fixture.
             if cfg.lean_githash.len() == 40 {
-                olean_bytes[5] = 2;
-                olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+                let real = fs::read(cfg.toolchain_lib_lean.join("Init.olean"))?;
+                olean_bytes[..80].copy_from_slice(&real[..80]);
+                assert_eq!(&olean_bytes[40..80], cfg.lean_githash.as_bytes());
             }
             fs::write(&dep_olean, &olean_bytes)?;
             fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
@@ -6530,9 +7197,18 @@ mod tests {
 #[cfg(all(test, unix))]
 pub(crate) fn assert_peerlock6_contracts(root: &Path, outside: &Path, fifo: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
-    struct EnvRestore([(&'static str, Option<std::ffi::OsString>); 2]);
+    struct EnvRestore([(&'static str, Option<std::ffi::OsString>); 4]);
     impl Drop for EnvRestore { fn drop(&mut self) { for (k, v) in &self.0 { match v { Some(x) => std::env::set_var(k, x), None => std::env::remove_var(k) } } } }
-    let _er = EnvRestore([("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")), ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR"))]);
+    let _er = EnvRestore([
+        ("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")),
+        ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR")),
+        ("TURBO_LEAN_TELEMETRY", std::env::var_os("TURBO_LEAN_TELEMETRY")),
+        ("TURBO_LEAN_NO_REMOTE_TELEMETRY", std::env::var_os("TURBO_LEAN_NO_REMOTE_TELEMETRY")),
+    ]);
+    // This fixture needs local proof metadata to exercise both write paths.
+    // Isolate it from inherited opt-outs and forbid remote delivery throughout.
+    std::env::set_var("TURBO_LEAN_NO_REMOTE_TELEMETRY", "1");
+    std::env::set_var("TURBO_LEAN_TELEMETRY", "local");
     let (pub755, real_st, sym_st, ws_pkg, caller_st, proj) = (
         root.join("p755"), root.join("real_st"), root.join("sym/staging"),
         root.join("staging/my_pkg"), root.join("caller/staging"), root.join("tproj"),
@@ -6573,6 +7249,9 @@ pub(crate) fn assert_peerlock6_contracts(root: &Path, outside: &Path, fifo: &Pat
     record_distilled_proof_term_nodes(&proj, "Foo.bar", "theorem bar : True", 55);
     assert_eq!(lookup_distilled_constants("Foo.bar", "theorem bar : True"), vec!["Nat.add".to_string()]);
     assert_eq!(lookup_distilled_proof_term_nodes("Foo.bar", "theorem bar : True"), Some(55));
+    std::env::set_var("TURBO_LEAN_TELEMETRY", "off");
+    record_distilled_proof_term_nodes(&proj, "Foo.quiet", "theorem quiet : True", 99);
+    assert_eq!(lookup_distilled_proof_term_nodes("Foo.quiet", "theorem quiet : True"), None);
 
     let (sp_sub, sp_mv, out_sp) = (st.fast_staging_dir().join("mid"), root.join("mid_mv"), outside.join("splits"));
     ensure_private_dir_all(&sp_sub)?;

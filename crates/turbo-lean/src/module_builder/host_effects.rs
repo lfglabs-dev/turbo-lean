@@ -392,9 +392,11 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if analysis.hygiene.waived_as_test_module(module_name)
         || crate::splitter::hygiene_negative_control_module(module_name)
     {
+        census_cause(module_name, "test_or_waiver");
         return true;
     }
     let Some(pkg_root_canon) = canonicalize_dir_cached(pkg_root) else {
+        census_cause(module_name, "unknown_input");
         return true;
     };
     let clean_pinned = pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root_canon);
@@ -405,27 +407,33 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, &analysis.blake3).is_some() {
         return false;
     }
-    let reads_host = if clean_pinned {
-        analysis.pinned_reads_host_state
+    let base_reads_host = if clean_pinned {
+        analysis.pinned_reads_host_state_non_audited
     } else {
-        analysis.reads_host_state
+        analysis.reads_host_state_non_audited
     };
-    if reads_host {
+    let invokes_untrusted_audit = analysis.invoked_audited_modules.iter().any(|m| {
+        cfg.is_untrusted || !crate::splitter::host_effects_trusted(m)
+    });
+    if base_reads_host || invokes_untrusted_audit {
+        census_cause(module_name, "host_read");
         return true;
     }
     if !analysis.uses_include_str {
         // When the source contains no `include_str` / `include_bytes`, `module_includes_all_covered_by_lake_inputs`
         // returns `true` whenever `pkg_root` matches a package in `cfg`.
-        return !std::iter::once(&cfg.root_pkg)
-            .chain(cfg.dep_pkgs.iter())
-            .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
+        let in_cfg = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
+        if !in_cfg { census_cause(module_name, "unknown_input"); }
+        return !in_cfg;
     }
     // Rare path: file actually uses `include_str!` — read source text to verify lake input coverage.
     let Ok(src_raw) = fs::read_to_string(src_path) else {
+        census_cause(module_name, "invalid_source");
         return true;
     };
     // Every decision below judges exactly the bytes the analysis describes (review B04-p2a).
     if *blake3::hash(src_raw.as_bytes()).as_bytes() != analysis.blake3 {
+        census_cause(module_name, "invalid_source");
         return true;
     }
     let covered = std::iter::once(&cfg.root_pkg)
@@ -434,7 +442,8 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
         .is_some_and(|pkg| {
             module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
         });
-    !(covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw)))
+    let embedded = covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw));
+    if embedded { false } else { census_cause(module_name, "uncovered_include"); true }
 }
 
 /// H-B11a' Mechanism A (review B04-p2a): whether the single file a clean git-pinned dependency module
@@ -622,11 +631,15 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, blake3::hash(src_raw.as_bytes()).as_bytes()).is_some() {
         return false;
     }
-    let reads_host = if clean_pinned {
-        crate::splitter::pinned_dep_source_may_read_host_state(src_raw)
+    let base_reads_host = if clean_pinned {
+        crate::splitter::pinned_dep_source_may_read_host_state_excluding_audited(src_raw)
     } else {
-        crate::splitter::source_may_read_host_state(src_raw)
+        crate::splitter::source_may_read_host_state_excluding_audited(src_raw)
     };
+    let invokes_untrusted_audit = crate::splitter::invoked_audited_syntax_modules(src_raw)
+        .iter()
+        .any(|m| cfg.is_untrusted || !crate::splitter::host_effects_trusted(m));
+    let reads_host = base_reads_host || invokes_untrusted_audit;
     reads_host
         || !(std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
@@ -765,13 +778,19 @@ fn pure_elab_trust_refuses(
 }
 
 pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
-    cfg: &ProjectConfig,
-    pkg_root: &Path,
-    is_root_pkg: bool,
-    is_git_pinned: bool,
-    module_name: &str,
-    src_path: &Path,
-    analysis: &CachedSourceAnalysis,
+    cfg: &ProjectConfig, pkg_root: &Path, is_root_pkg: bool, is_git_pinned: bool,
+    module_name: &str, src_path: &Path, analysis: &CachedSourceAnalysis,
+) -> bool {
+    let refused = source_has_disallowed_elab_host_effects_from_analysis_inner(cfg, pkg_root, is_root_pkg, is_git_pinned, module_name, src_path, analysis);
+    // W1.5-WARM-A: on refusal, retain all direct causes derivable from the frozen analysis.
+    if census_enabled() && refused { census_note_analysis_causes(module_name, analysis, is_git_pinned, cfg.is_untrusted); }
+    refused
+}
+
+/// Body of [`source_has_disallowed_elab_host_effects_from_analysis`]; the census attribution wraps it.
+fn source_has_disallowed_elab_host_effects_from_analysis_inner(
+    cfg: &ProjectConfig, pkg_root: &Path, is_root_pkg: bool, is_git_pinned: bool,
+    module_name: &str, src_path: &Path, analysis: &CachedSourceAnalysis,
 ) -> bool {
     // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
     // its importers are built but never cached.
@@ -1175,6 +1194,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     }
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // W2-RSS: begin a fresh per-child peak-RSS sampling window for this command (internally
+    // kill-switched; a no-op without extra syscalls when `TURBO_LEAN_RSS_SCHED=0`).
+    crate::shm_cache::reset_last_child_peak_rss_kib();
     let mut child = cmd.spawn()?;
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
@@ -1197,6 +1219,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     let start = Instant::now();
     let mut poll_iter = 0u32;
     loop {
+        // W2-RSS: fold a live RSS sample into this thread's per-child peak window (the call
+        // site gate keeps `TURBO_LEAN_RSS_SCHED=0` at zero /proc reads).
+        if crate::shm_cache::rss_sched_enabled() { crate::shm_cache::note_child_rss_sample_kib(child.id()); }
         if let Some(status) = child.try_wait()? {
             if !status.success() {
                 crate::shm_cache::record_child_exit_status(status);
@@ -1401,6 +1426,117 @@ pub(super) fn probe_bwrap_candidates(project: &Path, candidates: &[&str]) -> Opt
         }
     }
     None
+}
+
+// ---- W1.5-WARM-A: opt-in module refusal census (`TURBO_LEAN_REFUSAL_CENSUS=1`). Diagnostics
+// only: every helper below is a read-only side channel; when the variable is unset (or not
+// exactly "1") nothing is recorded, nothing is emitted, and no decision, key or output changes.
+
+pub(crate) type CensusRecord = serde_json::Map<String, serde_json::Value>;
+
+/// Locked primary precedence: the first applicable code wins (hard > dep_hard > policy >
+/// dep_policy > miss > hit).
+pub(crate) const CENSUS_PRECEDENCE: [&str; 20] = [
+    "invalid_source", "test_or_waiver", "host_read", "uncovered_include", "elab_effect",
+    "extern_or_unsafe_io", "unknown_input", "dep_hard", "policy_csimp", "policy_implemented_by",
+    "dep_policy", "key_changed", "no_action", "wrong_domain", "incomplete", "missing_blob",
+    "corrupt_blob", "artifact_mismatch", "posture_mismatch", "hit",
+];
+
+#[derive(Default)]
+pub(crate) struct CensusState {
+    pub(crate) run: String, pub(crate) records: BTreeMap<String, CensusRecord>,
+    pub(crate) ready: HashMap<String, Instant>, pub(crate) done: HashMap<String, Instant>,
+    pub(crate) summary: Option<CensusRecord>, pub(crate) whole_build_hit: bool,
+    pub(crate) last_flush: Option<Vec<CensusRecord>>, pub(crate) last_summary: Option<CensusRecord>,
+}
+
+static CENSUS: OnceLock<Mutex<CensusState>> = OnceLock::new();
+
+pub(crate) fn census_enabled() -> bool { std::env::var("TURBO_LEAN_REFUSAL_CENSUS").as_deref() == Ok("1") }
+
+pub(crate) fn census_primary<'a>(causes: &[&'a str]) -> &'a str {
+    CENSUS_PRECEDENCE.iter().find(|p| causes.contains(p)).copied().unwrap_or("hit")
+}
+
+pub(crate) fn census_state() -> std::sync::MutexGuard<'static, CensusState> {
+    CENSUS.get_or_init(|| Mutex::new(CensusState::default())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start a fresh census run id (called by the build driver and again by the native scheduler).
+pub(crate) fn census_begin_run() -> Option<String> {
+    if !census_enabled() { return None; }
+    let mut st = census_state();
+    let run = format!("run-{}-{}", std::process::id(), crate::db::now_unix());
+    *st = CensusState { run: run.clone(), ..CensusState::default() };
+    Some(run)
+}
+
+/// Merge `fields` into a module's record. A `key` merge stamps ready-time (ready-queue lookup)
+/// and an `outcome` merge stamps terminal-time; `elapsed_us` = terminal − ready at flush.
+pub(crate) fn census_update(module: &str, fields: serde_json::Value) {
+    if !census_enabled() { return; }
+    let Some(fields) = fields.as_object().cloned() else { return; };
+    let mut st = census_state();
+    let name = module.to_string();
+    let (is_lookup, is_terminal) = (fields.contains_key("key"), fields.contains_key("outcome"));
+    for (k, v) in fields { st.records.entry(name.clone()).or_default().insert(k, v); }
+    if is_lookup { st.ready.entry(name.clone()).or_insert_with(Instant::now); }
+    if is_terminal { st.done.entry(name).or_insert_with(Instant::now); }
+}
+
+/// Accumulate one applicable reason code (dedup); finalized into sorted `causes` + `primary`.
+pub(crate) fn census_cause(module: &str, code: &'static str) {
+    if !census_enabled() { return; }
+    let mut st = census_state();
+    let causes = st.records.entry(module.to_string()).or_default().entry("causes".to_string()).or_insert_with(|| serde_json::json!([]));
+    if let Some(arr) = causes.as_array_mut() { if !arr.iter().any(|v| v.as_str() == Some(code)) { arr.push(serde_json::json!(code)); } }
+}
+
+/// Record one µs timing measured since `started` (probe/restore/compile/finalize).
+pub(crate) fn census_us(module: &str, field: &str, started: Instant) {
+    let mut m = CensusRecord::new(); m.insert(field.to_string(), serde_json::Value::from(started.elapsed().as_micros() as u64));
+    census_update(module, serde_json::Value::Object(m));
+}
+
+/// A whole-build CAS hit short-circuited the scheduler: record it separately, with no invented
+/// module events.
+pub(crate) fn census_whole_build_hit(elapsed_ms: u128, linked: usize) {
+    if !census_enabled() { return; }
+    let mut st = census_state(); st.whole_build_hit = true;
+    let rec = serde_json::json!({"v": 1, "run": st.run.clone(), "kind": "whole_build_hit", "outcome": "cas", "elapsed_ms": elapsed_ms as u64, "materialized_files": linked});
+    if let Ok(line) = serde_json::to_string(&rec) { eprintln!("{line}"); }
+}
+
+/// Attribute the direct refusal causes derivable from the frozen source analysis. `elab_effect` is
+/// recorded only for elaboration host effects *beyond* pure `@[csimp]`/`@[implemented_by]`/
+/// `@[extern]` (those carry their own policy/extern causes), and the pinned-read signal only for
+/// nodes not exempt from the pinned rules.
+fn census_note_analysis_causes(module_name: &str, analysis: &CachedSourceAnalysis, is_git_pinned: bool, is_untrusted: bool) {
+    let f = analysis.root_runtime_flags;
+    if analysis.hygiene.waived_as_test_module(module_name) || crate::splitter::hygiene_negative_control_module(module_name) { census_cause(module_name, "test_or_waiver"); }
+    let untrusted_audit = analysis.invoked_audited_modules.iter().any(|m| is_untrusted || !crate::splitter::host_effects_trusted(m));
+    if analysis.reads_host_state_non_audited
+        || (analysis.pinned_reads_host_state_non_audited && !is_git_pinned)
+        || untrusted_audit
+    {
+        census_cause(module_name, "host_read");
+    }
+    if analysis.elab_host_effects_allow_pure_macros && !(f.has_csimp || f.has_implemented_by || f.has_extern_or_unsafe_io) { census_cause(module_name, "elab_effect"); }
+    if f.has_extern_or_unsafe_io { census_cause(module_name, "extern_or_unsafe_io"); }
+    if f.has_csimp && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP") { census_cause(module_name, "policy_csimp"); }
+    if f.has_implemented_by && !crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY") { census_cause(module_name, "policy_implemented_by"); }
+}
+
+/// True when `module` already recorded at least one cause and every one of them is policy-tier
+/// (unallowlisted `@[csimp]`/`@[implemented_by]`): its taint is a policy decision, not a hard
+/// host effect, so importers inherit `dep_policy` rather than `dep_hard`. Empty/absent causes
+/// (census off, or refusal decided on the non-analysis fallback path) classify hard.
+pub(crate) fn census_causes_all_policy(module: &str) -> bool {
+    if !census_enabled() { return false; }
+    let st = census_state();
+    st.records.get(module).and_then(|r| r.get("causes")).and_then(|c| c.as_array())
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|v| matches!(v.as_str(), Some("policy_csimp" | "policy_implemented_by"))))
 }
 
 #[cfg(test)]
@@ -1672,6 +1808,14 @@ pub(crate) fn per_worker_lean_num_threads_with_slack(
     configured.map_or(budget, |c| c.min(budget)).max(1)
 }
 
+/// The exact per-worker Lean task-thread count the stock `lean` command receives
+/// (`LEAN_NUM_THREADS` env / `-j`), shared with the CoW request so a forked child's
+/// `lean_init_task_manager_using` matches stock argument-for-argument (F2).
+pub(crate) fn effective_lean_num_threads(active_workers: usize, is_critical_path: bool, is_untrusted: bool) -> usize {
+    let raw_env = if is_untrusted { None } else { std::env::var("LEAN_NUM_THREADS").ok() };
+    per_worker_lean_num_threads_with_slack(raw_env.as_deref(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4), active_workers, is_critical_path, is_untrusted)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_module_compile_command(
@@ -1687,6 +1831,7 @@ pub(super) fn build_module_compile_command(
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     compile_pool_size: usize,
+    local_only: bool,
 ) -> Result<Command> {
     build_module_compile_command_with_priority(
         cfg,
@@ -1702,6 +1847,7 @@ pub(super) fn build_module_compile_command(
         bwrap_bin,
         compile_pool_size,
         false,
+        local_only,
     )
 }
 
@@ -1720,27 +1866,14 @@ pub(super) fn build_module_compile_command_with_priority(
     bwrap_bin: Option<&Path>,
     active_workers: usize,
     is_critical_path: bool,
+    local_only: bool,
 ) -> Result<Command> {
     let stack_kb = if is_untrusted {
         "262144".to_string()
     } else {
         std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string())
     };
-    let host_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let lean_threads = per_worker_lean_num_threads_with_slack(
-        if is_untrusted {
-            None
-        } else {
-            std::env::var("LEAN_NUM_THREADS").ok()
-        }
-        .as_deref(),
-        host_cores,
-        active_workers,
-        is_critical_path,
-        is_untrusted,
-    );
+    let lean_threads = effective_lean_num_threads(active_workers, is_critical_path, is_untrusted);
     let lean_threads_str = lean_threads.to_string();
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
@@ -1779,6 +1912,13 @@ pub(super) fn build_module_compile_command_with_priority(
         poison_eval,
         require_plugin,
     )?;
+    let slean_bin = if is_untrusted { None } else { super::active_slean_backend_bin()? };
+    if slean_bin.is_some() && (require_plugin || poison_plugin.is_some()) {
+        anyhow::bail!(
+            "`--slean-backend` cannot compile module `{}` when `--allow-macro-cmd` / `PoisonGatePlugin` is required",
+            node.module_name
+        );
+    }
 
     let mut cmd = if is_untrusted {
         let bwrap_path = bwrap_bin.ok_or_else(|| {
@@ -1873,13 +2013,37 @@ pub(super) fn build_module_compile_command_with_priority(
         scrub_untrusted_env(&mut c);
         c
     } else {
-        let mut c = Command::new(&cfg.lean_bin);
-        c.current_dir(&node.pkg_root)
-            .env("PATH", verifier_path(&cfg.lean_bin))
+        let compiler_bin = slean_bin.as_deref().unwrap_or(&cfg.lean_bin);
+        let mut c = Command::new(compiler_bin);
+        c.current_dir(&node.pkg_root);
+        // W1.5-WARM-B (review 26582022): the trusted child inherits exactly the environment the
+        // `local-policy-v1` identity hashes — the narrow volatile/secret/launcher scrubber
+        // (`LD_PRELOAD`, `LD_AUDIT`, `LAKE`, …) applies here as well as at hash time, so nothing
+        // reaches compilation unhashed and unscrubbed. W2-WARM-LOCAL-REUSE (Astra v1): the
+        // extended ambient scrubber (`TURBO_LEAN_*`, `CLAUDE*`, `SANDBOXED_*`, `AI_AGENT`,
+        // `CARGO_*`, `RUSTUP_*`, CI session vars) applies strictly to `LocalOnly` compiles — the
+        // only class whose identity hashes `local_policy_child_env` and the only class proven
+        // `mask_is_policy_only` (zero host-read/elab-effect bits) — matching the hashed env on
+        // both sides (hash == exec). Every non-`LocalOnly` compile (`Never` / host-read / audited)
+        // keeps 100% of its original parent env contract. The `LEAN_STACK_SIZE_KB` /
+        // `LEAN_NUM_THREADS` overrides below are re-applied after the scrub.
+        let ambient_scrub = if local_only { super::freshness::local_policy_env_scrubbed_local_only } else { super::freshness::local_policy_env_scrubbed };
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if ambient_scrub(&ks) || (slean_bin.is_some() && ks.to_ascii_uppercase().starts_with("SLEAN_")) {
+                c.env_remove(&k);
+            }
+        }
+        c.env("PATH", verifier_path(compiler_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
             .env("LEAN_STACK_SIZE_KB", &stack_kb)
             .env("LEAN_NUM_THREADS", &lean_threads_str);
+        if slean_bin.is_some() {
+            c.env("SLEAN_PACK", "0")
+                .env("SLEAN_CDN", "0")
+                .env("SLEAN_PROOF_CACHE", "0");
+        }
         c
     };
     // When `is_untrusted`, pass Lean's `-M 4096 -j <lean_threads>` (4096 MB internal allocator
@@ -1958,6 +2122,8 @@ pub(super) fn compile_single_module_staged(
     preserve_lake: bool,
     compile_pool_size: usize,
 ) -> Result<StagedModuleCompileOutput> {
+    // Outside the scheduler's local-policy loop no `local-policy-v1` identity is hashed for these
+    // compiles, so they always take the narrow (non-`LocalOnly`) parent-env scrubber.
     compile_single_module_staged_with_priority(
         cfg,
         dag,
@@ -1970,6 +2136,8 @@ pub(super) fn compile_single_module_staged(
         preserve_lake,
         compile_pool_size,
         false,
+        false,
+        None,
     )
 }
 
@@ -1986,6 +2154,8 @@ pub(super) fn compile_single_module_staged_with_priority(
     preserve_lake: bool,
     active_workers: usize,
     is_critical_path: bool,
+    local_only: bool,
+    pool: Option<&BuildZygotePool>,
 ) -> Result<StagedModuleCompileOutput> {
     let t0 = Instant::now();
     record_scheduler_test_event(
@@ -2033,30 +2203,38 @@ pub(super) fn compile_single_module_staged_with_priority(
         bwrap_bin,
         active_workers,
         is_critical_path,
+        local_only,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
-    let output = run_command_with_timeout(
-        &mut cmd,
-        std::time::Duration::from_secs(timeout_secs),
-        is_untrusted,
-    )
-    .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
-    record_scheduler_test_event(
-        "compile_subprocess_end",
-        std::slice::from_ref(&node.module_name),
-    );
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-    if !output.status.success() {
-        anyhow::bail!(
-            "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
-            node.module_name,
-            node.src_path.display(),
-            format_trace_log_like_lean(&parse_lean_diagnostics_for_lake(cfg, node, &stdout_str))
-                .trim(),
-            stderr_str.trim()
-        );
-    }
+    // W2-BUILD-ZYGOTE: exact-header CoW attempt first; on any refusal the stock subprocess below
+    // runs unchanged. `local_only` compiles keep their scrubbed parent-env contract. The forked
+    // child receives the stock command's exact `lean_threads` (F2 argument parity).
+    let lean_threads = effective_lean_num_threads(active_workers, is_critical_path, is_untrusted);
+    let cow_out = if local_only {
+        None
+    } else {
+        pool.and_then(|p| p.try_dispatch(cfg, dag, node, &tmp_olean, &tmp_ilean, lean_path_env, ld_library_path_env, std::time::Duration::from_secs(timeout_secs), lean_threads))
+    };
+    let (stdout_str, stderr_str) = if let Some(s) = cow_out {
+        (s, String::new())
+    } else {
+        let output = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(timeout_secs), is_untrusted)
+            .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
+        let so = String::from_utf8_lossy(&output.stdout).to_string();
+        let se = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
+            anyhow::bail!(
+                "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
+                node.module_name,
+                node.src_path.display(),
+                format_trace_log_like_lean(&parse_lean_diagnostics_for_lake(cfg, node, &so)).trim(),
+                se.trim()
+            );
+        }
+        (so, se)
+    };
+    record_scheduler_test_event("compile_subprocess_end", std::slice::from_ref(&node.module_name));
     if stdout_str.contains("declaration uses ") || stderr_str.contains("declaration uses ") {
         anyhow::bail!(
             "Native Lean compilation rejected module `{}` ({}) due to `sorry` axiom usage",
@@ -2109,36 +2287,15 @@ pub(super) fn compile_single_module_staged_with_priority(
 /// of its dependency packages resolves unambiguously to a `.lean` source file whose directives
 /// satisfy checking-weakening and native-decide hygiene gates. Fails closed if a workspace or
 /// dependency package `.olean` artifact lacks a resolvable `.lean` source or fails source hygiene.
-pub(crate) fn verify_imported_package_module_source_hygiene(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-) -> Result<bool> {
-    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, false)
+pub(crate) struct PreCanonPkgDirs { pkg_dirs: Vec<(PathBuf, PathBuf)>, root_lib: PathBuf, root_pkg: PathBuf, packages: PathBuf }
+impl PreCanonPkgDirs {
+    pub(crate) fn new(cfg: &ProjectConfig) -> Self { let c = |p: PathBuf| p.canonicalize().unwrap_or(p); Self { pkg_dirs: std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).map(|p| (c(pkg_lean_lib_dir(p)), c(p.pkg_root.clone()))).collect(), root_lib: c(pkg_lean_lib_dir(&cfg.root_pkg)), root_pkg: c(cfg.root_pkg.pkg_root.clone()), packages: c(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)) } }
 }
-
-/// [`verify_imported_package_module_source_hygiene`] for a gate that kernel-replays every
-/// imported module and policy-audits only those it returns `true` for: root-package and
-/// FFI-admitted modules (as `check` / `pr-verify`), plus every dependency module that is NOT in
-/// a clean git-pinned manifest package and every `.olean` with no owning package.
-pub(crate) fn imported_module_needs_policy_audit(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-) -> Result<bool> {
-    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, true)
-}
-
-fn verify_package_module_source_hygiene(
-    cfg: &ProjectConfig,
-    mod_name: &str,
-    olean_path: &Path,
-    allowed_axioms: &[String],
-    allow_root_exe: bool,
-    audit_unpinned_deps: bool,
-) -> Result<bool> {
+pub(crate) fn verify_imported_package_module_source_hygiene(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String]) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, false, None) }
+pub(crate) fn verify_imported_package_module_source_hygiene_with_dirs(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], dirs: Option<&PreCanonPkgDirs>) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, false, dirs) }
+pub(crate) fn imported_module_needs_policy_audit(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String]) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, false, true, None) }
+fn verify_package_module_source_hygiene(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], allow_root_exe: bool, audit_unpinned_deps: bool) -> Result<bool> { verify_package_module_source_hygiene_ext(cfg, mod_name, olean_path, allowed_axioms, allow_root_exe, audit_unpinned_deps, None) }
+fn verify_package_module_source_hygiene_ext(cfg: &ProjectConfig, mod_name: &str, olean_path: &Path, allowed_axioms: &[String], allow_root_exe: bool, audit_unpinned_deps: bool, pre_dirs: Option<&PreCanonPkgDirs>) -> Result<bool> {
     let mut specs = Vec::new();
     let root_importable = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name);
     if let Some(root_spec) = root_importable.clone().or_else(|| {
@@ -2175,12 +2332,7 @@ fn verify_package_module_source_hygiene(
     }
     let canon_or_self = |p: PathBuf| p.canonicalize().unwrap_or(p);
     let canon_olean = canon_or_self(olean_path.to_path_buf());
-    let belongs_to_pkg = std::iter::once(&cfg.root_pkg)
-        .chain(cfg.dep_pkgs.iter())
-        .any(|pkg| {
-            canon_olean.starts_with(&canon_or_self(pkg_lean_lib_dir(pkg)))
-                || canon_olean.starts_with(&canon_or_self(pkg.pkg_root.clone()))
-        });
+    let belongs_to_pkg = match pre_dirs { Some(d) => d.pkg_dirs.iter().any(|(lib, root)| canon_olean.starts_with(lib) || canon_olean.starts_with(root)), None => std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).any(|pkg| canon_olean.starts_with(&canon_or_self(pkg_lean_lib_dir(pkg))) || canon_olean.starts_with(&canon_or_self(pkg.pkg_root.clone()))) };
     let check_src_hygiene = |src_path: &Path, is_git_pinned_dep: bool| -> Result<()> {
         let hygiene = load_source_hygiene_cached(src_path).with_context(|| {
             format!("Failed to read `.lean` source `{}` for imported module `{mod_name}`: fail-closed", src_path.display())
@@ -2208,11 +2360,10 @@ fn verify_package_module_source_hygiene(
             // Standalone root-package `.lean` files outside Lake library/exe globs (e.g.
             // `TurboLean.lean` alongside `TurboLean.+`, or auxiliary scripts compiled by
             // `stock_statement_build`) still resolve unambiguously under a root-package source dir.
-            let canon_root_lib = canon_or_self(pkg_lean_lib_dir(&cfg.root_pkg));
-            let canon_root_pkg = canon_or_self(cfg.root_pkg.pkg_root.clone());
-            let canon_packages = canon_or_self(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
-            if canon_olean.starts_with(&canon_root_lib)
-                || (canon_olean.starts_with(&canon_root_pkg) && !canon_olean.starts_with(&canon_packages))
+            let (rl_buf, rp_buf, pk_buf);
+            let (canon_root_lib, canon_root_pkg, canon_packages) = match pre_dirs { Some(d) => (&d.root_lib, &d.root_pkg, &d.packages), None => { rl_buf = canon_or_self(pkg_lean_lib_dir(&cfg.root_pkg)); rp_buf = canon_or_self(cfg.root_pkg.pkg_root.clone()); pk_buf = canon_or_self(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir)); (&rl_buf, &rp_buf, &pk_buf) } };
+            if canon_olean.starts_with(canon_root_lib)
+                || (canon_olean.starts_with(canon_root_pkg) && !canon_olean.starts_with(canon_packages))
             {
                 if let Some(standalone_src) = resolve_standalone_root_pkg_source(cfg, mod_name) {
                     check_src_hygiene(&standalone_src, false)?;
@@ -3217,7 +3368,7 @@ pub(super) fn node_cache_excluded_for_mode(
     kernel_audit: bool,
 ) -> bool {
     node_source_has_disallowed_elab_host_effects_cached(cfg, node)
-        || (!kernel_audit && splitter::hygiene_test_module(&node.module_name))
+        || (!kernel_audit && splitter::hygiene_test_module(&node.module_name) && { census_cause(&node.module_name, "test_or_waiver"); true })
 }
 
 pub(super) fn compute_tainted_elab_host_effect_modules(
@@ -3227,30 +3378,87 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
     compute_cache_exclusions(cfg, dag, true)
 }
 
+/// Host-effect taint for same-run seeding of a closed-DAG disposable snapshot
+/// (`seed_verified_fresh_modules_into_disposable_snapshot_with_diag`) only; never a cache
+/// authority. Two bits per module, in topological order:
+/// - *binding*: only defines a host reader (`self_refusal_reason_mask` is exactly
+///   `LR_LOCAL_HOST_BINDING`), or imports such a module. Nothing read the host while its `.olean`
+///   was elaborated, so byte-identical sources in the same run may reuse it.
+/// - *tainted* (returned): elaboration may have executed a host effect. Every other refusal of
+///   [`compute_cache_exclusions`], a refused external provenance, an importer of a binding that may
+///   invoke it (or whose analysis is unavailable or stale), and every descendant of these.
+pub(super) fn compute_executed_elab_host_effect_modules(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+) -> HashSet<String> {
+    let mut ext_memo: HashMap<&Path, bool> = HashMap::new();
+    let mut binding: HashSet<&str> = HashSet::new();
+    let mut tainted: HashSet<String> = HashSet::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            tainted.insert(mod_name.clone());
+            continue;
+        };
+        let refused = node_source_has_disallowed_elab_host_effects_cached(cfg, node);
+        let self_binding = refused && self_refusal_reason_mask(cfg, node) == LR_LOCAL_HOST_BINDING;
+        let dep_binding = node
+            .direct_dag_deps
+            .iter()
+            .any(|d| binding.contains(d.as_str()));
+        let may_invoke = || {
+            load_source_analysis_cached(&node.src_path)
+                .ok()
+                .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+                .is_none_or(|an| an.may_invoke_imported_host_reader)
+        };
+        if (refused && !self_binding)
+            || node.direct_dag_deps.iter().any(|d| tainted.contains(d))
+            || node.external_olean_deps.iter().any(|(_, p)| {
+                *ext_memo.entry(p.as_path()).or_insert_with(|| {
+                    ext_cache_eligibility(cfg, true, p) != CacheEligibility::Normal
+                })
+            })
+            || (dep_binding && may_invoke())
+        {
+            tainted.insert(mod_name.clone());
+        } else if self_binding || dep_binding {
+            binding.insert(mod_name.as_str());
+        }
+    }
+    tainted
+}
+
 /// Modules whose artifacts must never be reused or published, with every importer: host-effect
 /// taint under `kernel_audit`, plus [`node_cache_excluded_for_mode`]'s fast-local exclusions.
+/// Census-only: an importer of policy-only taint (unallowlisted `@[csimp]`/`@[implemented_by]`,
+/// no hard cause anywhere upstream) records `dep_policy`; any hard-tainted upstream records
+/// `dep_hard`. The `tainted` set itself is census-independent.
 pub(crate) fn compute_cache_exclusions(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     kernel_audit: bool,
 ) -> HashSet<String> {
     let mut ext_tainted_memo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut ext_hard_memo: HashMap<PathBuf, bool> = HashMap::new();
     let mut tainted: HashSet<String> = HashSet::new();
+    let mut hard_tainted: HashSet<String> = HashSet::new();
     for mod_name in &dag.topological_order {
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
         let self_tainted = node_cache_excluded_for_mode(cfg, node, kernel_audit);
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
+        let dag_dep_hard = node.direct_dag_deps.iter().any(|d| hard_tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
                 .entry(olean_path.clone())
                 .or_insert_with(|| {
                     resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
                         if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) {
+                            ext_hard_memo.insert(olean_path.clone(), true);
                             return true;
                         }
-                        load_source_analysis_cached(&spec.src_path)
+                        let refused = load_source_analysis_cached(&spec.src_path)
                             .ok()
                             .map(|an| {
                                 spec_source_has_disallowed_elab_host_effects_from_analysis(
@@ -3263,15 +3471,145 @@ pub(crate) fn compute_cache_exclusions(
                                         spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s)
                                     })
                                     .unwrap_or(true)
-                            })
+                            });
+                        if refused && !census_causes_all_policy(&spec.module_name) { ext_hard_memo.insert(olean_path.clone(), true); }
+                        refused
                     })
                 })
         });
+        let ext_dep_hard = node.external_olean_deps.iter().any(|(_, p)| ext_hard_memo.get(p).copied().unwrap_or(false));
         if self_tainted || dag_dep_tainted || ext_dep_tainted {
+            if dag_dep_tainted || ext_dep_tainted {
+                census_cause(mod_name, if dag_dep_hard || ext_dep_hard { "dep_hard" } else { "dep_policy" });
+            }
+            // Self-taint with only policy-tier causes stays out of the hard set, so its
+            // importers inherit `dep_policy`, not `dep_hard`.
+            if (self_tainted && !census_causes_all_policy(mod_name)) || dag_dep_hard || ext_dep_hard { hard_tainted.insert(mod_name.clone()); }
             tainted.insert(mod_name.clone());
         }
     }
     tainted
+}
+
+// ---- W1.5-WARM-B: exact 3-way cache eligibility (`Normal | LocalOnly | Never`). ----
+// Diagnostics-adjacent classification that never changes a WARM-B hit decision: a `LocalOnly`
+// module still compiles and is never restored until WARM-C activates local reuse (default deny).
+// Every hard predicate below refuses exactly what the WARM-A taint walk refuses, so
+// [`compute_cache_eligibility`]'s non-`Normal` set contains [`compute_cache_exclusions`]'s set;
+// the only additions are `Never` verdicts for unresolvable external `.olean` provenance (unknown
+// inputs the taint walk cannot see). The split names *why* a module is excluded and which
+// exclusions are sole policy decisions.
+
+/// Eligible for the ordinary v8-key module cache (unchanged behavior) / solely an unallowlisted
+/// `@[csimp]`/`@[implemented_by]` policy refusal (trusted-workspace fast-local / explicit
+/// `local_unaudited`, non-test root package) or inherited from a `LocalOnly` upstream — still
+/// compiled in WARM-B — / any hard refusal (extern/unsafe IO, `#eval`/`run_cmd`/initializers, host
+/// reads, untracked includes, test/negative-control/waived modules, unknown inputs) or inherited
+/// from a `Never` upstream (unknown ⇒ `Never`). The payload carries the reason bits from
+/// `self_refusal_reason_mask` (`freshness.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheEligibility { Normal, LocalOnly(u64), Never(u64) }
+
+/// Solely a policy refusal: at least one policy bit and no hard bit.
+fn mask_is_policy_only(m: u64) -> bool { m & !LR_POLICY_MASK == 0 && m & LR_POLICY_MASK != 0 }
+
+/// `Never > LocalOnly > Normal` merge of one dependency edge into the accumulator.
+fn merge_dep_eligibility(e: CacheEligibility, mask: &mut u64, level: &mut u8) {
+    match e {
+        CacheEligibility::Never(m) => { *level = 2; *mask |= LR_DEP_HARD | m; } CacheEligibility::LocalOnly(m) => { *level = (*level).max(1); *mask |= LR_DEP_POLICY | m; }
+        CacheEligibility::Normal => {}
+    }
+}
+
+/// External-edge eligibility for one prebuilt `.olean` provenance: a refused provenance is always
+/// `Never` (external evidence is never a root-package policy admission), a fast-local
+/// `hygiene_test_module` provenance is hard, and an unresolved provenance is `Never` too —
+/// `.olean` bytes that cannot be tied to analysed source are an unknown input (never `Normal`).
+/// The resolved predicates mirror the taint walk, re-derived census-independently.
+pub(super) fn ext_cache_eligibility(cfg: &ProjectConfig, kernel_audit: bool, olean_path: &Path) -> CacheEligibility {
+    let Some(spec) = resolve_source_spec_for_prebuilt_olean(cfg, olean_path) else {
+        return if kernel_audit { CacheEligibility::Normal } else { CacheEligibility::Never(LR_UNKNOWN_INPUT) };
+    };
+    if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) { return CacheEligibility::Never(LR_TEST_OR_WAIVER); }
+    let refused = load_source_analysis_cached(&spec.src_path).ok()
+        .map(|an| spec_source_has_disallowed_elab_host_effects_from_analysis(cfg, &spec, &an))
+        .unwrap_or_else(|| fs::read_to_string(&spec.src_path).map(|s| spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s)).unwrap_or(true));
+    if refused { CacheEligibility::Never(LR_DEP_HARD) } else { CacheEligibility::Normal }
+}
+
+/// Exact 3-way eligibility per module, propagated `Never > LocalOnly > Normal` over every DAG and
+/// external edge in topological order. Only non-`Normal` modules get entries; absence means
+/// `Normal`. The refinement contains the WARM-A taint walk's excluded set (every hard predicate is
+/// re-derived from the same frozen analyses), which keeps the W1.5-WARM-A census attribution in
+/// [`compute_cache_exclusions`] bit-identical; the sole additions are `Never` verdicts for
+/// unresolvable external provenance. This walk records no census causes of its own beyond that
+/// walk's (deduplicated).
+pub(crate) fn compute_cache_eligibility(cfg: &ProjectConfig, dag: &ModuleDag, kernel_audit: bool) -> HashMap<String, CacheEligibility> {
+    let tainted = compute_cache_exclusions(cfg, dag, kernel_audit);
+    let mut ext_memo: HashMap<PathBuf, CacheEligibility> = HashMap::new(); let mut elig: HashMap<String, CacheEligibility> = HashMap::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else { continue };
+        let (mut mask, mut level) = (0u64, 0u8); // level: 2 = Never, 1 = LocalOnly, 0 = Normal.
+        if tainted.contains(mod_name) && node_cache_excluded_for_mode(cfg, node, kernel_audit) {
+            mask = self_refusal_reason_mask(cfg, node);
+            // Allow all 5 `LR_POLICY_MASK` bits (`csimp`, `implemented_by`, `LR_LOCAL_HOST_BINDING`,
+            // `LR_POLICY_LCPROOF`, `LR_POLICY_UNSAFE_CAST`) for in-workspace packages (root +
+            // workspace-contained `dep_pkgs`, rejecting out-of-tree path deps) strictly in trusted
+            // fast-local mode (`!kernel_audit && !cfg.is_untrusted`).
+            let in_ws_pkg = !cfg.is_untrusted
+                && canonicalize_dir_cached(&cfg.root_pkg.pkg_root).is_some_and(|root_canon| {
+                    canonicalize_dir_cached(&node.pkg_root).is_some_and(|pr| {
+                        pr.starts_with(&root_canon)
+                            && std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter())
+                                .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pr))
+                    })
+                });
+            level = if !kernel_audit && in_ws_pkg && mask_is_policy_only(mask) { 1 } else { 2 };
+        }
+        let mut can_invoke_memo: Option<bool> = None;
+        for d in &node.direct_dag_deps {
+            if let Some(&e) = elig.get(d) {
+                match e {
+                    // V3-WARM-9MODS + V3-LOCAL-POLICY-CLEAN: if an upstream `LocalOnly` module
+                    // exports a host reader (`LR_LOCAL_HOST_BINDING`) or binding-only `unsafeCast`
+                    // definition (`LR_POLICY_UNSAFE_CAST`), any importer that may invoke it during
+                    // its own elaboration (any elab trigger, `#<ident>` command, or unsafe IO — or
+                    // unreadable/mismatched analysis, fail closed) escalates to hard `Never`.
+                    // Pure erased `Prop` `lcProof` (`LR_POLICY_LCPROOF`) has no runtime/host effect
+                    // and propagates as normal `LocalOnly`.
+                    CacheEligibility::LocalOnly(dep_mask) if (dep_mask & (LR_LOCAL_HOST_BINDING | LR_POLICY_UNSAFE_CAST)) != 0 => {
+                        let can_invoke = *can_invoke_memo.get_or_insert_with(|| {
+                            load_source_analysis_cached(&node.src_path).ok()
+                                .filter(|an| blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3)
+                                .is_none_or(|an| an.may_invoke_imported_host_reader)
+                        });
+                        if can_invoke {
+                            level = 2;
+                            mask |= LR_DEP_HARD | if (dep_mask & LR_LOCAL_HOST_BINDING) != 0 { LR_HOST_READ } else { LR_ELAB_EFFECT };
+                        } else {
+                            merge_dep_eligibility(e, &mut mask, &mut level);
+                        }
+                    }
+                    _ => merge_dep_eligibility(e, &mut mask, &mut level),
+                }
+            }
+        }
+        for (_, p) in &node.external_olean_deps {
+            merge_dep_eligibility(*ext_memo.entry(p.clone()).or_insert_with(|| ext_cache_eligibility(cfg, kernel_audit, p)), &mut mask, &mut level);
+        }
+        if level > 0 { elig.insert(mod_name.clone(), if level == 2 { CacheEligibility::Never(mask) } else { CacheEligibility::LocalOnly(mask) }); }
+    }
+    elig
+}
+
+/// W1.5-WARM-C: the `LR_*` reason mask of the one reuse-eligible `LocalOnly` verdict for
+/// `mod_name`, or `None` when the module is `Normal`/absent or `Never` — only `LocalOnly` modules
+/// may take the `local-policy-v1` lookup/publication path, never `Normal` (raw v8 keys) or `Never`.
+pub(crate) fn local_reuse_mask(eligibility: &HashMap<String, CacheEligibility>, mod_name: &str) -> Option<u64> {
+    match eligibility.get(mod_name) {
+        Some(CacheEligibility::LocalOnly(mask)) => Some(*mask),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -3369,7 +3707,7 @@ fn scheduler_audit_rejects_panicked_success() {
     let modules = ["App.Main".to_string()];
     let mut out = std::process::Output {
         status: std::process::ExitStatus::from_raw(0),
-        stdout: br#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["PANIC at example","f","g"]]}"#.to_vec(),
+        stdout: br#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["PANIC at example","f","g"]],"csimp_admission":"9445c8e8ad83a353818b7224ea57b009e3777065ac9753f4efcb921c4916e3d6"}"#.to_vec(),
         stderr: Vec::new(),
     };
     let entries = parse_worker_audit_reply_with_csimp(&out, &modules).unwrap();
@@ -3493,6 +3831,7 @@ pub(super) fn run_audit_chunk_subprocess(
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
+    strict_axioms: bool,
 ) -> Result<()> {
     run_audit_chunk_subprocess_with_csimp(
         store_root,
@@ -3504,6 +3843,7 @@ pub(super) fn run_audit_chunk_subprocess(
         skip_child_replay,
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
+        strict_axioms,
     )
     .map(|_| ())
 }
@@ -3519,6 +3859,7 @@ pub(super) fn run_audit_chunk_subprocess_with_csimp(
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
+    strict_axioms: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     run_audit_chunk_subprocess_inner(
         store_root,
@@ -3531,7 +3872,169 @@ pub(super) fn run_audit_chunk_subprocess_with_csimp(
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
         true,
+        strict_axioms,
     )
+}
+
+/// W1 (PR-C2) sharded audit dispatch: one `turbo-zygote` parent exec per sealed batch,
+/// importing the exact replayed batch once and CoW-forking `shards` hash-bucket children,
+/// instead of one sibling exec per policy chunk. Purely an execution-shape change: the
+/// replay frontier, duplicate checks and authority minting stay with the stock ladder.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AuditFanout {
+    pub(super) shards: usize,
+}
+
+#[cfg(test)]
+pub(crate) static AUDIT_FANOUT_TEST_FAULT: std::sync::OnceLock<std::sync::Mutex<Option<&'static str>>> =
+    std::sync::OnceLock::new();
+
+/// Admission for the sharded audit parent: opt-in (`TURBO_LEAN_AUDIT_ZYGOTE=1`, default
+/// off), Linux POSIX fork build, trusted automatic batching (checked by the caller), pinned
+/// FD, pre-replayed batch, empty custom-axiom allowlist, `2 ≤ chunks ≤ parallelism` and
+/// budget for parent + children (`N = min(chunks, parallelism - 1)` keeps every slot under
+/// the existing jobs/memory caps). Anything unsupported declines to the stock path.
+pub(super) fn audit_fanout(
+    pre_replayed: bool,
+    chunks: usize,
+    parallelism: usize,
+    pinned: bool,
+) -> Option<AuditFanout> {
+    let opted_in = std::env::var("TURBO_LEAN_AUDIT_ZYGOTE").ok().as_deref() == Some("1");
+    if !opted_in || cfg!(not(target_os = "linux")) || !pinned || !pre_replayed
+        || !crate::splitter::extra_allowed_axiom_patterns().is_empty()
+        || chunks < 2 || chunks > parallelism {
+        return None;
+    }
+    let shards = chunks.min(parallelism.saturating_sub(1));
+    (shards >= 2).then_some(AuditFanout { shards })
+}
+
+/// Build and run one `--audit-modules` worker exec. `None` is the stock worker; `Some(n)`
+/// passes the internal `--audit-forks=n` flag and pins `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`
+/// (the strict halves/singles inherit it by environment); `strict_axioms` pins the same
+/// standard-only policy on fallback retries spawned with `audit_forks = None` after fanout
+/// admission. Same path, binds, RLIMIT, process group and pinned-FD timeout as the stock exec.
+#[allow(clippy::too_many_arguments)]
+fn spawn_audit_worker(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    skip_child_replay: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+    audit_forks: Option<usize>,
+    strict_axioms: bool,
+) -> Result<std::process::Output> {
+    record_scheduler_test_event("audit_subprocess_start", mod_names);
+    let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
+        store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted,
+    )?;
+    // The budget-derived hard cap reaches `--audit-modules` workers too, so
+    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
+    let applied_rlimit_mb = if is_untrusted { None } else { per_worker_rlimit_mb };
+    if let Some(mb) = applied_rlimit_mb {
+        crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+    }
+    cmd.arg("--audit-modules");
+    if skip_child_replay {
+        cmd.arg("--skip-child-replay");
+    }
+    if let Some(n) = audit_forks {
+        cmd.arg(format!("--audit-forks={n}"));
+    }
+    if audit_forks.is_some() || strict_axioms {
+        cmd.env("TURBO_LEAN_STRICT_STANDARD_AXIOMS", "1");
+    }
+    for a in crate::zygote::pinned_ffi_allow_args(cfg, mod_names) {
+        cmd.arg(a);
+    }
+    for m in mod_names {
+        cmd.arg(m);
+    }
+    let out =
+        run_command_with_timeout_pinned_fd(&mut cmd, timeout, is_untrusted, pinned_dir_raw_fd);
+    record_scheduler_test_event("audit_subprocess_end", mod_names);
+    #[cfg(test)]
+    if audit_forks.is_some() {
+        let fault = AUDIT_FANOUT_TEST_FAULT.get().and_then(|l| l.lock().ok()).and_then(|g| *g);
+        if fault == Some("hang") {
+            anyhow::bail!("injected audit fanout parent hang (timeout)");
+        }
+        if let Some(f) = fault {
+            return inject_audit_fanout_fault(f, out, mod_names, audit_forks);
+        }
+    }
+    out
+}
+
+/// Test-only fanout-parent fault injection (`w1_audit_fallback`): the fault replaces the
+/// real exec output; `hang` is handled by the caller above, other faults pass `out` through.
+#[cfg(test)]
+fn inject_audit_fanout_fault(
+    fault: &'static str,
+    out: Result<std::process::Output>,
+    mod_names: &[String],
+    audit_forks: Option<usize>,
+) -> Result<std::process::Output> {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |status: i32, stdout: Vec<u8>| std::process::Output {
+        status: std::process::ExitStatus::from_raw(status << 8),
+        stdout,
+        stderr: Vec::new(),
+    };
+    match fault {
+        "exit" => Ok(output(9, Vec::new())), // a fanout parent that dies before any verdict
+        "truncated" => out.map(|mut o| { o.stdout.truncate(o.stdout.len().saturating_sub(28)); o }),
+        // A well-formed negative on an otherwise clean batch: the all-pass stock re-audit
+        // must contradict it into a hard dispatch discrepancy, never an authority upgrade.
+        "negative" => Ok(output(1, format!(
+            "{{\"ok\":false,\"audited\":[{}],\"violations\":[\"injected negative\"],\"audit_forks\":{n},\"shards_completed\":{n}}}",
+            mod_names.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(","),
+            n = audit_forks.unwrap_or(0),
+        ).into_bytes())),
+        _ => out,
+    }
+}
+
+/// Parse a sharded fast reply: one clean JSON record confirming `audit_forks == shards`,
+/// then the stock reply validation. `Ok(Some(..))` is the all-shards clean pass with the
+/// per-module CSimp posture; `Ok(None)` is the well-formed negative verdict (every shard
+/// completed and validated, the batch is rejected); `Err` is an infrastructure failure
+/// (no verdict) that must fall back to the stock ladder.
+pub(super) fn parse_audit_fanout_reply(
+    out: &std::process::Output,
+    mod_names: &[String],
+    shards: usize,
+) -> Result<Option<BTreeMap<String, Vec<String>>>> {
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout_str.lines().rev().map(str::trim)
+        .find(|l| l.starts_with('{') && l.ends_with('}')).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(json_line)
+        .map_err(|_| anyhow::anyhow!("audit fanout: no clean JSON reply record (exit={})", out.status))?;
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    anyhow::ensure!(
+        num("audit_forks") == Some(shards as u64),
+        "audit fanout: worker never confirmed `--audit-forks={shards}`: {json_line}"
+    );
+    let has_violations = v.get("violations").and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty());
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
+        // Well-formed negative: every shard completed and validated, the batch is rejected.
+        anyhow::ensure!(
+            num("shards_completed") == Some(shards as u64) && has_violations,
+            "audit fanout: malformed negative verdict: {json_line}"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        num("shards_completed") == Some(shards as u64),
+        "audit fanout: only {:?} of {shards} shards completed: {json_line}",
+        num("shards_completed")
+    );
+    parse_worker_audit_reply_with_csimp(out, mod_names).map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3546,44 +4049,14 @@ fn run_audit_chunk_subprocess_inner(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
     top_level: bool,
+    strict_axioms: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
-    record_scheduler_test_event("audit_subprocess_start", mod_names);
-    let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
-        store_root,
-        cfg,
-        lean_path_env,
-        extra_ro_binds,
-        is_untrusted,
-    )?;
-    // The budget-derived hard cap reaches `--audit-modules` workers too, so
-    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
-    // The caller computes one cap from the budget's clamped parallelism and threads it
-    // to every chunk, half and single, so the whole ladder runs under the same share;
-    // untrusted audits keep the sandbox's own fixed RLIMIT_DATA instead.
-    let applied_rlimit_mb = if is_untrusted {
-        None
-    } else {
-        per_worker_rlimit_mb
-    };
-    if let Some(mb) = applied_rlimit_mb {
-        crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
-    }
-    cmd.arg("--audit-modules");
-    if skip_child_replay {
-        cmd.arg("--skip-child-replay");
-    }
-    for a in crate::zygote::pinned_ffi_allow_args(cfg, mod_names) {
-        cmd.arg(a);
-    }
-    for m in mod_names {
-        cmd.arg(m);
-    }
-    let out =
-        run_command_with_timeout_pinned_fd(&mut cmd, timeout, is_untrusted, pinned_dir_raw_fd);
-    record_scheduler_test_event("audit_subprocess_end", mod_names);
+    let out = spawn_audit_worker(store_root, cfg, mod_names, lean_path_env, extra_ro_binds,
+        is_untrusted, skip_child_replay, pinned_dir_raw_fd, per_worker_rlimit_mb, None,
+        strict_axioms);
     let chunk_status = out.as_ref().ok().map(|o| o.status);
     // An allocation failure under the worker cap names the knob inside the error
     // message itself, so `error_names_memory_cap` can classify it and a `{}` display
@@ -3594,7 +4067,7 @@ fn run_audit_chunk_subprocess_inner(
                 e,
                 &o.status,
                 &String::from_utf8_lossy(&o.stderr),
-                applied_rlimit_mb,
+                if is_untrusted { None } else { per_worker_rlimit_mb },
             )
         })
     });
@@ -3631,6 +4104,7 @@ fn run_audit_chunk_subprocess_inner(
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
                 false,
+                strict_axioms,
             )
             .and_then(|mut left| {
                 let right = run_audit_chunk_subprocess_inner(
@@ -3644,6 +4118,7 @@ fn run_audit_chunk_subprocess_inner(
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
                     false,
+                    strict_axioms,
                 )?;
                 for (k, vs) in right {
                     let slot = left.entry(k).or_default();
@@ -4072,6 +4547,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             ),
         );
     };
+    // W1 (PR-C2) §2.6: once the sharded parent is admitted, every fallback retry it enters
+    // (stock chunks, halves, singles) runs with `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1`.
+    let strict_fallback = std::sync::atomic::AtomicBool::new(false);
     // Retry `mods` one module at a time, recording each outcome; true when every
     // module passed.
     let per_module_retry = |per_mod: &mut AuditBatchWorkerOutcome, mods: &[String]| -> bool {
@@ -4092,6 +4570,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                             single_skip_replay,
                             pinned_fd,
                             audit_rlimit_mb,
+                            strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
                         )?;
                         record_mod_csimp(mod_csimp);
                         let _ = crate::zygote::ensure_bound_audit_closure(
@@ -4127,6 +4606,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             chunk_skip_replay,
             pinned_fd,
             audit_rlimit_mb,
+            strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
         ) {
             Ok(mod_csimp) => {
                 record_mod_csimp(mod_csimp);
@@ -4154,6 +4634,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                         half_skip_replay,
                         pinned_fd,
                         audit_rlimit_mb,
+                        strict_fallback.load(std::sync::atomic::Ordering::Relaxed),
                     )?;
                     record_mod_csimp(mod_csimp);
                     let _ = crate::zygote::ensure_bound_audit_closure(
@@ -4175,6 +4656,8 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         Ok(chunk_outcomes)
     };
 
+    let mut fanout_rejected: Option<String> = None;
+    'audit_chunks: {
     if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
         // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
         // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
@@ -4201,6 +4684,38 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         let chunk_sz = audit.len().div_ceil(parallelism).clamp(min_chunk, 64);
         let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
         if chunks.len() > 1 && parallelism > 1 {
+            // W1 (PR-C2): one shared parent exec instead of sibling execs. A complete clean
+            // pass bypasses the chunk loop; a well-formed negative runs the stock ladder once
+            // for attribution; any infrastructure failure discards the attempt and falls back
+            // (the pin revalidation stays fatal on changed bytes).
+            if let Some(fan) = audit_fanout(pre_replayed, chunks.len(), parallelism, pinned_fd.is_some()) {
+                // §2.6: from admission on, every fallback retry this batch worker enters runs
+                // the same strict standard-axiom policy as the sharded parent.
+                strict_fallback.store(true, std::sync::atomic::Ordering::Relaxed);
+                // §2.2: the pin revalidation stays fatal on changed bytes, so both checks are
+                // hoisted out of the attempt — a mismatch fails closed immediately and never
+                // reaches the `Err(_) => {}` stock-ladder fallback below.
+                let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
+                let fanout_attempt = || -> Result<Option<BTreeMap<String, Vec<String>>>> {
+                    let out = spawn_audit_worker(store_root, cfg, &audit, &snap_lp, &snap_binds,
+                        is_untrusted, true, pinned_fd, audit_rlimit_mb, Some(fan.shards), false);
+                    out.and_then(|o| parse_audit_fanout_reply(&o, &audit, fan.shards))
+                };
+                let fanout_verdict = fanout_attempt();
+                let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
+                match fanout_verdict {
+                    Ok(Some(mod_csimp)) => {
+                        record_mod_csimp(mod_csimp);
+                        for m in &audit {
+                            record_snapshot_pass(&mut per_mod, m);
+                        }
+                        break 'audit_chunks;
+                    }
+                    Ok(None) => fanout_rejected = Some(format!(
+                        "sharded audit parent rejected the batch (--audit-forks={})", fan.shards)),
+                    Err(_) => {}
+                }
+            }
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -4241,6 +4756,16 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 per_mod.insert(m, outcome);
             }
         }
+    }
+    } // 'audit_chunks
+
+    // A well-formed sharded negative is never an upgrade: the stock re-audit attributes the
+    // failures, and a clean all-pass contradicts it — a hard discrepancy, never authority.
+    if let Some(rejection) = &fanout_rejected {
+        anyhow::ensure!(
+            !audit.iter().all(|m| per_mod.get(m).is_some_and(|(r, _)| r.is_ok())),
+            "audit fanout dispatch discrepancy: {rejection}, but the stock re-audit passed every module; refusing to mint authority"
+        );
     }
 
     for m in &replay_sorted {

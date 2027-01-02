@@ -1256,71 +1256,10 @@ pub(super) struct DiscoveredRootImportMod {
     pub(super) is_lake_target: bool,
 }
 
-/// Inspect all transitive workspace imports (root package and workspace dependencies) of
-/// `target_files` in `canon_dir`.
-/// If any imported module `<M>` has a stale `.olean` on disk (older than `<M>.lean`,
-/// older than one of its transitive dependencies, or mismatched against `.turbo_verified_sources.json`),
-/// bring it up to date with Lake when the project has a Lake config (failing if Lake cannot),
-/// or else purge the stale `.olean` artifacts, so `lean` / `ZygoteWorker` never elaborates against a stale `.olean`.
-/// With the worktree opt-out, report stale modules before changing any artifacts or manifests.
-pub(crate) fn ensure_project_imports_fresh(
-    canon_dir: &Path,
-    target_files: &[PathBuf],
-    rev: Option<&str>,
-    build_missing: bool,
-) -> Result<usize> {
-    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false, None)
-}
-
-/// `prefetch_jobs` sizes the closure prefetch (#791), run after the Lake input check and before the
-/// csimp and macro-trigger checks, which read what it warms; none when `verify_only`.
-pub(super) fn ensure_project_imports_fresh_inner(
-    canon_dir: &Path,
-    target_files: &[PathBuf],
-    rev: Option<&str>,
-    build_missing: bool,
-    verify_only: bool,
-    prefetch_jobs: Option<usize>,
-) -> Result<usize> {
-    // Fail closed immediately if the workspace may declare Lake file inputs (`input_dir` /
-    // `input_file`) or has an unparseable manifest/config that fails static resolution.
-    let _ = crate::module_builder::try_project_lake_inputs_tag(canon_dir)?;
-    if !verify_only {
-        crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, prefetch_jobs);
-    }
-
-    // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): dependency-package
-    // `@[csimp]` theorems are auto-allowed, while a project-owned `@[csimp]` theorem the
-    // configured allowlist does not cover fails closed here — before any Lake rebuild, audit,
-    // or replay work — naming the `[csimp] allow` fix. Read-only: the effective allowlist is
-    // exported to the worker environment by the CLI preflight, never mutated mid-walk.
-    super::preflight_zero_config_csimp_import_policy(
-        canon_dir,
-        super::CsimpPreflightScope::Targets(target_files.to_vec()),
-        false,
-    )?;
-    crate::module_builder::reject_imported_macro_trigger_invocations(
-        canon_dir,
-        target_files,
-        None,
-        None,
-    )?;
-
-    let manifest_path = verified_sources_manifest_path(canon_dir);
-    // Pins and artifact digests describe disk whatever policy they were recorded under, so only
-    // the schema has to match here. A manifest that exists but does not parse (legacy schema,
-    // corruption) gives no evidence: every built import is refreshed and the file dropped.
-    let (mut manifest_opt, unusable_manifest) = match fs::read(&manifest_path) {
-        Ok(bytes) => {
-            match serde_json::from_slice::<crate::module_builder::VerifiedDepManifest>(&bytes) {
-                Ok(m) => (Some(m), false),
-                Err(_) => (None, true),
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
-        Err(_) => (None, true),
-    };
-
+/// The imports the headers of `target_files` name (the refresh's worklist), and each target's
+/// module path under `canon_dir` (its source directory left out), whose artifacts a purge removes.
+/// An unparseable or unreadable header of a target that exists fails closed.
+fn read_target_worklist(canon_dir: &Path, target_files: &[PathBuf]) -> Result<(Vec<String>, Vec<String>)> {
     let mut worklist: Vec<String> = Vec::new();
     let mut target_rel_slashes: Vec<String> = Vec::new();
     for tf in target_files {
@@ -1348,6 +1287,94 @@ pub(super) fn ensure_project_imports_fresh_inner(
             target_rel_slashes.push(rel_no_ext.to_string_lossy().replace('\\', "/"));
         }
     }
+    Ok((worklist, target_rel_slashes))
+}
+
+/// Inspect all transitive workspace imports (root package and workspace dependencies) of
+/// `target_files` in `canon_dir`.
+/// If any imported module `<M>` has a stale `.olean` on disk (older than `<M>.lean`,
+/// older than one of its transitive dependencies, or mismatched against `.turbo_verified_sources.json`),
+/// bring it up to date with Lake when the project has a Lake config (failing if Lake cannot),
+/// or else purge the stale `.olean` artifacts, so `lean` / `ZygoteWorker` never elaborates against a stale `.olean`.
+/// With the worktree opt-out, report stale modules before changing any artifacts or manifests.
+/// Runs no import prefetch: this entry serves trusted `pr-verify` replay, which walks the closure
+/// on the calling thread as before #791. The check entries below ask for the prefetch.
+pub(crate) fn ensure_project_imports_fresh(
+    canon_dir: &Path,
+    target_files: &[PathBuf],
+    rev: Option<&str>,
+    build_missing: bool,
+) -> Result<usize> {
+    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false, ImportPrefetch::Off)
+}
+
+/// Whether an import refresh first warms its import closure on worker threads (#791).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportPrefetch {
+    /// The walks read the closure on the calling thread.
+    Off,
+    /// A prefetch with `--jobs` workers when given, else as `import_prefetch_workers` decides.
+    Workers(Option<usize>),
+}
+
+/// The closure prefetch (#791) runs after the Lake input check and before the csimp and
+/// macro-trigger checks, which read what it warms. It runs only when `prefetch` asks for it, not
+/// when `verify_only`, and not when the targets import nothing.
+pub(super) fn ensure_project_imports_fresh_inner(
+    canon_dir: &Path,
+    target_files: &[PathBuf],
+    rev: Option<&str>,
+    build_missing: bool,
+    verify_only: bool,
+    prefetch: ImportPrefetch,
+) -> Result<usize> {
+    // Fail closed immediately if the workspace may declare Lake file inputs (`input_dir` /
+    // `input_file`) or has an unparseable manifest/config that fails static resolution.
+    let _ = crate::module_builder::try_project_lake_inputs_tag(canon_dir)?;
+    // The target headers are read before the preflights, so that a refresh with nothing to walk
+    // starts no prefetch. An unreadable header still fails after the preflights, as before.
+    let target_headers = read_target_worklist(canon_dir, target_files);
+    if let (false, ImportPrefetch::Workers(jobs), Ok((worklist, _))) = (verify_only, prefetch, &target_headers) {
+        if !worklist.is_empty() {
+            crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, jobs);
+        }
+    }
+
+    // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): dependency-package
+    // `@[csimp]` theorems are auto-allowed, while a project-owned `@[csimp]` theorem the
+    // configured allowlist does not cover stays `PendingSemantic` (W1.5-CSIMP-D) — routed to
+    // mandatory semantic verification at admission, not failed closed here — and every other
+    // hard hygiene finding below still rejects before the Lake rebuild. Read-only: the
+    // effective allowlist is exported to the worker environment by the CLI preflight, never
+    // mutated mid-walk, and scraped project-owned names are never exported as user authority.
+    super::preflight_zero_config_csimp_import_policy(
+        canon_dir,
+        super::CsimpPreflightScope::Targets(target_files.to_vec()),
+        false,
+    )?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        canon_dir,
+        target_files,
+        None,
+        None,
+    )?;
+
+    let manifest_path = verified_sources_manifest_path(canon_dir);
+    // Pins and artifact digests describe disk whatever policy they were recorded under, so only
+    // the schema has to match here. A manifest that exists but does not parse (legacy schema,
+    // corruption) gives no evidence: every built import is refreshed and the file dropped.
+    let (mut manifest_opt, unusable_manifest) = match fs::read(&manifest_path) {
+        Ok(bytes) => {
+            match serde_json::from_slice::<crate::module_builder::VerifiedDepManifest>(&bytes) {
+                Ok(m) => (Some(m), false),
+                Err(_) => (None, true),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+        Err(_) => (None, true),
+    };
+
+    let (mut worklist, target_rel_slashes) = target_headers?;
     if worklist.is_empty() {
         return Ok(0);
     }
@@ -2109,7 +2136,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
                 crate::module_builder::forget_refreshed_dep_module(cfg, m);
             }
         }
-        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true, None)?;
+        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true, ImportPrefetch::Off)?;
         if let (Some(cfg), Some(dag)) = (root_cfg.as_ref(), locally_rebuilt.as_ref()) {
             crate::module_builder::record_locally_rebuilt_sources(cfg, dag, &lake_targets)?;
         }
@@ -2156,15 +2183,19 @@ pub(super) fn ensure_project_imports_fresh_inner(
     Ok(stale_mods.len())
 }
 
+/// The check entry: the refresh prefetches its import closure, `jobs` (`--jobs`) sizing it.
 pub(crate) fn ensure_project_imports_fresh_for_check_with_options(
     canon_dir: &Path,
     target_files: &[PathBuf],
     build_missing: bool,
     jobs: Option<usize>,
 ) -> Result<usize> {
-    ensure_project_imports_fresh_inner(canon_dir, target_files, None, build_missing, false, jobs)
+    let prefetch = ImportPrefetch::Workers(jobs);
+    ensure_project_imports_fresh_inner(canon_dir, target_files, None, build_missing, false, prefetch)
 }
 
+/// The check entry without `--jobs` (the agent-step evaluators, fastcheck pair extraction, the
+/// standalone audit): the memory governor sizes the prefetch.
 pub(crate) fn ensure_project_imports_fresh_for_check(
     canon_dir: &Path,
     target_files: &[PathBuf],
@@ -2472,6 +2503,8 @@ pub(super) fn compute_project_dependent_closure_inner(
     } else {
         crate::module_builder::TrustedAssuranceSurface::default()
     };
+    let is_edited =
+        |p: &Path| edited.contains(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
     let mut dag_seeds: Vec<String> =
         cfg.root_pkg
             .libs
@@ -2484,24 +2517,24 @@ pub(super) fn compute_project_dependent_closure_inner(
             // still fails the strict closure (B02-04), so no valid sibling root is dropped.
             .filter(|l| !l.src_dir_refused)
             .filter(|l| {
-                let excluded = assurance.lib_names.contains(&l.name)
-                    || crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l);
-                !excluded
+                !assurance.lib_names.contains(&l.name)
                     || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
-                        .is_ok_and(|pairs| {
-                            pairs.iter().any(|(_, p)| {
-                                edited.contains(&p.canonicalize().unwrap_or_else(|_| p.clone()))
-                            })
-                        })
+                        .is_ok_and(|pairs| pairs.iter().any(|(_, p)| is_edited(p)))
             })
-            .map(|l| format!("@{}/{}", root_base, l.name))
+            .flat_map(|l| {
+                crate::module_builder::lib_seeds_by_cli(&cfg.root_pkg, l, root_base, &is_edited)
+            })
             .collect();
-    let mut lake_seeds: Vec<String> = cfg
-        .root_pkg
-        .libs
+    // Lake is asked for whole libraries by name; `@pkg/+Mod` seeds are valid Lake targets as is.
+    let mut lake_seeds: Vec<String> = dag_seeds
         .iter()
-        .filter(|l| dag_seeds.contains(&format!("@{}/{}", root_base, l.name)))
-        .map(|l| l.name.clone())
+        .map(|s| {
+            let whole = |l: &&crate::module_builder::LeanLibConfig| {
+                *s == format!("@{}/{}", root_base, l.name)
+            };
+            let lib = cfg.root_pkg.libs.iter().find(whole);
+            lib.map_or_else(|| s.clone(), |l| l.name.clone())
+        })
         .collect();
     for exe in &cfg.root_pkg.exes {
         if assurance.exe_names.contains(&exe.name)
@@ -2748,7 +2781,7 @@ pub(super) fn partition_standalone_modules_into_waves<'a>(
 
 /// Bounded worker count for a standalone compilation wave: reads `TURBO_LEAN_JOBS` (>= 1),
 /// capped by host CPU count and available memory divided by 4 GiB.
-pub(super) fn standalone_recheck_worker_count(wave_len: usize) -> usize {
+pub(crate) fn standalone_recheck_worker_count(wave_len: usize) -> usize {
     if wave_len <= 1 {
         return 1;
     }
@@ -4162,6 +4195,8 @@ pub(crate) struct LakeInputSeedPlan {
     /// the config is edited, so recording over it once would skip a refresh no later edit
     /// re-runs.
     pub(crate) unsupported_input_exes: Vec<String>,
+    /// Refused libraries must defer the digest even if their guessed roots look absent.
+    pub(crate) unsupported_input_libs: Vec<String>,
     /// Whether the seed lists are live: some package declares Lake file inputs and the project
     /// has a Lake config. When false, `lib_seeds` and `dag_seeds` are empty (the input and
     /// `unsupported_input_exes` lists are filled from the configs either way).
@@ -4188,6 +4223,13 @@ pub(crate) fn lake_input_seed_plan(
     // A lib whose declared roots are all missing (generated, gitignored) and has no
     // other globs cannot be built by Lake and has no existing root modules to check,
     // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
+    let refused_lib = |lib: &crate::module_builder::LeanLibConfig| {
+        !lib.needs.is_empty() && (lib.src_dir_refused || lib.unsupported.is_some())
+    };
+    let mut unsupported_input_libs: Vec<String> = cfg.root_pkg.libs.iter()
+        .filter(|lib| !cfg.root_pkg.inputs.is_empty() && refused_lib(lib)
+            && (target_in_assurance || !assurance.lib_names.contains(&lib.name)))
+        .map(|lib| lib.name.clone()).collect();
     let missing_root_libs: Vec<String> = cfg
         .root_pkg
         .libs
@@ -4212,8 +4254,10 @@ pub(crate) fn lake_input_seed_plan(
             excluded_libs.join(", ")
         );
     }
+    let refused_roots = unsupported_input_libs.clone();
     let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
         (target_in_assurance || !assurance.lib_names.contains(&lib.name))
+            && !refused_roots.contains(&lib.name)
             && !missing_root_libs.contains(&lib.name)
             && !excluded_libs.contains(&lib.name)
     };
@@ -4262,7 +4306,9 @@ pub(crate) fn lake_input_seed_plan(
             let dp_base = crate::module_builder::pkg_target_base_name(dp);
             for l in dp.libs.iter().filter(|l| !l.needs.is_empty()) {
                 let name = format!("{}/{}", dp_base, l.name);
-                if crate::module_builder::lib_all_roots_missing(dp, l) {
+                if refused_lib(l) {
+                    unsupported_input_libs.push(name);
+                } else if crate::module_builder::lib_all_roots_missing(dp, l) {
                     skipped_libs.push(name);
                 } else {
                     input_libs.push(name);
@@ -4292,6 +4338,11 @@ pub(crate) fn lake_input_seed_plan(
                 input_exe_dag_seeds.push(crate::module_builder::exe_lake_default_spec(dp, e));
             }
         }
+    }
+    unsupported_input_libs.sort();
+    unsupported_input_libs.dedup();
+    if !unsupported_input_libs.is_empty() {
+        eprintln!("[turbo-lean] Deferring input digest for unsupported libraries: {}", unsupported_input_libs.join(", "));
     }
     input_libs.sort();
     input_libs.dedup();
@@ -4402,6 +4453,7 @@ pub(crate) fn lake_input_seed_plan(
         lib_seeds,
         dag_seeds,
         unsupported_input_exes,
+        unsupported_input_libs,
         seeds_live,
     }
 }
@@ -4629,6 +4681,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 lib_seeds,
                 dag_seeds,
                 unsupported_input_exes,
+                unsupported_input_libs,
                 seeds_live,
             } = lake_input_seed_plan(&dir, &cfg, Some(target_canon.as_path()));
             if seeds_live {
@@ -4906,6 +4959,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 if allow_sorry
                     || cone_deferred
                     || !unsupported_input_exes.is_empty()
+                    || !unsupported_input_libs.is_empty()
                     || worktree_auto_link_disabled(&dir)
                     || crate::module_builder::hydrate_project_traces_with_store(&dir, Some(store))
                         .is_err()
@@ -5859,9 +5913,13 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
         .filter_map(|m| dag.nodes.get(m).map(|n| n.src_path.clone()))
         .collect();
     ensure_modules_and_imports_replayed(store, canon_dir, &rebuilt_files, rebuilt_mods)?;
+    let allowed_axioms = splitter::allowed_axioms();
+    let custom_axioms_allowed =
+        splitter::HygieneReport::has_custom_axiom_policy_under(&allowed_axioms);
     let mut olean_digests: HashMap<String, String> = HashMap::new();
     let mut tier_digests: HashMap<String, crate::module_builder::ModuleArtifactTierDigests> =
         HashMap::new();
+    let mut stampable_mods: Vec<&String> = Vec::new();
     for m in rebuilt_mods {
         let Some(node) = dag.nodes.get(m) else {
             continue;
@@ -5876,12 +5934,12 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             };
         if (node.is_root_pkg
             && (hygiene.has_sorry
-                || hygiene.has_axiom
-                || hygiene.native_violation()
+                || (hygiene.has_axiom && !custom_axioms_allowed)
+                || hygiene.native_violation_under(&allowed_axioms)
                 || hygiene.has_trust_compiler))
             || checking_weakening_bad
         {
-            return Ok(());
+            continue;
         }
         let mut record_dep = |dep_name: &str, dep_olean: &Path| -> Option<()> {
             if !olean_digests.contains_key(dep_name) {
@@ -5895,40 +5953,58 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             Some(())
         };
         if record_dep(m, &node.olean_path).is_none() {
-            return Ok(());
+            continue;
         }
+        let mut deps_ok = true;
         for d in &node.direct_dag_deps {
             if let Some(dn) = dag.nodes.get(d) {
                 if record_dep(d, &dn.olean_path).is_none() {
-                    return Ok(());
+                    deps_ok = false;
+                    break;
                 }
+            } else {
+                deps_ok = false;
+                break;
             }
+        }
+        if !deps_ok {
+            continue;
         }
         for (ext_m, ext_p) in &node.external_olean_deps {
             if record_dep(ext_m, ext_p).is_none() {
-                return Ok(());
+                deps_ok = false;
+                break;
             }
         }
+        if !deps_ok {
+            continue;
+        }
+        stampable_mods.push(m);
     }
-    for m in rebuilt_mods {
+    let mut fresh_nodes: Vec<(crate::module_builder::ModuleNode, String)> =
+        Vec::with_capacity(stampable_mods.len());
+    for m in stampable_mods {
         if let Some(node) = dag.nodes.get(m) {
             let mut fresh_node = node.clone();
             if let Ok(src_now) = fs::read_to_string(&fresh_node.src_path) {
                 fresh_node.src_blake3 = blake3::hash(src_now.as_bytes()).to_hex().to_string();
             }
             if let Some(full_dig) = olean_digests.get(m).cloned() {
-                crate::module_builder::record_verified_dep_source(
-                    cfg,
-                    dag,
-                    &fresh_node,
-                    &full_dig,
-                    fresh_node.is_root_pkg,
-                    &olean_digests,
-                    &tier_digests,
-                );
+                fresh_nodes.push((fresh_node, full_dig));
             }
         }
     }
+    let batch_items: Vec<(&crate::module_builder::ModuleNode, &str, bool)> = fresh_nodes
+        .iter()
+        .map(|(n, d)| (n, d.as_str(), n.is_root_pkg))
+        .collect();
+    crate::module_builder::record_verified_dep_sources_batch(
+        cfg,
+        dag,
+        &batch_items,
+        &olean_digests,
+        &tier_digests,
+    );
     Ok(())
 }
 
@@ -6193,16 +6269,68 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
                 effective_standalone = stage2_standalone;
                 (rechecked_mods.len(), rechecked_files, rechecked_mods)
             } else {
-                lake_build_modules(canon_dir, &lake_refresh_targets(canon_dir, &mods), rev)?;
-                if !allow_sorry {
+                let opt_out = worktree_auto_link_disabled(canon_dir);
+                let strictly_fresh = if !allow_sorry && !opt_out {
                     if let (Some(s), Some(dag)) = (store_opt, closure.dag.as_ref()) {
-                        let _ = stamp_manifest_after_lake_cutoff_rebuild(
-                            s,
-                            canon_dir,
+                        let (lean_path_env, _) =
+                            crate::module_builder::build_lean_search_path(&closure.cfg, false);
+                        crate::zygote::find_strictly_audited_fresh_modules(
                             &closure.cfg,
                             dag,
-                            &mods,
-                        );
+                            canon_dir,
+                            s,
+                            &lean_path_env,
+                        )
+                    } else {
+                        HashSet::new()
+                    }
+                } else {
+                    HashSet::new()
+                };
+                let stale_recheck_mods: Vec<String> = if strictly_fresh.is_empty() {
+                    mods.clone()
+                } else {
+                    mods.iter()
+                        .filter(|m| !strictly_fresh.contains(*m))
+                        .cloned()
+                        .collect()
+                };
+                if !stale_recheck_mods.is_empty() {
+                    let refresh_targets = lake_refresh_targets(canon_dir, &stale_recheck_mods);
+                    let can_native_partial = !strictly_fresh.is_empty()
+                        && !allow_sorry
+                        && !opt_out
+                        && !crate::module_builder::no_rebuild_upstream_enabled()
+                        && closure.deleted_modules.is_empty()
+                        && refresh_targets == stale_recheck_mods
+                        && !stale_recheck_mods
+                            .iter()
+                            .any(|m| assurance.mod_names.contains(m));
+                    if let (true, Some(s)) = (can_native_partial, store_opt) {
+                        let mut mut_store = TurboStore::open(Some(&s.root))?;
+                        crate::module_builder::build_project_modules_native(
+                            &mut mut_store,
+                            canon_dir,
+                            &stale_recheck_mods,
+                            "trusted",
+                            0,
+                            false,
+                            true,
+                            None,
+                        )?;
+                    } else {
+                        lake_build_modules(canon_dir, &refresh_targets, rev)?;
+                    }
+                    if !allow_sorry {
+                        if let (Some(s), Some(dag)) = (store_opt, closure.dag.as_ref()) {
+                            let _ = stamp_manifest_after_lake_cutoff_rebuild(
+                                s,
+                                canon_dir,
+                                &closure.cfg,
+                                dag,
+                                &stale_recheck_mods,
+                            );
+                        }
                     }
                 }
                 if let Some(ref tmp_p) = store_root_buf {
@@ -6499,14 +6627,11 @@ pub(crate) fn build_imported_standalone_modules_overlay(
         .root_pkg
         .libs
         .iter()
-        .filter(|l| {
-            !crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l)
-                || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
-                    .is_ok_and(|pairs| {
-                        pairs.iter().any(|(_, p)| target_canon_set.contains(&canon(p)))
-                    })
+        .flat_map(|l| {
+            crate::module_builder::lib_seeds_by_cli(&cfg.root_pkg, l, root_base, &|p| {
+                target_canon_set.contains(&canon(p))
+            })
         })
-        .map(|l| format!("@{}/{}", root_base, l.name))
         .collect();
     for exe in &cfg.root_pkg.exes {
         if crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe) {

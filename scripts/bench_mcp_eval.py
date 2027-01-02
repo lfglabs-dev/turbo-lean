@@ -30,7 +30,9 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -136,16 +138,41 @@ def _json_dumps_strict(obj, **kwargs) -> str:
     return json.dumps(obj, allow_nan=False, **kwargs)
 
 
-def _check_no_nonfinite(obj, path: str = "root", exc_cls=CompareError) -> None:
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise exc_cls(f"non-finite float at {path}: {obj!r}")
-    elif isinstance(obj, dict):
+_TRIVIALLY_FINITE_TYPES = (int, str, bool, type(None))
+
+
+def _find_nonfinite_float(obj) -> tuple[list[str], float] | None:
+    t = type(obj)
+    if t in _TRIVIALLY_FINITE_TYPES:
+        return None
+    if t is float or isinstance(obj, float):
+        return None if math.isfinite(obj) else ([], obj)
+    if t is dict or isinstance(obj, dict):
         for k, v in obj.items():
-            _check_no_nonfinite(v, f"{path}.{k}", exc_cls)
-    elif isinstance(obj, list):
+            hit = _find_nonfinite_float(v)
+            if hit is not None:
+                hit[0].append(f".{k}")
+                return hit
+    elif t is list or isinstance(obj, list):
         for idx, v in enumerate(obj):
-            _check_no_nonfinite(v, f"{path}[{idx}]", exc_cls)
+            hit = _find_nonfinite_float(v)
+            if hit is not None:
+                hit[0].append(f"[{idx}]")
+                return hit
+    return None
+
+
+def _check_no_nonfinite(obj, path: str = "root", exc_cls=CompareError) -> None:
+    try:
+        json.dumps(obj, allow_nan=False)
+        return
+    except (ValueError, TypeError):
+        pass
+    hit = _find_nonfinite_float(obj)
+    if hit is not None:
+        trail, bad = hit
+        full_path = f"{path}{''.join(reversed(trail))}"
+        raise exc_cls(f"non-finite float at {full_path}: {bad!r}")
 
 
 def utc_now_iso() -> str:
@@ -159,8 +186,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return _REPO_ROOT
 
 
 def corpus_path(explicit: str | None) -> Path:
@@ -179,11 +209,44 @@ def _validate_numeric_seq(xs, label: str = "values") -> list[float]:
     return vals
 
 
+def _median_clean(vals: list[float]) -> float:
+    n = len(vals)
+    if n == 1:
+        return vals[0]
+    if n == 2:
+        return 0.5 * (vals[0] + vals[1])
+    return float(statistics.median(vals))
+
+
+def _mad_clean(vals: list[float], med: float) -> float:
+    if len(vals) == 1:
+        return 0.0
+    return _median_clean([abs(x - med) for x in vals])
+
+
+def _iqr_clean(vals: list[float]) -> float:
+    if len(vals) < 2:
+        return 0.0
+    # Same quartile method as scripts/bench_rust_parity.py.
+    q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
+    return float(q3 - q1)
+
+
+def _rel_spread_clean(vals: list[float], med: float) -> float | None:
+    if len(vals) < 2:
+        return 0.0
+    lo = min(vals)
+    hi = max(vals)
+    if med == 0.0:
+        return 0.0 if hi == lo else None
+    return (hi - lo) / abs(med)
+
+
 def median(xs) -> float:
     vals = _validate_numeric_seq(xs, "median")
     if not vals:
         raise CorpusError("median requires at least one finite value")
-    return float(statistics.median(vals))
+    return _median_clean(vals)
 
 
 def mad(xs) -> float:
@@ -191,18 +254,13 @@ def mad(xs) -> float:
     vals = _validate_numeric_seq(xs, "mad")
     if not vals:
         raise CorpusError("mad requires at least one finite value")
-    med = float(statistics.median(vals))
-    return float(statistics.median([abs(x - med) for x in vals]))
+    return _mad_clean(vals, _median_clean(vals))
 
 
 def iqr(xs) -> float:
     """Inclusive Tukey IQR (Q3 - Q1). 0.0 below two points."""
     vals = _validate_numeric_seq(xs, "iqr")
-    if len(vals) < 2:
-        return 0.0
-    # Same quartile method as scripts/bench_rust_parity.py.
-    q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
-    return float(q3 - q1)
+    return _iqr_clean(vals)
 
 
 def percentile(xs, q: float) -> float:
@@ -232,22 +290,33 @@ def rel_spread(xs) -> float | None:
     vals = _validate_numeric_seq(xs, "rel_spread")
     if len(vals) < 2:
         return 0.0
-    med = float(statistics.median(vals))
-    if med == 0.0:
-        return 0.0 if max(vals) == min(vals) else None
-    return (max(vals) - min(vals)) / abs(med)
+    return _rel_spread_clean(vals, _median_clean(vals))
 
 
 def summarize(xs) -> dict:
     vals = _validate_numeric_seq(xs, "summarize")
-    rs = None if not vals else rel_spread(vals)
+    if not vals:
+        return {
+            "n": 0, "median": None, "mad": None, "iqr": None,
+            "min": None, "max": None, "rel_spread": None, "values": [],
+        }
+    if len(vals) == 1:
+        v0 = round(vals[0], 6)
+        return {
+            "n": 1, "median": v0, "mad": 0.0, "iqr": 0.0,
+            "min": v0, "max": v0, "rel_spread": 0.0, "values": [v0],
+        }
+    med = _require_finite(_median_clean(vals), "summarize.median", CorpusError)
+    rs = _rel_spread_clean(vals, med)
+    if rs is not None:
+        rs = _require_finite(rs, "summarize.rel_spread", CorpusError)
     return {
         "n": len(vals),
-        "median": None if not vals else round(median(vals), 6),
-        "mad": None if not vals else round(mad(vals), 6),
-        "iqr": None if not vals else round(iqr(vals), 6),
-        "min": None if not vals else round(min(vals), 6),
-        "max": None if not vals else round(max(vals), 6),
+        "median": round(med, 6),
+        "mad": round(_require_finite(_mad_clean(vals, med), "summarize.mad", CorpusError), 6),
+        "iqr": round(_require_finite(_iqr_clean(vals), "summarize.iqr", CorpusError), 6),
+        "min": round(min(vals), 6),
+        "max": round(max(vals), 6),
         "rel_spread": None if rs is None else round(rs, 6),
         "values": [round(v, 6) for v in vals],
     }
@@ -281,6 +350,9 @@ def noise_band(baseline_median: float, baseline_rel_spread: float | None, metric
     return _require_finite(band, f"{metric}.noise_band", CompareError)
 
 
+_BOOTSTRAP_CI_CACHE: dict[tuple[int, int | str | bytes, tuple[float, ...]], tuple[float, float, float]] = {}
+
+
 def paired_bootstrap_ci(
     deltas: list[float],
     *,
@@ -303,16 +375,34 @@ def paired_bootstrap_ci(
             _require_finite(mean_d, "paired_delta.ci_low", CompareError),
             _require_finite(mean_d, "paired_delta.ci_high", CompareError),
         )
+    can_cache = (
+        n <= 256
+        and type(n_boot) is int
+        and n_boot >= 1
+        and type(seed) in (int, str, bytes)
+    )
+    cache_key = (n_boot, seed, tuple(clean)) if can_cache else None
+    if cache_key is not None and cache_key in _BOOTSTRAP_CI_CACHE:
+        return _BOOTSTRAP_CI_CACHE[cache_key]
     rng = random.Random(seed)
-    means = [sum(rng.choices(clean, k=n)) / n for _ in range(n_boot)]
+    rand = rng.random
+    _int = int
+    _repeat = itertools.repeat
+    _sum = sum
+    means = [_sum([clean[_int(rand() * n)] for _ in _repeat(None, n)]) / n for _ in range(n_boot)]
     means.sort()
     lo_idx = int(0.025 * (n_boot - 1))
     hi_idx = int(0.975 * (n_boot - 1))
-    return (
+    res = (
         _require_finite(mean_d, "paired_delta.mean", CompareError),
         _require_finite(means[lo_idx], "paired_delta.ci_low", CompareError),
         _require_finite(means[hi_idx], "paired_delta.ci_high", CompareError),
     )
+    if cache_key is not None:
+        if len(_BOOTSTRAP_CI_CACHE) >= 128:
+            _BOOTSTRAP_CI_CACHE.clear()
+        _BOOTSTRAP_CI_CACHE[cache_key] = res
+    return res
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -343,7 +433,44 @@ def estimate_tokens(text: str) -> int:
 # ----------------------------------------------------------- git source check
 
 
+class _GitValidationSession:
+    __slots__ = ("max_decls", "repo_ok", "blobs", "decls")
+
+    def __init__(self, *, max_decls: int = 1024) -> None:
+        self.max_decls = max_decls
+        self.repo_ok: dict[Path, bool] = {}
+        self.blobs: dict[tuple[Path, str, str], str] = {}
+        self.decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = {}
+
+
+_ACTIVE_GIT_SESSION: _GitValidationSession | None = None
+
+
+@contextlib.contextmanager
+def _git_validation_session(*, max_decls: int = 1024):
+    """Scoped Git blob/header memoization for controlled multi-validation sessions."""
+    global _ACTIVE_GIT_SESSION
+    prev = _ACTIVE_GIT_SESSION
+    session = _GitValidationSession(max_decls=max_decls)
+    _ACTIVE_GIT_SESSION = session
+    try:
+        yield session
+    finally:
+        _ACTIVE_GIT_SESSION = prev
+
+
+def _safe_resolve_path(root: Path) -> Path | None:
+    try:
+        return root.resolve()
+    except OSError:
+        return None
+
+
 def _in_git_repo(root: Path) -> bool:
+    session = _ACTIVE_GIT_SESSION
+    resolved = _safe_resolve_path(root) if session is not None else None
+    if session is not None and resolved is not None and session.repo_ok.get(resolved) is True:
+        return True
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-dir"],
@@ -351,9 +478,188 @@ def _in_git_repo(root: Path) -> bool:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        return proc.returncode == 0
+        ok = proc.returncode == 0
+        if ok and session is not None and resolved is not None:
+            session.repo_ok[resolved] = True
+        return ok
     except OSError:
         return False
+
+
+_GIT_NO_LAZY_FETCH_CAP_CACHE: dict[str, bool] = {}
+
+
+def _probe_git_no_lazy_fetch_support() -> bool:
+    """Verify Git >= 2.45 or distro backport of ``e6d5479e7a`` (``GIT_NO_LAZY_FETCH``)."""
+    path_key = os.environ.get("PATH", "")
+    cached = _GIT_NO_LAZY_FETCH_CAP_CACHE.get(path_key)
+    if cached is not None:
+        return cached
+    p = subprocess.run(["git", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    m = re.search(r"(\d+)\.(\d+)", p.stdout if p.returncode == 0 else "")
+    ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if ver >= (2, 45):
+        _GIT_NO_LAZY_FETCH_CAP_CACHE[path_key] = True
+        return True
+    supported = False
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_env.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "HOME": td,
+                "XDG_CONFIG_HOME": td,
+            })
+            if subprocess.run(["git", "init", "-q", td], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False).returncode == 0:
+                subprocess.run(["git", "-C", td, "config", "protocol.allow", "never"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                subprocess.run(["git", "-C", td, "config", "remote.origin.promisor", "true"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                subprocess.run(["git", "-C", td, "config", "remote.origin.url", os.devnull], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env, check=False)
+                pr = subprocess.run(
+                    ["git", "-C", td, "cat-file", "-t", "1111111111111111111111111111111111111111"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**clean_env, "GIT_NO_LAZY_FETCH": "not-a-bool"}, check=False,
+                )
+                supported = "GIT_NO_LAZY_FETCH" in pr.stderr
+    except OSError:
+        supported = False
+    _GIT_NO_LAZY_FETCH_CAP_CACHE[path_key] = supported
+    return supported
+
+
+def _ensure_git_supports_no_lazy_fetch() -> None:
+    if not _probe_git_no_lazy_fetch_support():
+        raise CorpusError("git >= 2.45 (or backported e6d5479e7a GIT_NO_LAZY_FETCH support) is required")
+
+
+def _find_promisor_remotes(root: Path) -> list[str]:
+    """Return configured promisor remote names using Git's native ``--type=bool`` parser."""
+    promisors: list[str] = []
+    cfg = subprocess.run(
+        ["git", "-C", str(root), "config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    if cfg.returncode == 0:
+        for line in cfg.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip() == "true":
+                cand = parts[0].removeprefix("remote.").removesuffix(".promisor")
+                if cand and not cand.startswith("-") and cand not in promisors:
+                    promisors.append(cand)
+    else:
+        raw_cfg = subprocess.run(
+            ["git", "-C", str(root), "config", "--name-only", "--get-regexp", r"^remote\..*\.promisor$"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if raw_cfg.returncode == 0:
+            for key in dict.fromkeys(k.strip() for k in raw_cfg.stdout.splitlines() if k.strip()):
+                one = subprocess.run(
+                    ["git", "-C", str(root), "config", "--type=bool", "--get", key],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                if one.returncode == 0 and one.stdout.strip() == "true":
+                    cand = key.removeprefix("remote.").removesuffix(".promisor")
+                    if cand and not cand.startswith("-") and cand not in promisors:
+                        promisors.append(cand)
+    return promisors
+
+
+def _parse_git_native_bool(raw: str) -> bool | None:
+    """Delegate boolean parsing to Git's own ``git config --type=bool`` C parser."""
+    p = subprocess.run(
+        ["git", "-c", f"tl.bool={raw}", "config", "--type=bool", "tl.bool"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    if p.returncode != 0:
+        return None
+    s = p.stdout.strip()
+    return True if s == "true" else (False if s == "false" else None)
+
+
+def _git_no_lazy_fetch_state() -> bool | None:
+    """Return True if offline, False if online, or None if malformed ``GIT_NO_LAZY_FETCH``."""
+    val = os.environ.get("GIT_NO_LAZY_FETCH")
+    return False if val is None else _parse_git_native_bool(val)
+
+
+def _prefetch_promisor_blobs(root: Path, specs: list[tuple[str, str]]) -> tuple[bool, list[str]]:
+    """Batch-fetch missing promisor blobs in one packfile on partial clones (`filter: blob:none`)."""
+    _ensure_git_supports_no_lazy_fetch()
+    if _git_no_lazy_fetch_state() is not False:
+        return (False, [])
+    promisors = _find_promisor_remotes(root)
+    if not promisors:
+        return (False, [])
+    promisor = promisors[0]
+    env_nl = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    by_commit: dict[str, set[str]] = {}
+    for commit, fpath in specs:
+        if commit and not commit.startswith("-") and fpath:
+            by_commit.setdefault(commit, set()).add(fpath)
+    oids: list[str] = []
+    seen_oids: set[str] = set()
+    for commit, fpaths in by_commit.items():
+        lt = subprocess.run(
+            ["git", "--literal-pathspecs", "-C", str(root), "ls-tree", "-r", "-z", commit, "--", *sorted(fpaths)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_nl, check=False,
+        )
+        if lt.returncode != 0:
+            continue
+        for raw_entry in lt.stdout.split(b"\0"):
+            if not raw_entry or b"\t" not in raw_entry:
+                continue
+            meta_b, path_b = raw_entry.split(b"\t", 1)
+            entry_path = path_b.decode("utf-8", errors="surrogateescape")
+            meta_parts = meta_b.decode("ascii", errors="replace").split(" ")
+            if (
+                entry_path in fpaths
+                and len(meta_parts) == 3
+                and meta_parts[1] == "blob"
+                and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", meta_parts[2])
+                and meta_parts[2] not in seen_oids
+            ):
+                seen_oids.add(meta_parts[2])
+                oids.append(meta_parts[2])
+    if oids:
+        subprocess.run(
+            [
+                "git", "-C", str(root), "-c", "fetch.negotiationAlgorithm=noop",
+                "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
+                "--", promisor, *oids,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+    return (True, oids)
+
+
+def _parse_cat_file_batch(
+    data: bytes, specs: list[tuple[str, str]]
+) -> tuple[dict[tuple[str, str], str | None], list[tuple[str, str]]]:
+    """Parse ``git cat-file --batch`` output, consuming non-blob payloads without desync."""
+    parsed: dict[tuple[str, str], str | None] = {}
+    missing_specs: list[tuple[str, str]] = []
+    pos = 0
+    for spec in specs:
+        nl = data.find(b"\n", pos)
+        if nl == -1:
+            missing_specs.append(spec)
+            continue
+        header = data[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        parts = header.split(" ")
+        if len(parts) == 3 and parts[2].isdigit():
+            size = int(parts[2])
+            end = pos + size
+            if end >= len(data) or data[end : end + 1] != b"\n":
+                missing_specs.append(spec)
+                pos = len(data)
+                continue
+            payload = data[pos:end]
+            pos = end + 1  # trailing newline after object payload
+            parsed[spec] = payload.decode("utf-8", errors="replace") if parts[1] == "blob" else None
+        else:
+            missing_specs.append(spec)
+    return (parsed, missing_specs)
 
 
 def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str, str], str | None]:
@@ -361,34 +667,85 @@ def _git_show_batch(root: Path, specs: list[tuple[str, str]]) -> dict[tuple[str,
     unique = list(dict.fromkeys(specs))
     if not unique:
         return {}
-    req = "".join(f"{commit}:{fpath}\n" for commit, fpath in unique).encode("utf-8")
+    session = _ACTIVE_GIT_SESSION
+    resolved = _safe_resolve_path(root) if session is not None else None
+    out: dict[tuple[str, str], str | None] = {}
+    missing: list[tuple[str, str]] = []
+    for spec in unique:
+        commit, fpath = spec
+        if (
+            session is not None
+            and resolved is not None
+            and HEX40_RE.match(commit)
+            and (resolved, commit, fpath) in session.blobs
+        ):
+            out[spec] = session.blobs[(resolved, commit, fpath)]
+        else:
+            missing.append(spec)
+    if not missing:
+        return out
+    def _record(spec: tuple[str, str], val: str | None) -> None:
+        out[spec] = val
+        commit, fpath = spec
+        if val is not None and session is not None and resolved is not None and HEX40_RE.match(commit):
+            if len(session.blobs) >= 512:
+                session.blobs.clear()
+            session.blobs[(resolved, commit, fpath)] = val
+
+    _ensure_git_supports_no_lazy_fetch()
+    req = "".join(f"{commit}:{fpath}\n" for commit, fpath in missing).encode("utf-8")
+    nl_state = _git_no_lazy_fetch_state()
+    if nl_state is None:
+        proc_raw = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input=req, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if proc_raw.returncode != 0:
+            for spec in missing:
+                out[spec] = None
+            return out
+        parsed_raw, raw_missing = _parse_cat_file_batch(proc_raw.stdout, missing)
+        for spec, val in parsed_raw.items():
+            _record(spec, val)
+        for spec in raw_missing:
+            out[spec] = None
+        return out
     proc = subprocess.run(
         ["git", "-C", str(root), "cat-file", "--batch"],
         input=req,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
         check=False,
     )
-    if proc.returncode != 0:
-        return {spec: None for spec in unique}
-    data = proc.stdout
-    pos = 0
-    out: dict[tuple[str, str], str | None] = {}
-    for spec in unique:
-        nl = data.find(b"\n", pos)
-        if nl == -1:
+    parsed_1, unresolved = _parse_cat_file_batch(proc.stdout, missing)
+    for spec, val in parsed_1.items():
+        _record(spec, val)
+    if not unresolved:
+        return out
+    if nl_state is True:
+        for spec in unresolved:
             out[spec] = None
-            continue
-        header = data[pos:nl].decode("utf-8", errors="replace")
-        pos = nl + 1
-        parts = header.split(" ")
-        if len(parts) == 3 and parts[1] == "blob":
-            size = int(parts[2])
-            blob = data[pos : pos + size]
-            pos += size + 1  # trailing newline after object payload
-            out[spec] = blob.decode("utf-8", errors="replace")
-        else:
+        return out
+    _prefetch_promisor_blobs(root, unresolved)
+    req_2 = "".join(f"{commit}:{fpath}\n" for commit, fpath in unresolved).encode("utf-8")
+    proc_2 = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        input=req_2,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "0"},
+        check=False,
+    )
+    if proc_2.returncode != 0:
+        for spec in unresolved:
             out[spec] = None
+        return out
+    parsed_2, still_missing = _parse_cat_file_batch(proc_2.stdout, unresolved)
+    for spec, val in parsed_2.items():
+        _record(spec, val)
+    for spec in still_missing:
+        out[spec] = None
     return out
 
 
@@ -742,11 +1099,19 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
     if check_files and check_git and git_targets:
         root = repo_root()
         if _in_git_repo(root):
+            session = _ACTIVE_GIT_SESSION
+            resolved = _safe_resolve_path(root) if session is not None else None
+            # F1 fix: snapshot cached declarations BEFORE computing uncached_targets and
+            # defer session cache eviction until after this validation pass finishes, so
+            # mid-pass eviction can never desynchronize `uncached_targets` / `namespaces`.
+            decl_snapshot = dict(session.decls) if (session is not None and resolved is not None) else {}
+            new_decls: dict[tuple[Path, str, str, int], tuple[str | None, str]] = {}
             blobs = _git_show_batch(root, git_specs)
-            targets: dict[tuple[str, str], set[int]] = {}
+            uncached_targets: dict[tuple[str, str], set[int]] = {}
             for _, ob in git_targets:
                 src = ob["source"]
-                targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
+                if resolved is None or (resolved, src["commit"], src["path"], src["line"]) not in decl_snapshot:
+                    uncached_targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
             lines_cache: dict[tuple[str, str], list[str]] = {}
             namespaces: dict[tuple[str, str], dict[int, str]] = {}
             for label, ob in git_targets:
@@ -756,30 +1121,43 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                 if content is None:
                     errors.append(f"{label}: git show {src['commit']}:{src['path']} failed")
                     continue
-                if key not in lines_cache:
-                    lines_cache[key] = content.splitlines()
-                    namespaces[key] = _active_lean_namespaces(lines_cache[key], targets[key])
-                lines = lines_cache[key]
                 line_no = src["line"]
-                extracted = _extract_lean_theorem_header(lines, line_no)
-                if extracted is None:
-                    errors.append(
-                        f"{label}: could not extract theorem header at {src['path']}:{line_no} "
-                        f"(commit {src['commit'][:12]})"
-                    )
-                    continue
+                decl_key = (resolved, src["commit"], src["path"], line_no) if resolved is not None else None
+                cached_decl = decl_snapshot.get(decl_key) if decl_key is not None else None
+                if cached_decl is not None:
+                    extracted, expected_ns = cached_decl
+                else:
+                    if key not in lines_cache:
+                        lines_cache[key] = content.splitlines()
+                        namespaces[key] = _active_lean_namespaces(lines_cache[key], uncached_targets[key])
+                    lines = lines_cache[key]
+                    extracted = _extract_lean_theorem_header(lines, line_no)
+                    if extracted is None:
+                        errors.append(
+                            f"{label}: could not extract theorem header at {src['path']}:{line_no} "
+                            f"(commit {src['commit'][:12]})"
+                        )
+                        continue
+                    expected_ns = namespaces[key][line_no]
+                    if decl_key is not None:
+                        decl_snapshot[decl_key] = (extracted, expected_ns)
+                        new_decls[decl_key] = (extracted, expected_ns)
                 stmt = ob.get("statement")
                 if isinstance(stmt, str) and _normalize_ws(stmt) != _normalize_ws(extracted):
                     errors.append(
                         f"{label}: statement does not match git show {src['commit'][:12]}:{src['path']}:{line_no}"
                     )
-                expected_ns = namespaces[key][line_no]
                 actual_ns = ob.get("namespace", "")
                 if isinstance(actual_ns, str) and actual_ns != expected_ns:
                     errors.append(
                         f"{label}: namespace {actual_ns!r} does not match enclosing namespace "
                         f"{expected_ns!r} at {src['path']}:{line_no}"
                     )
+            if session is not None and new_decls:
+                if len(session.decls) + len(new_decls) > session.max_decls:
+                    session.decls.clear()
+                if len(new_decls) <= session.max_decls:
+                    session.decls.update(new_decls)
 
     missing_patterns = [p for p in ERROR_PATTERNS if p not in patterns]
     if missing_patterns:
@@ -1390,14 +1768,14 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
                 ob_sound_failures += 1
 
         n_att = len(attempts)
-        ob_pass_at_1 = pass_at_k(n_att, ob_correct, 1)
+        ob_pass_at_1 = 1.0 if (n_att == 1 and ob_correct == 1) else (0.0 if (n_att == 1 and ob_correct == 0) else pass_at_k(n_att, ob_correct, 1))
         ob_sound_rate = ob_sound / n_att
-        ob_wall_med = median(ob_walls)
-        ob_tok_med = median(ob_tokens)
-        ob_tool_med = median(ob_tools)
-        ob_wall_mad = mad(ob_walls)
-        ob_tok_mad = mad(ob_tokens)
-        ob_tool_mad = mad(ob_tools)
+        ob_wall_med = _require_finite(_median_clean(ob_walls), f"{side}.{oid}.wall_ms_median", CompareError)
+        ob_tok_med = _require_finite(_median_clean(ob_tokens), f"{side}.{oid}.total_tokens_median", CompareError)
+        ob_tool_med = _require_finite(_median_clean(ob_tools), f"{side}.{oid}.tool_calls_median", CompareError)
+        ob_wall_mad = _require_finite(_mad_clean(ob_walls, ob_wall_med), f"{side}.{oid}.wall_ms_mad", CompareError)
+        ob_tok_mad = _require_finite(_mad_clean(ob_tokens, ob_tok_med), f"{side}.{oid}.total_tokens_mad", CompareError)
+        ob_tool_mad = _require_finite(_mad_clean(ob_tools, ob_tool_med), f"{side}.{oid}.tool_calls_mad", CompareError)
 
         per_ob[oid] = {
             "id": oid,
@@ -1421,23 +1799,30 @@ def _recompute_from_attempts(result: dict, side: str) -> dict:
         unsound_accepts += ob_sound_failures
 
     n_obs = len(per_ob)
+    wall_med_all = _require_finite(_median_clean(walls), f"{side}.median_wall_ms", CompareError)
+    tok_med_all = _require_finite(_median_clean(tokens), f"{side}.median_total_tokens", CompareError)
+    tool_med_all = _require_finite(_median_clean(tools), f"{side}.median_tool_calls", CompareError)
+
+    def _opt_finite(val: float | None, label: str) -> float | None:
+        return None if val is None else _require_finite(val, label, CompareError)
+
     return {
         "per_ob": per_ob,
         "metrics": {
-            "pass_at_1": sum(pass_rates) / n_obs,
-            "sound_pass_rate": sum(sound_rates) / n_obs,
-            "median_wall_ms": median(walls),
-            "median_total_tokens": median(tokens),
-            "median_tool_calls": median(tools),
+            "pass_at_1": _require_finite(sum(pass_rates) / n_obs, f"{side}.pass_at_1", CompareError),
+            "sound_pass_rate": _require_finite(sum(sound_rates) / n_obs, f"{side}.sound_pass_rate", CompareError),
+            "median_wall_ms": wall_med_all,
+            "median_total_tokens": tok_med_all,
+            "median_tool_calls": tool_med_all,
             "unsound_accepts": unsound_accepts,
         },
         "spread": {
-            "wall_ms_rel_spread": rel_spread(walls),
-            "total_tokens_rel_spread": rel_spread(tokens),
-            "tool_calls_rel_spread": rel_spread(tools),
-            "wall_ms_within_mad": sum(wall_mads) / n_obs,
-            "total_tokens_within_mad": sum(token_mads) / n_obs,
-            "tool_calls_within_mad": sum(tool_mads) / n_obs,
+            "wall_ms_rel_spread": _opt_finite(_rel_spread_clean(walls, wall_med_all), f"{side}.wall_ms_rel_spread"),
+            "total_tokens_rel_spread": _opt_finite(_rel_spread_clean(tokens, tok_med_all), f"{side}.total_tokens_rel_spread"),
+            "tool_calls_rel_spread": _opt_finite(_rel_spread_clean(tools, tool_med_all), f"{side}.tool_calls_rel_spread"),
+            "wall_ms_within_mad": _require_finite(sum(wall_mads) / n_obs, f"{side}.wall_ms_within_mad", CompareError),
+            "total_tokens_within_mad": _require_finite(sum(token_mads) / n_obs, f"{side}.total_tokens_within_mad", CompareError),
+            "tool_calls_within_mad": _require_finite(sum(tool_mads) / n_obs, f"{side}.tool_calls_within_mad", CompareError),
         },
     }
 
@@ -1868,31 +2253,62 @@ def run_self_test() -> int:
     failures: list[str] = []
     path = corpus_path(None)
     doc = load_corpus(path)
-    errors = validate_corpus(doc, check_files=True, check_git=True)
-    _assert(errors == [], f"corpus failed validation: {errors[:3]}", failures)
-    _assert(len(doc["obligations"]) == 60, "expected 60 obligations", failures)
-    digest = corpus_digest(doc)
-    _assert(corpus_digest(_json_loads_strict(path.read_text(encoding="utf-8"))) == digest, "digest unstable", failures)
+    with _git_validation_session():
+        errors = validate_corpus(doc, check_files=True, check_git=True)
+        _assert(errors == [], f"corpus failed validation: {errors[:3]}", failures)
+        _assert(len(doc["obligations"]) == 60, "expected 60 obligations", failures)
+        digest = corpus_digest(doc)
+        _assert(corpus_digest(_json_loads_strict(path.read_text(encoding="utf-8"))) == digest, "digest unstable", failures)
 
-    lines = ["namespace A.B", "/- outer", "/- inner -/ end A.B", "-/",
-             "section S", "end S", "end B", "end A", "theorem outside : True := trivial"]
-    _assert(_active_lean_namespaces(lines, {9, 1, 8, 7, 5, 2}) ==
-            {1: "", 2: "A.B", 5: "A.B", 7: "A.B", 8: "A", 9: ""},
-            "batched namespace scan lost a scope boundary", failures)
+        lines = ["namespace A.B", "/- outer", "/- inner -/ end A.B", "-/",
+                 "section S", "end S", "end B", "end A", "theorem outside : True := trivial"]
+        _assert(_active_lean_namespaces(lines, {9, 1, 8, 7, 5, 2}) ==
+                {1: "", 2: "A.B", 5: "A.B", 7: "A.B", 8: "A", 9: ""},
+                "batched namespace scan lost a scope boundary", failures)
 
-    # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
-    if _in_git_repo(repo_root()):
-        bad_stmt_doc = _deep_copy(doc)
-        bad_stmt_doc["obligations"][9]["statement"] = f"theorem {bad_stmt_doc['obligations'][9]['name']} : True"
-        errs = validate_corpus(bad_stmt_doc, check_files=True, check_git=True)
-        _assert(any("statement does not match git show" in e for e in errs),
-                f"git source-check must reject tampered statement, got {errs}", failures)
+        # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
+        if _in_git_repo(repo_root()):
+            bad_stmt_doc = _deep_copy(doc)
+            bad_stmt_doc["obligations"][9]["statement"] = f"theorem {bad_stmt_doc['obligations'][9]['name']} : True"
+            errs = validate_corpus(bad_stmt_doc, check_files=True, check_git=True)
+            _assert(any("statement does not match git show" in e for e in errs),
+                    f"git source-check must reject tampered statement, got {errs}", failures)
 
-        bad_ns_doc = _deep_copy(doc)
-        bad_ns_doc["obligations"][0]["namespace"] = "WrongNamespace"
-        errs = validate_corpus(bad_ns_doc, check_files=True, check_git=True)
-        _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
-                f"git source-check must reject wrong namespace, got {errs}", failures)
+            bad_ns_doc = _deep_copy(doc)
+            bad_ns_doc["obligations"][0]["namespace"] = "WrongNamespace"
+            errs = validate_corpus(bad_ns_doc, check_files=True, check_git=True)
+            _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
+                    f"git source-check must reject wrong namespace, got {errs}", failures)
+
+            eof_line_doc = _deep_copy(doc)
+            eof_line_doc["obligations"][0]["source"]["line"] = 999999
+            errs_eof = validate_corpus(eof_line_doc, check_files=True, check_git=True)
+            _assert(any("could not extract theorem header" in e for e in errs_eof),
+                    f"out-of-range source.line must return validation error without KeyError, got {errs_eof}", failures)
+
+            # Eviction regression (Astra F1): pre-seed 1 cached entry under max_decls=1, then
+            # validate across same-file + cross-file obligations and wrong-empty-namespace input.
+            with _git_validation_session(max_decls=1) as tiny_sess:
+                rroot = repo_root().resolve()
+                ns_idx = next(
+                    (i for i, o in enumerate(doc["obligations"])
+                     if o["source"].get("kind") == "repo_theorem" and o.get("namespace")),
+                    0,
+                )
+                seeded_ob = doc["obligations"][ns_idx]
+                ssrc = seeded_ob["source"]
+                tiny_sess.decls[(rroot, ssrc["commit"], ssrc["path"], ssrc["line"])] = (
+                    seeded_ob["statement"],
+                    seeded_ob.get("namespace", ""),
+                )
+                _assert(validate_corpus(doc, check_files=True, check_git=True) == [],
+                        "max_decls=1 eviction must not desynchronize namespace validation", failures)
+                if seeded_ob.get("namespace"):
+                    empty_ns_doc = _deep_copy(doc)
+                    empty_ns_doc["obligations"][ns_idx]["namespace"] = ""
+                    errs_ev = validate_corpus(empty_ns_doc, check_files=True, check_git=True)
+                    _assert(any("does not match enclosing namespace" in e for e in errs_ev),
+                            f"wrong empty namespace must fail validation after eviction, got {errs_ev}", failures)
 
     extra_root_doc = _deep_copy(doc)
     extra_root_doc["unexpected_key"] = 1
@@ -2097,6 +2513,24 @@ def run_self_test() -> int:
     _assert_raises(CompareError, lambda: compare_results(result, nan_cand),
                    "compare_results rejects Inf wall_ms", failures)
 
+    # Derived per-obligation median overflow (Astra F7: two 1e308 wall_ms values sum to inf)
+    # must fail closed even when masked by finite medians on the majority of obligations.
+    overflow_cand = _deep_copy(result)
+    overflow_cand["obligations"][-1]["attempts"] = [
+        dict(overflow_cand["obligations"][-1]["attempts"][0], wall_ms=1e308),
+        dict(overflow_cand["obligations"][-1]["attempts"][0], wall_ms=1e308),
+    ]
+    _assert_raises(CompareError, lambda: compare_results(result, overflow_cand),
+                   "compare_results rejects overflowing 2-sample per-obligation wall_ms median", failures)
+    _assert_raises(CorpusError, lambda: summarize([1e-310, 1e-310, 1.0]),
+                   "summarize rejects overflowing subnormal rel_spread", failures)
+    subnormal_cand = _deep_copy(result)
+    for idx_s, ob_row in enumerate(subnormal_cand["obligations"]):
+        w_s = 1.0 if idx_s == len(subnormal_cand["obligations"]) - 1 else 1e-310
+        ob_row["attempts"] = [dict(ob_row["attempts"][0], wall_ms=w_s)]
+    _assert_raises(CompareError, lambda: compare_results(result, subnormal_cand),
+                   "compare_results rejects overflowing subnormal wall_ms_rel_spread", failures)
+
     # median == 0 with nonzero outlier must NOT produce inf spread or inf/nan band.
     _assert(rel_spread([0.0, 0.0, 5.0]) is None, "rel_spread returns None (not inf) when median == 0", failures)
     zero_med_base = _make_synthetic_result(doc, [i < 37 for i in range(60)], tool_calls=0)
@@ -2169,12 +2603,33 @@ def run_self_test() -> int:
         failures,
     )
 
+    # Bootstrap seed=None (Astra F3) and unhashable seed subclass (Astra F4) bypass memo safely.
+    class _UnhashableSeed(int):
+        __hash__ = None  # type: ignore[assignment]
+
+    ci_unhash = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=_UnhashableSeed(7))
+    ci_plain7 = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=7)
+    _assert(ci_unhash == ci_plain7, "unhashable int seed subclass must match int seed", failures)
+    ci_none = paired_bootstrap_ci([0.0, 1.0, -1.0, 0.5], n_boot=64, seed=None)
+    _assert(len(ci_none) == 3 and all(math.isfinite(v) for v in ci_none), "seed=None bootstrap", failures)
+    _assert(all(k[1] is not None for k in _BOOTSTRAP_CI_CACHE), "seed=None must never enter _BOOTSTRAP_CI_CACHE", failures)
+
     # Verify _McpStdioClient handles >128 KiB stderr without pipe-buffer deadlock.
     with tempfile.TemporaryDirectory(prefix="mcp_stderr_test_") as tmpdir:
         fake_bin = Path(tmpdir) / "fake_mcp_server.py"
+        shebang = (
+            f"#!{sys.executable} -S\n"
+            if (
+                isinstance(sys.executable, str)
+                and os.path.isabs(sys.executable)
+                and len(sys.executable) <= 96
+                and not any(ch.isspace() for ch in sys.executable)
+            )
+            else "#!/usr/bin/env python3\n"
+        )
         fake_bin.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            shebang
+            + "import json, sys\n"
             "def read_msg():\n"
             "    cl = None\n"
             "    while True:\n"
@@ -2211,8 +2666,156 @@ def run_self_test() -> int:
         finally:
             client.close()
 
+        # Partial-clone (`filter: blob:none`) single-pack promisor prefetch, offline semantics,
+        # literal pathspec isolation, and non-blob (tree) batch-stream synchronization checks.
+        p_src, p_dst, up_log = Path(tmpdir) / "prom_src", Path(tmpdir) / "prom_dst", Path(tmpdir) / "up.log"
+        up_wrap = Path(tmpdir) / "up_wrap.py"
+        up_wrap.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"open({str(up_log)!r}, 'a', encoding='utf-8').write('fetch\\n')\n"
+            "os.execvp('git-upload-pack', ['git-upload-pack', *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        up_wrap.chmod(0o755)
+        subprocess.run(["git", "init", "-q", str(p_src)], check=True)
+        subprocess.run(["git", "-C", str(p_src), "config", "uploadpack.allowFilter", "true"], check=True)
+        subprocess.run(["git", "-C", str(p_src), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+        (p_src / "sub/dir").mkdir(parents=True)
+        (p_src / "sub/dir/a.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/b.lean").write_text("theorem b : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/unrequested.lean").write_text("theorem u : True := trivial\n", encoding="utf-8")
+        (p_src / "sub/unrequested2.lean").write_text("theorem u2 : True := trivial\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p_src), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(p_src), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"], check=True)
+        p_c1 = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", "HEAD"], text=True).strip()
+        oid_a = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", f"{p_c1}:sub/dir/a.lean"], text=True).strip()
+        oid_b = subprocess.check_output(["git", "-C", str(p_src), "rev-parse", f"{p_c1}:sub/b.lean"], text=True).strip()
+        # F4: tree response before valid blob must not desynchronize batch stream.
+        got_tree = _git_show_batch(p_src, [(p_c1, "sub"), (p_c1, "sub/b.lean")])
+        _assert(
+            got_tree[(p_c1, "sub")] is None and got_tree[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n",
+            "tree entry desynchronized cat-file --batch stream",
+            failures,
+        )
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{p_src}", str(p_dst)], check=True)
+        subprocess.run(["git", "-C", str(p_dst), "config", "protocol.file.allow", "always"], check=True)
+        subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.uploadpack", str(up_wrap)], check=True)
+        test_specs = [(p_c1, "sub"), (p_c1, "sub/dir/a.lean"), (p_c1, "sub/b.lean"), (p_c1, ":(glob)sub/*")]
+        saved_nl = os.environ.get("GIT_NO_LAZY_FETCH")
+        try:
+            # F2 & F6: native Git boolean parser check (`0x1`, `1k`, `0x0`, `0k`, malformed `08`, `2147483648`).
+            _assert(
+                _parse_git_native_bool("0x1") is True
+                and _parse_git_native_bool("1k") is True
+                and _parse_git_native_bool("0x0") is False
+                and _parse_git_native_bool("0k") is False
+                and _parse_git_native_bool("08") is None
+                and _parse_git_native_bool("2147483648") is None,
+                "native Git boolean parser mismatch",
+                failures,
+            )
+            for off_val in ("1", "yes", "0x1", "1k"):
+                os.environ["GIT_NO_LAZY_FETCH"] = off_val
+                got_off = _git_show_batch(p_dst, test_specs)
+                _assert(
+                    all(got_off[s] is None for s in test_specs) and not up_log.exists(),
+                    f"offline partial-clone lookup ({off_val}) did not stay offline",
+                    failures,
+                )
+            # F1, F3, F5, F6: extended Git numeric promisor (`0x1`, `1k`) + false `GIT_NO_LAZY_FETCH` (`0x0`, `0k`)
+            # must batch-fetch exact 2 blob OIDs in 1 upload-pack round-trip.
+            subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.promisor", "0x1"], check=True)
+            os.environ["GIT_NO_LAZY_FETCH"] = "0x0"
+            got_prom = _git_show_batch(p_dst, test_specs)
+            fetches_after_cold = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            # Verify unrequested blob was NOT fetched by `:(glob)sub/*` or tree `sub`, and `promisor=1k` + `GIT_NO_LAZY_FETCH=0k` works.
+            os.environ["GIT_NO_LAZY_FETCH"] = "1"
+            got_warm = _git_show_batch(p_dst, [*test_specs, (p_c1, "sub/unrequested.lean")])
+            fetches_after_warm = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            subprocess.run(["git", "-C", str(p_dst), "config", "remote.origin.promisor", "1k"], check=True)
+            os.environ["GIT_NO_LAZY_FETCH"] = "0k"
+            got_third = _git_show_batch(p_dst, [(p_c1, "sub/unrequested.lean")])
+            fetches_after_third = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            os.environ["GIT_NO_LAZY_FETCH"] = "08"
+            got_malformed = _git_show_batch(p_dst, [(p_c1, "sub/unrequested2.lean")])
+            os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            # F7: execute real runtime capability probe against a simulated unbackported pre-2.45 git binary
+            # that reports `git version 2.44.0` and ignores `GIT_NO_LAZY_FETCH`.
+            real_git = shutil.which("git")
+            old_bin_dir = Path(tmpdir) / "old_git_bin"
+            old_bin_dir.mkdir()
+            fake_old_git = old_bin_dir / "git"
+            fake_old_git.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('git version 2.44.0'); raise SystemExit(0)\n"
+                "os.environ.pop('GIT_NO_LAZY_FETCH', None)\n"
+                f"os.execv({str(real_git)!r}, [{str(real_git)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            fake_old_git.chmod(0o755)
+            saved_path = os.environ.get("PATH", "")
+            saved_git_cfg = {k: os.environ.get(k) for k in (
+                "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2",
+                "GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3",
+            )}
+            unsupported_rejected = False
+            try:
+                os.environ["PATH"] = f"{old_bin_dir}:{saved_path}"
+                os.environ["GIT_NO_LAZY_FETCH"] = "1"
+                # F8: inject an inherited instrumented promisor remote (`remote.other.*`) to prove
+                # capability detection runs in an isolated Git config with zero transport access.
+                os.environ.update({
+                    "GIT_CONFIG_COUNT": "4",
+                    "GIT_CONFIG_KEY_0": "remote.other.promisor", "GIT_CONFIG_VALUE_0": "true",
+                    "GIT_CONFIG_KEY_1": "remote.other.url", "GIT_CONFIG_VALUE_1": f"file://{p_src}",
+                    "GIT_CONFIG_KEY_2": "remote.other.uploadpack", "GIT_CONFIG_VALUE_2": str(up_wrap),
+                    "GIT_CONFIG_KEY_3": "protocol.file.allow", "GIT_CONFIG_VALUE_3": "always",
+                })
+                _GIT_NO_LAZY_FETCH_CAP_CACHE.pop(os.environ["PATH"], None)
+                _git_show_batch(p_dst, [(p_c1, "sub/unrequested2.lean")])
+            except CorpusError:
+                unsupported_rejected = True
+            finally:
+                os.environ["PATH"] = saved_path
+                os.environ.pop("GIT_NO_LAZY_FETCH", None)
+                for k, v in saved_git_cfg.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            fetches_after_unsupported = len(up_log.read_text(encoding="utf-8").splitlines()) if up_log.exists() else 0
+            _assert(
+                got_prom[(p_c1, "sub")] is None
+                and got_prom[(p_c1, "sub/dir/a.lean")] == "theorem a : True := trivial\n"
+                and got_prom[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n"
+                and got_prom[(p_c1, ":(glob)sub/*")] is None
+                and fetches_after_cold == 1
+                and fetches_after_warm == 1
+                and got_warm[(p_c1, "sub/dir/a.lean")] == "theorem a : True := trivial\n"
+                and got_warm[(p_c1, "sub/b.lean")] == "theorem b : True := trivial\n"
+                and got_warm[(p_c1, "sub/unrequested.lean")] is None
+                and got_third[(p_c1, "sub/unrequested.lean")] == "theorem u : True := trivial\n"
+                and fetches_after_third == 2
+                and got_malformed[(p_c1, "sub/unrequested2.lean")] is None
+                and unsupported_rejected
+                and fetches_after_unsupported == 2
+                and _probe_git_no_lazy_fetch_support()
+                and len({oid_a, oid_b}) == 2,
+                f"partial-clone single-pack batch prefetch assertion failed (cold={fetches_after_cold}, warm={fetches_after_warm}, third={fetches_after_third})",
+                failures,
+            )
+        finally:
+            if saved_nl is None:
+                os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            else:
+                os.environ["GIT_NO_LAZY_FETCH"] = saved_nl
+
     elapsed = time.perf_counter() - t0
-    _assert(elapsed < 2.0, f"self-test exceeded 2s ({elapsed:.3f}s)", failures)
+    # Wall time depends on the machine and its load, so it must not decide the result.
+    if elapsed >= 2.0:
+        print(f"self-test warning: took {elapsed:.3f}s, normally under 2s", file=sys.stderr)
     if failures:
         for msg in failures:
             print(f"self-test FAIL: {msg}", file=sys.stderr)

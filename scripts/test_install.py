@@ -23,6 +23,7 @@ class InstallTest(unittest.TestCase):
         fake = self.root / "turbo-lean"
         fake.write_text("#!/bin/sh\necho 'turbo-lean 0.1.0 (deadbeef)'\n")
         fake.chmod(0o755)
+        self.stub("readelf", "echo '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]'")
         self.stub("nm", "exit 0")
         self.stub("gh", 'test "$1 $2" = "attestation verify" && test -f "$3" && test "$4" = --repo && test "$5" = Th0rgal/turbo-lean')
         self.stub("objdump", self.objdump(("0x00", "GLIBC_2.34")))
@@ -178,6 +179,17 @@ esac''')
         self.stub("objdump", objdump)
         return subprocess.run(["bash", ROOT / "scripts/release_binary.sh", "gate", self.root / "turbo-lean", os_name],
                               env=self.env, capture_output=True, text=True)
+
+    def test_linux_interpreter(self):
+        for loader in ("/lib/ld-linux-aarch64.so.1", "/nix/store/private/lib/ld-linux-x86-64.so.2", ""):
+            with self.subTest(loader=loader):
+                self.stub("readelf", f"echo '[Requesting program interpreter: {loader}]'" if loader else "exit 0")
+                proc = self.gate(self.objdump())
+                if loader.startswith("/lib/"):
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("unexpected Linux ELF interpreter", proc.stderr)
 
     def test_glibc_gate(self):
         self.assertEqual(self.gate(self.objdump(("0x00", "GLIBC_2.34"), ("0x02", "GLIBC_2.39"), ("0x00", "GLIBC_PRIVATE"))).returncode, 0)

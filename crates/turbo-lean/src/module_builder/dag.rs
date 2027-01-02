@@ -25,6 +25,15 @@ pub enum LeanOptionValue {
     Str(String),
 }
 pub type LeanOptionsMap = BTreeMap<LeanName, LeanOptionValue>;
+/// `LeanOptionsMap` as `[[name_parts, value], …]`: JSON object keys must be strings.
+mod lean_options_pairs {
+    use super::{Deserialize, LeanName, LeanNamePart, LeanOptionValue, LeanOptionsMap};
+    pub fn serialize<S: serde::Serializer>(m: &LeanOptionsMap, s: S) -> Result<S::Ok, S::Error> { s.collect_seq(m.iter().map(|(k, v)| (&k.0, v))) }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LeanOptionsMap, D::Error> {
+        Ok(Vec::<(Vec<LeanNamePart>, LeanOptionValue)>::deserialize(d)?.into_iter().map(|(k, v)| (LeanName(k), v)).collect())
+    }
+}
+
 impl Serialize for LeanName {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -87,6 +96,7 @@ pub struct LeanLibConfig {
     pub globs: Vec<GlobSpec>,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     pub precompile_modules: Option<bool>,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
@@ -195,6 +205,7 @@ pub struct LeanExeConfig {
     pub support_interpreter: bool,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
     /// platform-dependent inputs).
@@ -266,6 +277,7 @@ pub struct PackageConfig {
     pub packages_dir: PathBuf,
     pub more_lean_args: Vec<String>,
     pub weak_lean_args: Vec<String>,
+    #[serde(with = "lean_options_pairs")]
     pub lean_options: LeanOptionsMap,
     pub precompile_modules: bool,
     /// `platformIndependent` (`None` = unset, `Some(false)` traces the platform, `Some(true)` drops
@@ -341,6 +353,10 @@ pub struct HeaderInfo {
     pub import_specs: Vec<ParsedImport>,
 }
 /// A single module node in the resolved compilation DAG.
+fn default_uses_include_str() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleNode {
     pub module_name: String,
@@ -361,6 +377,8 @@ pub struct ModuleNode {
     pub ilean_path: PathBuf,
     pub c_path: PathBuf,
     pub is_module: bool,
+    #[serde(default = "default_uses_include_str")]
+    pub uses_include_str: bool,
     pub has_prelude: bool,
     pub needs_c: bool,
     pub needs_co_export: bool,
@@ -1106,7 +1124,7 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
     let mut depth = 0usize;
     while ptr != 1 {
         depth += 1;
-        if depth > 256 || (ptr & 1) != 0 || ptr < base_addr {
+        if depth > 256 || ptr < base_addr || (ptr - base_addr) % 8 != 0 {
             return None;
         }
         let off = usize::try_from(ptr - base_addr).ok()?;
@@ -1115,7 +1133,7 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
             1 => {
                 let pre_ptr = read_le_u64_at(bytes, off.checked_add(8)?)?;
                 let str_ptr = read_le_u64_at(bytes, off.checked_add(16)?)?;
-                if (str_ptr & 1) != 0 || str_ptr < base_addr {
+                if str_ptr < base_addr || (str_ptr - base_addr) % 8 != 0 {
                     return None;
                 }
                 let str_off = usize::try_from(str_ptr - base_addr).ok()?;
@@ -1129,6 +1147,9 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
                 }
                 let data_start = str_off.checked_add(32)?;
                 let data_end = data_start.checked_add(m_size - 1)?;
+                if *bytes.get(data_end)? != 0 {
+                    return None;
+                }
                 let raw_part = std::str::from_utf8(bytes.get(data_start..data_end)?).ok()?;
                 rev_parts.push(format_lean_name_part(raw_part));
                 ptr = pre_ptr;
@@ -1160,10 +1181,28 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
     let root_ptr_off = olean_root_ptr_offset(bytes)?;
     let base_addr = read_le_u64_at(bytes, 80)?;
     let root_ptr = read_le_u64_at(bytes, root_ptr_off)?;
-    if (root_ptr & 1) != 0 || root_ptr < base_addr {
+    // The framed data starts at 96 and includes its own eight-byte root slot.
+    // Lean writes two empty u32 tables for ordinary modules. Closure-bearing
+    // regions are outside the scope of this reader. The v2 rollback is unframed.
+    let end = if root_ptr_off == 96 {
+        let data_size = usize::try_from(read_le_u64_at(bytes, 88)?).ok()?;
+        let end = root_ptr_off.checked_add(data_size)?;
+        if bytes.get(end..)? != [0; 8] {
+            return None;
+        }
+        end
+    } else {
+        bytes.len()
+    };
+    // Rebase every pointer at the first possible object. Even nested name and
+    // string reads are now bounded by the data, excluding root slot and trailer.
+    let first = root_ptr_off + 8;
+    let bytes = bytes.get(first..end)?;
+    let base_addr = base_addr.checked_add(first as u64)?;
+    let root_off = usize::try_from(root_ptr.checked_sub(base_addr)?).ok()?;
+    if root_off % 8 != 0 {
         return None;
     }
-    let root_off = usize::try_from(root_ptr - base_addr).ok()?;
     let root_num_objs = *bytes.get(root_off.checked_add(6)?)?;
     let root_tag = *bytes.get(root_off.checked_add(7)?)?;
     if root_tag != 0 || root_num_objs < 5 {
@@ -1172,7 +1211,7 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
     let imports_ptr = read_le_u64_at(bytes, root_off.checked_add(8)?)?;
     let is_mod_off = root_off.checked_add(8 + (root_num_objs as usize) * 8)?;
     let is_module = *bytes.get(is_mod_off)? != 0;
-    if (imports_ptr & 1) != 0 || imports_ptr < base_addr {
+    if imports_ptr < base_addr || (imports_ptr - base_addr) % 8 != 0 {
         return None;
     }
     let arr_off = usize::try_from(imports_ptr - base_addr).ok()?;
@@ -1184,10 +1223,11 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
         return None;
     }
     let elems_base = arr_off.checked_add(24)?;
+    bytes.get(elems_base..elems_base.checked_add(arr_sz * 8)?)?;
     let mut out = Vec::with_capacity(arr_sz);
     for idx in 0..arr_sz {
         let elem_ptr = read_le_u64_at(bytes, elems_base.checked_add(idx * 8)?)?;
-        if (elem_ptr & 1) != 0 || elem_ptr < base_addr {
+        if elem_ptr < base_addr || (elem_ptr - base_addr) % 8 != 0 {
             return None;
         }
         let imp_off = usize::try_from(elem_ptr - base_addr).ok()?;
@@ -1217,6 +1257,18 @@ pub(super) static LEAN_INFO_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (St
 
 const LEAN_GITHASH_CACHE_SCHEMA: &str = "lean_githash_v1";
 const LAKE_MAT_CACHE_SCHEMA: &str = "lake_mat_v1";
+const RECIPE_CERT_SCHEMA: u32 = 1;
+const RECIPE_CERT_SUBDIR: &str = "recipe_v1";
+type RecipeId = [u8; 32];
+
+/// Persisted, content-addressed workspace recipe: the complete pre-materialization `ProjectConfig`
+/// plus the output-ownership flags serde skips on `PackageConfig`; checksummed `(schema,id,cfg,ownership)`.
+#[derive(Serialize, Deserialize)]
+struct RecipeCertificate { schema: u32, id: RecipeId, cfg: ProjectConfig, ownership: Vec<(bool, bool)>, entry_blake3: [u8; 32] }
+
+fn recipe_cert_checksum(schema: u32, id: &RecipeId, cfg: &ProjectConfig, ownership: &[(bool, bool)]) -> Option<[u8; 32]> { serde_json::to_vec(&(schema, id, cfg, ownership)).ok().map(|b| *blake3::hash(&b).as_bytes()) }
+
+fn recipe_cert_locator(canon_root: &Path) -> String { format!("{}.json", blake3::hash(canon_root.as_os_str().as_encoded_bytes()).to_hex()) }
 
 #[derive(Serialize, Deserialize)]
 struct LeanGithashCacheEntry {
@@ -1551,28 +1603,43 @@ pub(crate) const FLEET_SYSTEM_ELAN_ROOTS: [&str; 7] = [
     "/opt/orb/elan",
 ];
 
-/// Offset of the `.olean` root object pointer for the header layout version in `bytes[5]`:
-/// v2 (Lean <= 4.36) stores it at 88..96; v4 (Lean 4.37+) inserts an 8-byte region-size field
-/// at 88..96 and stores it at 96..104. The magic, version string (7..40), githash (40..80), and
-/// `base_addr` (80..88) are shared. Any other version (including v3 `allowClosures` regions)
-/// fails closed with `None`. Callers bounds-check the pointer read itself.
+/// Layout of an official Lean module, including the compiler's representation flags.
+/// This checks the 80-byte prefix only. The caller still compares the recorded git
+/// hash with the selected compiler. The complete import reader also checks framing.
 pub(crate) fn olean_root_ptr_offset(bytes: &[u8]) -> Option<usize> {
-    match (bytes.get(0..5)?, bytes.get(5)?) {
-        (b"olean", 2) => Some(88),
-        (b"olean", 4) => Some(96),
+    let hdr = bytes.get(..80)?;
+    if !hdr.starts_with(b"olean") || !hdr[40..80].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let field = &hdr[7..40];
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if !field[len..].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let version = std::str::from_utf8(&field[..len]).ok()?;
+    let (minor, patch) = version.strip_prefix("4.")?.split_once('.')?;
+    let patch = match patch.split_once('-') {
+        Some((patch, suffix)) if !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) => patch,
+        Some(_) => return None,
+        None => patch,
+    };
+    if [minor, patch].iter().any(|part| {
+        part.is_empty() || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return None;
+    }
+    match (hdr[5], hdr[6], minor.parse::<u32>().ok()?) {
+        (2, 1, 0..=36) => Some(88),
+        (4, 1, 37) => Some(96),
         _ => None,
     }
 }
 
 pub(crate) fn parse_olean_header_version_and_githash(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.len() < 80 {
-        return None;
-    }
     olean_root_ptr_offset(bytes)?;
     let gh_bytes = &bytes[40..80];
-    if !gh_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
     let ver_end = bytes[7..40]
         .iter()
         .position(|&b| b == 0)
@@ -2402,6 +2469,7 @@ pub(crate) fn parse_lake_manifest_str(
     raw: &str,
     is_untrusted: bool,
 ) -> Result<(PathBuf, Vec<ManifestPackageEntry>, Option<String>)> {
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let val: serde_json::Value = serde_json::from_str(raw)
         .with_context(|| format!("Invalid JSON in {}", manifest_path.display()))?;
     let manifest_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
@@ -3358,6 +3426,7 @@ pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &st
         return Ok(());
     }
     if raw == "." || raw.contains(['/', '\0']) {
+        lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
         unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported `libName` `{raw}`: must be a single relative file-name stem"))?;
         lib.lib_name = None;
         return Ok(());
@@ -3723,6 +3792,7 @@ pub(super) fn parse_lakefile_toml_inner(
     is_root_pkg: bool,
     hash_inputs_from_disk: bool,
 ) -> Result<PackageConfig> {
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let raw = fs::read_to_string(toml_path)
         .with_context(|| format!("Failed to read {}", toml_path.display()))?;
     // The line-based reader below does not model multi-line TOML strings.
@@ -6338,6 +6408,7 @@ pub(super) fn blank_inert_cache_services(raw: &str) -> String {
 
 pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role: LakefileRole, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
     let is_root_pkg = role == LakefileRole::Root;
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
     let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
     let raw = blank_inert_cache_services(&raw);
@@ -7755,9 +7826,12 @@ impl ExprState {
             DelimKind::Atom => { let Some(rp) = consume_proj_chain(rest) else { return false }; if !self.in_do_scope() { self.stmt_col = indent; } self.finish_atom(false); tail = rp; }
         }
         let rem = tail.trim_start(); if rem.is_empty() { self.push_acc(chunk); return true; }
-        let tcol = indent + (char_col(chunk) - char_col(rem));
-        !self.decl_val_do && (starts_with_cont_op(rem) || self.frame_expects_kw(rem, tcol))
-            && self.scan_tokens(rem, tcol, rem, false, false) && { self.push_acc(chunk); true }
+        let (col_of, app) = (|s: &str| indent + (char_col(chunk) - char_col(s)), !matches!(self.delim_kind, DelimKind::DoBrace { .. }) && self.mode == ExprMode::CanArg && !is_arm_lead(rem));
+        // `capped` only stops arguments on a *new* line, so it does not apply here (`then proc { … } (quiet := true)`), but
+        // the do-block column does. `tail`, not `rem`: an argument needs the whitespace before it.
+        let app = app && self.innermost_do_col().is_none_or(|sc| col_of(rem) > sc);
+        !self.decl_val_do && (app || starts_with_cont_op(rem) || self.frame_expects_kw(rem, col_of(rem)))
+            && self.scan_tokens(tail, col_of(tail), tail, false, false) && { self.push_acc(chunk); true }
     }
     pub(super) fn advance_col0(&mut self, trimmed: &str) -> bool { self.try_advance(trimmed, 0) }
     pub(super) fn advance_indented(&mut self, chunk: &str, indent: usize) -> bool { indent > 0 && self.try_advance(chunk, indent) }
@@ -8176,7 +8250,7 @@ pub(super) fn verification_lake_option(key: &LeanName, value: &LeanOptionValue) 
     }
 }
 
-pub(super) fn compose_flat_filtered_args_with_options(
+pub(crate) fn compose_flat_filtered_args_with_options(
     weak_args: &[String],
     strong_args: &[String],
     lean_options: &LeanOptionsMap,
@@ -9115,19 +9189,19 @@ pub fn resolve_project_config_with_trust(
     project_dir: &Path,
     is_untrusted: bool,
 ) -> Result<ProjectConfig> {
-    resolve_project_config_impl(project_dir, is_untrusted, false)
+    resolve_project_config_impl(project_dir, is_untrusted, false, None)
 }
 
-/// Validate output ownership statically, before any recipe runs, then resolve.
+/// Validate output ownership statically, before any recipe runs, then materialize recipes in a single pass.
 pub(crate) fn resolve_output_config(project_dir: &Path, is_untrusted: bool, targets: &[String]) -> Result<ProjectConfig> {
-    lake_build::validate_output_layout(&resolve_project_config_impl(project_dir, is_untrusted, true)?, targets)?;
-    resolve_project_config_with_trust(project_dir, is_untrusted)
+    let validate = |cfg: &ProjectConfig| lake_build::validate_output_layout(cfg, targets);
+    resolve_project_config_impl(project_dir, is_untrusted, false, Some(&validate))
 }
 
 /// Static dependency discovery for an incomplete statement snapshot. Do not
 /// execute recipes until all dependencies are present or cache a partial graph.
 pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig> {
-    resolve_project_config_impl(project_dir, false, true)
+    resolve_project_config_impl(project_dir, false, true, None)
 }
 
 /// Calls `f(file, names)` for every `.lean`/`.olean` file under `dir` (following symlinks, skipping
@@ -9342,12 +9416,9 @@ thread_local! {
     /// whose watch list does not cover every source; `SourceImports`' own stat-guarded memo still
     /// makes the repeat cheap.
     static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
 
-#[cfg(test)]
-thread_local! {
-    /// How many `of_packages` calls on this thread walked (no memo hit). Per thread, so a
-    /// test's exact-delta assertions never count sibling tests walking on their own threads.
+    // Source walks are synchronous. Parallel tests must not contribute to this thread's count.
+    #[cfg(test)]
     pub(super) static SOURCE_IMPORT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -9732,6 +9803,7 @@ fn resolve_project_config_impl(
     project_dir: &Path,
     is_untrusted: bool,
     imports_only: bool,
+    validate_before_recipes: Option<&dyn Fn(&ProjectConfig) -> Result<()>>,
 ) -> Result<ProjectConfig> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let canon_dir = canonicalize_dir_cached(project_dir)
@@ -9761,6 +9833,9 @@ fn resolve_project_config_impl(
                 None => fs::symlink_metadata(p).is_err(),
             });
             if still_valid {
+                if let Some(validate) = validate_before_recipes {
+                    validate(&cached_cfg)?;
+                }
                 return Ok(cached_cfg);
             }
         }
@@ -9789,6 +9864,12 @@ fn resolve_project_config_impl(
         };
     if lean_bin.is_absolute() {
         ToolchainExecutables::from_lean(&lean_bin)?;
+        if let Some(hit) = probe_recipe_certificate(&toolchain, &canon_dir, &lean_bin, &lean_githash, is_untrusted) {
+            if let Some(validate) = validate_before_recipes {
+                validate(&hit)?;
+            }
+            return Ok(hit);
+        }
     }
     let root_pkg = resolve_package_config(&canon_dir, true)?;
     let (manifest_pkgs_dir, manifest_packages, manifest_hash_opt) =
@@ -9843,7 +9924,7 @@ fn resolve_project_config_impl(
             // to the project root is told apart only after both are canonicalized afresh. Such an
             // entry is never a skippable dependency: deferring it like an unreadable checkout
             // would resolve the workspace while Lake still reads the aliased config file.
-            let aliases_root = fs::canonicalize(&dep_dir).is_ok_and(|d| d == canon_dir);
+            let aliases_root = fs::canonicalize(&dep_dir)? == canon_dir;
             let mut dep_cfg = match resolve_reached_package_config_file(&canon_dir, &dep_dir, config_file) {
                 Ok(c) => c,
                 Err(e) if !aliases_root && !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
@@ -9927,10 +10008,17 @@ fn resolve_project_config_impl(
     if imports_only {
         return Ok(cfg);
     }
+    if let Some(validate) = validate_before_recipes {
+        validate(&cfg)?;
+    }
     let final_cfg = materialize_lake_recipes(&cfg, is_untrusted)?;
     // Not memoized: a later `import` of the skipped dependency, or of a `meta if` package, must
     // re-run its check (B02-05).
     let read_meta_if_sources = META_IF_SOURCE_WALKS.with(|c| c.get()) != meta_if_walks_before;
+    if !skipped_dep && !read_meta_if_sources && current_memo_window() == window {
+        let _ = publish_recipe_certificate(&cfg, &canon_dir, is_untrusted,
+            final_cfg.dep_pkgs.iter().all(|p| p.recipes_deferred.is_none()));
+    }
     if allow_memo && !skipped_dep && !read_meta_if_sources && current_memo_window() == window {
         if let Some(watched_files) =
             collect_project_config_watched_files(&canon_dir, &final_cfg, read_started_ns)
@@ -10325,6 +10413,13 @@ fn join_exclude_prefix(prefix: &Path, rel: &Path) -> String {
     }
 }
 
+/// Lexical CLI `--exclude` match (`CLI_EXCLUDE_ENV`, `EXCLUDE_ROOT_ENV`) of a path relative to
+/// `pkg_root` that need not exist on disk, such as a Git tree entry.
+pub(crate) fn rel_path_excluded_by_cli_under(pkg_root: &Path, rel: &str) -> bool {
+    exclude_prefix_for_pkg(pkg_root, !crate::splitter::cli_exclude_patterns().is_empty())
+        .is_some_and(|prefix| crate::splitter::rel_path_excluded_by_cli(&join_exclude_prefix(&prefix, Path::new(rel))))
+}
+
 /// Fail-closed check that `rel_path` (relative to `pkg.pkg_root`) contains only `Normal`/`CurDir`
 /// components (no `..` or absolute segments), traverses no existing symlinks from `pkg.pkg_root`
 /// down to the leaf, and matches `is_excluded` (under `prefix`) on both its normalized lexical
@@ -10554,23 +10649,63 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
 /// scope), said on stderr rather than silently.
 pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
     let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
-    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
-    let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
-    if dropped.is_empty() {
-        return None;
+    let (dropped, kept) = lib_modules_split_by(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)?;
+    if !dropped.is_empty() && kept.is_empty() {
+        eprintln!("[turbo-lean] every configured module of library `{}` is excluded; seeding none of it", lib.name);
     }
-    if kept.is_empty() {
-        // Every configured module is excluded: an empty seed list is the exclude's intent,
-        // said like a fully excluded library. `None` would have the caller seed the whole
-        // library, re-adding exactly what the exclude removed wherever this per-module read
-        // and `lib_sources_all_excluded` (root file and glob submodule directory) disagree:
-        // a glob library whose every expanded file is excluded while its directory is not.
-        eprintln!(
-            "[turbo-lean] every configured module of library `{}` is excluded; seeding none of it",
-            lib.name
-        );
+    (!dropped.is_empty()).then(|| module_seeds(&kept, base))
+}
+
+/// [`lib_kept_module_seeds`] under operator CLI `--exclude` patterns only, so config excludes never
+/// narrow an untrusted scan. A module that is, or is reached through, a symlink is always kept.
+pub(crate) fn lib_kept_module_seeds_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
+    let (dropped, kept) = lib_modules_split_by_cli(pkg, lib)?;
+    (!dropped.is_empty()).then(|| module_seeds(&kept, base))
+}
+
+/// DAG seeds of root-package `lib` under CLI `--exclude`: the library itself when nothing is
+/// excluded (or its modules cannot be listed), otherwise its kept modules, possibly none. When an
+/// excluded module is `wanted` (edited, or itself a check target), every module stays seeded.
+pub(crate) fn lib_seeds_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str, wanted: &dyn Fn(&Path) -> bool) -> Vec<String> {
+    match lib_modules_split_by_cli(pkg, lib) {
+        Some((dropped, kept)) if !dropped.is_empty() => {
+            let mut seeds = module_seeds(&kept, base);
+            if dropped.iter().any(|(_, p)| wanted(p)) {
+                seeds.extend(module_seeds(&dropped, base));
+            }
+            seeds
+        }
+        // Excluded roots that are not generated yet cannot be listed, but need no seed either.
+        None if lib_sources_all_excluded_by_cli(pkg, lib) => Vec::new(),
+        _ => vec![format!("@{base}/{}", lib.name)],
     }
-    Some(kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
+}
+
+type LibModules = Vec<(String, PathBuf)>;
+
+fn module_seeds(mods: &[(String, PathBuf)], base: &str) -> Vec<String> {
+    mods.iter().map(|(m, _)| format!("@{base}/+{m}")).collect()
+}
+
+/// Configured modules of `lib` as `(strictly excluded, kept)`; `None` when they cannot be listed.
+fn lib_modules_split_by(pkg: &PackageConfig, lib: &LeanLibConfig, prefix: &Path, is_excluded: &impl Fn(&str) -> bool) -> Option<(LibModules, LibModules)> {
+    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, prefix, rel, is_excluded));
+    Some(expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p)))
+}
+
+fn lib_modules_split_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> Option<(LibModules, LibModules)> {
+    let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::cli_exclude_patterns().is_empty())?;
+    lib_modules_split_by(pkg, lib, &prefix, &crate::splitter::rel_path_excluded_by_cli)
+}
+
+/// Whether CLI `--exclude` covers the source file or directory named by library target `lib`
+/// itself. An operator who still asks for that target explicitly wants its modules built.
+fn lib_target_name_excluded_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let src = lib.src_dir.as_ref().map_or_else(|| pkg.src_dir.clone(), |sd| pkg.src_dir.join(sd));
+    let rel = module_name_to_rel_slash(&lib.name);
+    [format!("{rel}.lean"), format!("{rel}/__turbo_lean_probe__.lean")]
+        .iter()
+        .any(|leaf| rel_path_excluded_by_cli_under(&pkg.pkg_root, &src.join(leaf).to_string_lossy()))
 }
 
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
@@ -11902,6 +12037,91 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
             Err(msg) => anyhow::bail!("{msg}"),
         };
     }
+    let verify_prebuilt_unit_readonly =
+        |cur: &DiscoveredModuleSpec| -> Result<Option<(PathBuf, Vec<String>)>, String> {
+            let is_git_pinned = !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, cur);
+            if require_git_pinned_pkgs && !is_git_pinned {
+                return Ok(None);
+            }
+            let (cur_hdr, disallowed_host, cur_src_lake_h) =
+                if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+                    if is_git_pinned {
+                        if an.hygiene.has_checking_weakening_option {
+                            let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                            splitter::reject_git_pinned_dep_checking_weakening(&raw)
+                                .with_context(|| {
+                                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
+                        }
+                    } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
+                        let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
+                        cfg, cur, &an,
+                    );
+                    (an.header.clone(), dis, an.lake_text_hash)
+                } else {
+                    let (src_arc, _, cached_hdr_opt) = if let Some((s, _, h)) =
+                        crate::lake_build::read_source_text_blake3_and_header_cached(&cur.src_path)
+                    {
+                        (s, (), Some(h))
+                    } else if let Ok(s) = fs::read_to_string(&cur.src_path) {
+                        (std::sync::Arc::from(s), (), None)
+                    } else {
+                        return Ok(None);
+                    };
+                    let src: &str = src_arc.as_ref();
+                    if is_git_pinned {
+                        splitter::reject_git_pinned_dep_checking_weakening(src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    } else {
+                        splitter::reject_checking_weakening_for_module(&cur.module_name, src)
+                            .with_context(|| {
+                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
+                            })
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    let dis = spec_source_has_disallowed_elab_host_effects(cfg, cur, src);
+                    let h = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src));
+                    (h, dis, lake_hash_text(src))
+                };
+            if disallowed_host || cur_hdr.header_error.is_some() {
+                return Ok(None);
+            }
+            let rel_slash = module_name_to_rel_slash(&cur.module_name);
+            let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
+            if !is_regular_nonempty_file(&olean_path) {
+                return Ok(None);
+            }
+            let c_path = cur.build_ir_dir.join(format!("{}.c", rel_slash));
+            let Ok(tv) = verify_trace_outputs_against_artifacts_ext(
+                &olean_path,
+                cur_hdr.is_module,
+                Some((c_path.as_path(), importer_needs_c)),
+                true,
+            ) else {
+                return Ok(None);
+            };
+            if lake_trace_inputs(&tv).is_some() {
+                let expected_src_h = format!("{:016x}", cur_src_lake_h);
+                let src_matched = trace_recorded_src_hash(&tv) == Some(expected_src_h.as_str())
+                    || tv.pointer("/inputs/3/1").and_then(|v| v.as_str()).is_some_and(|s| s == expected_src_h)
+                    || tv.pointer("/inputs/4/1").and_then(|v| v.as_str()).is_some_and(|s| s == expected_src_h);
+                if !src_matched {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((olean_path, cur_hdr.imports)))
+        };
     let res: Result<Option<Vec<(String, PathBuf)>>> = (|| {
         let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
         let mut queue: VecDeque<DiscoveredModuleSpec> = VecDeque::new();
@@ -11911,215 +12131,165 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
             initial_spec.module_name.clone(),
         ));
         queue.push_back(initial_spec.clone());
-        while let Some(cur) = queue.pop_front() {
-            if cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name
-            {
-                let sub_key = (
+        let parallel_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        while !queue.is_empty() {
+            let frontier: Vec<DiscoveredModuleSpec> = queue.drain(..).collect();
+            let mut to_verify: Vec<DiscoveredModuleSpec> = Vec::new();
+            let mut seen_verify: HashSet<(PathBuf, String)> = HashSet::new();
+            for cur in &frontier {
+                let uk = (
                     cur.pkg_root.clone(),
                     cur.module_name.clone(),
                     importer_needs_c,
                     require_git_pinned_pkgs,
                 );
-                if let Some(sub_cached) = memo.prebuilt_closure.get(&sub_key) {
-                    match sub_cached {
-                        Ok(Some(sub_pairs)) => {
-                            olean_pairs.extend(sub_pairs.iter().cloned());
-                            continue;
-                        }
-                        Ok(None) => return Ok(None),
-                        Err(msg) => anyhow::bail!("{msg}"),
-                    }
-                }
-            }
-            let unit_key = (
-                cur.pkg_root.clone(),
-                cur.module_name.clone(),
-                importer_needs_c,
-                require_git_pinned_pkgs,
-            );
-            let unit_res = if let Some(cached_unit) = memo.prebuilt_unit_memo.get(&unit_key) {
-                cached_unit.clone()
-            } else {
-                let computed_unit: Result<Option<(PathBuf, Vec<String>)>, String> = (|| {
-                    let is_git_pinned =
-                        !cur.is_root_pkg && is_git_pinned_manifest_package(cfg, &cur);
-                    if require_git_pinned_pkgs && !is_git_pinned {
-                        return Ok(None);
-                    }
-                    let (cur_hdr, disallowed_host, cur_src_lake_h) =
-                        if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
-                            if is_git_pinned {
-                                if an.hygiene.has_checking_weakening_option {
-                                    let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                    splitter::reject_git_pinned_dep_checking_weakening(&raw)
-                                        .with_context(|| {
-                                            format!(
-                                                "Module {} ({})",
-                                                cur.module_name,
-                                                cur.src_path.display()
-                                            )
-                                        })
-                                        .map_err(|e| format!("{e:#}"))?;
-                                }
-                            } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
-                                let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            }
-                            let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
-                                cfg, &cur, &an,
-                            );
-                            (an.header.clone(), dis, an.lake_text_hash)
-                        } else {
-                            let (src_arc, _, cached_hdr_opt) = if let Some((s, _, h)) =
-                                crate::lake_build::read_source_text_blake3_and_header_cached(
-                                    &cur.src_path,
-                                )
-                            {
-                                (s, (), Some(h))
-                            } else if let Ok(s) = fs::read_to_string(&cur.src_path) {
-                                (std::sync::Arc::from(s), (), None)
-                            } else {
-                                return Ok(None);
-                            };
-                            let src: &str = src_arc.as_ref();
-                            if is_git_pinned {
-                                splitter::reject_git_pinned_dep_checking_weakening(src)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            } else {
-                                splitter::reject_checking_weakening_for_module(&cur.module_name, src)
-                                    .with_context(|| {
-                                        format!(
-                                            "Module {} ({})",
-                                            cur.module_name,
-                                            cur.src_path.display()
-                                        )
-                                    })
-                                    .map_err(|e| format!("{e:#}"))?;
-                            }
-                            let dis = spec_source_has_disallowed_elab_host_effects(cfg, &cur, src);
-                            let h = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src));
-                            (h, dis, lake_hash_text(src))
-                        };
-                    if disallowed_host {
-                        return Ok(None);
-                    }
-                    let hdr = cur_hdr;
-                    if hdr.header_error.is_some() {
-                        return Ok(None);
-                    }
-                    let rel_slash = module_name_to_rel_slash(&cur.module_name);
-                    let olean_path = cur.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
-                    if !is_regular_nonempty_file(&olean_path) {
-                        return Ok(None);
-                    }
-                    let c_path = cur.build_ir_dir.join(format!("{}.c", rel_slash));
-                    let Ok(tv) = verify_trace_outputs_against_artifacts_ext(
-                        &olean_path,
-                        hdr.is_module,
-                        Some((c_path.as_path(), importer_needs_c)),
-                        true,
-                    ) else {
-                        return Ok(None);
-                    };
-                    if lake_trace_inputs(&tv).is_some() {
-                        let expected_src_h = format!("{:016x}", cur_src_lake_h);
-                        let src_matched = trace_recorded_src_hash(&tv)
-                            == Some(expected_src_h.as_str())
-                            || tv
-                                .pointer("/inputs/3/1")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s == expected_src_h)
-                            || tv
-                                .pointer("/inputs/4/1")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s == expected_src_h);
-                        if !src_matched {
-                            return Ok(None);
-                        }
-                    }
-                    let mut lc_visiting = HashSet::new();
-                    if lake_closure_export_info(
-                        cfg,
-                        &cur,
-                        false,
-                        &mut memo.lake_closure_cache,
-                        &mut lc_visiting,
-                    )
-                    .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some((olean_path, hdr.imports)))
-                })(
-                );
-                memo.prebuilt_unit_memo
-                    .insert(unit_key, computed_unit.clone());
-                computed_unit
-            };
-            let (olean_path, unit_imports) = match unit_res {
-                Ok(Some(pair)) => pair,
-                Ok(None) => return Ok(None),
-                Err(msg) => anyhow::bail!("{msg}"),
-            };
-            olean_pairs.push((cur.module_name.clone(), olean_path));
-            for imp in unit_imports {
-                let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
-                if matches.len() > 1 {
-                    let pkg_names: Vec<String> =
-                        matches.iter().map(|m| m.pkg_name.clone()).collect();
-                    anyhow::bail!(
-                        "Ambiguous module import `{}` (imported by `{}`) resolved in multiple dependency packages: {:?}",
-                        imp,
-                        cur.module_name,
-                        pkg_names
-                    );
-                }
-                if let Some(sub_spec) = matches.first().cloned() {
-                    if sub_spec.precompile_modules
-                        || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
-                            .is_some()
-                    {
-                        return Ok(None);
-                    }
-                    let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
-                    if visited.insert(key) {
-                        queue.push_back(sub_spec);
-                    }
+                if (cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name)
+                    && memo.prebuilt_closure.contains_key(&uk)
+                {
                     continue;
                 }
-                if memo.resolve_root_pkg_importable(cfg, &imp).is_some() {
-                    return Ok(None);
+                if memo.prebuilt_unit_memo.contains_key(&uk) {
+                    continue;
                 }
-                match resolve_import_site(cfg, &imp) {
-                    ImportSite::Toolchain if memo.is_unshadowed_toolchain(cfg, &imp) => {
-                        continue;
+                if seen_verify.insert((cur.pkg_root.clone(), cur.module_name.clone())) {
+                    to_verify.push(cur.clone());
+                }
+            }
+            let mut pre_verified: HashMap<(PathBuf, String), Result<Option<(PathBuf, Vec<String>)>, String>> =
+                HashMap::new();
+            if to_verify.len() >= 4 && parallel_workers > 1 {
+                let shm_scope = crate::shm_cache::ThreadShmScope::capture();
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let out_mu = Mutex::new(Vec::with_capacity(to_verify.len()));
+                let workers = parallel_workers.min(to_verify.len());
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            let _shm = shm_scope.enter();
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= to_verify.len() { break; }
+                                let spec = &to_verify[i];
+                                let r = verify_prebuilt_unit_readonly(spec);
+                                if let Ok(mut g) = out_mu.lock() {
+                                    g.push(((spec.pkg_root.clone(), spec.module_name.clone()), r));
+                                }
+                            }
+                        });
                     }
-                    ImportSite::Prebuilt(pb_path) => {
-                        if let Some(pb_closure) =
-                            memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
-                        {
-                            olean_pairs.extend(pb_closure);
-                            continue;
+                });
+                if let Ok(items) = out_mu.into_inner() {
+                    pre_verified.extend(items);
+                }
+            }
+            for cur in frontier {
+                if cur.pkg_root != initial_spec.pkg_root || cur.module_name != initial_spec.module_name
+                {
+                    let sub_key = (
+                        cur.pkg_root.clone(),
+                        cur.module_name.clone(),
+                        importer_needs_c,
+                        require_git_pinned_pkgs,
+                    );
+                    if let Some(sub_cached) = memo.prebuilt_closure.get(&sub_key) {
+                        match sub_cached {
+                            Ok(Some(sub_pairs)) => {
+                                olean_pairs.extend(sub_pairs.iter().cloned());
+                                continue;
+                            }
+                            Ok(None) => return Ok(None),
+                            Err(msg) => anyhow::bail!("{msg}"),
                         }
                     }
-                    _ => {}
                 }
-                return Ok(None);
+                let unit_key = (
+                    cur.pkg_root.clone(),
+                    cur.module_name.clone(),
+                    importer_needs_c,
+                    require_git_pinned_pkgs,
+                );
+                let unit_res = if let Some(cached_unit) = memo.prebuilt_unit_memo.get(&unit_key) {
+                    cached_unit.clone()
+                } else {
+                    let base = pre_verified
+                        .remove(&(cur.pkg_root.clone(), cur.module_name.clone()))
+                        .unwrap_or_else(|| verify_prebuilt_unit_readonly(&cur));
+                    let computed_unit = match base {
+                        Ok(Some((olean_path, imports))) => {
+                            let mut lc_visiting = HashSet::new();
+                            if lake_closure_export_info(
+                                cfg,
+                                &cur,
+                                false,
+                                &mut memo.lake_closure_cache,
+                                &mut lc_visiting,
+                            )
+                            .is_none()
+                            {
+                                Ok(None)
+                            } else {
+                                Ok(Some((olean_path, imports)))
+                            }
+                        }
+                        other => other,
+                    };
+                    memo.prebuilt_unit_memo
+                        .insert(unit_key, computed_unit.clone());
+                    computed_unit
+                };
+                let (olean_path, unit_imports) = match unit_res {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return Ok(None),
+                    Err(msg) => anyhow::bail!("{msg}"),
+                };
+                olean_pairs.push((cur.module_name.clone(), olean_path));
+                for imp in unit_imports {
+                    let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
+                    if matches.len() > 1 {
+                        let pkg_names: Vec<String> =
+                            matches.iter().map(|m| m.pkg_name.clone()).collect();
+                        anyhow::bail!(
+                            "Ambiguous module import `{}` (imported by `{}`) resolved in multiple dependency packages: {:?}",
+                            imp,
+                            cur.module_name,
+                            pkg_names
+                        );
+                    }
+                    if let Some(sub_spec) = matches.first().cloned() {
+                        if sub_spec.precompile_modules
+                            || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
+                                .is_some()
+                        {
+                            return Ok(None);
+                        }
+                        let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
+                        if visited.insert(key) {
+                            queue.push_back(sub_spec);
+                        }
+                        continue;
+                    }
+                    if memo.resolve_root_pkg_importable(cfg, &imp).is_some() {
+                        return Ok(None);
+                    }
+                    match resolve_import_site(cfg, &imp) {
+                        ImportSite::Toolchain if memo.is_unshadowed_toolchain(cfg, &imp) => {
+                            continue;
+                        }
+                        ImportSite::Prebuilt(pb_path) => {
+                            if let Some(pb_closure) =
+                                memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
+                            {
+                                olean_pairs.extend(pb_closure);
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(None);
+                }
             }
         }
         olean_pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -12982,14 +13152,230 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
     Ok(resolved)
 }
 
-pub fn build_module_dag_with_trust(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-) -> Result<ModuleDag> {
+const SHM_PERSISTENT_DAG_NAMESPACE: &str = "dag_graph_v14";
+const PERSISTENT_DAG_MAX_DIRS: usize = 4096;
+pub(crate) static PERSISTENT_DAG_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub(super) static TEST_BEFORE_DAG_STORE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_AFTER_DAG_STAT_CAPTURE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[cfg(test)] pub(super) static TEST_AFTER_DAG_EXT_VERIFY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistentValidatedDag { epoch: String, key_digest: String, stamp_ns: i128, dag: ModuleDag, dir_stats: Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, node_src_stats: Vec<(String, PathBuf, crate::zygote::OleanFileStatSig, bool)>, ext_file_stats: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>, ext_mod_specs: Vec<(String, PathBuf, String, PathBuf)>, ext_tc_imports: Vec<String>, pinned_dep_roots: Vec<PathBuf> }
+fn persistent_dag_cfg_eligible(cfg: &ProjectConfig) -> bool { std::env::var("TURBO_LEAN_PERSISTENT_DAG").ok().is_none_or(|v| v.trim() != "0") && crate::splitter::cli_exclude_patterns().is_empty() && !cfg.is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active() && crate::shm_cache::path_is_on_local_fs(&cfg.root_pkg.pkg_root) && dep_cone_set_for(cfg, false).is_empty() && !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root) }
+fn compute_effective_targets(cfg: &ProjectConfig, targets: &[String]) -> Vec<String> { let mut v = if targets.is_empty() { default_targets_excluding_cli(&cfg.root_pkg) } else { normalize_build_targets(cfg, targets) }; v.dedup(); v }
+fn target_selects_non_root_or_exe(cfg: &ProjectConfig, raw_target: &str) -> bool {
+    let (raw, root) = (raw_target.trim(), &cfg.root_pkg);
+    let (exp_pkg, exp_ws) = (raw.starts_with('@'), !raw.starts_with('@') && raw.starts_with('+'));
+    let base = raw.strip_prefix('@').unwrap_or(raw).split(':').next().unwrap_or("").trim();
+    let ws = || std::iter::once(root).chain(cfg.dep_pkgs.iter());
+    let by_base = |s: &str| if s.is_empty() { Some(root) } else { ws().find(|p| pkg_matches_cli_spec(p, s)) };
+    let root_has_exe = |it: &str| root.exes.iter().any(|e| e.name == it);
+    let def_has_exe = || root.default_targets.iter().any(|d| root_has_exe(d));
+    match base.split('/').collect::<Vec<_>>().as_slice() {
+        [pf, item] => by_base(pf.trim().strip_prefix('@').unwrap_or(pf.trim())).is_none_or(|p| p.pkg_root != root.pkg_root)
+            || (item.trim().is_empty() && def_has_exe()) || (!item.trim().starts_with('+') && lake_module_ident(item.trim()).map_or(true, |nm| root_has_exe(&nm))),
+        [only] => {
+            let (item, body) = (only.trim(), only.trim().strip_prefix('+').unwrap_or(only.trim()));
+            if exp_pkg { return item.starts_with('+') || by_base(item).is_none_or(|p| p.pkg_root != root.pkg_root) || def_has_exe(); }
+            if item.is_empty() { return def_has_exe(); }
+            let Ok(nm) = (if exp_ws { lake_module_name(body) } else { lake_module_ident(body) }) else { return true; };
+            let find_mod = |n: &str| ws().find(|p| resolve_module_in_package(p, p.pkg_root == root.pkg_root, n).is_some());
+            if !exp_ws && ws().find(|p| pkg_declares_target(p, &nm)).is_none() && by_base(body).is_some_and(|p| p.pkg_root == root.pkg_root) { return def_has_exe(); }
+            (if exp_ws { find_mod(&nm) } else { ws().find(|p| pkg_declares_target(p, &nm)).or_else(|| by_base(body)).or_else(|| find_mod(&nm)) }).is_none_or(|p| p.pkg_root != root.pkg_root) || (!exp_ws && root_has_exe(&nm))
+        }
+        _ => true,
+    }
+}
+fn capture_persistent_dag_key(cfg: &ProjectConfig, targets: &[String]) -> Option<(String, Vec<String>, bool)> {
+    if !persistent_dag_cfg_eligible(cfg) { return None; }
+    let lean_path_dirs = try_trusted_lean_path_dirs(cfg).ok()?;
+    if !lean_path_dirs.is_empty() { return None; }
+    let (eff_targets, emit_c) = (compute_effective_targets(cfg, targets), global_emit_c_enabled());
+    if eff_targets.iter().any(|nt| target_selects_non_root_or_exe(cfg, nt)) { return None; }
+    let (inputs_dig, mut h) = (workspace_lake_inputs_digest(cfg).ok()?, blake3::Hasher::new());
+    h.update(b"turbo-lean-persistent-dag-v7\n");
+    for b in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), cfg.root_pkg.pkg_root.as_os_str().as_encoded_bytes(), cfg.toolchain.as_bytes(), cfg.lean_githash.as_bytes(), cfg.lean_bin.as_os_str().as_encoded_bytes(), cfg.canonical_config_digest.as_bytes(), inputs_dig.as_bytes()] { update_hasher_lp(&mut h, b); }
+    h.update(&[u8::from(emit_c), u8::from(cfg.is_untrusted), u8::from(targets.is_empty())]);
+    for d in &lean_path_dirs { update_hasher_lp(&mut h, d.as_os_str().as_encoded_bytes()); }
+    for t in targets.iter().chain(&eff_targets) { update_hasher_lp(&mut h, t.as_bytes()); }
+    for ax in crate::splitter::allowed_axioms() { update_hasher_lp(&mut h, ax.as_bytes()); }
+    for pat in crate::splitter::active_pure_elab_trust_patterns() { update_hasher_lp(&mut h, pat.as_bytes()); }
+    update_hasher_lp(&mut h, crate::splitter::current_policy_identity().as_bytes());
+    for env_k in ["TURBO_LEAN_TRUSTED_HOST_EFFECTS", "TURBO_LEAN_ALLOW_MACRO_CMD", "TURBO_LEAN_SKIP_LAKE_CHECK", "TURBO_LEAN_NATIVE_LINK", "TURBO_LEAN_NO_DEP_CONES", "TURBO_LEAN_PACK_TRUSTED_PUBKEY", "TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", crate::splitter::CLI_EXCLUDE_ENV, crate::splitter::EXCLUDE_ROOT_ENV] {
+        update_hasher_lp(&mut h, env_k.as_bytes()); update_hasher_lp(&mut h, std::env::var(env_k).unwrap_or_default().as_bytes());
+    }
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        for b in [pkg.name.as_bytes(), pkg.pkg_root.as_os_str().as_encoded_bytes(), pkg.config_digest.as_bytes()] { update_hasher_lp(&mut h, b); }
+        h.update(&[u8::from(pkg.precompile_modules), u8::from(pkg.recipes_deferred.is_some())]);
+    }
+    Some((h.finalize().to_hex().to_string(), eff_targets, emit_c))
+}
+fn stat_dir_nofollow(p: &Path) -> Option<crate::zygote::OleanFileStatSig> {
+    fs::symlink_metadata(p).ok().filter(|m| m.file_type().is_dir()).map(|m| crate::zygote::OleanFileStatSig::from_meta(&m)).filter(crate::zygote::dev_records_subsecond_timestamps)
+}
+fn collect_watched_subdirs(root: &Path, skip_exact: &[PathBuf], out: &mut std::collections::BTreeSet<PathBuf>) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if out.len() >= PERSISTENT_DAG_MAX_DIRS { return false; }
+        if !out.insert(d.clone()) { continue; }
+        let Ok(rd) = fs::read_dir(&d) else { return false };
+        for ent in rd {
+            let Ok(ent) = ent else { return false };
+            let (ep, Ok(ft)) = (ent.path(), ent.file_type()) else { return false };
+            if !skip_exact.iter().any(|s| s == &ep) { if ft.is_symlink() { return false; } if ft.is_dir() { stack.push(ep); } }
+        }
+    }
+    true
+}
+fn stat_optional_regular_nofollow(p: &Path) -> std::result::Result<Option<crate::zygote::OleanFileStatSig>, ()> {
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(m) if m.file_type().is_file() => crate::zygote::dev_records_subsecond_timestamps(&crate::zygote::OleanFileStatSig::from_meta(&m)).then(|| Some(crate::zygote::OleanFileStatSig::from_meta(&m))).ok_or(()),
+        _ => Err(()),
+    }
+}
+fn verify_slice_parallel<T: Sync, F: Fn(&T) -> bool + Sync>(items: &[T], check_one: F) -> bool {
+    if items.len() < 32 { return items.iter().all(&check_one); }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16).min(items.len());
+    let (failed, chunk) = (std::sync::atomic::AtomicBool::new(false), items.len().div_ceil(workers));
+    std::thread::scope(|s| { for part in items.chunks(chunk) { let (f, c) = (&failed, &check_one); s.spawn(move || { for it in part { if f.load(Ordering::Relaxed) { return; } if !c(it) { f.store(true, Ordering::Relaxed); return; } } }); } });
+    !failed.load(Ordering::Relaxed)
+}
+#[inline(never)]
+fn try_load_persistent_dag_incremental(cfg: &ProjectConfig, key_digest: &str) -> Option<ModuleDag> {
+    let now_ns = crate::zygote::wall_clock_ns();
+    if now_ns <= 0 { return None; }
+    let mut snap: PersistentValidatedDag = serde_json::from_slice(&crate::shm_cache::read_verified_private_shm_file(SHM_PERSISTENT_DAG_NAMESPACE, &format!("{}.json", &key_digest[..32]))?).ok()?;
+    if snap.epoch != crate::TURBO_LEAN_BUILD_EPOCH || snap.key_digest != key_digest || snap.stamp_ns <= 0
+        || !snap.dag.nodes.iter().all(|(m, n)| n.is_root_pkg && !n.is_exe_target && resolve_module_in_package(&cfg.root_pkg, true, m).is_some_and(|sp| !sp.is_exe_target && sp.src_path == n.src_path))
+        || !snap.pinned_dep_roots.iter().all(|r| cfg.dep_pkgs.iter().find(|d| &d.pkg_root == r).is_some_and(|dp| is_clean_git_pinned_pkg(cfg, false, &dp.name, &dp.base_name, &dp.pkg_root)))
+    { return None; }
+    let cutoff_ns = if cfg!(test) && std::env::var_os("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG").is_some() { snap.stamp_ns.min(now_ns) + 1_000_000_000 } else { snap.stamp_ns.min(now_ns) - crate::zygote::STAT_TRUST_WINDOW_NS };
+    if !verify_slice_parallel(&snap.dir_stats, |(p, exp)| stat_dir_nofollow(p).is_some_and(|s| s == *exp && s.ctime_ns() < cutoff_ns))
+        || !verify_slice_parallel(&snap.ext_file_stats, |(p, exp)| matches!((stat_optional_regular_nofollow(p), exp), (Ok(None), None) | (Ok(Some(_)), Some(_)))
+            && exp.as_ref().is_none_or(|e| stat_optional_regular_nofollow(p).ok().flatten().is_some_and(|s| s == *e && s.ctime_ns() < cutoff_ns)))
+    { return None; }
+    let mut changed: Vec<(String, PathBuf, bool)> = Vec::new();
+    for (m, sp, exp, ce) in &snap.node_src_stats { let cur = path_regular_stat_sig_nofollow(sp)?; if cur != *exp || cur.ctime_ns() >= cutoff_ns { changed.push((m.clone(), sp.clone(), *ce)); } }
+    for (mod_name, src_path, old_has_c_export) in &changed {
+        let (Some(node), Ok(src)) = (snap.dag.nodes.get_mut(mod_name), fs::read_to_string(src_path)) else { return None; };
+        if !node.is_root_pkg || splitter::reject_checking_weakening_for_module(mod_name, &src).is_err() { return None; }
+        let hdr = parse_header_info(&src);
+        if hdr.header_error.is_some() || hdr.import_specs != node.import_specs || hdr.is_module != node.is_module || hdr.has_prelude != node.has_prelude || hdr.has_c_export != *old_has_c_export || source_uses_include_str(&src) != node.uses_include_str { return None; }
+        let b3 = blake3::hash(src.as_bytes()).to_hex().to_string();
+        let (pub_dig, priv_dig) = compute_module_source_split_digests(&src, &hdr, &b3);
+        (node.src_blake3, node.public_export_digest, node.private_body_digest) = (b3, pub_dig, priv_dig);
+    }
+    if !changed.is_empty() {
+        let dag_files: Vec<PathBuf> = snap.dag.topological_order.iter().filter_map(|m| snap.dag.nodes.get(m)).map(|n| n.src_path.clone()).collect();
+        if super::reject_imported_macro_trigger_invocations_with_cfg_opts(Some(cfg), Some(&cfg.root_pkg.pkg_root), &dag_files, None, None, true).is_err() { return None; }
+    }
+    if validate_materialized_artifacts(cfg).is_err() || reject_non_test_importers_of_waived_modules(&snap.dag).is_err() { return None; }
+    let search_dirs: Vec<PathBuf> = std::env::split_paths(&build_lean_search_path(cfg, false).0).collect();
+    let spec_map: BTreeMap<&str, &Path> = snap.ext_mod_specs.iter().map(|(m, p, _, _)| (m.as_str(), p.as_path())).collect();
+    if spec_map.len() != snap.ext_mod_specs.len() || !snap.dag.nodes.values().all(|n| n.external_olean_deps.iter().all(|(em, ep)| spec_map.get(em.as_str()) == Some(&ep.as_path()))) { return None; }
+    if !verify_slice_parallel(&snap.ext_mod_specs, |(m, ext_p, exp_tgt, exp_src)| {
+        if resolve_importable_module_in_package(&cfg.root_pkg, true, m).is_some() { return false; }
+        let mut it = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, m));
+        matches!((it.next(), it.next()), (Some(sp), None) if &sp.target_name == exp_tgt && &sp.src_path == exp_src && ext_p.starts_with(&sp.pkg_root) && earlier_pkg_lib_shadows(cfg, Some(&sp.build_lib_lean_dir), m).is_none())
+    }) { return None; }
+    let mut checked_tc: HashSet<&str> = HashSet::new();
+    for m in snap.dag.nodes.values().flat_map(|n| n.import_specs.iter().map(|i| i.module.as_str())).filter(|m| !snap.dag.nodes.contains_key(*m) && !spec_map.contains_key(m)).chain(snap.ext_tc_imports.iter().map(String::as_str)) {
+        if checked_tc.insert(m) && !is_unshadowed_toolchain_olean_import(cfg, &search_dirs, m, false) { return None; }
+    }
+    PERSISTENT_DAG_HITS.fetch_add(1, Ordering::Relaxed);
+    Some(snap.dag)
+}
+#[inline(never)]
+fn store_persistent_dag(cfg: &ProjectConfig, targets: &[String], captured: &(String, Vec<String>, bool), dag: &ModuleDag, pre_build_ns: i128) {
+    if pre_build_ns <= 0 || !dag.nodes.values().all(|n| n.is_root_pkg && !n.is_exe_target) || capture_persistent_dag_key(cfg, targets).as_ref() != Some(captured) { return; }
+    let key_digest = &captured.0;
+    let cutoff_ns = if cfg!(test) && std::env::var_os("TURBO_LEAN_TEST_FORCE_PERSISTENT_DAG").is_some() { pre_build_ns + 1_000_000_000 } else { pre_build_ns - crate::zygote::STAT_TRUST_WINDOW_NS };
+    let clean_join = |b: &Path, r: &Path| -> PathBuf { (if r.is_absolute() { r.to_path_buf() } else { b.join(r) }).components().filter(|c| *c != std::path::Component::CurDir).collect() };
+    let pkg_clean = clean_join(&cfg.root_pkg.pkg_root, Path::new(""));
+    let skip_exact = [pkg_clean.join(".git"), pkg_clean.join(".lake"), clean_join(&cfg.root_pkg.build_root(), Path::new(""))];
+    let touches_skip = |p: &Path| skip_exact.iter().any(|sk| p.starts_with(sk) || sk.starts_with(p));
+    let root_src = clean_join(&pkg_clean, &cfg.root_pkg.src_dir);
+    let mut lib_roots = vec![root_src.clone()];
+    for lib in &cfg.root_pkg.libs { if let Some(ref sd) = lib.src_dir { lib_roots.push(clean_join(&root_src, sd)); } }
+    if lib_roots.iter().any(|lr| skip_exact.iter().any(|sk| lr.starts_with(sk)) || dag.nodes.keys().any(|m| touches_skip(&lr.join(module_first_rel_segment(m)))))
+        || cfg.root_pkg.libs.iter().any(|lib| {
+            let lr = lib.src_dir.as_ref().map_or_else(|| root_src.clone(), |sd| clean_join(&root_src, sd));
+            let gs: Vec<GlobSpec> = if lib.globs.is_empty() { lib.roots.iter().cloned().map(GlobSpec::One).collect() } else { lib.globs.clone() };
+            gs.iter().any(|g| { let (GlobSpec::One(m) | GlobSpec::Submodules(m) | GlobSpec::AndSubmodules(m)) = g; touches_skip(&lr.join(module_name_to_rel_slash(m))) })
+        })
+    { return; }
+    let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    if !lib_roots.iter().all(|lr| collect_watched_subdirs(lr, &skip_exact, &mut dirs)) { return; }
+    let (mut node_src_stats, mut ext_paths, mut uniq_ext) = (Vec::with_capacity(dag.nodes.len()), std::collections::BTreeSet::new(), BTreeMap::new());
+    for exe in &cfg.root_pkg.exes { ext_paths.insert(exe.src_dir.as_ref().map_or_else(|| root_src.clone(), |sd| clean_join(&root_src, sd)).join(format!("{}.lean", module_name_to_rel_slash(&exe.root)))); }
+    for dp in &cfg.dep_pkgs { ext_paths.insert(dp.build_root().join(".turbo_verified_sources.json")); ext_paths.insert(dp.pkg_root.join(".lake/build/.turbo_verified_sources.json")); }
+    for (mod_name, node) in &dag.nodes {
+        if let Some(parent) = node.src_path.parent() { dirs.insert(parent.to_path_buf()); }
+        let (Some(sig), Ok(src_bytes)) = (path_regular_stat_sig_nofollow(&node.src_path).filter(crate::zygote::dev_records_subsecond_timestamps), fs::read(&node.src_path)) else { return; };
+        if blake3::hash(&src_bytes).to_hex().as_str() != node.src_blake3 || path_regular_stat_sig_nofollow(&node.src_path) != Some(sig) { return; }
+        let Ok(src_s) = std::str::from_utf8(&src_bytes) else { return; };
+        node_src_stats.push((mod_name.clone(), node.src_path.clone(), sig, parse_header_info(src_s).has_c_export));
+        for (ext_mod, ext_p) in &node.external_olean_deps { if let Some(prev) = uniq_ext.get(ext_mod) { if prev != ext_p { return; } } else { uniq_ext.insert(ext_mod.clone(), ext_p.clone()); } }
+    }
+    let (mut ext_tc_set, mut pinned_roots, mut ext_mod_specs, mut ext_check_specs, mut req_ext) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), Vec::with_capacity(uniq_ext.len()), Vec::with_capacity(uniq_ext.len()), std::collections::BTreeSet::new());
+    for (ext_mod, ext_p) in &uniq_ext {
+        if resolve_importable_module_in_package(&cfg.root_pkg, true, ext_mod).is_some() || path_regular_stat_sig_nofollow(ext_p).is_none() { return; }
+        let mut it = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, ext_mod));
+        let (Some(sp), None) = (it.next(), it.next()) else { return; };
+        if !ext_p.starts_with(&sp.pkg_root) { return; }
+        if let Some(ep_par) = ext_p.parent() { dirs.insert(ep_par.to_path_buf()); }
+        let is_git = is_git_pinned_manifest_package(cfg, &sp); if is_git { pinned_roots.insert(sp.pkg_root.clone()); }
+        let req_c = captured.2 || dag.nodes.values().any(|n| n.precompile_modules && n.external_olean_deps.iter().any(|(m, _)| m == ext_mod));
+        let Ok(ext_src) = fs::read_to_string(&sp.src_path) else { return; };
+        let hdr = parse_header_info(&ext_src);
+        if hdr.header_error.is_some() { return; }
+        let (is_mod, has_c_exp, need_irs) = (hdr.is_module, hdr.has_c_export, olean_requires_ir_sig(ext_p));
+        for imp in hdr.imports { if !uniq_ext.contains_key(&imp) && !dag.nodes.contains_key(&imp) { ext_tc_set.insert(imp); } }
+        ext_mod_specs.push((ext_mod.clone(), ext_p.clone(), sp.target_name.clone(), sp.src_path.clone()));
+        let c_p = sp.build_ir_dir.join(format!("{}.c", module_name_to_rel_slash(ext_mod)));
+        if let Some(cp_par) = c_p.parent() { if cp_par.is_dir() { dirs.insert(cp_par.to_path_buf()); } }
+        for (base, must) in [(ext_p.clone(), true), (ext_p.with_extension("ilean"), true), (PathBuf::from(format!("{}.server", ext_p.display())), is_mod), (PathBuf::from(format!("{}.private", ext_p.display())), is_mod), (ext_p.with_extension("ir"), is_mod), (ext_p.with_extension("ir.sig"), is_mod && need_irs), (c_p.clone(), req_c)] {
+            let hp = PathBuf::from(format!("{}.hash", base.display())); if must { req_ext.insert(base.clone()); req_ext.insert(hp.clone()); } ext_paths.insert(hp); ext_paths.insert(base);
+        }
+        for mp in [ext_p.with_extension("trace"), sp.src_path.clone()] { req_ext.insert(mp.clone()); ext_paths.insert(mp); }
+        ext_check_specs.push((ext_mod.clone(), ext_p.clone(), sp, is_git, req_c, has_c_exp, c_p));
+    }
+    let (mut dir_stats, mut ext_file_stats, mut has_ext_sig, mut unit_info) = (Vec::with_capacity(dirs.len()), Vec::with_capacity(ext_paths.len()), std::collections::BTreeSet::new(), BTreeMap::new());
+    for d in dirs { let Some(sig) = stat_dir_nofollow(&d).filter(|s| s.ctime_ns() < cutoff_ns) else { return; }; dir_stats.push((d, sig)); }
+    for p in ext_paths { let Ok(opt_sig) = stat_optional_regular_nofollow(&p) else { return; }; if opt_sig.as_ref().is_some_and(|sig| sig.ctime_ns() >= cutoff_ns) { return; } if opt_sig.is_some() { has_ext_sig.insert(p.clone()); } ext_file_stats.push((p, opt_sig)); }
+    if !req_ext.is_subset(&has_ext_sig) { return; }
+    for (ext_mod, ext_p, sp, _, _, has_c_exp, c_p) in &ext_check_specs {
+        let (has_c, has_ch) = (has_ext_sig.contains(c_p), has_ext_sig.contains(&PathBuf::from(format!("{}.hash", c_p.display())))); if has_c != has_ch { return; }
+        let null_c_ok = !sp.precompile_modules && !sp.emit_c_default && !sp.is_exe_target && !*has_c_exp && fs::read(ext_p.with_extension("trace")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
+        unit_info.insert(ext_mod.as_str(), (has_ext_sig.contains(&sp.pkg_root.join(".lake/build/.turbo_verified_sources.json")), has_c, null_c_ok));
+    }
+    #[cfg(test)] if let Some(f) = TEST_AFTER_DAG_STAT_CAPTURE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+    let mut dc_memo = DepClosureMemo::new(cfg);
+    for dp in &cfg.dep_pkgs { if !has_ext_sig.contains(&dp.pkg_root.join(".lake/build/.turbo_verified_sources.json")) { for st in [false, true] { dc_memo.manifests.insert((dp.pkg_root.clone(), st), CachedPkgManifest { raw: None, validated: None }); dc_memo.lake_closure_cache.manifests.insert((dp.pkg_root.clone(), st), CachedPkgManifest { raw: None, validated: None }); } } }
+    for (ext_mod, ext_p, sp, is_git, req_c, _, _) in &ext_check_specs {
+        let cl_cov = |cl: &[(String, PathBuf)]| cl.iter().any(|(m, p)| m == ext_mod && p == ext_p) && cl.iter().all(|(m, p)| uniq_ext.get(m) == Some(p));
+        if !collect_fresh_dep_pkg_closure(cfg, sp, false, *req_c, &mut dc_memo).ok().flatten().is_some_and(|cl| cl_cov(&cl) && cl.iter().all(|(m, _)| unit_info.get(m.as_str()).is_some_and(|&(mf, hc, nc)| mf && (hc || (!*req_c && nc)))))
+            && !(*is_git && collect_prebuilt_dep_pkg_closure_for_statement(cfg, sp, false, *req_c, true, &mut dc_memo).ok().flatten().is_some_and(|cl| cl_cov(&cl) && cl.iter().all(|(m, _)| unit_info.get(m.as_str()).is_some_and(|&(_, hc, _)| !*req_c || hc)))) { return; }
+    }
+    #[cfg(test)] if let Some(f) = TEST_AFTER_DAG_EXT_VERIFY_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+    if !ext_file_stats.iter().all(|(p, exp)| stat_optional_regular_nofollow(p) == Ok(*exp)) || !dir_stats.iter().all(|(d, exp)| stat_dir_nofollow(d) == Some(*exp)) { return; }
+    let snap = PersistentValidatedDag { epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(), key_digest: key_digest.clone(), stamp_ns: pre_build_ns, dag: dag.clone(), dir_stats, node_src_stats, ext_file_stats, ext_mod_specs, ext_tc_imports: ext_tc_set.into_iter().collect(), pinned_dep_roots: pinned_roots.into_iter().collect() };
+    if let Ok(bytes) = serde_json::to_vec(&snap) { let _ = crate::shm_cache::write_verified_private_shm_file(SHM_PERSISTENT_DAG_NAMESPACE, &format!("{}.json", &key_digest[..32]), &bytes); }
+}
+
+pub fn build_module_dag_with_trust(cfg: &ProjectConfig, targets: &[String], is_untrusted: bool) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
+    let captured = (!is_untrusted).then(|| capture_persistent_dag_key(cfg, targets)).flatten();
+    if let Some((ref key_dig, _, _)) = captured {
+        if let Some(dag) = try_load_persistent_dag_incremental(cfg, key_dig) { ensure_no_deferred_recipe_nodes(cfg, &dag)?; return Ok(dag); }
+    }
+    let pre_in = captured.as_ref().map(|(_, eff, ec)| (eff.as_slice(), *ec));
+    let (pre_build_ns, dag) = (crate::zygote::wall_clock_ns(), build_module_dag_inner_pre_norm(cfg, targets, pre_in, is_untrusted, false, false)?);
     ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    if let Some(ref cap) = captured {
+        #[cfg(test)] if let Some(f) = TEST_BEFORE_DAG_STORE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() { f(); }
+        store_persistent_dag(cfg, targets, cap, &dag, pre_build_ns);
+    }
     Ok(dag)
 }
 
@@ -13043,21 +13429,11 @@ fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Resu
     Ok(())
 }
 
-pub(super) fn build_module_dag_inner(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-    allow_prebuilt_dep_pkgs: bool,
-    admit_materialized_recipes: bool,
-) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner_unchecked(
-        cfg,
-        targets,
-        is_untrusted,
-        allow_prebuilt_dep_pkgs,
-        admit_materialized_recipes,
-        false,
-    )?;
+pub(super) fn build_module_dag_inner(cfg: &ProjectConfig, targets: &[String], is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool) -> Result<ModuleDag> {
+    build_module_dag_inner_pre_norm(cfg, targets, None, is_untrusted, allow_prebuilt_dep_pkgs, admit_materialized_recipes)
+}
+fn build_module_dag_inner_pre_norm(cfg: &ProjectConfig, targets: &[String], pre_in: Option<(&[String], bool)>, is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool) -> Result<ModuleDag> {
+    let dag = build_module_dag_inner_unchecked(cfg, targets, pre_in, is_untrusted, allow_prebuilt_dep_pkgs, admit_materialized_recipes, false)?;
     reject_non_test_importers_of_waived_modules(&dag)?;
     Ok(dag)
 }
@@ -13105,19 +13481,12 @@ fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
 /// Keep trusted native planning, including shared-library scheduling, but
 /// require a source node for every non-toolchain import.
 pub(super) fn build_posture_source_dag(cfg: &ProjectConfig) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner_unchecked(cfg, &[], false, false, false, true)?;
+    let dag = build_module_dag_inner_unchecked(cfg, &[], None, false, false, false, true)?;
     reject_non_test_importers_of_waived_modules(&dag)?;
     Ok(dag)
 }
 
-fn build_module_dag_inner_unchecked(
-    cfg: &ProjectConfig,
-    targets: &[String],
-    is_untrusted: bool,
-    allow_prebuilt_dep_pkgs: bool,
-    admit_materialized_recipes: bool,
-    source_only: bool,
-) -> Result<ModuleDag> {
+fn build_module_dag_inner_unchecked(cfg: &ProjectConfig, targets: &[String], pre_in: Option<(&[String], bool)>, is_untrusted: bool, allow_prebuilt_dep_pkgs: bool, admit_materialized_recipes: bool, source_only: bool) -> Result<ModuleDag> {
     if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
             std::iter::once(&cfg.root_pkg)
@@ -13143,14 +13512,9 @@ fn build_module_dag_inner_unchecked(
     let mut explicit_co_export_mods: HashSet<String> = HashSet::new();
     let mut explicit_dynlib_mods: HashSet<String> = HashSet::new();
     let mut exe_cone_roots: HashSet<String> = HashSet::new();
-    let global_emit_c = global_emit_c_enabled();
+    let global_emit_c = pre_in.map_or_else(global_emit_c_enabled, |(_, ec)| ec);
     let is_default_empty_targets = targets.is_empty();
-    let mut effective_targets: Vec<String> = if is_default_empty_targets {
-        default_targets_excluding_cli(root_pkg)
-    } else {
-        normalize_build_targets(cfg, targets)
-    };
-    effective_targets.dedup();
+    let effective_targets: Vec<String> = pre_in.map_or_else(|| compute_effective_targets(cfg, targets), |(eff, _)| eff.to_vec());
     let push_lib_specs = |target_pkg: &PackageConfig,
                           lib: &LeanLibConfig,
                           target_is_root: bool,
@@ -13196,7 +13560,13 @@ fn build_module_dag_inner_unchecked(
                 .default_facets
                 .iter()
                 .any(|f| matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet"));
-        let cli_exclude_prefix = if is_default_empty_targets && target_is_root {
+        // An explicit library target drops its CLI-excluded modules too, unless the target names the
+        // excluded source itself or requests the shared library, which links every module.
+        let cli_exclude_prefix = if target_is_root
+            && (is_default_empty_targets
+                || (!force_shared_for_target
+                    && !lib_target_name_excluded_by_cli(target_pkg, lib)))
+        {
             exclude_prefix_for_pkg(
                 &target_pkg.pkg_root,
                 !crate::splitter::cli_exclude_patterns().is_empty(),
@@ -13897,7 +14267,16 @@ fn build_module_dag_inner_unchecked(
                             }
                         }
                         let mut dep_revisit = Vec::new();
+                        let native_link_allows_cone = crate::lake_build::native_link_enabled()
+                            && !is_untrusted
+                            && !existing.precompile_modules
+                            && !explicit_dynlib_mods.contains(&spec.module_name)
+                            && existing.link_unsupported.is_none()
+                            && existing.native_unsupported.is_none();
                         for (ext_mod, _) in &existing.external_olean_deps {
+                            if native_link_allows_cone && dep_cones.owner(ext_mod)?.is_some() {
+                                continue;
+                            }
                             if let Some(dspec) = cfg.dep_pkgs.iter().find_map(|dp| {
                                 resolve_importable_module_in_package(dp, false, ext_mod)
                             }) {
@@ -13999,7 +14378,7 @@ fn build_module_dag_inner_unchecked(
             );
             }
             let is_git_pinned_mod = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
-            let (src_blake3, public_export_digest, private_body_digest, header) =
+            let (src_blake3, public_export_digest, private_body_digest, header, uses_include_str) =
                 if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
                 if is_git_pinned_mod {
                     if an.hygiene.has_checking_weakening_option {
@@ -14029,7 +14408,7 @@ fn build_module_dag_inner_unchecked(
                     let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
                     compute_module_source_split_digests(&s, &an.header, &b3)
                 };
-                (b3, pub_dig, priv_dig, an.header.clone())
+                (b3, pub_dig, priv_dig, an.header.clone(), an.uses_include_str)
             } else {
                 let s = fs::read_to_string(&spec.src_path).with_context(|| {
                     format!(
@@ -14051,7 +14430,8 @@ fn build_module_dag_inner_unchecked(
                 let b3 = blake3::hash(s.as_bytes()).to_hex().to_string();
                 let h = parse_header_info(&s);
                 let (pub_dig, priv_dig) = compute_module_source_split_digests(&s, &h, &b3);
-                (b3, pub_dig, priv_dig, h)
+                let uses_inc = source_uses_include_str(&s);
+                (b3, pub_dig, priv_dig, h, uses_inc)
             };
             if let Some(ref herr) = header.header_error {
                 anyhow::bail!(
@@ -14113,7 +14493,19 @@ fn build_module_dag_inner_unchecked(
                             && requested_shared_libs
                                 .iter()
                                 .any(|(_, ln)| ln == &spec.target_name));
-                    if !importer_needs_native {
+                    let allow_cone_for_native_exe = crate::lake_build::native_link_enabled()
+                        && !is_untrusted
+                        && !exe_cone_roots.is_empty()
+                        && !global_emit_c
+                        && !spec.precompile_modules
+                        && !explicit_dynlib_mods.contains(&spec.module_name)
+                        && !(!spec.is_exe_target
+                            && requested_shared_libs
+                                .iter()
+                                .any(|(_, ln)| ln == &spec.target_name))
+                        && spec.link_unsupported.is_none()
+                        && spec.native_unsupported.is_none();
+                    if !importer_needs_native || allow_cone_for_native_exe {
                         if let Some(cone_closure) =
                             collect_dep_cone_closure(
                                 cfg,
@@ -14305,6 +14697,7 @@ fn build_module_dag_inner_unchecked(
                     ilean_path,
                     c_path,
                     is_module: header.is_module,
+                    uses_include_str,
                     has_prelude: header.has_prelude,
                     needs_c,
                     needs_co_export: false,
@@ -14445,15 +14838,36 @@ fn build_module_dag_inner_unchecked(
             let Some(node) = nodes.get(&pm) else {
                 continue;
             };
-            let has_precomp_ext = node.external_olean_deps.iter().any(|(m, _)| {
-                dep_closure_memo.resolve_dep_pkg_matches(cfg, m).first().is_some_and(|s| s.precompile_modules)
-            });
+            let native_link_allows_cone = crate::lake_build::native_link_enabled()
+                && !is_untrusted
+                && !node.precompile_modules
+                && !explicit_dynlib_mods.contains(&node.module_name)
+                && node.link_unsupported.is_none()
+                && node.native_unsupported.is_none();
+            let mut has_precomp_ext = false;
+            for (m, _) in &node.external_olean_deps {
+                if native_link_allows_cone && dep_cones.owner(m)?.is_some() {
+                    continue;
+                }
+                if dep_closure_memo
+                    .resolve_dep_pkg_matches(cfg, m)
+                    .first()
+                    .is_some_and(|s| s.precompile_modules)
+                {
+                    has_precomp_ext = true;
+                    break;
+                }
+            }
             if !has_precomp_ext {
                 continue;
             }
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
+                if native_link_allows_cone && dep_cones.owner(ext_m)?.is_some() {
+                    kept_external.push((ext_m.clone(), ext_p.clone()));
+                    continue;
+                }
                 if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if ds.precompile_modules {
                         if !ds.is_exe_target
@@ -15357,6 +15771,145 @@ pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()>
     }
     Ok(())
 }
+/// Hash an optional plain file: label, presence tag, length-prefixed bytes; anything but an
+/// absent or readable plain file fails closed.
+fn recipe_cert_hash_opt(h: &mut blake3::Hasher, label: &[u8], path: &Path) -> Option<()> {
+    let bytes = match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => fs::read(path).ok(),
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    update_hasher_lp(h, label);
+    match bytes { Some(b) => { h.update(&[1]); update_hasher_lp(h, &b); } None => { h.update(&[0]); } }
+    Some(())
+}
+
+/// Fully static package: no unsupported/deferred state, dynamic recipes, custom targets, exotic lakefile kind or unsupported inputs.
+fn recipe_pkg_eligible(p: &PackageConfig) -> bool {
+    p.unsupported.is_none() && p.recipes_deferred.is_none() && !p.extern_libs.iter().any(|e| e.is_dynamic_recipe) && p.custom_targets.is_empty()
+        && (p.config_file_kind == "lean" || p.config_file_kind == "toml") && p.inputs.iter().all(|i| i.unsupported.is_none())
+}
+
+/// Fresh recipe identity: build epoch, canonical root, raw toolchain, canonical compiler,
+/// `lean_githash`, compiler stat key, env digest, raw root/dependency lakefiles, manifest, custom
+/// config candidates, package topology, git state, and every literal input's descriptor plus
+/// fresh `hash_input_target` digest (which covers filtered directory membership). `None` on any
+/// unsafe, unreadable or unsupported evidence.
+fn recipe_cert_id(cfg: &ProjectConfig, canon_root: &Path, toolchain: &str) -> Option<RecipeId> {
+    let pkgs = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+    if cfg.is_untrusted || !cfg.lean_bin.is_absolute() || cfg.lean_bin.as_os_str().is_empty() || cfg.lean_githash.is_empty()
+        || cfg.manifest_packages.len() != cfg.dep_pkgs.len() || !pkgs.clone().all(recipe_pkg_eligible)
+    { return None; }
+    let canon_compiler = cfg.lean_bin.canonicalize().ok()?;
+    if !is_persistable_toolchain_lean_bin(&canon_compiler) { return None; }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-recipe-v1\n");
+    for f in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), canon_root.as_os_str().as_encoded_bytes(), toolchain.as_bytes(),
+        canon_compiler.as_os_str().as_encoded_bytes(), cfg.lean_githash.as_bytes(), compute_lean_githash_key(&canon_compiler).as_bytes()] { update_hasher_lp(&mut h, f); }
+    update_hasher_lp(&mut h, &project_config_env_fingerprint());
+    let mut env_pairs: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os().filter_map(|(k, v)| {
+        let k = k.to_str()?;
+        (is_lake_relevant_env_var(k) || matches!(k, "HOME" | "LD_LIBRARY_PATH" | "TURBO_LEAN_BIN" | "TURBO_LEAN_ELAN_ROOTS" | "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK")).then(|| (k.as_bytes().to_vec(), v.as_encoded_bytes().to_vec()))
+    }).collect();
+    env_pairs.sort();
+    for (k, v) in &env_pairs { update_hasher_lp(&mut h, k); update_hasher_lp(&mut h, v); }
+    for (label, name) in [("root/lakefile.lean", "lakefile.lean"), ("root/lakefile.toml", "lakefile.toml"), ("root/manifest", "lake-manifest.json"), ("root/toolchain", "lean-toolchain")] { recipe_cert_hash_opt(&mut h, label.as_bytes(), &canon_root.join(name))?; }
+    if canonicalize_dir_cached(&cfg.root_pkg.pkg_root)?.as_path() != canon_root { return None; }
+    for (i, (mp, dp)) in cfg.manifest_packages.iter().zip(&cfg.dep_pkgs).enumerate() {
+        let dep_root = canonicalize_dir_cached(&mp.dir)?;
+        if canonicalize_dir_cached(&dp.pkg_root)?.as_path() != dep_root.as_path() || !dep_root.starts_with(canon_root) { return None; }
+        update_hasher_lp(&mut h, b"dep");
+        h.update(&(i as u64).to_le_bytes());
+        for f in [dep_root.strip_prefix(canon_root).ok()?.as_os_str().as_encoded_bytes(), mp.name.as_bytes(), mp.pkg_type.as_bytes(),
+            mp.dir.as_os_str().as_encoded_bytes(), mp.rev.as_deref().unwrap_or("").as_bytes(), mp.url.as_deref().unwrap_or("").as_bytes(),
+            mp.config_file.as_deref().unwrap_or("").as_bytes(), dp.config_file_kind.as_bytes()] { update_hasher_lp(&mut h, f); }
+        if let Some(cf) = mp.config_file.as_deref() {
+            let rel = lake_rel_path("configFile", cf).ok()?;
+            update_hasher_lp(&mut h, rel.as_os_str().as_encoded_bytes());
+            for p in [dep_root.join(&rel), dep_root.join(rel.with_extension("lean")), dep_root.join(rel.with_extension("toml"))] { recipe_cert_hash_opt(&mut h, b"cfg", &p)?; }
+        } else {
+            for leaf in ["lakefile.lean", "lakefile.toml"] { recipe_cert_hash_opt(&mut h, b"cfg", &dep_root.join(leaf))?; }
+        }
+        hash_recipe_inputs(&mut h, dp)?;
+    }
+    hash_recipe_inputs(&mut h, &cfg.root_pkg)?;
+    let git_present = fs::symlink_metadata(canon_root.join(".git")).is_ok();
+    h.update(&[u8::from(git_present)]);
+    if git_present {
+        let (_, gitdir, commondir) = crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec(canon_root)?;
+        update_hasher_lp(&mut h, read_git_head_sha_no_exec(canon_root)??.as_bytes());
+        for (label, path) in [("HEAD", gitdir.join("HEAD")), ("index", gitdir.join("index")), ("commondir", gitdir.join("commondir")), ("packed-refs", commondir.join("packed-refs"))] { recipe_cert_hash_opt(&mut h, label.as_bytes(), &path)?; }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// Descriptor plus fresh `hash_input_target` digest of every literal input of `pkg`.
+fn hash_recipe_inputs(h: &mut blake3::Hasher, pkg: &PackageConfig) -> Option<()> {
+    for input in &pkg.inputs {
+        let (b3, _) = hash_input_target(&pkg.pkg_root, input).ok()?;
+        let desc = serde_json::to_vec(&(&input.name, &input.path, input.is_dir, &input.extension, &input.extensions, input.text)).ok()?;
+        update_hasher_lp(h, b"input");
+        update_hasher_lp(h, &desc);
+        update_hasher_lp(h, b3.as_bytes());
+    }
+    Some(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static RC_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static RC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static RC_PARSERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_recipe_cert_counters() -> (usize, usize, usize) {
+    let get = |c: &'static std::thread::LocalKey<std::cell::Cell<usize>>| c.with(|c| c.replace(0));
+    (get(&RC_PROBES), get(&RC_HITS), get(&RC_PARSERS))
+}
+
+/// Probe the private recipe store after compiler validation and before any lakefile parse: the
+/// certificate's schema, checksum, ownership shape and eligibility must hold and the full fresh
+/// identity must match the stored id; anything else fails closed to the cold resolver.
+fn probe_recipe_certificate(toolchain: &str, canon_root: &Path, lean_bin: &Path, lean_githash: &str, is_untrusted: bool) -> Option<ProjectConfig> {
+    if is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() || !lean_bin.is_absolute() || lean_bin.as_os_str().is_empty() || lean_githash.is_empty() { return None; }
+    #[cfg(test)] RC_PROBES.with(|c| c.set(c.get() + 1));
+    let bytes = crate::shm_cache::read_verified_private_store_file(RECIPE_CERT_SUBDIR, &recipe_cert_locator(canon_root))?;
+    let mut cert: RecipeCertificate = serde_json::from_slice(&bytes).ok()?;
+    let ok = cert.schema == RECIPE_CERT_SCHEMA && recipe_cert_checksum(cert.schema, &cert.id, &cert.cfg, &cert.ownership) == Some(cert.entry_blake3)
+        && !cert.cfg.is_untrusted && cert.cfg.lean_githash == lean_githash && cert.ownership.len() == 1 + cert.cfg.dep_pkgs.len()
+        && cert.cfg.lean_bin.canonicalize().ok().as_deref() == lean_bin.canonicalize().ok().as_deref()
+        && std::iter::once(&cert.cfg.root_pkg).chain(cert.cfg.dep_pkgs.iter()).all(recipe_pkg_eligible);
+    if !ok { return None; }
+    cert.cfg.lean_bin = lean_bin.to_path_buf();
+    if recipe_cert_id(&cert.cfg, canon_root, toolchain)? != cert.id { return None; }
+    for (p, o) in std::iter::once(&mut cert.cfg.root_pkg).chain(cert.cfg.dep_pkgs.iter_mut()).zip(std::mem::take(&mut cert.ownership)) {
+        (p.output_ownership_known, p.output_dirs_known) = o;
+    }
+    #[cfg(test)] RC_HITS.with(|c| c.set(c.get() + 1));
+    Some(cert.cfg)
+}
+
+/// Validated workspace configuration from the persistent recipe store, for env.rs callers that used to re-parse manifest and lakefiles.
+pub(crate) fn recipe_cert_config(project_dir: &Path) -> Option<ProjectConfig> {
+    let canon_dir = canonicalize_dir_cached(project_dir)?;
+    let tc = crate::lake_build::detect_toolchain(&canon_dir);
+    let (lean_bin, lean_githash, _, _) = resolve_toolchain_compiler_with_trust(&canon_dir, &tc, false).ok()?;
+    #[cfg(test)] RC_PARSERS.with(|c| c.set(c.get() + 1));
+    probe_recipe_certificate(&tc, &canon_dir, &lean_bin, &lean_githash, false)
+}
+
+/// Publish a stable, eligible cold snapshot of the pre-materialization config, atomically into the
+/// private store; refuses untrusted/bypassed contexts, unstable resolutions and ineligible packages.
+fn publish_recipe_certificate(cfg: &ProjectConfig, canon_root: &Path, is_untrusted: bool, stable: bool) -> std::io::Result<()> {
+    let refusal = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "recipe certificate ineligible");
+    let pkgs = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+    if !stable || is_untrusted || cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() || !pkgs.clone().all(recipe_pkg_eligible) { return Err(refusal()); }
+    let id = recipe_cert_id(cfg, canon_root, &cfg.toolchain).ok_or_else(refusal)?;
+    let ownership: Vec<(bool, bool)> = pkgs.map(|p| (p.output_ownership_known, p.output_dirs_known)).collect();
+    let entry_blake3 = recipe_cert_checksum(RECIPE_CERT_SCHEMA, &id, cfg, &ownership).ok_or_else(refusal)?;
+    let bytes = serde_json::to_vec(&RecipeCertificate { schema: RECIPE_CERT_SCHEMA, id, cfg: cfg.clone(), ownership, entry_blake3 }).map_err(std::io::Error::other)?;
+    crate::shm_cache::write_verified_private_store_file(RECIPE_CERT_SUBDIR, &recipe_cert_locator(canon_root), &bytes)
+}
 
 /// Every Lake config file a workspace resolve would read: the root package's, plus one per
 /// dependency package [`resolve_project_config_with_trust`] would adopt.
@@ -15964,16 +16517,10 @@ mod tests {
     impl P4H1LakeFixture {
         fn new(tag: &str) -> Result<Self> {
             use std::os::unix::fs::PermissionsExt;
-            let root = Path::new("/tmp").join(format!(
-                "turbo-p4-h1-{tag}-{}-{}",
-                std::process::id(),
-                crate::pack::next_tmp_id()
-            ));
+            let root = Path::new("/tmp").join(format!("turbo-p4-h1-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
             let store = root.join("store");
             let elan = root.join("elan");
-            let tc_root = elan
-                .join("toolchains")
-                .join("leanprover--lean4---v4.35.0-p4test");
+            let tc_root = elan.join("toolchains").join("leanprover--lean4---v4.35.0-p4test");
             let tc_bin = tc_root.join("bin");
             let tc_lib = tc_root.join("lib").join("lean");
             let proj = root.join("proj");
@@ -15985,97 +16532,27 @@ mod tests {
             let lake_fail_flag = root.join("lake_should_fail");
             let lake_payload = root.join("lake_payload.txt");
 
-            fs::create_dir_all(&store)?;
+            for d in [&store, &tc_bin, &tc_lib, &recip_dir.join(".git"), &recip_dir.join("c"), &otherdep_dir] { fs::create_dir_all(d)?; }
             fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
-            fs::create_dir_all(&tc_bin)?;
-            fs::create_dir_all(&tc_lib)?;
-            fs::create_dir_all(recip_dir.join(".git"))?;
-            fs::create_dir_all(recip_dir.join("c"))?;
-            fs::create_dir_all(&otherdep_dir)?;
-
             fs::write(&lake_payload, b"ARCHIVE-PAYLOAD-V1\n")?;
             fs::write(tc_lib.join("libleanshared.so"), b"FAKE-SHARED-LIB-0001")?;
 
-            let lean_script = format!(
-                "#!/bin/sh\necho call >> \"{}\"\ncase \"$1\" in\n  --githash) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  --version) echo \"Lean (version 4.35.0-p4test, x86_64-unknown-linux-gnu)\" ;;\n  --print-prefix) echo \"{}\" ;;\n  *) exit 0 ;;\nesac\n",
-                lean_log.display(),
-                tc_root.display(),
-            );
-            fs::write(tc_bin.join("lean"), lean_script)?;
-            fs::set_permissions(tc_bin.join("lean"), fs::Permissions::from_mode(0o755))?;
-
-            let lake_script = format!(
-                "#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated lake failure\" >&2\n  exit 1\nfi\nmkdir -p \"{}\"\nrm -f \"{}\"\ncp \"{}\" \"{}\"\nprintf '\"%s\"\\n' \"{}\"\n",
-                lake_log.display(),
-                lake_fail_flag.display(),
-                artifact_path.parent().unwrap().display(),
-                artifact_path.display(),
-                lake_payload.display(),
-                artifact_path.display(),
-                artifact_path.display(),
-            );
-            fs::write(tc_bin.join("lake"), lake_script)?;
-            fs::set_permissions(tc_bin.join("lake"), fs::Permissions::from_mode(0o755))?;
-
-            fs::write(tc_bin.join("leanc"), "#!/bin/sh\nexit 0\n")?;
-            fs::set_permissions(tc_bin.join("leanc"), fs::Permissions::from_mode(0o755))?;
+            let lean_script = format!("#!/bin/sh\necho call >> \"{}\"\ncase \"$1\" in\n  --githash) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  --version) echo \"Lean (version 4.35.0-p4test, x86_64-unknown-linux-gnu)\" ;;\n  --print-prefix) echo \"{}\" ;;\n  *) exit 0 ;;\nesac\n", lean_log.display(), tc_root.display());
+            let lake_script = format!("#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated lake failure\" >&2\n  exit 1\nfi\nmkdir -p \"{}\"\nrm -f \"{}\"\ncp \"{}\" \"{}\"\nprintf '\"%s\"\\n' \"{}\"\n", lake_log.display(), lake_fail_flag.display(), artifact_path.parent().unwrap().display(), artifact_path.display(), lake_payload.display(), artifact_path.display(), artifact_path.display());
+            for (p, body) in [(tc_bin.join("lean"), lean_script), (tc_bin.join("lake"), lake_script), (tc_bin.join("leanc"), "#!/bin/sh\nexit 0\n".to_string())] {
+                fs::write(&p, body)?;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
 
             fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0-p4test\n")?;
-            fs::write(
-                proj.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «root»\nlean_lib «Root»\n",
-            )?;
-            fs::write(
-                proj.join("lake-manifest.json"),
-                r#"{
-  "version": "1.1.0",
-  "packagesDir": ".lake/packages",
-  "packages": [
-    {
-      "type": "git",
-      "name": "recip",
-      "url": "https://example.invalid/recip.git",
-      "rev": "1111111111111111111111111111111111111111",
-      "inherited": false
-    },
-    {
-      "type": "git",
-      "name": "otherdep",
-      "url": "https://example.invalid/otherdep.git",
-      "rev": "2222222222222222222222222222222222222222",
-      "inherited": false
-    }
-  ]
-}
-"#,
-            )?;
-            fs::write(
-                recip_dir.join(".git/HEAD"),
-                "1111111111111111111111111111111111111111\n",
-            )?;
-            fs::write(
-                recip_dir.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «recip»\nextern_lib liblean_foo pkg := do\n  pure default\n",
-            )?;
+            fs::write(proj.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «root»\nlean_lib «Root»\n")?;
+            fs::write(proj.join("lake-manifest.json"), r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"git","name":"recip","url":"https://example.invalid/recip.git","rev":"1111111111111111111111111111111111111111","inherited":false},{"type":"git","name":"otherdep","url":"https://example.invalid/otherdep.git","rev":"2222222222222222222222222222222222222222","inherited":false}]}"#)?;
+            fs::write(recip_dir.join(".git/HEAD"), "1111111111111111111111111111111111111111\n")?;
+            fs::write(recip_dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «recip»\nextern_lib liblean_foo pkg := do\n  pure default\n")?;
             fs::write(recip_dir.join("c/foo.c"), "int foo(void) { return 42; }\n")?;
-            fs::write(
-                otherdep_dir.join("lakefile.lean"),
-                "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n",
-            )?;
+            fs::write(otherdep_dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n")?;
 
-            Ok(Self {
-                root,
-                store,
-                elan,
-                tc_root,
-                proj,
-                recip_dir,
-                otherdep_dir,
-                artifact_path,
-                lean_log,
-                lake_log,
-                lake_fail_flag,
-            })
+            Ok(Self { root, store, elan, tc_root, proj, recip_dir, otherdep_dir, artifact_path, lean_log, lake_log, lake_fail_flag })
         }
 
         fn lean_calls(&self) -> usize {
@@ -16688,6 +17165,8 @@ mod tests {
             ));
             fs::create_dir_all(&dir)?;
             let res = (|| -> Result<()> {
+                // Resolve the default elan proxy against this project's actual pin.
+                fs::write(dir.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
                 // Resolve an elan proxy once to a concrete compiler so every step below runs
                 // the same `lean` (proxies re-resolve per call from the working directory).
                 let prefix = std::process::Command::new(&lean_cmd)
@@ -16699,8 +17178,7 @@ mod tests {
                     .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
                 let Some(lean) = prefix.map(|p| p.join("bin/lean")).filter(|p| p.is_file())
                 else {
-                    eprintln!("skipping {}: no resolvable toolchain", lean_cmd.display());
-                    return Ok(());
+                    anyhow::bail!("{}: no resolvable toolchain", lean_cmd.display());
                 };
                 let out = std::process::Command::new(&lean).arg("--githash").output()?;
                 anyhow::ensure!(out.status.success(), "{}: --githash failed", lean.display());
@@ -16725,6 +17203,57 @@ mod tests {
                 let (imports, is_module) = parse_olean_binary_imports(&bytes).ok_or_else(|| {
                     anyhow::anyhow!("{}: undecodable .olean v{}", lean.display(), bytes[5])
                 })?;
+                let offset = olean_root_ptr_offset(&bytes).unwrap();
+                let mut corrupt = bytes.clone();
+                corrupt[offset] ^= 2;
+                assert_eq!(parse_olean_binary_imports(&corrupt), None);
+                if offset == 96 {
+                    let mut corrupt = bytes.clone();
+                    corrupt[88] ^= 8;
+                    assert_eq!(parse_olean_binary_imports(&corrupt), None);
+                    let mut trailer = bytes.clone();
+                    *trailer.last_mut().unwrap() = 1;
+                    assert_eq!(parse_olean_binary_imports(&trailer), None);
+                }
+                let mut wrong_flags = bytes.clone();
+                wrong_flags[6] ^= 1;
+                assert_eq!(parse_olean_header_version_and_githash(&wrong_flags[..80]), None);
+                assert_eq!(parse_olean_binary_imports(&wrong_flags), None);
+                let mut wrong_version = bytes.clone();
+                wrong_version[7] = b'9';
+                assert_eq!(parse_olean_binary_imports(&wrong_version), None);
+                let mut wrong_family = bytes.clone();
+                wrong_family[9..11].copy_from_slice(b"99");
+                assert_eq!(parse_olean_header_version_and_githash(&wrong_family[..80]), None);
+                assert_eq!(parse_olean_binary_imports(&wrong_family), None);
+                let mut wrong_padding = bytes.clone();
+                wrong_padding[39] = 1;
+                assert_eq!(parse_olean_binary_imports(&wrong_padding), None);
+                let base = read_le_u64_at(&bytes, 80).unwrap();
+                let mut root_in_slot = bytes.clone();
+                root_in_slot[offset..offset + 8].copy_from_slice(&(base + offset as u64).to_le_bytes());
+                assert_eq!(parse_olean_binary_imports(&root_in_slot), None);
+                if offset == 96 {
+                    let mut truncated = bytes.clone();
+                    truncated.pop();
+                    assert_eq!(parse_olean_binary_imports(&truncated), None);
+                    for invalid_len in [0u64, 8, u64::MAX] {
+                        let mut wrong_len = bytes.clone();
+                        wrong_len[88..96].copy_from_slice(&invalid_len.to_le_bytes());
+                        assert_eq!(parse_olean_binary_imports(&wrong_len), None);
+                    }
+                    // Leave the entire root in the physical file but outside the data section.
+                    let root = read_le_u64_at(&bytes, offset).unwrap() - base;
+                    // With a valid trailer exactly after the root's first word, its
+                    // remaining fields must not be read out of the trailer.
+                    let mut clipped = bytes[..root as usize + 8].to_vec();
+                    clipped[88..96].copy_from_slice(&(root + 8 - 96).to_le_bytes());
+                    clipped.extend_from_slice(&[0; 8]);
+                    assert_eq!(parse_olean_binary_imports(&clipped), None);
+                    let mut outside = bytes.clone();
+                    outside[88..96].copy_from_slice(&(root - 96).to_le_bytes());
+                    assert_eq!(parse_olean_binary_imports(&outside), None);
+                }
                 let oracle = std::process::Command::new(&lean)
                     .current_dir(&dir)
                     .args(["--run", "Read.lean", "B.olean"])
@@ -16841,6 +17370,13 @@ mod tests {
              lean_lib Refused where\n  libName := \"..\"\n\
              lean_lib Kept where\n  libName := \"mylib\"\n",
         )?;
+        let mut dep = parse_lakefile_lean(&dir.0, &lf, false)?;
+        for stem in ["sub/lib", "."] {
+            let lib = &mut dep.libs[0];
+            lib.link_unsupported = None;
+            set_checked_lib_name(lib, stem, stem, false, &|| "fixture".into())?;
+            assert!(lib.link_unsupported.is_some() && lib.lib_name.is_none());
+        }
         for is_root in [false, true] {
             let pkg = parse_lakefile_lean(&dir.0, &lf, is_root)?;
             for (name, lib_name) in [
@@ -17021,6 +17557,10 @@ mod tests {
         let age = || std::thread::sleep(std::time::Duration::from_nanos(crate::zygote::STAT_TRUST_WINDOW_NS as u64 + 100_000_000));
         // Fresh inputs (inside the trust window) are never memoized.
         let w0 = walks();
+        // Reproduce a concurrent test walking a different package during measurement.
+        std::thread::scope(|s| {
+            s.spawn(|| { SourceImports::of_packages([dir.join("Sub").as_path()]); });
+        });
         SourceImports::of_packages([dir.as_path()]);
         SourceImports::of_packages([dir.as_path()]);
         assert_eq!(walks() - w0, 2, "fresh inputs must not be reused");
@@ -17109,6 +17649,162 @@ mod tests {
             assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
         }
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Isolated private store, fake v4.37.1 toolchain, and a static workspace with a `path` dependency, nonempty Lean options and two literal inputs.
+    struct RecipeCertFixture { root: PathBuf, proj: PathBuf, lake_log: PathBuf, _guard: P4H1EnvGuard }
+
+    impl Drop for RecipeCertFixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
+
+    impl RecipeCertFixture {
+        fn new(tag: &str) -> Result<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("tl-rc-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+            let (proj, store, elan) = (root.join("proj"), root.join("store"), root.join("elan"));
+            let tc = elan.join("toolchains/leanprover--lean4---v4.37.1");
+            for d in [&store, &tc.join("bin"), &tc.join("lib/lean"), &proj.join("in"), &proj.join(".lake/packages/dep")] { fs::create_dir_all(d)?; }
+            fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?; fs::write(tc.join("lib/lean/libleanshared.so"), b"rc-libleanshared")?;
+            let lake_log = root.join("lake.log");
+            let lean = format!("#!/bin/sh\ncase \"$1\" in --githash) echo 0123456789abcdef0123456789abcdef01234567 ;; --print-prefix) echo '{}' ;; *) echo 'Lean (version 4.37.1, x86_64-unknown-linux-gnu)' ;; esac\n", tc.display());
+            for (name, body) in [("lean", lean), ("lake", format!("#!/bin/sh\necho call >> '{}'\nexit 1\n", lake_log.display())), ("leanc", "#!/bin/sh\nexit 0\n".to_string())] {
+                let p = tc.join("bin").join(name); fs::write(&p, body)?; fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
+            let lakefile = "import Lake\nopen Lake DSL\npackage «app» where\n  packagesDir := \".lake/packages\"\n  leanOptions := #[⟨`autoImplicit, false⟩, ⟨`pp.unicode.fun, true⟩]\n  moreLeanArgs := #[\"-DwarningAsError=true\"]\ninput_file extra where\n  path := \"extra.txt\"\ninput_dir extra_dir where\n  path := \"in\"\n  filter := .extension \"txt\"\nlean_lib «App» where\n  needs := #[`extra, `extra_dir]\n";
+            for (p, b) in [("lean-toolchain", "leanprover/lean4:v4.37.1\n"), ("lakefile.lean", lakefile), ("lake-manifest.json", r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":".lake/packages/dep"}]}"#), (".lake/packages/dep/lakefile.lean", "import Lake\nopen Lake DSL\npackage «dep»\nlean_lib «Dep»\n"), ("extra.txt", "LITERAL-ONE\n"), ("in/a.txt", "A1\n"), ("in/b.txt", "B1\n"), ("in/skip.md", "not selected\n")] { fs::write(proj.join(p), b)?; }
+            let guard = P4H1EnvGuard::new(&["TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR", "TURBO_LEAN_BIN", "ELAN_HOME", "TURBO_LEAN_ELAN_ROOTS", "LEAN_CC", "TURBO_LEAN_STRICT_TOOLCHAIN", "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK"]);
+            for (k, v) in [("TURBO_LEAN_HOME", store.as_os_str()), ("ELAN_HOME", elan.as_os_str()), ("TURBO_LEAN_ELAN_ROOTS", elan.as_os_str()), ("TURBO_LEAN_STRICT_TOOLCHAIN", std::ffi::OsStr::new("1"))] { guard.set(k, v); }
+            for k in ["TURBO_LEAN_CACHE_DIR", "TURBO_LEAN_BIN", "LEAN_CC", "TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK"] { guard.remove(k); }
+            clear_project_config_memo();
+            clear_p4_h1_in_process_memos_for_test();
+            let _ = take_recipe_cert_counters();
+            Ok(Self { root, proj: proj.canonicalize()?, lake_log, _guard: guard })
+        }
+        fn lake_calls(&self) -> usize { fs::read_to_string(&self.lake_log).map(|s| s.lines().count()).unwrap_or(0) }
+        fn cert_path(&self) -> PathBuf { self.root.join("store/recipe_v1").join(recipe_cert_locator(&self.proj)) }
+    }
+
+    fn recipe_input_digest(cfg: &ProjectConfig, name: &str) -> String {
+        cfg.root_pkg.inputs.iter().find(|i| i.name == name).map(|i| i.blake3.clone()).unwrap_or_default()
+    }
+
+    /// Cold-prime the workspace so a fresh certificate is in the store, then clear memos and counters.
+    fn publish_and_clear(fx: &RecipeCertFixture) {
+        let _ = fs::remove_file(fx.cert_path());
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let _ = resolve_project_config(&fx.proj);
+        assert!(fx.cert_path().is_file(), "baseline must publish a certificate");
+        let _ = take_recipe_cert_counters();
+    }
+
+    /// A mutated workspace must miss and resolve identically to a cold resolve of the same state (certificate removed).
+    fn expect_recipe_cold_miss(fx: &RecipeCertFixture, mutated: Result<ProjectConfig>, label: &str) -> Result<ProjectConfig> {
+        let (probes, hits, parsers) = take_recipe_cert_counters();
+        assert_eq!((probes, hits), (1, 0), "{label}: must miss the certificate");
+        assert!(parsers > 0, "{label}: must re-parse lakefiles");
+        let cold = { let _ = fs::remove_file(fx.cert_path()); clear_project_config_memo(); let c = resolve_project_config(&fx.proj);
+            let (p2, h2, _) = take_recipe_cert_counters(); assert_eq!((p2, h2), (1, 0), "{label}: the reference resolve must be cold"); c };
+        match (mutated, cold) {
+            (Ok(m), Ok(c)) => { assert_eq!(serde_json::to_vec(&m)?, serde_json::to_vec(&c)?, "{label}: must be cold-equivalent"); Ok(c) }
+            (Err(e), Err(c)) => { assert_eq!(e.to_string(), c.to_string(), "{label}: must raise the cold error"); Err(anyhow::anyhow!("{label}: cold error")) }
+            (m, c) => anyhow::bail!("{label}: warm/cold disagreement: {:?} vs {:?}", m.map(|_| "ok").map_err(|e| e.to_string()), c.map(|_| "ok").map_err(|e| e.to_string())),
+        }
+    }
+
+    #[test]
+    fn recipe_certificate_warm_hit() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let fx = RecipeCertFixture::new("warm")?;
+        let cold = resolve_project_config(&fx.proj)?;
+        let lake_cold = fx.lake_calls();
+        assert_eq!(lake_cold, 0, "the fixture has no recipes, so lake must never run");
+        assert!(fx.cert_path().is_file(), "cold resolution must publish the certificate");
+        let extra = cold.root_pkg.inputs.iter().find(|i| i.name == "extra").ok_or_else(|| anyhow::anyhow!("missing extra input"))?;
+        assert_eq!(recipe_input_digest(&cold, "extra"), hash_input_target(&cold.root_pkg.pkg_root, extra)?.0);
+        assert_eq!(cold.root_pkg.lean_options.get(&LeanName::from_str_to_name("autoImplicit")?), Some(&LeanOptionValue::Bool(false)));
+        let _ = take_recipe_cert_counters();
+        clear_project_config_memo();
+        let warm = resolve_project_config(&fx.proj)?;
+        assert_eq!(take_recipe_cert_counters(), (1, 1, 0), "warm resolution must hit without parsing lakefiles");
+        assert_eq!(fx.lake_calls(), lake_cold, "warm hit must not run lake");
+        assert_eq!(serde_json::to_vec(&warm)?, serde_json::to_vec(&cold)?, "warm hit must return the identical config");
+        let ownership: Vec<_> = std::iter::once(&warm.root_pkg).chain(&warm.dep_pkgs).map(|p| (p.output_ownership_known, p.output_dirs_known)).collect();
+        assert_eq!(ownership, vec![(true, true); ownership.len()], "ownership flags must be restored");
+        let pkg_cfg = recipe_cert_config(&fx.proj).ok_or_else(|| anyhow::anyhow!("env config reuse must hit"))?;
+        assert_eq!(pkg_cfg.canonical_config_digest, cold.canonical_config_digest);
+        assert_eq!(take_recipe_cert_counters(), (1, 1, 1));
+        // Corrupt payloads fail closed to the cold resolver (never stale).
+        let good = fs::read(fx.cert_path())?;
+        fs::write(fx.cert_path(), b"{not json")?;
+        clear_project_config_memo();
+        assert!(recipe_cert_config(&fx.proj).is_none() && take_recipe_cert_counters().1 == 0);
+        let cold_again = resolve_project_config(&fx.proj)?;
+        assert_eq!(serde_json::to_vec(&cold_again)?, serde_json::to_vec(&cold)?);
+        assert_eq!(take_recipe_cert_counters().1, 0);
+        fs::write(fx.cert_path(), &good)?;
+        Ok(())
+    }
+
+    /// Manifest, root/dependency lakefile, toolchain, literal-file and directory-membership
+    /// mutations (including same-length edits) must each force a cold miss with a cold-equivalent
+    /// result or error, and restored bytes must hit the republished certificate with the baseline
+    /// digest; a missing required literal input must fail closed.
+    #[test]
+    fn recipe_certificate_invalidation() -> Result<()> {
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let fx = RecipeCertFixture::new("inv")?;
+        let base = resolve_project_config(&fx.proj)?;
+        assert!(fx.cert_path().is_file(), "cold resolution must publish the certificate");
+        let (file0, dir0) = (recipe_input_digest(&base, "extra"), recipe_input_digest(&base, "extra_dir"));
+        assert!(!file0.is_empty() && !dir0.is_empty(), "fixture must declare both literal inputs");
+        let digest_of = |cfg: &ProjectConfig, name: &str| -> Result<String> {
+            Ok(hash_input_target(&cfg.root_pkg.pkg_root, cfg.root_pkg.inputs.iter().find(|i| i.name == name).ok_or_else(|| anyhow::anyhow!("missing input {name}"))?)?.0)
+        };
+        let mutate = |name: &str, from: &str, to: &str| -> Result<()> {
+            let path = fx.proj.join(name);
+            let old = fs::read(&path)?;
+            let new = String::from_utf8(old.clone())?.replacen(from, to, 1).into_bytes();
+            assert_ne!(old, new, "{name}: mutation must change bytes");
+            fs::write(&path, &new)?;
+            clear_project_config_memo();
+            let _ = take_recipe_cert_counters();
+            let _ = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), name);
+            fs::write(&path, &old)?; // restored bytes restore the identity: republish, then hit
+            publish_and_clear(&fx);
+            clear_project_config_memo();
+            let _ = take_recipe_cert_counters();
+            let restored = resolve_project_config(&fx.proj)?;
+            assert_eq!(take_recipe_cert_counters(), (1, 1, 0), "{name}: restored bytes must hit the republished certificate");
+            assert_eq!(restored.canonical_config_digest, base.canonical_config_digest);
+            Ok(())
+        };
+        for (name, from, to) in [("lake-manifest.json", "1.1.0", "1.1.1"), ("lakefile.lean", "autoImplicit, false", "autoImplicit, true_"), (".lake/packages/dep/lakefile.lean", "«Dep»", "«Fep»"), ("lean-toolchain", "v4.37.1\n", "v4.37.1 ")] {
+            mutate(name, from, to)?;
+        }
+        // Literal file bytes change (same length): miss with a refreshed file digest.
+        fs::write(fx.proj.join("extra.txt"), b"LITERAL-TWO\n")?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let cold = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), "extra.txt")?;
+        assert_ne!(recipe_input_digest(&cold, "extra"), file0, "changed bytes must refresh the file digest");
+        assert_eq!(recipe_input_digest(&cold, "extra_dir"), dir0);
+        assert_eq!(recipe_input_digest(&cold, "extra"), digest_of(&cold, "extra")?);
+        // Selected directory membership: adding a member refreshes the directory digest.
+        fs::write(fx.proj.join("in/c.txt"), "C1\n")?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        let cold = expect_recipe_cold_miss(&fx, resolve_project_config(&fx.proj), "in/c.txt added")?;
+        assert_ne!(recipe_input_digest(&cold, "extra_dir"), dir0, "added member must refresh the directory digest");
+        assert_eq!(recipe_input_digest(&cold, "extra_dir"), digest_of(&cold, "extra_dir")?);
+        // A missing required literal input fails closed on the cold path too.
+        fs::remove_file(fx.proj.join("extra.txt"))?;
+        clear_project_config_memo();
+        let _ = take_recipe_cert_counters();
+        assert!(resolve_project_config(&fx.proj).is_err(), "missing required literal input must fail");
+        let (probes, hits, parsers) = take_recipe_cert_counters();
+        assert_eq!((probes, hits), (1, 0));
+        assert!(parsers > 0);
         Ok(())
     }
 

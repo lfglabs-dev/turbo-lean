@@ -19,6 +19,54 @@ pub(crate) mod digest_test_hooks {
     thread_local! {
         static HOOKS: RefCell<HashMap<&'static str, Hook>> = RefCell::new(HashMap::new());
         static FORCED_TS_GRANULARITY_TLS_NS: Cell<Option<i128>> = const { Cell::new(None) };
+        static STALLED_CLOCK: Cell<Option<(i128, i128)>> = const { Cell::new(None) };
+    }
+    /// `(tick, now)`: file timestamps past `tick` read as `tick`, as if every later write landed
+    /// in that one kernel clock tick, and `wall_clock_ns` returns `now`.
+    pub(crate) fn set_stalled_clock(val: Option<(i128, i128)>) {
+        STALLED_CLOCK.with(|c| c.set(val));
+    }
+    /// Stalls the clock from here on, 1 ms into a tick, and returns that tick. The tick lies a
+    /// second back because the kernel stamps files from a clock that lags behind the wall clock.
+    pub(crate) fn stall_clock() -> i128 {
+        set_stalled_clock(None);
+        let tick = super::wall_clock_ns() - 1_000_000_000;
+        set_stalled_clock(Some((tick, tick + 1_000_000)));
+        tick
+    }
+    /// Private directory for a test on this clock; dropping it removes it and clears every hook.
+    pub(crate) struct ClockTestDir(pub(crate) std::path::PathBuf);
+    impl ClockTestDir {
+        pub(crate) fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("tl-clock-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for ClockTestDir {
+        fn drop(&mut self) {
+            clear();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    /// Rewrites `path` over and over with content of one size, all in one clock tick, and checks
+    /// that `observe` answers for the current content every time.
+    pub(crate) fn assert_same_tick_edits_seen<T: PartialEq + std::fmt::Debug>(
+        path: &std::path::Path, mut observe: impl FnMut() -> T, expect: impl Fn(&[u8]) -> T,
+    ) {
+        stall_clock();
+        for round in 0..6 {
+            let content = format!("version {round}");
+            std::fs::write(path, &content).unwrap();
+            for _ in 0..2 {
+                assert_eq!(observe(), expect(content.as_bytes()), "round {round}");
+            }
+        }
+        set_stalled_clock(None);
+    }
+    pub(crate) fn stalled_clock() -> Option<(i128, i128)> {
+        STALLED_CLOCK.with(|c| c.get())
     }
     pub(crate) fn set_forced_ts_granularity_ns(val: Option<i128>) {
         FORCED_TS_GRANULARITY_TLS_NS.with(|c| c.set(val));
@@ -39,9 +87,10 @@ pub(crate) mod digest_test_hooks {
         HOOKS.with(|h| h.borrow_mut().clear());
         set_forced_ts_granularity_ns(None);
         set_forced_ts_granularity_shared_ns(None);
+        set_stalled_clock(None);
     }
     pub(crate) fn has_active_hooks() -> bool {
-        HOOKS.with(|h| !h.borrow().is_empty()) || forced_ts_granularity_ns().is_some()
+        HOOKS.with(|h| !h.borrow().is_empty()) || forced_ts_granularity_ns().is_some() || stalled_clock().is_some()
     }
     pub(super) fn run(name: &'static str) {
         let Some(mut hook) = HOOKS.with(|h| h.borrow_mut().remove(name)) else {
@@ -99,6 +148,12 @@ impl OleanFileStatSig {
                 ctime_nsec: meta.ctime_nsec(),
                 size: meta.len(),
             };
+            #[cfg(test)]
+            if let Some((tick, _)) = digest_test_hooks::stalled_clock() {
+                let split = |ns: i128| (ns.div_euclid(1_000_000_000) as i64, ns.rem_euclid(1_000_000_000) as i64);
+                (sig.mtime_sec, sig.mtime_nsec) = split(sig.mtime_ns().min(tick));
+                (sig.ctime_sec, sig.ctime_nsec) = split(sig.ctime_ns().min(tick));
+            }
             // Emulate a filesystem that only stores timestamps at the forced granularity.
             #[cfg(test)]
             if let Some(g) = digest_test_hooks::forced_ts_granularity_ns() {
@@ -129,6 +184,10 @@ impl OleanFileStatSig {
         }
     }
 
+    pub(crate) fn mtime_ns(&self) -> i128 {
+        (self.mtime_sec as i128) * 1_000_000_000 + (self.mtime_nsec as i128)
+    }
+
     pub(crate) fn ctime_ns(&self) -> i128 {
         (self.ctime_sec as i128) * 1_000_000_000 + (self.ctime_nsec as i128)
     }
@@ -148,6 +207,57 @@ impl OleanFileStatSig {
 /// Everything else re-hashes the bytes and memoizes nothing: coarse or unproven granularity
 /// (FAT, ext3, HFS+, some network/FUSE filesystems), recent `ctime`s, and non-Unix hosts.
 pub(crate) const STAT_TRUST_WINDOW_NS: i128 = 2_000_000_000;
+
+/// Record of a path that detects every later change to it: its stat, plus a digest of its content
+/// while the stat alone cannot (`olean_stat_sig_trusted_at`), because a rewrite in the same clock
+/// tick would leave the stat equal ("racily clean", as in Git's index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContentStamp {
+    pub(crate) sig: OleanFileStatSig,
+    pub(crate) digest: Option<[u8; 32]>,
+}
+
+impl ContentStamp {
+    /// `observed_ns` is `wall_clock_ns()` from before `meta` was taken. `None`: unreadable.
+    pub(crate) fn of(path: &Path, meta: &fs::Metadata, observed_ns: i128) -> Option<Self> {
+        let mut stamp = Self { sig: OleanFileStatSig::from_meta(meta), digest: None };
+        if !crate::module_builder::olean_stat_sig_trusted_at(&stamp.sig, observed_ns) {
+            stamp.digest = Some(path_content_digest(path, meta)?);
+        }
+        Some(stamp)
+    }
+
+    /// Whether `path`, whose metadata is now `meta`, still is what was recorded.
+    pub(crate) fn matches(&self, path: &Path, meta: &fs::Metadata) -> bool {
+        self.sig == OleanFileStatSig::from_meta(meta)
+            && self.digest.is_none_or(|d| path_content_digest(path, meta) == Some(d))
+    }
+
+    /// After a match that began at `observed_ns`: a stat that has aged past the trust window by
+    /// then needs no content read from here on.
+    pub(crate) fn settle(&mut self, observed_ns: i128) {
+        if self.digest.is_some() && crate::module_builder::olean_stat_sig_trusted_at(&self.sig, observed_ns) {
+            self.digest = None;
+        }
+    }
+}
+
+/// Digest of a file's bytes, a directory's entry names and types, or a symlink's target.
+fn path_content_digest(path: &Path, meta: &fs::Metadata) -> Option<[u8; 32]> {
+    let bytes = if meta.is_dir() {
+        let mut names = fs::read_dir(path).ok()?.map(|ent| {
+            let ent = ent.ok()?;
+            Some((ent.file_name().into_encoded_bytes(), format!("{:?}", ent.file_type().ok()?)))
+        }).collect::<Option<Vec<_>>>()?;
+        names.sort_unstable();
+        format!("{names:?}").into_bytes()
+    } else if meta.is_symlink() {
+        fs::read_link(path).ok()?.into_os_string().into_encoded_bytes()
+    } else {
+        fs::read(path).ok()?
+    };
+    Some(*blake3::hash(&bytes).as_bytes())
+}
 
 static TS_SUBSECOND_BY_DEV: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<u64, bool>>,
@@ -710,6 +820,10 @@ impl MaterializedClosure {
     /// `0o500` mode (both by pathname and, on Linux, relative to the pinned `dir_fd`), and
     /// every verified `ctime` predates the fence.
     pub(super) fn binding(&self) -> ClosureBinding {
+        self.binding_with_workers(None)
+    }
+
+    pub(super) fn binding_with_workers(&self, workers_override: Option<usize>) -> ClosureBinding {
         let mut ordered = self.fence.is_some();
         #[cfg(unix)]
         for (anc, dev, ino, ctime_ns, has_subsec, check_ctime) in &self.ancestors {
@@ -752,62 +866,179 @@ impl MaterializedClosure {
         #[cfg(not(unix))]
         let _ = (&self.ancestors, self.taken_at_ns);
 
-        for (path, sig) in &self.dirs {
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return ClosureBinding::Changed;
-            };
+        let check_item = |(path, sig): &(PathBuf, OleanFileStatSig), is_dir: bool| -> Option<bool> {
+            let meta = fs::symlink_metadata(path).ok()?;
             #[cfg(unix)]
-            {
+            if is_dir {
                 use std::os::unix::fs::PermissionsExt;
                 if !meta.is_dir() || (meta.permissions().mode() & 0o777) != 0o500 {
-                    return ClosureBinding::Changed;
+                    return None;
                 }
             }
             if OleanFileStatSig::from_meta(&meta) != *sig {
-                return ClosureBinding::Changed;
+                return None;
             }
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::io::AsRawFd;
-                let Ok(rel) = path.strip_prefix(&self.dir) else {
-                    return ClosureBinding::Changed;
+                let rel = path.strip_prefix(&self.dir).ok()?;
+                let (fd_sig, fd_mode) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel)?;
+                let mode_ok = if is_dir {
+                    (fd_mode & libc::S_IFMT) == libc::S_IFDIR && (fd_mode & 0o777) == 0o500
+                } else {
+                    (fd_mode & libc::S_IFMT) == libc::S_IFREG
                 };
-                let Some((fd_sig, fd_mode)) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel) else {
-                    return ClosureBinding::Changed;
-                };
-                if (fd_mode & libc::S_IFMT) != libc::S_IFDIR
-                    || (fd_mode & 0o777) != 0o500
-                    || fd_sig != *sig
-                {
-                    return ClosureBinding::Changed;
+                if fd_sig != *sig || !mode_ok {
+                    return None;
                 }
             }
-            ordered &= self.fence.is_some_and(|f| sig.ctime_ns() < f);
-        }
-        for (path, sig) in &self.files {
-            let now = fs::symlink_metadata(path).map(|m| OleanFileStatSig::from_meta(&m));
-            if now.as_ref().ok() != Some(sig) {
+            Some(self.fence.is_some_and(|f| sig.ctime_ns() < f))
+        };
+        let total_items = self.dirs.len() + self.files.len();
+        let force_serial = {
+            #[cfg(test)]
+            {
+                digest_test_hooks::has_active_hooks()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let workers = workers_override
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .clamp(1, 16)
+            .min(total_items.max(1));
+        if force_serial || workers <= 1 || (workers_override.is_none() && total_items < 128) {
+            for item in &self.dirs {
+                let Some(ord) = check_item(item, true) else {
+                    return ClosureBinding::Changed;
+                };
+                ordered &= ord;
+            }
+            for item in &self.files {
+                let Some(ord) = check_item(item, false) else {
+                    return ClosureBinding::Changed;
+                };
+                ordered &= ord;
+            }
+        } else {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let changed = AtomicBool::new(false);
+            let all_ord = AtomicBool::new(ordered);
+            let chunk = total_items.div_ceil(workers);
+            let run_slice = |lo: usize, hi: usize| {
+                for idx in lo..hi {
+                    if changed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = if idx < self.dirs.len() {
+                        check_item(&self.dirs[idx], true)
+                    } else {
+                        check_item(&self.files[idx - self.dirs.len()], false)
+                    };
+                    match res {
+                        Some(true) => {}
+                        Some(false) => all_ord.store(false, Ordering::Relaxed),
+                        None => {
+                            changed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            };
+            std::thread::scope(|s| {
+                for w in 0..workers {
+                    let (lo, hi) = (w * chunk, ((w + 1) * chunk).min(total_items));
+                    if lo < hi
+                        && std::thread::Builder::new()
+                            .spawn_scoped(s, move || run_slice(lo, hi))
+                            .is_err()
+                    {
+                        run_slice(lo, hi);
+                    }
+                }
+            });
+            if changed.load(Ordering::Relaxed) {
                 return ClosureBinding::Changed;
             }
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::io::AsRawFd;
-                let Ok(rel) = path.strip_prefix(&self.dir) else {
-                    return ClosureBinding::Changed;
-                };
-                let Some((fd_sig, fd_mode)) = fstatat_dir_sig(self.dir_fd.as_raw_fd(), rel) else {
-                    return ClosureBinding::Changed;
-                };
-                if (fd_mode & libc::S_IFMT) != libc::S_IFREG || fd_sig != *sig {
-                    return ClosureBinding::Changed;
-                }
-            }
-            ordered &= self.fence.is_some_and(|f| sig.ctime_ns() < f);
+            ordered &= all_ord.load(Ordering::Relaxed);
         }
         if ordered {
             ClosureBinding::Bound
         } else {
             ClosureBinding::Unproven
+        }
+    }
+
+    /// Why `binding` was not `Bound`: the first ancestor, directory or file that differs now, or
+    /// the first one whose `ctime` the fence cannot order. It reads the stats again after the
+    /// verdict, so it only explains a failure and never decides one.
+    pub(super) fn unbound_detail(&self, binding: ClosureBinding) -> String {
+        #[cfg(unix)]
+        for (anc, dev, ino, ctime_ns, _, check_ctime) in &self.ancestors {
+            use std::os::unix::fs::MetadataExt;
+            let at = anc.display();
+            let meta = match fs::symlink_metadata(anc) {
+                Ok(m) => m,
+                Err(e) => return format!("parent directory `{at}` is unreadable: {e}"),
+            };
+            if !meta.is_dir() {
+                return format!("parent `{at}` is no longer a directory");
+            }
+            if (meta.dev(), meta.ino()) != (*dev, *ino) {
+                return format!(
+                    "parent directory `{at}` was replaced: expected device {dev} inode {ino}, found device {} inode {}",
+                    meta.dev(),
+                    meta.ino()
+                );
+            }
+            let now = OleanFileStatSig::from_meta(&meta).ctime_ns();
+            if *check_ctime && now != *ctime_ns {
+                return format!(
+                    "parent directory `{at}` changed: expected ctime {ctime_ns}, found {now}"
+                );
+            }
+        }
+        for (path, sig) in self.dirs.iter().chain(&self.files) {
+            let at = path.display();
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) => return format!("`{at}` is unreadable: {e}"),
+            };
+            let now = OleanFileStatSig::from_meta(&meta);
+            if now != *sig {
+                #[cfg(unix)]
+                let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+                #[cfg(not(unix))]
+                let links = 1;
+                return format!("`{at}` changed: expected {sig:?}, found {now:?} with {links} link(s)");
+            }
+        }
+        if binding == ClosureBinding::Changed {
+            return "a change was seen, but every path now has its expected stat (a wrong mode, a different file behind the pinned directory, or a change that was undone)".into();
+        }
+        let Some(fence) = self.fence else {
+            return "no change was seen, but none can be excluded: there is no ctime fence".into();
+        };
+        match self
+            .dirs
+            .iter()
+            .chain(&self.files)
+            .find(|(_, s)| s.ctime_ns() >= fence)
+        {
+            Some((path, s)) => format!(
+                "no change was seen, but none can be excluded: `{}` has ctime {}, not before the fence {fence}",
+                path.display(),
+                s.ctime_ns()
+            ),
+            None => format!(
+                "no change was seen, but none can be excluded: a parent directory's ctime is not before the fence {fence}"
+            ),
         }
     }
 
@@ -832,6 +1063,10 @@ pub(crate) enum ClosureBinding {
 }
 
 pub(crate) fn wall_clock_ns() -> i128 {
+    #[cfg(test)]
+    if let Some((_, now)) = digest_test_hooks::stalled_clock() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
@@ -853,7 +1088,7 @@ pub(crate) struct EpochAuditClosure {
     blob_dir_fence: Option<i128>,
 }
 
-fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: i128) -> bool {
+pub(super) fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: i128) -> bool {
     let check_slot = |path: &Path, expected: Option<OleanFileStatSig>| -> bool {
         match expected {
             Some(sig) => {
