@@ -256,11 +256,28 @@ pub fn compute_proof_state_diff(
         });
     }
 
-    // Align `before` and `after` goals by exact `case_tag` first, then in order for unmatched slots.
+    // Reserve unchanged goals before tag, target and positional alignment.
     let mut matched_after: Vec<Option<usize>> = vec![None; before.len()];
     let mut used_after: HashSet<usize> = HashSet::new();
 
+    let mut unchanged = HashSet::new();
     for (bi, bg) in before.iter().enumerate() {
+        if let Some(ai) = after.iter().enumerate().position(|(ai, ag)| {
+            !used_after.contains(&ai) && ag.case_tag == bg.case_tag
+                && ag.target == bg.target && ag.hyps == bg.hyps
+        }) {
+            matched_after[bi] = Some(ai);
+            used_after.insert(ai);
+            unchanged.insert(bi);
+        }
+    }
+    let parents: Vec<_> = before.iter().enumerate()
+        .filter(|(i, _)| before.len() == 1 || !unchanged.contains(i))
+        .map(|(_, goal)| goal)
+        .collect();
+
+    for (bi, bg) in before.iter().enumerate() {
+        if unchanged.contains(&bi) { continue; }
         if let Some(ref btag) = bg.case_tag {
             if let Some(ai) = after
                 .iter()
@@ -302,7 +319,7 @@ pub fn compute_proof_state_diff(
     let mut opened_entries: Vec<(&ParsedGoalBlock, Vec<(String, String)>)> =
         Vec::with_capacity(unmatched_after.len());
     for ag in &unmatched_after {
-        let parent = select_parent_goal(&before, ag);
+        let parent = select_parent_goal(&parents, ag);
         let mut remaining = HashMap::new();
         if let Some(parent) = parent {
             for (name, ty) in &parent.hyps {
@@ -515,37 +532,23 @@ fn format_modified_rhs(before_s: &str, after_s: &str) -> String {
 }
 
 fn select_parent_goal<'a>(
-    before: &'a [ParsedGoalBlock],
+    candidates: &[&'a ParsedGoalBlock],
     ag: &ParsedGoalBlock,
 ) -> Option<&'a ParsedGoalBlock> {
-    if let Some(atag) = ag.case_tag.as_deref().filter(|t| !t.is_empty()) {
-        if let Some(exact_or_prefix) = before.iter().filter(|bg| {
-            bg.case_tag
-                .as_deref()
-                .filter(|bt| !bt.is_empty())
-                .is_some_and(|bt| atag == bt || atag.starts_with(&format!("{bt}.")))
-        }).max_by_key(|bg| bg.case_tag.as_ref().map_or(0, String::len)) {
-            return Some(exact_or_prefix);
-        }
+    if let [only] = candidates {
+        return Some(*only);
     }
-    let ag_keys: HashSet<(String, &str)> = ag
-        .hyps
-        .iter()
-        .map(|(n, t)| (normalize_hygiene_ident(n), t.as_str()))
-        .collect();
-    let best = before
-        .iter()
-        .filter_map(|bg| {
-            let overlap = bg
-                .hyps
-                .iter()
-                .filter(|(n, t)| ag_keys.contains(&(normalize_hygiene_ident(n), t.as_str())))
-                .count();
-            (overlap > 0).then_some((overlap, bg))
+    // Shared binders alone cannot establish ancestry. Only suppress them
+    // under a unique most-specific tag. Ambiguous cases retain all additions.
+    let tag = ag.case_tag.as_deref()?;
+    let matching = candidates.iter().copied().filter(|goal| {
+        goal.case_tag.as_deref().is_some_and(|parent| {
+            !parent.is_empty() && (tag == parent || tag.starts_with(&format!("{parent}.")))
         })
-        .max_by_key(|(overlap, _)| *overlap)
-        .map(|(_, bg)| bg);
-    best.or_else(|| before.first())
+    });
+    let length = |g: &&ParsedGoalBlock| g.case_tag.as_ref().map_or(0, String::len);
+    let best = matching.clone().max_by_key(length)?;
+    (matching.filter(|g| length(g) == length(&best)).count() == 1).then_some(best)
 }
 
 fn push_added_hyps(
@@ -725,6 +728,18 @@ pub fn record_and_diff_session_goals(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn untouched_sibling_cannot_hide_a_new_binder() {
+        for tag in ["other", "inr"] {
+            let other = format!("case {tag}\nn : Nat\nk : Nat\n⊢ Goal1");
+            let before = format!("n : Nat\nh : Nat ⊕ Nat\n⊢ Goal0\n\n{other}");
+            let after = format!("case inl\nn : Nat\nk : Nat\n⊢ Goal0\n\ncase inr\nn : Nat\nk : Nat\n⊢ Goal0\n\n{other}");
+            let d = compute_proof_state_diff(&before, Some(&after)).unwrap();
+            assert_eq!(d.added, 3, "{:?}", d.lines);
+            assert!(d.lines.iter().any(|l| l == "+ [case inr] k : Nat"));
+        }
+    }
 
     #[test]
     fn repeated_binders_keep_their_counts() {
