@@ -798,7 +798,14 @@ mod check_ownership {
         let extra = root.join(".lake/packages/extra/.lake/build/lib/lean");
         fs::create_dir_all(&fallback)?;
         fs::create_dir_all(&extra)?;
-        fs::create_dir_all(root.join(".lake/packages/missing"))?;
+        // A discovered package needs a readable configuration before we can
+        // trust its output directory. A stale directory alone is insufficient.
+        fs::write(root.join(".lake/packages/extra/lakefile.toml"), "name = \"extra\"\n")?;
+        let missing = root.join(".lake/packages/missing/.lake/build/lib/lean");
+        fs::create_dir_all(&missing)?;
+        let malformed = root.join(".lake/packages/malformed/.lake/build/lib/lean");
+        fs::create_dir_all(&malformed)?;
+        fs::write(root.join(".lake/packages/malformed/lakefile.toml"), "name = [\n")?;
         assert!(collect_project_lean_lib_dirs(Path::new("")).is_empty());
         for (raw, prefix) in [("", ""), (".", ""), ("././", ""), ("./out/.", "out")] {
             fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{raw}\"\n"))?;
