@@ -43,7 +43,6 @@ SERIAL_BIN_BATCH_SIZE: int = 160
 # isolated with --test-threads=1.
 SERIAL_INTEGRATION_TESTS: frozenset[str] = frozenset({
     "daemon_lifecycle",
-    "lean_option_policy",
     "pluggable_kernel_cli",
 })
 
@@ -694,7 +693,7 @@ class CiRustTestsSelfTest(unittest.TestCase):
         bins = discover_integration_tests()
         self.assertGreaterEqual(len(bins), 10)
         self.assertIn("daemon_lifecycle", SERIAL_INTEGRATION_TESTS)
-        self.assertIn("lean_option_policy", SERIAL_INTEGRATION_TESTS)
+        self.assertNotIn("lean_option_policy", SERIAL_INTEGRATION_TESTS)
         self.assertIn("pluggable_kernel_cli", SERIAL_INTEGRATION_TESTS)
         self.assertTrue(SERIAL_INTEGRATION_TESTS.issubset(set(bins)))
         self.assertNotIn("support", bins)
@@ -724,7 +723,7 @@ class CiRustTestsSelfTest(unittest.TestCase):
 
     def test_integration_shards_are_exact_disjoint_cover(self) -> None:
         parallel = [f"par{i:02d}" for i in range(21)]
-        serial = ["daemon_lifecycle", "lean_option_policy", "pluggable_kernel_cli"]
+        serial = ["daemon_lifecycle", "pluggable_kernel_cli"]
         for total in (1, 2, 3, 4, 8):
             shards = assign_integration_shards(parallel, serial, total)
             self.assertEqual(len(shards), total)

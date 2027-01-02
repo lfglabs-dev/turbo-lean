@@ -1,19 +1,43 @@
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
 };
 #[path = "support/lean_options.rs"]
 mod cases;
 use cases::*;
 
+const REPO_TOOLCHAIN: &str = include_str!("../../../lean/lean-toolchain");
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()))
+}
+
+fn remove_temp_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+            if entry.file_type().is_dir() {
+                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
 fn turbo(project: &Path, args: &[&str]) -> Output {
+    let cache = project.join("cache");
     Command::new(env!("CARGO_BIN_EXE_turbo-lean"))
         .args(["--json", "--cache-dir"])
-        .arg(project.join("cache"))
+        .arg(&cache)
         .args(args)
         .args(["--project-dir"])
         .arg(project)
+        .env("TURBO_LEAN_HOME", &cache)
         .env("TURBO_LEAN_NO_DAEMON", "1")
         .env("LEAN_NUM_THREADS", "4")
         .output()
@@ -39,11 +63,12 @@ fn rejected(out: Output, key: &str) {
 #[test]
 fn real_binary_rejects_weakening_options_and_kernel_bypass_fixture() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/weakening-options");
-    let project = std::env::temp_dir().join(format!("turbo_option_policy_{}", std::process::id()));
+    let project = temp_test_dir("turbo_option_policy");
     fs::create_dir_all(&project).unwrap();
-    for name in ["lean-toolchain", "Bad.lean", "lakefile.lean"] {
+    for name in ["Bad.lean", "lakefile.lean"] {
         fs::copy(fixture.join(name), project.join(name)).unwrap();
     }
+    fs::write(project.join("lean-toolchain"), REPO_TOOLCHAIN).unwrap();
     fs::write(project.join("Main.lean"), "def main : IO Unit := pure ()\n").unwrap();
 
     // Prove the fixture hits the actual kernel-check bypass, with no sorry/axiom escape.
@@ -127,14 +152,14 @@ fn real_binary_rejects_weakening_options_and_kernel_bypass_fixture() {
     fs::write(project.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage fixture where\n  leanOptions := #[{options}]\n@[default_target]\nlean_lib Bad\n")).unwrap();
     let built = turbo(&project, &["build"]);
     assert!(built.status.success(), "{}", output(&built));
-    fs::remove_dir_all(project).unwrap();
+    remove_temp_dir(&project);
 }
 
 #[test]
 fn stock_lake_sorry_options_keep_downstream_imports_fresh() {
-    let project = std::env::temp_dir().join(format!("turbo_stock_sorry_{}", std::process::id()));
+    let project = temp_test_dir("turbo_stock_sorry");
     fs::create_dir_all(project.join("Bad")).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), REPO_TOOLCHAIN).unwrap();
     fs::write(project.join("Bad/Base.lean"), "theorem base : True := True.intro\n").unwrap();
     fs::write(project.join("Bad.lean"), "import Bad.Base\ntheorem good : True := base\n").unwrap();
     for key in ["warn.sorry", "weak.warn.sorry"] {
@@ -153,15 +178,15 @@ fn stock_lake_sorry_options_keep_downstream_imports_fresh() {
             assert_eq!(fs::metadata(&trace).unwrap().modified().unwrap(), modified);
         }
     }
-    fs::remove_dir_all(project).unwrap();
+    remove_temp_dir(&project);
 }
 
 #[test]
 fn static_sorry_warnings_cannot_hide_sorry_from_verification() {
-    let dir = std::env::temp_dir().join(format!("turbo_static_sorry_{}", std::process::id()));
+    let dir = temp_test_dir("turbo_static_sorry");
     fs::create_dir_all(&dir).unwrap();
     let project = dir.as_path();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), REPO_TOOLCHAIN).unwrap();
     fs::write(project.join("Bad.lean"), "theorem bad : False := sorry\n").unwrap();
     fs::write(project.join("Main.lean"), "def main : IO Unit := pure ()\n").unwrap();
     for args in [vec!["init", "-q"], vec!["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "base"]] {
@@ -178,14 +203,14 @@ fn static_sorry_warnings_cannot_hide_sorry_from_verification() {
         }
         fs::remove_file(project.join(format!("lakefile.{format}"))).unwrap();
     }
-    fs::remove_dir_all(dir).unwrap();
+    remove_temp_dir(&dir);
 }
 
 #[test]
 fn verification_entrypoints_reject_options_on_unchanged_projects() {
-    let project = std::env::temp_dir().join(format!("turbo_option_verify_{}", std::process::id()));
+    let project = temp_test_dir("turbo_option_verify");
     fs::create_dir_all(&project).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), REPO_TOOLCHAIN).unwrap();
     fs::write(
         project.join("Bad.lean"),
         "theorem good : True := True.intro\n",
@@ -245,7 +270,7 @@ fn verification_entrypoints_reject_options_on_unchanged_projects() {
         }
     }
 
-    fs::remove_dir_all(project).unwrap();
+    remove_temp_dir(&project);
 }
 
 struct Server(std::process::Child);
@@ -256,50 +281,62 @@ impl Drop for Server {
     }
 }
 
-fn start_option_server(dir: &Path, real_auditor: Option<&Path>) -> (Server, String) {
+fn start_option_server(dir: &Path) -> (Server, String) {
     use std::{
         net::TcpListener,
         time::{Duration, Instant},
     };
     fs::create_dir_all(dir).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
-    cmd.arg("--cache-dir")
-        .arg(dir)
-        .args([
-            "serve",
-            "--listen",
-            &addr.to_string(),
-            "--api-token",
-            "option-test",
-        ])
-        .env("TURBO_LEAN_NO_DAEMON", "1");
-    if let Some(real) = real_auditor {
-        cmd.env("TURBO_LEAN_TEST_REAL_AUDITOR", real);
-    }
-    let server = Server(
-        cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let started = Instant::now();
-    while std::net::TcpStream::connect(addr).is_err() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "server did not start"
+    for attempt in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
+        cmd.arg("--cache-dir")
+            .arg(dir)
+            .args([
+                "serve",
+                "--listen",
+                &addr.to_string(),
+                "--api-token",
+                "option-test",
+            ])
+            .env("TURBO_LEAN_HOME", dir)
+            .env("TURBO_LEAN_STAGING_DIR", dir.join("staging"))
+            .env("TURBO_LEAN_NO_DAEMON", "1");
+        let mut server = Server(
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
         );
-        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        let mut exited_early = false;
+        while std::net::TcpStream::connect(addr).is_err() {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                if attempt < 4 {
+                    exited_early = true;
+                    break;
+                }
+                panic!("server exited before accepting connections: {status}");
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !exited_early {
+            return (server, addr.to_string());
+        }
     }
-    (server, addr.to_string())
+    panic!("server failed to bind after 5 attempts");
 }
 
 #[test]
 fn http_lean_args_fail_closed_on_every_endpoint() {
-    let dir = std::env::temp_dir().join(format!("turbo_option_http_{}", std::process::id()));
-    let (server, addr) = start_option_server(&dir, None);
+    let dir = temp_test_dir("turbo_option_http");
+    let (server, addr) = start_option_server(&dir);
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(180))
         .build();
@@ -307,7 +344,8 @@ fn http_lean_args_fail_closed_on_every_endpoint() {
         let request = serde_json::json!({
             "source": "theorem good : True := True.intro", "shard_source": "theorem good : True := True.intro",
             "coalesced_shard_source": "theorem good : True := True.intro", "decl": "good", "shard_key": "option-test",
-            "items": [{"decl_name": "good", "shard_key": "option-test"}], "lean_args": ["-DmaxHeartbeats=400000"]
+            "items": [{"decl_name": "good", "shard_key": "option-test"}], "lean_args": ["-DmaxHeartbeats=400000"],
+            "toolchain": REPO_TOOLCHAIN.trim()
         });
         let response = agent
             .post(&format!("http://{addr}/{endpoint}"))
@@ -369,7 +407,7 @@ fn http_lean_args_fail_closed_on_every_endpoint() {
                 "shard_source": source, "coalesced_shard_source": source,
                 "decl": "uses_bad", "shard_key": "option-test",
                 "items": [{"decl_name": "uses_bad", "shard_key": "option-test"}],
-                "toolchain": "leanprover/lean4:v4.36.0", "lean_args": ["-DmaxHeartbeats=400000"]
+                "toolchain": REPO_TOOLCHAIN.trim(), "lean_args": ["-DmaxHeartbeats=400000"]
             });
             let result = agent
                 .post(&format!("http://{addr}/{endpoint}"))
@@ -395,7 +433,7 @@ fn http_lean_args_fail_closed_on_every_endpoint() {
         }
     }
     drop(server);
-    fs::remove_dir_all(dir).unwrap();
+    remove_temp_dir(&dir);
     assert!(
         failures.is_empty(),
         "options were silently dropped: {}",
@@ -416,9 +454,9 @@ fn source_bypasses() -> [(&'static str, String); 2] {
 
 #[test]
 fn source_bypasses_never_certify_with_daemon_disabled() {
-    let project = std::env::temp_dir().join(format!("turbo_source_options_{}", std::process::id()));
+    let project = temp_test_dir("turbo_source_options");
     fs::create_dir_all(&project).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), REPO_TOOLCHAIN).unwrap();
     fs::write(
         project.join("lakefile.toml"),
         "name = \"source-options\"\ndefaultTargets = [\"Bad\"]\n[[lean_lib]]\nname = \"Bad\"\n",
@@ -543,15 +581,13 @@ fn source_bypasses_never_certify_with_daemon_disabled() {
         let out = turbo(&project, &args);
         assert!(out.status.success(), "benign/{args:?}: {}", output(&out));
     }
-    fs::remove_dir_all(project).unwrap();
+    remove_temp_dir(&project);
 }
 
 #[test]
 fn http_stock_lean_fallback_rejects_source_bypasses() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir =
-        std::env::temp_dir().join(format!("turbo_option_http_fallback_{}", std::process::id()));
-    let (server, addr) = start_option_server(&dir, None);
+    let dir = temp_test_dir("turbo_option_http_fallback");
+    let (server, addr) = start_option_server(&dir);
     let post = |addr: &str, source: &str, decl: &str, key: &str| {
         let result = ureq::post(&format!("http://{addr}/check-shard"))
             .timeout(std::time::Duration::from_secs(180))
@@ -560,7 +596,7 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
             .send_string(
                 &serde_json::json!({
                     "shard_source": source, "decl": decl, "shard_key": key,
-                    "toolchain": "leanprover/lean4:v4.36.0", "timeout_ms": 120000
+                    "toolchain": REPO_TOOLCHAIN.trim(), "timeout_ms": 120000
                 })
                 .to_string(),
             );
@@ -575,39 +611,8 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
     assert_eq!(warm["zygote_used"], true, "{warm}");
     drop(server);
 
-    // Simulate an unavailable interactive worker, while retaining the real artifact auditor.
-    // Publish a new inode: cached worker executables may be hard-linked to the shared cache.
-    let bins = dir.join("fastcheck_bins");
-    let worker = fs::read_dir(&bins)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.extension().is_none()
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("turbo_zygote_")
-        })
-        .unwrap();
-    let real = dir.join("real-auditor");
-    fs::copy(&worker, &real).unwrap();
-    let wrapper = dir.join("unavailable-worker");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\ncase \"$1\" in --*) exec \"$TURBO_LEAN_TEST_REAL_AUDITOR\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n",
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    // Give the replacement its own seal, or the server will restore the shared
-    // worker on startup. Replace both inodes without modifying shared files.
-    let seal = dir.join("unavailable-worker.blake3");
-    let digest = blake3::hash(&fs::read(&wrapper).unwrap());
-    fs::write(&seal, digest.to_hex().as_bytes()).unwrap();
-    fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::rename(seal, worker.with_extension("blake3")).unwrap();
-    fs::rename(wrapper, worker).unwrap();
-    let (server, addr) = start_option_server(&dir, Some(&real));
+    replace_interactive_workers(&dir);
+    let (server, addr) = start_option_server(&dir);
     let good = post(
         &addr,
         "set_option maxHeartbeats 400000\ntheorem fallback_good : True := True.intro",
@@ -644,5 +649,64 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
         "{missing}"
     );
     drop(server);
-    fs::remove_dir_all(dir).unwrap();
+    remove_temp_dir(&dir);
+}
+
+// The server can prewarm a different toolchain from the one requested over
+// HTTP. Keep the matching auditor for every worker in this private fixture.
+fn replace_interactive_workers(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bins = dir.join("fastcheck_bins");
+    let workers: Vec<_> = fs::read_dir(&bins)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_none()
+                && path.file_name().unwrap().to_string_lossy().starts_with("turbo_zygote_")
+                && path.is_file()
+        })
+        .collect();
+    assert!(!workers.is_empty(), "warm request produced no workers");
+    for worker in workers {
+        fs::copy(&worker, worker.with_extension("real")).unwrap();
+        let wrapper = dir.join("unavailable-worker");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ncase \"$1\" in --*) exec \"$0.real\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        // Give the replacement its own seal, or the server will restore the shared
+        // worker on startup. Replace both inodes without modifying shared files.
+        let seal = dir.join("unavailable-worker.blake3");
+        let digest = blake3::hash(&fs::read(&wrapper).unwrap());
+        fs::write(&seal, digest.to_hex().as_bytes()).unwrap();
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(seal, worker.with_extension("blake3")).unwrap();
+        fs::rename(wrapper, &worker).unwrap();
+    }
+}
+
+#[test]
+fn fallback_preserves_each_toolchain_auditor() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_test_dir("turbo_option_auditors");
+    let bins = dir.join("fastcheck_bins");
+    fs::create_dir_all(&bins).unwrap();
+    let workers = [
+        bins.join("turbo_zygote_old"),
+        bins.join("turbo_zygote_current"),
+    ];
+    for (i, path) in workers.iter().enumerate() {
+        fs::write(path, format!("#!/bin/sh\necho {i}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    replace_interactive_workers(&dir);
+    for (i, path) in workers.iter().enumerate() {
+        let audit = Command::new(path).arg("--audit").output().unwrap();
+        assert!(audit.status.success());
+        assert_eq!(audit.stdout, format!("{i}\n").as_bytes());
+        assert!(Command::new(path).output().unwrap().stdout.is_empty());
+    }
+    remove_temp_dir(&dir);
 }
