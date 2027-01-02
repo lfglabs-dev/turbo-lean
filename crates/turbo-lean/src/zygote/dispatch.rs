@@ -9,6 +9,24 @@ use std::process::Command;
 
 use super::*;
 
+// Even an unused worker may have imported a closure during admission.
+// Only a successful queue reply consumes cold timing and confirms the import.
+fn queue_worker_reusable(fate: QueueWorkerFate, binding: ClosureBinding, uncacheable: bool) -> bool {
+    fate == QueueWorkerFate::Healthy && binding == ClosureBinding::Bound && !uncacheable
+}
+
+#[test]
+fn unused_admission_never_reenters_pool() {
+    for binding in [ClosureBinding::Bound, ClosureBinding::Changed, ClosureBinding::Unproven] {
+        for uncacheable in [true, false] {
+            assert!(!queue_worker_reusable(QueueWorkerFate::Unused, binding, uncacheable));
+            assert!(!queue_worker_reusable(QueueWorkerFate::Dead, binding, uncacheable));
+            assert_eq!(queue_worker_reusable(QueueWorkerFate::Healthy, binding, uncacheable),
+                       binding == ClosureBinding::Bound && !uncacheable);
+        }
+    }
+}
+
 static IN_PROCESS_ZYGOTE_SESSION_DEPTH: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -1662,6 +1680,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
         Ok(w)
     };
     let acquire_worker = |fanout_rlimit_mb: Option<u64>| -> Result<ZygoteChild> {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
         // A fork master hands its clone host socket paths, which a sandbox does not mount: a
         // sandboxed request takes the plain spawn below and is dropped after one request.
         #[cfg(target_os = "linux")]
@@ -1689,7 +1710,11 @@ pub(super) fn eval_with_zygote_pool_attempt(
                         let c_guard = pair_guard.split_one(est);
                         if let Ok(mut master) = spawn_zygote_worker_with_guard(None, Some(pair_guard)) {
                             let warm = attach_host_closure_digest(&format!("{}\t\tstrict\n", imports_csv), host_closure_digest);
-                            if let WorkerReqOutcome::Reply(rep) = run_worker_req(&mut master, &warm, "warm clone master") {
+                            let outcome = run_worker_req(&mut master, &warm, "warm clone master");
+                            if matches!(outcome, WorkerReqOutcome::TimedOut { .. }) {
+                                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                            }
+                            if let WorkerReqOutcome::Reply(rep) = outcome {
                                 if rep.ok && rep.import_ok && closure.binding() == ClosureBinding::Bound {
                                     master.warm_imports.insert(imports_csv.clone(), closure_pool_digest.clone()); master.cold_import_us = Some(rep.import_us);
                                     let (rss, pss, mut c_guard_opt) = (measure_process_rss_mb(master.pid()), measure_process_pss_or_rss_mb(master.pid()).max(1), Some(c_guard));
@@ -2064,22 +2089,15 @@ pub(super) fn eval_with_zygote_pool_attempt(
             let binding_first = closure.binding();
             // A worker whose env is not proven to hold the hashed bytes is killed: its
             // in-process env cache is labelled with this digest, and uncacheable Lake
-            // inputs pool nothing warmed (r1 finding 1, the serial arm's predicate). An
-            // `Unused` worker goes back exactly as it was acquired. First-round workers
+            // inputs pool nothing warmed (r1 finding 1, the serial arm's predicate).
+            // First-round workers
             // return before the retry round runs, so the live count stays bounded by
             // the granted permits (review F1); each crew pools under the binding read
             // taken AFTER its own imports (review r2 F1).
             let pool_worker = |mut w: ZygoteChild, fate: QueueWorkerFate, b: ClosureBinding| {
-                match fate {
-                    QueueWorkerFate::Healthy
-                        if b == ClosureBinding::Bound && !lake_inputs_uncacheable =>
-                    {
-                        w.warm_imports
-                            .insert(imports_csv.clone(), closure_pool_digest.clone());
-                        return_worker_to_pool(pool_mutex, w);
-                    }
-                    QueueWorkerFate::Unused => return_worker_to_pool(pool_mutex, w),
-                    _ => drop(w),
+                if queue_worker_reusable(fate, b, lake_inputs_uncacheable) {
+                    w.warm_imports.insert(imports_csv.clone(), closure_pool_digest.clone());
+                    return_worker_to_pool(pool_mutex, w);
                 }
             };
             for (w, fate) in finished_workers {
