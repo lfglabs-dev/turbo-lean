@@ -523,6 +523,13 @@ mod output_ownership {
         assert!(plan.input_libs.is_empty());
         assert_eq!(plan.lib_seeds, ["App"]);
         assert!(!plan.dag_seeds.iter().any(|seed| seed.contains("MissingRoot") || seed.contains("DepLib")));
+        // A dependency can activate the plan even with no direct root inputs.
+        refused.root_pkg.inputs.clear();
+        refused.root_pkg.libs[0].unsupported = Some("unread root target".into());
+        let plan = super::freshness::lake_input_seed_plan(&root, &refused, None);
+        assert!(plan.seeds_live);
+        assert!(!plan.lib_seeds.iter().any(|seed| seed == "App"));
+        assert!(!plan.dag_seeds.iter().any(|seed| seed == "@app/App"));
         Ok(())
     }) }
 
@@ -1775,6 +1782,22 @@ mod check_ownership {
         res
     }
 
+    // Only an absent Lake executable can skip a local test. A broken fixture or
+    // reader regression is a failure even outside GitHub Actions.
+    fn build_input_control(proj: &Path) -> Result<bool> {
+        let output = match Command::new("lake").args(["build", "App"]).current_dir(proj).output() {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !lake_tests_required() => {
+                eprintln!("Lake unavailable, skipping input control");
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(output.status.success(), "lake build App failed: {}", String::from_utf8_lossy(&output.stderr));
+        crate::module_builder::resolve_project_config(proj)?;
+        Ok(true)
+    }
+
     /// A dependency's input-bearing executable the reader refused (a duplicate root) cannot be
     /// refreshed, so the recheck path must not record the inputs digest over it: the digest
     /// stays deferred (`lake_inputs_changed_since_manifest` keeps reading true) until the named
@@ -1807,10 +1830,8 @@ mod check_ownership {
         fs::write(proj.join("vendor/dep/lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
         fs::write(proj.join("vendor/dep/data.txt"), "x\n")?;
         fs::write(proj.join("vendor/dep/DupRoot.lean"), "def main : IO Unit := pure ()\n")?;
-        let built = Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
         let res = (|| -> Result<()> {
-            if !built {
-                anyhow::ensure!(!lake_tests_required(), "dependency input control requires a successful Lake build");
+            if !build_input_control(&proj)? {
                 return Ok(());
             }
             fs::write(&dep, format!("{valid}lean_exe dupb where\n  root := `DupRoot\n  needs := #[hand]\n"))?;
@@ -1831,7 +1852,7 @@ mod check_ownership {
         res
     }
 
-    /// The control for the deferral above: the same dependency with both sources inside it
+    /// The control for the deferral above: the same dependency with distinct executable roots
     /// has nothing the reader refuses, so the recheck records the inputs digest and
     /// `lake_inputs_changed_since_manifest` flips to false. This is what shows the
     /// `unsupported_input_exes` arm, not some unrelated failure, is what keeps the refused
@@ -1871,14 +1892,8 @@ mod check_ownership {
             proj.join("lake-manifest.json"),
             r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#,
         )?;
-        let config = crate::module_builder::resolve_project_config(&proj);
-        if let Err(err) = &config { eprintln!("resolve failed: {err:#}"); }
-        let output = Command::new("lake").arg("build").arg("App").current_dir(&proj).output();
-        if let Ok(o) = &output { if !o.status.success() { eprintln!("{}", String::from_utf8_lossy(&o.stderr)); } }
-        let built = config.is_ok() && output.is_ok_and(|o| o.status.success());
         let res = (|| -> Result<()> {
-            if !built {
-                anyhow::ensure!(!lake_tests_required(), "dependency input control requires a successful Lake build");
+            if !build_input_control(&proj)? {
                 return Ok(());
             }
             let store = TurboStore::open(Some(&proj.join(".store")))?;
@@ -1903,13 +1918,14 @@ mod check_ownership {
     /// executable beside it keeps its seed specs. Config-only, so it needs no `lake`.
     #[test]
     fn root_refused_input_exes_enter_the_deferral_complement() -> Result<()> {
-        let proj = std::env::temp_dir().join(format!(
+        let sandbox = std::env::temp_dir().join(format!(
             "turbo_lake_inputs_rootdefer_{}_{}",
             std::process::id(),
             pack::next_tmp_id()
         ));
-        let _ = fs::remove_dir_all(&proj);
-        fs::create_dir_all(&proj)?;
+        fs::create_dir(&sandbox)?;
+        let proj = sandbox.join("app");
+        fs::create_dir(&proj)?;
         fs::write(
             proj.join("lean-toolchain"),
             include_str!("../../../../lean/lean-toolchain"),
@@ -1919,7 +1935,7 @@ mod check_ownership {
             "import Lake\nopen Lake DSL\npackage app\n@[default_target] lean_lib App\ninput_file hand where\n  path := \"data.txt\"\nlean_exe escTool where\n  srcDir := \"..\"\n  needs := #[hand]\nlean_exe cleanTool where\n  root := `CleanTool\n  needs := #[hand]\n",
         )?;
         fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
-        fs::write(proj.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(sandbox.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(proj.join("CleanTool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(proj.join("data.txt"), "x\n")?;
         let cfg = crate::module_builder::resolve_project_config(&proj)?;
@@ -1937,7 +1953,7 @@ mod check_ownership {
             "the supported sibling keeps its seed spec, the refused one yields none: {:?}",
             plan.input_exes
         );
-        let _ = fs::remove_dir_all(&proj);
+        let _ = fs::remove_dir_all(&sandbox);
         Ok(())
     }
 
@@ -1959,13 +1975,14 @@ mod check_ownership {
     #[test]
     fn root_unsupported_input_exes_keep_the_inputs_digest_deferred() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let proj = std::env::temp_dir().join(format!(
+        let sandbox = std::env::temp_dir().join(format!(
             "turbo_lake_inputs_rootdefer_e2e_{}_{}",
             std::process::id(),
             pack::next_tmp_id()
         ));
-        let _ = fs::remove_dir_all(&proj);
-        fs::create_dir_all(&proj)?;
+        fs::create_dir(&sandbox)?;
+        let proj = sandbox.join("app");
+        fs::create_dir(&proj)?;
         fs::write(
             proj.join("lean-toolchain"),
             include_str!("../../../../lean/lean-toolchain"),
@@ -1975,13 +1992,10 @@ mod check_ownership {
             "import Lake\nopen Lake DSL\npackage app\n@[default_target] lean_lib App\ninput_file hand where\n  path := \"data.txt\"\nlean_exe escTool where\n  srcDir := \"..\"\n  needs := #[hand]\n",
         )?;
         fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
-        fs::write(proj.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(sandbox.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(proj.join("data.txt"), "x\n")?;
-        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
-            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
         let res = (|| -> Result<()> {
-            if !built {
-                anyhow::ensure!(!lake_tests_required(), "`lake build App` must run where lake tests are required");
+            if !build_input_control(&proj)? {
                 return Ok(());
             }
             let store = TurboStore::open(Some(&proj.join(".store")))?;
@@ -1995,7 +2009,7 @@ mod check_ownership {
             Ok(())
         })();
         crate::phase_timing::set_check_activity("");
-        let _ = fs::remove_dir_all(&proj);
+        let _ = fs::remove_dir_all(&sandbox);
         res
     }
 
@@ -2025,11 +2039,8 @@ mod check_ownership {
         fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
         fs::write(proj.join("tools/EscTool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(proj.join("data.txt"), "x\n")?;
-        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
-            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
         let res = (|| -> Result<()> {
-            if !built {
-                anyhow::ensure!(!lake_tests_required(), "`lake build App` must run where lake tests are required");
+            if !build_input_control(&proj)? {
                 return Ok(());
             }
             let store = TurboStore::open(Some(&proj.join(".store")))?;

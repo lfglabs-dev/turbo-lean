@@ -3355,12 +3355,7 @@ impl std::fmt::Display for LakePathRefusal {
 }
 impl std::error::Error for LakePathRefusal {}
 /// Whether `raw` escapes its package directory: a `\`, a `..`, an absolute or prefixed path.
-/// The one containment predicate, side-effect-free, shared by [`lake_rel_path`] (whose refusal
-/// arm runs the static-gate call and returns the typed error) and [`set_checked_lib_name`]
-/// (which tolerates such a `libName`: Lake accepts it, and `lib_name = None` already fails the
-/// link side closed). Sharing the predicate instead of probing `lake_rel_path` keeps a
-/// tolerated value from registering as a gate refusal, and keeps the two readings of
-/// containment from drifting apart.
+/// Containment predicate used before admitting package-relative paths.
 pub(super) fn lake_rel_path_refused(raw: &str) -> bool {
     raw.contains('\\')
         || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
@@ -3409,27 +3404,12 @@ pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_r
         r => r.map(Some),
     }
 }
-/// Any custom `libName` disables native precompilation for the library: record it once as
-/// `link_unsupported`, like every other tolerated Lake field, instead of erroring a parse Lake
-/// itself accepts. An empty stem (Lake builds from it verbatim) and a stem `lake_rel_path`
-/// refuses are recorded with `lib_name` left `None`, so the link side fails closed while the
-/// library's modules still resolve. The pre-existing single-stem gate (upstream #869's) keeps
-/// its hard error for the ROOT package through `unsupported_lake_field`, which records it on a
-/// dependency instead: one dependency's `libName` must not fail the whole workspace resolve.
-/// Both checks are side-effect-free: the containment reading is [`lake_rel_path_refused`], the
-/// same predicate `lake_rel_path` gates on, taken without the static-gate call its refusal arm
-/// runs, so a value this setter tolerates never registers as a gate refusal.
-pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<()> {
-    if raw.is_empty() || lake_rel_path_refused(raw) {
-        lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
-        lib.lib_name = None;
-        return Ok(());
-    }
-    if raw == "." || raw.contains(['/', '\0']) {
-        lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
-        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported `libName` `{raw}`: must be a single relative file-name stem"))?;
-        lib.lib_name = None;
-        return Ok(());
+pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, loc: &dyn Fn() -> String) -> Result<()> {
+    anyhow::ensure!(!raw.is_empty(), "Empty libName is unsupported");
+    lake_rel_path("libName", raw)?;
+    if raw == "." || raw.contains(['/', '\\', '\0']) {
+        let _ = c_abi::verify_static_lake_config(true, true, false, false);
+        anyhow::bail!("Unsupported `libName` `{raw}`: must be a single relative file-name stem: fail-closed static Lake config gate");
     }
     lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
     lib.lib_name = Some(raw.to_string());
@@ -4228,17 +4208,8 @@ pub(super) fn parse_lakefile_toml_inner(
             || -> Result<PathBuf> { lake_rel_path(key, &parse_toml_string(&val_accum)?) };
         if matches!(section, Section::Top) && key == "name" {
             let raw_n = parse_toml_string(&val_accum)?;
-            // Lake accepts any string here, and every sibling reader tolerates one outside the
-            // ident alphabet (`assign_manifest_dep_base_name` falls back to `clean_lake_ident`,
-            // `parse_lake_manifest_str` to the directory name, the `"name"` arm below cleans),
-            // so a canonicalization failure keeps the `"name"` arm's cleaned base instead of
-            // failing the whole parse. `assign_manifest_dep_base_name` would fall back to that
-            // same cleaned value, so skipping the assignment is behavior-identical.
-            if !raw_n.is_empty() {
-                if let Ok(canon) = lake_module_ident(&raw_n) {
-                    toml_base_name = Some(pkg_base_from_canon(&canon));
-                }
-            }
+            let canon = lake_module_ident(&raw_n)?;
+            toml_base_name = Some(pkg_base_from_canon(&canon));
         }
         let location = || format!("{} at line {}", toml_path.display(), line_no);
         match &section {
@@ -4372,7 +4343,7 @@ pub(super) fn parse_lakefile_toml_inner(
                         lake_precompile(key, &val_accum, &location)?;
                     }
                     "libName" => {
-                        set_checked_lib_name(lib, &parse_toml_string(&val_accum)?, val_accum.trim(), is_root_pkg, &location)?;
+                        set_checked_lib_name(lib, &parse_toml_string(&val_accum)?, val_accum.trim(), &location)?;
                     }
                     "leanOptions" => {
                         let tbl = parse_toml_lean_options_value(&val_accum, &[])?;
@@ -6163,7 +6134,10 @@ pub(super) fn lean_path_join_raw(expr: &str, bindings: Option<(&LakefileBindings
                     else if let Some((body, _, _)) = (is_lake_ident(seg_t) && !b.rejected.contains(seg_t)).then(|| b.defs.get(seg_t)).flatten().filter(|(_, _, last)| *last < line) {
                         let bt = body.trim(); anyhow::ensure!(bt.starts_with('"'), "Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean"); plain_string_literal(bt)?
                     } else { anyhow::bail!("Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean") };
-                if idx > 0 && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
+                if Path::new(&seg).is_absolute() {
+                    rel.clear();
+                }
+                if idx > 0 && !rel.is_empty() && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
                 rel.push_str(&seg);
             }
             return Ok(rel);
@@ -6753,15 +6727,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
                             "precompileModules" => lib.precompile_modules = Some(lake_precompile(key, &val_accum, &location)?),
                             "platformIndependent" => lib.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
                             "precompileLibrary" => { lake_precompile(key, &val_accum, &location)?; }
-                            "libName" => match plain_string_literal(val_accum.trim()) {
-                                Ok(raw) => set_checked_lib_name(lib, &raw, val_accum.trim(), is_root_pkg, &location)?,
-                                // A non-literal expression was Passive + `link_unsupported`
-                                // before the setter existed; record it the same way.
-                                Err(_) => {
-                                    lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{}`) for native precompilation in {}", val_accum.trim(), location()));
-                                    lib.lib_name = None;
-                                }
-                            },
+                            "libName" => set_checked_lib_name(lib, &plain_string_literal(val_accum.trim())?, val_accum.trim(), &location)?,
                             "leanOptions" => lib.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
                             "needs" => (lib.needs, lib.target_needs) = split_target_needs(parse_lean_needs_array_expr(&val_accum, key)?, &pkg.inputs, &pkg.custom_targets, &pkg.extern_libs, &declared_targets, role, &mut lib.unsupported, ("library", &lib.name), &location)?,
                             "defaultFacets" => {
@@ -8800,16 +8766,16 @@ pub(crate) fn package_config_path(
 /// The `.olean` directory of a package that the workspace rooted at `root` reached through its
 /// manifest or packages directory, read as `resolve_project_config` reads it
 /// ([`resolve_reached_package_config_file`]): a dependency whose `needs` names another package's
-/// target keeps its own `buildDir` / `leanLibDir`. A config that does not resolve falls back to
-/// Lake's default directory.
+/// target keeps its own `buildDir` / `leanLibDir`. Omit unresolved packages rather than guessing
+/// a default directory for an unknown package identity.
 pub(crate) fn resolve_package_lean_lib_dir(
     root: &Path,
     pkg_root: &Path,
     config_file: Option<&str>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     resolve_reached_package_config_file(root, pkg_root, config_file)
         .map(|cfg| cfg.build_root().join(cfg.lean_lib_dir))
-        .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
+        .ok()
 }
 pub(super) fn resolve_package_config_file(
     pkg_root: &Path,
@@ -17547,93 +17513,33 @@ mod tests {
         res
     }
 
-    /// Lake accepts any string as a package `name`. A `name` outside the Lake ident alphabet
-    /// must still parse (the `"name"` arm cleans it, `assign_manifest_dep_base_name` and
-    /// `parse_lake_manifest_str` both fall back) rather than fail the whole workspace resolve
-    /// at the base-name pre-read.
     #[test]
-    fn toml_package_name_outside_ident_alphabet_still_parses() -> Result<()> {
+    fn toml_package_name_outside_ident_alphabet_is_refused() -> Result<()> {
         let dir = prescan_fixture()?;
         fs::write(dir.0.join("Foo.lean"), "def x : Nat := 1\n")?;
         let toml = dir.0.join("lakefile.toml");
         fs::write(&toml, "name = \"two words\"\n[[lean_lib]]\nname = \"Foo\"\n")?;
-        let dep = parse_lakefile_toml(&dir.0, &toml, false)?;
-        assert_eq!(dep.base_name, "two words");
-        assert!(dep.unsupported.is_none(), "{:?}", dep.unsupported);
-        assert_eq!(parse_lakefile_toml(&dir.0, &toml, true)?.base_name, "two words");
+        for root in [true, false] {
+            assert!(parse_lakefile_toml(&dir.0, &toml, root).is_err());
+        }
         // Control: an ident-alphabet name still takes the canonical pre-read path.
         fs::write(&toml, "name = \"demo-pkg\"\n[[lean_lib]]\nname = \"Foo\"\n")?;
         assert_eq!(parse_lakefile_toml(&dir.0, &toml, false)?.base_name, "demo-pkg");
         Ok(())
     }
 
-    /// `libName` shapes Lake accepts must not error the parse: a non-literal expression, an
-    /// empty stem and a stem `lake_rel_path` refuses are each recorded as `link_unsupported`
-    /// with `lib_name` left unset, on dependencies and the root alike. The pre-existing
-    /// single-stem gate keeps its hard error for the root, records on a dependency, and a
-    /// plain stem keeps working.
     #[test]
-    fn custom_lib_name_records_instead_of_erroring() -> Result<()> {
+    fn custom_lib_name_requires_a_literal_stem() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        fs::write(
-            &lf,
-            "import Lake\nopen Lake DSL\npackage demo\n\
-             lean_lib NonLit where\n  libName := myStem\n\
-             lean_lib Empty where\n  libName := \"\"\n\
-             lean_lib Refused where\n  libName := \"..\"\n\
-             lean_lib Kept where\n  libName := \"mylib\"\n",
-        )?;
-        let mut dep = parse_lakefile_lean(&dir.0, &lf, false)?;
-        for stem in ["sub/lib", "."] {
-            let lib = &mut dep.libs[0];
-            lib.link_unsupported = None;
-            set_checked_lib_name(lib, stem, stem, false, &|| "fixture".into())?;
-            assert!(lib.link_unsupported.is_some() && lib.lib_name.is_none());
-        }
-        for is_root in [false, true] {
-            let pkg = parse_lakefile_lean(&dir.0, &lf, is_root)?;
-            for (name, lib_name) in [
-                ("NonLit", None),
-                ("Empty", None),
-                ("Refused", None),
-                ("Kept", Some("mylib")),
-            ] {
-                let lib = pkg.libs.iter().find(|l| l.name == name).unwrap();
-                assert_eq!(lib.lib_name.as_deref(), lib_name, "{name}");
-                let why = lib.link_unsupported.as_deref().unwrap_or_default();
-                assert!(why.contains("Custom `libName`"), "{name}: {why}");
-                assert!(lib.unsupported.is_none(), "{name}: {:?}", lib.unsupported);
-            }
-        }
-        // The TOML caller reaches the same setter: an empty `libName` records there too.
-        fs::write(dir.0.join("Foo.lean"), "def x : Nat := 1\n")?;
         let toml = dir.0.join("lakefile.toml");
-        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nlibName = \"\"\n")?;
-        let lib_cfg = parse_lakefile_toml(&dir.0, &toml, false)?;
-        let foo = lib_cfg.libs.iter().find(|l| l.name == "Foo").unwrap();
-        assert!(foo.lib_name.is_none());
-        assert!(
-            foo.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"),
-            "{:?}",
-            foo.link_unsupported
-        );
-        // The single-stem gate predates this tolerance (upstream #869) and stays a hard error
-        // for the ROOT; a dependency records it through `unsupported_lake_field` instead, so
-        // one package's `libName` cannot fail the whole workspace resolve.
-        fs::write(
-            &lf,
-            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Sep where\n  libName := \"a/b\"\n\
-             lean_lib Dot where\n  libName := \".\"\n",
-        )?;
-        let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
-        assert!(err.contains("must be a single relative file-name stem"), "{err}");
-        let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
-        for name in ["Sep", "Dot"] {
-            let lib = dep.libs.iter().find(|l| l.name == name).unwrap();
-            assert!(lib.lib_name.is_none(), "{name}");
-            let why = lib.unsupported.as_deref().unwrap_or_default();
-            assert!(why.contains("must be a single relative file-name stem"), "{name}: {why}");
+        for raw in ["\"\"", "\"..\"", "\"a/b\"", "\".\"", "myStem", "\"a\" ++ \"b\""] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage demo\nlean_lib L where\n  libName := {raw}\n"))?;
+            fs::write(&toml, format!("name = \"demo\"\n[[lean_lib]]\nname = \"L\"\nlibName = {raw}\n"))?;
+            for root in [false, true] {
+                assert!(parse_lakefile_lean(&dir.0, &lf, root).is_err(), "{raw}");
+                assert!(parse_lakefile_toml(&dir.0, &toml, root).is_err(), "{raw}");
+            }
         }
         Ok(())
     }
@@ -17734,6 +17640,10 @@ mod tests {
             "import Lake\nopen Lake DSL\nopen System\ndef srcRoot : FilePath := \"src\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\n",
         )?;
         assert!(parse_lakefile_lean(&dir.0, &lf, false).is_err(), "a non-plain lakefile must not resolve the binding");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage demo\nlean_lib Foo where\n  srcDir := \"src\" / \"/absolute\"\n")?;
+        for root in [true, false] {
+            assert!(parse_lakefile_lean(&dir.0, &lf, root).is_err());
+        }
         Ok(())
     }
 

@@ -2745,7 +2745,7 @@ lean_lib Later where
         let lf = dir.join("lakefile.lean");
         let head = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Base\nlean_lib test where\n";
         let needs = "  needs := #[Base,\n    Base]; srcDir := \".\"\n";
-        let passive = "  libName := (\"a\"\n    ++ \"b\"); srcDir := \".\"\n";
+        let passive = "  moreLinkArgs := #[\"a\",\n    \"b\"]; srcDir := \".\"\n";
         let other = "lean_lib other where\n  needs := #[Base]\n";
         for (text, dep_why) in [
             (format!("{head}{needs}"), "is not plain"),
@@ -2767,7 +2767,7 @@ lean_lib Later where
         }
         // The accepted complement: the same passive multi-line value with no `;` reads in
         // every role (the continuation lines are fine; the `;` is what fails closed).
-        fs::write(&lf, format!("{head}  libName := (\"a\"\n    ++ \"b\")\n")).unwrap();
+        fs::write(&lf, format!("{head}  moreLinkArgs := #[\"a\",\n    \"b\"]\n")).unwrap();
         assert!(parse_lakefile_lean(&dir, &lf, false).is_ok());
         assert!(resolve_as_dependency(&dir).is_ok());
         assert!(parse_lakefile_lean(&dir, &lf, true).is_ok());
@@ -4388,11 +4388,10 @@ lean_lib Later where
             err.contains("aliases the workspace root") && err.contains("fail-closed"),
             "{err}"
         );
-        // The `.olean` directory reader agrees: the aliasing read fails closed, so it falls back
-        // to Lake's default directory instead of the alias's own.
+        // A manifest alias of the workspace must not add another search directory.
         assert_eq!(
             resolve_package_lean_lib_dir(&dir, &dir, Some("alias.lean")),
-            dir.join(".lake/build/lib/lean")
+            None
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4418,7 +4417,7 @@ lean_lib Later where
         for root in [dir.clone(), dir.join("."), dep.join("../../..")] {
             assert_eq!(
                 resolve_package_lean_lib_dir(&root, &dep, None),
-                dep.join("out/olean"),
+                Some(dep.join("out/olean")),
                 "{}",
                 root.display()
             );
@@ -7450,49 +7449,13 @@ lean_lib Smoke where
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"custom_a\"\n")?;
         let p_lean_ln = parse_lakefile_lean(&dir, &lf, true)?;
         assert!(p_lean_ln.output_ownership_known && p_lean_ln.libs[0].lib_name.as_deref() == Some("custom_a") && p_lean_ln.libs[0].link_unsupported.is_some());
-        // Containment-refused stems record (`lib_name = None` + `link_unsupported`); the
-        // single-stem gate stays a root hard error and records on a dependency.
-        for (bad_ln, stem_gate) in [
-            ("/lean/../../../../../victim", false),
-            ("../victim", false),
-            ("a\\..\\victim", false),
-            ("sub/lib", true),
-            (".", true),
-        ] {
+        for bad_ln in ["/lean/../../../../../victim", "../victim", "a\\..\\victim", "sub/lib", "."] {
             let esc = bad_ln.replace('\\', "\\\\");
-            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?;
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?;
-            for is_root in [true, false] {
-                for parsed in [parse_lakefile_toml(&dir, &tf, is_root), parse_lakefile_lean(&dir, &lf, is_root)] {
-                    if stem_gate && is_root {
-                        let err = parsed.unwrap_err().to_string();
-                        assert!(err.contains("must be a single relative file-name stem"), "{bad_ln}: {err}");
-                        continue;
-                    }
-                    let mut pkg = parsed?;
-                    let lib_a = pkg.libs.remove(0);
-                    assert!(lib_a.lib_name.is_none(), "{bad_ln}");
-                    let why = if stem_gate { &lib_a.unsupported } else { &lib_a.link_unsupported };
-                    let text = if stem_gate { "single relative file-name stem" } else { "Custom `libName`" };
-                    assert!(why.as_deref().unwrap_or_default().contains(text), "{bad_ln}: {why:?}");
-                }
-            }
+            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && parse_lakefile_toml(&dir, &tf, false).is_err(), "{bad_ln}");
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{bad_ln}");
         }
-        // The expression class is Passive (`lib_name` unset, `link_unsupported` records) in
-        // every reading that tolerates the lakefile. The bound-name form rides a top-level
-        // helper `def`, which the root's stricter gate refuses outright once the lakefile
-        // references it, so only the dependency reading carries the record there.
-        fs::write(&lf, "import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := helper\n")?;
-        let helper_err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
-        assert!(helper_err.contains("Unsupported top-level declaration `def helper"), "{helper_err}");
-        let mut pkg = parse_lakefile_lean(&dir, &lf, false)?;
-        let lib_a = pkg.libs.remove(0);
-        assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "helper");
-        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"a\" ++ \"b\"\n")?;
-        for is_root in [true, false] {
-            let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
-            let lib_a = pkg.libs.remove(0);
-            assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "expr");
+        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{expr_ln}");
         }
         fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
         assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
