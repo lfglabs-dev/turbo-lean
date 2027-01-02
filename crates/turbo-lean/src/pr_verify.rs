@@ -31459,28 +31459,44 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
         )?;
         let run = || -> Result<()> {
-            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
-            // A second dependency over the same checkout, whose cone the first one's entry must
-            // also fail closed.
-            let mut second = cfg.dep_pkgs[0].clone();
-            second.name = "dep_pkg_b".to_string();
-            cfg.dep_pkgs.push(second);
+            // Use a real second package with its own source and output roots.
+            let second = proj.join("vendor/dep_pkg_b");
+            fs::create_dir_all(&second)?;
+            fs::write(second.join("lakefile.toml"), "name = \"dep_pkg_b\"\n[[lean_lib]]\nname = \"SideEffect\"\n")?;
+            fs::write(second.join("SideEffect.lean"), "def other : Nat := 2\n")?;
+            let manifest = proj.join("lake-manifest.json");
+            let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+            data["packages"].as_array_mut().unwrap().push(serde_json::json!({
+                "type":"path", "name":"dep_pkg_b", "dir":"vendor/dep_pkg_b",
+                "scope":"", "inherited":false, "configFile":"lakefile.toml"
+            }));
+            fs::write(&manifest, serde_json::to_vec(&data)?)?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            assert_eq!(cfg.dep_pkgs.len(), 2);
+            assert_ne!(cfg.dep_pkgs[0].pkg_root, cfg.dep_pkgs[1].pkg_root);
             let cone_clean =
                 compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(
                 cone_clean.get(0).is_ok() && cone_clean.get(1).is_ok(),
                 "clean deps must stay cone-scoped"
             );
-            cfg.dep_pkgs[0].libs[0].target_needs =
-                vec!["@dep_pkg_b/+DepPkg.SideEffect:olean".to_string()];
-            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
-            assert!(cone.get(0).is_err(), "the needing dep's cone must fail closed");
-            assert!(
-                cone.get(1).is_err(),
-                "every other dep's cone must fail closed too"
-            );
-            assert_eq!(dep_cone_digest(cone.get(0).ok()), "full_scan");
-            assert_eq!(dep_cone_digest(cone.get(1).ok()), "full_scan");
+            fs::remove_file(_dep_dir.join("lakefile.toml"))?;
+            data["packages"][0]["configFile"] = serde_json::json!("lakefile.lean");
+            fs::write(&manifest, serde_json::to_vec(&data)?)?;
+            fs::write(_dep_dir.join("Helper.lean"), "def helper : Nat := 3\n")?;
+            for needs in ["`@dep_pkg_b/+SideEffect:olean", "Helper"] {
+                let helper = if needs == "Helper" { "lean_lib Helper where\n  needs := #[`@dep_pkg_b/+SideEffect:olean]\n" } else { "" };
+                fs::write(_dep_dir.join("lakefile.lean"), format!(
+                    "import Lake\nopen Lake DSL\npackage dep_pkg\n{helper}lean_lib DepPkg where\n  needs := #[{needs}]\n"
+                ))?;
+                let cfg = crate::module_builder::resolve_project_config(&proj)?;
+                assert_eq!(cfg.dep_pkgs.len(), 2);
+                let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+                for i in 0..2 {
+                    assert!(cone.get(i).is_err(), "dep {i} must fail closed for {needs}");
+                    assert_eq!(dep_cone_digest(cone.get(i).ok()), "full_scan");
+                }
+            }
             Ok(())
         };
         let res = run();

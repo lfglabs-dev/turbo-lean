@@ -1852,6 +1852,63 @@ mod check_ownership {
         res
     }
 
+    #[test]
+    fn changed_inputs_refuse_stale_imports_even_outside_the_dag() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_refusedimport_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join("vendor/dep"))?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n",
+        )?;
+        fs::write(proj.join("App.lean"), "import DepLib\ndef a := d\n")?;
+        let dep = proj.join("vendor/dep/lakefile.lean");
+        let valid = "import Lake\nopen Lake DSL\npackage dep\ninput_file hand where\n  path := \"data.txt\"\nlean_lib DepLib where\n  needs := #[hand]\n";
+        fs::write(&dep, valid)?;
+        fs::write(proj.join("vendor/dep/lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+        fs::write(proj.join("vendor/dep/data.txt"), "old\n")?;
+        fs::write(proj.join("vendor/dep/DepLib.lean"), "def d := include_str \"data.txt\"\n")?;
+        let res = (|| -> Result<()> {
+            if !build_input_control(&proj)? { return Ok(()); }
+            let artifact = proj.join("vendor/dep/.lake/build/lib/lean/DepLib.olean");
+            assert!(artifact.is_file(), "fixture must start with an existing compiled dependency");
+            // Introduce a prerequisite that cannot be refreshed after the valid build.
+            fs::write(&dep, valid.replace("#[hand]", "#[hand, `@other/tgt]"))?;
+            fs::write(proj.join("vendor/dep/data.txt"), "new\n")?;
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let plan = super::freshness::lake_input_seed_plan(&proj, &cfg, None);
+            assert!(!plan.unsupported_input_libs.is_empty());
+            let check = |name: &str| recheck_dependents_if_nonlocal_for_check(
+                &store, &proj, Path::new(name), false, true, false, true,
+            );
+            let refused = |file: &str| {
+                let err = check(file).expect_err("stale input library must be refused");
+                assert!(format!("{err:#}").contains("unsupported library DepLib"), "{err:#}");
+            };
+            refused("App.lean");
+            // The DAG no longer contains DepLib. The checked standalone file still imports it.
+            fs::write(proj.join("App.lean"), "def a := 1\n")?;
+            fs::write(proj.join("Other.lean"), "import DepLib\ndef b := d\n")?;
+            refused("Other.lean");
+            check("App.lean")?;
+            assert!(lake_inputs_changed_since_manifest(&proj));
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
     /// The control for the deferral above: the same dependency with distinct executable roots
     /// has nothing the reader refuses, so the recheck records the inputs digest and
     /// `lake_inputs_changed_since_manifest` flips to false. This is what shows the
@@ -1904,6 +1961,10 @@ mod check_ownership {
                 !lake_inputs_changed_since_manifest(&proj),
                 "with nothing refused, the recheck records the inputs digest"
             );
+            assert!(proj.join("vendor/dep/.lake/build/bin/dupa").with_extension(std::env::consts::EXE_EXTENSION).is_file(), "missing dupa executable");
+            assert!(proj.join("vendor/dep/.lake/build/bin/dupb").with_extension(std::env::consts::EXE_EXTENSION).is_file(), "missing dupb executable");
+            fs::write(proj.join("vendor/dep/data.txt"), "changed\n")?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "input edit must invalidate the recorded digest");
             Ok(())
         })();
         crate::phase_timing::set_check_activity("");
@@ -2051,6 +2112,9 @@ mod check_ownership {
                 !lake_inputs_changed_since_manifest(&proj),
                 "with a contained srcDir nothing is refused, so the recheck records the inputs digest"
             );
+            assert!(proj.join(".lake/build/bin/escTool").with_extension(std::env::consts::EXE_EXTENSION).is_file(), "missing escTool executable");
+            fs::write(proj.join("data.txt"), "changed\n")?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "input edit must invalidate the recorded digest");
             Ok(())
         })();
         crate::phase_timing::set_check_activity("");

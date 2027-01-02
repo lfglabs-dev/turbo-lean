@@ -3938,6 +3938,8 @@ lean_lib Later where
         for (module, target, is_exe, read) in [
             ("X", "Lx", false, Err(PinnedTrustRefusal::PackageQualified)),
             ("X", "Ex", true, Err(PinnedTrustRefusal::PackageQualified)),
+            ("Y", "Ly", false, Ok(())),
+            ("Z", "Lz", false, Ok(())),
             ("Y", "Ey", true, Ok(())),
             ("Z", "Ez", true, Ok(())),
         ] {
@@ -24237,11 +24239,7 @@ end Fixture
                 .find(|(rel, _)| *rel == "app/lean-toolchain")
                 .map(|(_, body)| *body)
                 .unwrap_or_default();
-            let probe = prefetch_template_base().join(format!(
-                "import_prefetch_lakev_probe_{}_{}",
-                std::process::id(),
-                crate::pack::next_tmp_id()
-            ));
+            let probe = prefetch_template_base().join(private_sibling_name("import_prefetch_lakev_probe"));
             let ver = (|| -> std::io::Result<String> {
                 fs::create_dir_all(&probe)?;
                 fs::write(probe.join("lean-toolchain"), toolchain)?;
@@ -24273,9 +24271,10 @@ end Fixture
             Ok(out) if out.status.success() => {}
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
+                anyhow::bail!("`lake --version` failed ({}): {}", out.status, stderr.trim());
             }
-            Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(format!("no `lake` on PATH ({e})"))),
+            Err(e) => return Err(e.into()),
         }
         let out = Command::new("lake")
             .args(["build", "App"])
