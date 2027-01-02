@@ -4683,6 +4683,34 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 seeds_live,
             } = lake_input_seed_plan(&dir, &cfg, Some(target_canon.as_path()));
             if seeds_live {
+                // A standalone checked file need not be a DAG seed. Digest deferral
+                // alone cannot justify using an old artifact in its import closure.
+                let refused: Vec<_> = std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs)
+                    .flat_map(|pkg| &pkg.libs)
+                    .filter(|lib| !lib.target_needs.is_empty() ||
+                        (!lib.needs.is_empty() && (lib.src_dir_refused || lib.unsupported.is_some())))
+                    .collect();
+                if !refused.is_empty() {
+                    use crate::module_builder::{ImportSite, lib_can_build_module, parse_header_imports, resolve_import_site};
+                    let imports = |path: &Path| -> Result<_> {
+                        let src = fs::read_to_string(path)?;
+                        Ok(parse_header_imports(&splitter::split_lean_source(&src, &[]).imports_header))
+                    };
+                    let mut todo = imports(&file)?;
+                    if let RootOwnership::Owned(m) | RootOwnership::Unknown(m) = root_module_ownership(&cfg, &target_canon) {
+                        todo.push(m);
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(m) = todo.pop() {
+                        if !seen.insert(m.clone()) { continue; }
+                        if let Some(lib) = refused.iter().find(|lib| lib_can_build_module(lib, &m)) {
+                            anyhow::bail!("Cannot verify changed Lake inputs for module {m} in unsupported library {}", lib.name);
+                        }
+                        if let ImportSite::Module(spec) = resolve_import_site(&cfg, &m) {
+                            todo.extend(imports(&spec.src_path)?);
+                        }
+                    }
+                }
                 let mut ordered_targets = input_libs.clone();
                 let mut cone_deferred = false;
                 let mut bypass_lake_cache = false;
