@@ -6110,9 +6110,8 @@ pub(super) fn lean_extension_filter(expr: &str) -> Option<(Option<String>, Optio
 /// itself would evaluate — BEFORE the [`lake_rel_path`] containment gate. The one producer
 /// behind [`parse_lean_path_literal_with_bindings`] and the `srcDir` refusal arms that record
 /// `refused_src_dir`, so the recorded raw can never drift from the bytes the gate refused.
-/// The join is textual (`/` between resolved segments): an absolute right-hand segment stays
-/// in the text instead of replacing the base the way `Path::join` would, which is one of the
-/// reasons the recorded value is UNVALIDATED for consumers.
+/// An absolute right-hand segment replaces the accumulated path. The result
+/// is still unvalidated and must pass the containment check before use.
 pub(super) fn lean_path_join_raw(expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<String> {
     let s = expr.trim();
     let parts = match lean_scan(s, "/") {
@@ -9529,7 +9528,9 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
         }
         // The `package` block must keep the default build tree, which the prebuilt check reads.
         // Triggered on the token: `package«x» where` (no space) is a valid header too.
-        if ws.first().is_some_and(|(at, w)| *at == 0 && w == "package") {
+        // An indented or decorated declaration is outside the literal reader.
+        // Never assume a default output path when its block cannot be checked.
+        if ws.iter().any(|(at, w)| w == "package" && !line[..*at].ends_with('.')) {
             let Some(rest) = line.strip_prefix("package ") else { return None };
             if rest.contains(['{', ':']) || !(rest.trim_end().ends_with("where") || words(rest).len() == 1) { return None; }
             if lakefile_block_fields(&lines[n + 1..])?.iter().any(|(k, _)| matches!(k.as_str(), "buildDir" | "leanLibDir")) { return None; }
@@ -17513,6 +17514,10 @@ mod tests {
             fs::write(dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage demo\ndef «x» := 1\n{body}"))?;
             Ok(lakefile_lean_import_namespaces(&dir.join("lakefile.lean")))
         };
+        for field in ["buildDir", "leanLibDir"] {
+            fs::write(dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\n  package demo where\n    {field} := \"out\"\nlean_lib Visible\n"))?;
+            assert!(lakefile_lean_import_namespaces(&dir.join("lakefile.lean")).is_none(), "{field}");
+        }
         let ok = read("lean_lib Visible where\n  roots := #[`Hidden]\n  -- a comment\n  precompileModules := true\n")?.context("single-line fields read")?;
         assert_eq!(ok, vec![NamespaceClaim::Prefix(vec!["Hidden".into()])]);
         for split in ["lean_lib Visible where\n  roots\n    := #[`Hidden]\n", "lean_lib Visible where\n  globs\n    := #[`Hidden]\n",
