@@ -4224,17 +4224,16 @@ pub(crate) fn lake_input_seed_plan(
     // other globs cannot be built by Lake and has no existing root modules to check,
     // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
     let refused_lib = |lib: &crate::module_builder::LeanLibConfig| {
-        !lib.needs.is_empty() && (lib.src_dir_refused || lib.unsupported.is_some())
+        lib.src_dir_refused || lib.unsupported.is_some()
     };
     let mut unsupported_input_libs: Vec<String> = cfg.root_pkg.libs.iter()
-        .filter(|lib| !cfg.root_pkg.inputs.is_empty() && refused_lib(lib)
-            && (target_in_assurance || !assurance.lib_names.contains(&lib.name)))
+        .filter(|lib| refused_lib(lib) && (!lib.needs.is_empty() || !lib.target_needs.is_empty()))
         .map(|lib| lib.name.clone()).collect();
     let missing_root_libs: Vec<String> = cfg
         .root_pkg
         .libs
         .iter()
-        .filter(|l| crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
+        .filter(|l| !refused_lib(l) && crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
         .map(|l| l.name.clone())
         .collect();
     let mut skipped_libs = missing_root_libs.clone();
@@ -4254,10 +4253,9 @@ pub(crate) fn lake_input_seed_plan(
             excluded_libs.join(", ")
         );
     }
-    let refused_roots = unsupported_input_libs.clone();
     let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
         (target_in_assurance || !assurance.lib_names.contains(&lib.name))
-            && !refused_roots.contains(&lib.name)
+            && !refused_lib(lib)
             && !missing_root_libs.contains(&lib.name)
             && !excluded_libs.contains(&lib.name)
     };
@@ -4286,7 +4284,7 @@ pub(crate) fn lake_input_seed_plan(
             .root_pkg
             .exes
             .iter()
-            .filter(|e| !e.needs.is_empty() && keep_root_exe(e))
+            .filter(|e| !e.needs.is_empty() && (keep_root_exe(e) || !crate::module_builder::exe_has_lake_build_spec(e)))
             .partition(|e| crate::module_builder::exe_has_lake_build_spec(e));
         for e in refused {
             unsupported_input_exes_with_reasons.push((
@@ -4672,7 +4670,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
     } else if lake_inputs_changed_since_manifest(&dir) {
         validate_check_layout(&dir)?;
         if let Ok(cfg) = crate::module_builder::resolve_project_config(&dir) {
-            let target_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+            let target_canon = file.canonicalize()?;
             let LakeInputSeedPlan {
                 assurance,
                 target_in_assurance,
@@ -4955,9 +4953,15 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     )?;
                 }
                 crate::phase_timing::set_check_activity("hydrating traces");
+                // The direct input list cannot certify transitive target prerequisites.
+                let indirect_inputs = std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()).any(|pkg| {
+                    pkg.libs.iter().any(|lib| !lib.target_needs.is_empty())
+                        || pkg.exes.iter().any(|exe| !exe.target_needs.is_empty())
+                });
                 // Deferred targets are still stale: never record the new inputs digest over them.
                 if allow_sorry
                     || cone_deferred
+                    || indirect_inputs
                     || !unsupported_input_exes.is_empty()
                     || !unsupported_input_libs.is_empty()
                     || worktree_auto_link_disabled(&dir)

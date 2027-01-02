@@ -699,12 +699,12 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
         crate::module_builder::parse_lake_manifest(project_dir, false)
     {
         for mp in manifest_pkgs {
-            let pkg_root = mp.dir.canonicalize().unwrap_or(mp.dir);
-            push(crate::module_builder::resolve_package_lean_lib_dir(
+            let Ok(pkg_root) = mp.dir.canonicalize() else { continue };
+            if let Some(lib) = crate::module_builder::resolve_package_lean_lib_dir(
                 project_dir,
                 &pkg_root,
                 mp.config_file.as_deref(),
-            ));
+            ) { push(lib); }
         }
         if manifest_hash_opt.is_none() {
             let pkgs_rel = root_pkg
@@ -720,7 +720,7 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
                         &pkg_dir,
                         None,
                     );
-                    if lib.is_dir() {
+                    if let Some(lib) = lib.filter(|path| path.is_dir()) {
                         push(lib);
                     }
                 }
@@ -730,7 +730,7 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
     if let Ok(entries) = fs::read_dir(project_dir.join(".lake/packages")) {
         let mut pkg_libs: Vec<PathBuf> = entries
             .flatten()
-            .map(|e| {
+            .filter_map(|e| {
                 crate::module_builder::resolve_package_lean_lib_dir(project_dir, &e.path(), None)
             })
             .filter(|p| p.is_dir())

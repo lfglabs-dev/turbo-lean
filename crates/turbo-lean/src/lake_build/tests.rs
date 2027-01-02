@@ -523,6 +523,13 @@ mod output_ownership {
         assert!(plan.input_libs.is_empty());
         assert_eq!(plan.lib_seeds, ["App"]);
         assert!(!plan.dag_seeds.iter().any(|seed| seed.contains("MissingRoot") || seed.contains("DepLib")));
+        // A dependency can activate the plan even with no direct root inputs.
+        refused.root_pkg.inputs.clear();
+        refused.root_pkg.libs[0].unsupported = Some("unread root target".into());
+        let plan = super::freshness::lake_input_seed_plan(&root, &refused, None);
+        assert!(plan.seeds_live);
+        assert!(!plan.lib_seeds.iter().any(|seed| seed == "App"));
+        assert!(!plan.dag_seeds.iter().any(|seed| seed == "@app/App"));
         Ok(())
     }) }
 
